@@ -16,9 +16,8 @@
 //! <data>/runtimes/.staging/<name>-<version>.<pid>.<n>/   an unpack or removal in progress
 //! ```
 //!
-//! On Unix, folders are 0700 and files 0600. On Windows the data folder keeps a
-//! protected DACL (`ck_sys::windows::make_private_dir`) that everything inside
-//! inherits.
+//! On Unix, folders are 0700 and files 0600. On Windows managed folders are
+//! created with a protected DACL; their contents inherit private access rules.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
@@ -50,8 +49,7 @@ use self::unix as sys;
 #[cfg(windows)]
 use self::windows as sys;
 
-#[cfg(unix)]
-pub(crate) use self::unix::check_private_dir;
+pub(crate) use sys::check_private_dir;
 
 impl Paths {
     /// `<data>/run`
@@ -205,23 +203,20 @@ fn unique_name(name: &RuntimeName, version: &RuntimeVersion) -> String {
     )
 }
 
-/// Creates the folder tree privately, or checks and tightens an existing one.
+/// Creates the folder tree privately or checks an existing one.
 ///
 /// On Unix the data folder is set to 0700 at every call, and a data folder
 /// owned by another uid is refused. Every folder inside must be a real
 /// directory (not a link), owned by this user, with mode 0700; each is checked
-/// before anything is created inside it. On Windows the data folder must keep
-/// its protected DACL: it is re-applied when this user owns the folder and has
-/// lost it. Breaking a rule gives [`Error::NotPrivate`](crate::Error::NotPrivate).
+/// before anything is created inside it. Windows creates the root, missing
+/// ancestors and managed subfolders with their protected DACL already in
+/// place and refuses reparse points and untrusted access in any ancestor.
+/// Pre-existing loose roots or subfolders are refused, not repaired.
+/// Breaking a rule gives [`Error::NotPrivate`](crate::Error::NotPrivate).
 ///
 /// The supervisor and `client::ensure` call it; `ck paths` never does.
 pub fn ensure(paths: &Paths) -> Result<()> {
-    let data = &paths.data;
-    if let Some(parent) = data.parent() {
-        fs::create_dir_all(parent).map_err(|e| Error::io("create", parent, e))?;
-    }
-    let created = create_dir_if_missing(data)?;
-    sys::secure_root(data, created)?;
+    sys::ensure_root(&paths.data)?;
 
     // Parents come before their children, so a planted link is refused
     // before anything is created through it.
@@ -236,13 +231,7 @@ pub fn ensure(paths: &Paths) -> Result<()> {
         paths.runtimes_dir(),
         paths.staging_dir(),
     ] {
-        // Check before creating anything through the folder, on every OS:
-        // on Windows the DACL check below is only a no-op inheritance rule.
-        check_real_dir(&dir)?;
-        create_private_dir(&dir)?;
-        // Windows folders inherit the data folder's protected DACL instead.
-        #[cfg(unix)]
-        check_private_dir(&dir)?;
+        ensure_private_dir(&dir)?;
     }
     Ok(())
 }
@@ -271,39 +260,44 @@ pub fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
     result
 }
 
-/// Refuses a link or file at `path` before anything is created through it;
-/// a missing folder is fine. Unix also checks ownership and mode after
-/// creation, and Windows inherits the data folder's DACL, so this one check
-/// is what stops a planted link on Windows.
-pub(crate) fn check_real_dir(path: &Path) -> Result<()> {
+fn ensure_private_dir(path: &Path) -> Result<()> {
+    let exists = real_dir_exists(path)?;
+    if cfg!(unix) || !exists {
+        create_private_dir(path)?;
+    }
+    check_private_dir(path)
+}
+
+/// Checks for a real folder before anything is created through it. Files,
+/// links and Windows reparse points are errors.
+fn real_dir_exists(path: &Path) -> Result<bool> {
     match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => Ok(()),
         Ok(meta) => {
-            let reason = if meta.file_type().is_symlink() {
+            let is_link = meta.file_type().is_symlink();
+            #[cfg(windows)]
+            let is_link = is_link || ck_sys::windows::is_reparse_point(&meta);
+            let reason = if is_link {
                 "it is a symbolic link"
-            } else {
+            } else if !meta.is_dir() {
                 "it is not a folder"
+            } else {
+                return Ok(true);
             };
             Err(Error::NotPrivate {
                 path: path.to_path_buf(),
                 reason: reason.to_owned(),
             })
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(Error::io("inspect", path, e)),
     }
 }
 
-/// Creates one folder, 0700 on Unix. An existing folder is left as it is.
+/// Creates one private folder. An existing folder is left as it is.
 pub(crate) fn create_private_dir(path: &Path) -> Result<()> {
-    create_dir_if_missing(path).map(|_| ())
-}
-
-/// [`create_private_dir`], telling whether this call created the folder.
-fn create_dir_if_missing(path: &Path) -> Result<bool> {
-    match sys::dir_builder().create(path) {
-        Ok(()) => Ok(true),
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+    match sys::create_dir(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
         Err(e) => Err(Error::io("create", path, e)),
     }
 }
@@ -361,6 +355,7 @@ fn write_synced(path: &Path, contents: &[u8]) -> Result<()> {
 #[cfg(unix)]
 mod unix {
     use std::fs::{self, DirBuilder, Metadata, OpenOptions, Permissions};
+    use std::io;
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
     use std::path::Path;
 
@@ -371,10 +366,9 @@ mod unix {
     /// Permission bits plus setuid, setgid and sticky.
     const MODE_BITS: u32 = 0o7777;
 
-    pub(super) fn dir_builder() -> DirBuilder {
+    pub(super) fn create_dir(path: &Path) -> io::Result<()> {
         let mut builder = DirBuilder::new();
-        builder.mode(DIR_MODE);
-        builder
+        builder.mode(DIR_MODE).create(path)
     }
 
     pub(super) fn file_options() -> OpenOptions {
@@ -388,7 +382,11 @@ mod unix {
     ///
     /// `metadata` follows a link here: the data folder may be a link to
     /// another disk. What matters is who owns the folder and who may enter it.
-    pub(super) fn secure_root(data: &Path, _created: bool) -> Result<()> {
+    pub(super) fn ensure_root(data: &Path) -> Result<()> {
+        if let Some(parent) = data.parent() {
+            fs::create_dir_all(parent).map_err(|e| Error::io("create", parent, e))?;
+        }
+        super::create_private_dir(data)?;
         let meta = fs::metadata(data).map_err(|e| Error::io("inspect", data, e))?;
         if !meta.is_dir() {
             return Err(not_private(data, "it is not a folder".to_owned()));
@@ -448,51 +446,74 @@ mod unix {
 
 #[cfg(windows)]
 mod windows {
-    use std::fs::{self, DirBuilder, OpenOptions};
+    use std::fs::OpenOptions;
+    use std::io;
     use std::path::Path;
 
-    use crate::error::{Error, Result};
+    pub(super) use ck_sys::windows::create_private_dir as create_dir;
 
-    pub(super) fn dir_builder() -> DirBuilder {
-        DirBuilder::new()
-    }
+    use crate::error::{Error, Result};
 
     pub(super) fn file_options() -> OpenOptions {
         OpenOptions::new()
     }
 
-    /// Gives the data folder the protected DACL (current user, SYSTEM,
-    /// Administrators) that every file and folder inside inherits.
-    ///
-    /// A folder this call created gets it at once; if that fails, the empty
-    /// folder is removed so the next start creates it again. An existing
-    /// folder is checked at every start: one this user owns gets the DACL
-    /// again (as Unix re-applies 0700), and one another account owns is
-    /// refused. `make_private_dir` re-applies the DACL to every child, which
-    /// is slow on a big tree, so it runs only when the folder is not private.
-    pub(super) fn secure_root(data: &Path, created: bool) -> Result<()> {
-        if created {
-            return ck_sys::windows::make_private_dir(data).map_err(|e| {
-                // Best effort: the DACL error is the one worth reporting.
-                let _ = fs::remove_dir(data);
-                Error::io("restrict access to", data, e)
-            });
+    /// Existing ancestors outside the data tree may be regular system
+    /// folders. Any ancestor created here gets private access at creation.
+    pub(super) fn ensure_root(data: &Path) -> Result<()> {
+        if let Some(parent) = data.parent() {
+            ensure_parent(parent)?;
         }
-        let private = ck_sys::windows::is_private_dir(data)
-            .map_err(|e| Error::io("read the access rules of", data, e))?;
-        if private {
-            return Ok(());
+        super::ensure_private_dir(data)
+    }
+
+    fn ensure_parent(path: &Path) -> Result<()> {
+        // Check that each existing component cannot be replaced or retargeted
+        // by another account before using it to open or create the next one.
+        let ancestors: Vec<_> = path.ancestors().collect();
+        for dir in ancestors
+            .into_iter()
+            .rev()
+            .filter(|dir| !dir.as_os_str().is_empty())
+        {
+            match ck_sys::windows::is_trusted_ancestor(dir) {
+                Ok(true) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    super::ensure_private_dir(dir)?;
+                }
+                result => {
+                    return Err(Error::NotPrivate {
+                        path: dir.to_path_buf(),
+                        reason: match result {
+                            Err(error) => format!("could not verify the Windows ancestor: {error}"),
+                            Ok(_) => "it is a reparse point, not a folder, or can be changed by an untrusted account".to_owned(),
+                        },
+                    });
+                }
+            }
         }
-        let owned = ck_sys::windows::is_owned_by_current_user(data)
-            .map_err(|e| Error::io("read the owner of", data, e))?;
-        if !owned {
-            return Err(Error::NotPrivate {
-                path: data.to_path_buf(),
-                reason: "it belongs to another account".to_owned(),
-            });
+        Ok(())
+    }
+
+    pub(crate) fn check_private_dir(data: &Path) -> Result<()> {
+        if !super::real_dir_exists(data)? {
+            return Err(Error::io("inspect", data, io::ErrorKind::NotFound.into()));
         }
-        ck_sys::windows::make_private_dir(data)
-            .map_err(|e| Error::io("restrict access to", data, e))
+        let reason = match ck_sys::windows::is_private_dir(data) {
+            Ok(true) => return Ok(()),
+            Ok(false) if matches!(ck_sys::windows::is_owned_by_current_user(data), Ok(false)) => {
+                "it belongs to another account".to_owned()
+            }
+            Ok(false) => "it does not have the required protected Windows access rules".to_owned(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(Error::io("inspect", data, e));
+            }
+            Err(e) => format!("could not verify its Windows access rules: {e}"),
+        };
+        Err(Error::NotPrivate {
+            path: data.to_path_buf(),
+            reason,
+        })
     }
 }
 
@@ -515,17 +536,156 @@ mod tests {
         let root = TempDir::new("layout");
         let paths = profile(&root);
         ensure(&paths).unwrap();
+        #[cfg(windows)]
+        assert!(ck_sys::windows::is_private_dir(&paths.data).unwrap());
         for dir in [
             paths.catalog_dir(),
             paths.downloads_dir(),
             paths.runtimes_dir(),
             paths.staging_dir(),
         ] {
-            #[cfg(unix)]
             check_private_dir(&dir).unwrap();
-            #[cfg(windows)]
-            assert!(dir.is_dir(), "{}", dir.display());
         }
+        ensure(&paths).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn missing_ancestors_are_created_privately() {
+        let root = TempDir::new("layout");
+        let mut paths = profile(&root);
+        let parent = root.path().join("missing").join("also missing");
+        paths.data = parent.join("data");
+        ensure(&paths).unwrap();
+        for dir in [root.path().join("missing"), parent, paths.data] {
+            check_private_dir(&dir).unwrap();
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ensure_refuses_a_junction_above_an_existing_parent() {
+        use std::os::windows::process::CommandExt;
+
+        let root = TempDir::new("layout");
+        let mut paths = profile(&root);
+        let junction = root.path().join("junction");
+        let target = root.path().join("target");
+        fs::create_dir_all(target.join("existing")).unwrap();
+        let cmd = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\cmd.exe");
+        // mklink is a cmd built-in. Keep the command fixed and pass the two
+        // test paths through its environment, inside quotes.
+        let output = std::process::Command::new(cmd)
+            .args(["/d", "/v:off", "/c", "mklink", "/j"])
+            .raw_arg(r#""%CK_TEST_JUNCTION%""#)
+            .raw_arg(r#""%CK_TEST_TARGET%""#)
+            .env("CK_TEST_JUNCTION", &junction)
+            .env("CK_TEST_TARGET", &target)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(ck_sys::windows::is_reparse_point(
+            &fs::symlink_metadata(&junction).unwrap()
+        ));
+
+        let trusted = ck_sys::windows::is_trusted_ancestor(&junction);
+        paths.data = junction.join("existing").join("data");
+        let result = ensure(&paths);
+        fs::remove_dir(&junction).unwrap();
+        assert!(!trusted.unwrap());
+        assert!(matches!(result, Err(Error::NotPrivate { path, .. }) if path == junction));
+        assert!(!target.join("existing").join("data").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ensure_refuses_an_ancestor_writable_by_everyone() {
+        let root = TempDir::new("layout");
+        let mut paths = profile(&root);
+        let ancestor = root.path().join("ancestor");
+        ck_sys::windows::create_private_dir(&ancestor).unwrap();
+        let icacls =
+            PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\icacls.exe");
+        let grant = |rights: &str| {
+            let output = std::process::Command::new(&icacls)
+                .arg(&ancestor)
+                .arg("/grant:r")
+                .arg(format!("*S-1-1-0:{rights}"))
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+        };
+        grant("(RX)");
+        assert!(ck_sys::windows::is_trusted_ancestor(&ancestor).unwrap());
+        grant("(M)");
+        assert!(!ck_sys::windows::is_trusted_ancestor(&ancestor).unwrap());
+
+        let parent = ancestor.join("existing");
+        ck_sys::windows::create_private_dir(&parent).unwrap();
+        paths.data = parent.join("data");
+        assert!(matches!(ensure(&paths), Err(Error::NotPrivate { path, .. }) if path == ancestor));
+        assert!(!paths.data.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ensure_refuses_a_loose_child_before_creating_inside_it() {
+        let root = TempDir::new("layout");
+        let paths = profile(&root);
+        ck_sys::windows::create_private_dir(&paths.data).unwrap();
+        make_loose_dir(&paths.run_dir());
+
+        let result = ensure(&paths);
+        assert!(matches!(result, Err(Error::NotPrivate { path, .. }) if path == paths.run_dir()));
+        assert!(!ck_sys::windows::is_private_dir(&paths.run_dir()).unwrap());
+        assert!(!paths.records_dir().exists());
+    }
+
+    #[cfg(windows)]
+    fn make_loose_dir(data: &Path) {
+        // Set the current user as owner even when running elevated, then
+        // enable inheritance to make the DACL unprotected.
+        ck_sys::windows::create_private_dir(data).unwrap();
+        let icacls = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join("System32")
+            .join("icacls.exe");
+        let output = std::process::Command::new(icacls)
+            .arg(data)
+            .arg("/inheritancelevel:e")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(ck_sys::windows::is_owned_by_current_user(data).unwrap());
+        assert!(!ck_sys::windows::is_private_dir(data).unwrap());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ensure_refuses_an_empty_loose_data_folder() {
+        let root = TempDir::new("layout");
+        let paths = profile(&root);
+        make_loose_dir(&paths.data);
+
+        let result = ensure(&paths);
+        assert!(matches!(result, Err(Error::NotPrivate { ref path, .. }) if path == &paths.data));
+        assert!(!ck_sys::windows::is_private_dir(&paths.data).unwrap());
+        assert_eq!(fs::read_dir(&paths.data).unwrap().count(), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ensure_refuses_a_loose_data_folder_with_a_file() {
+        let root = TempDir::new("layout");
+        let paths = profile(&root);
+        make_loose_dir(&paths.data);
+        let file = paths.data.join("existing.txt");
+        fs::write(&file, b"keep me").unwrap();
+
+        let result = ensure(&paths);
+        assert!(matches!(result, Err(Error::NotPrivate { ref path, .. }) if path == &paths.data));
+        assert!(!ck_sys::windows::is_private_dir(&paths.data).unwrap());
+        assert_eq!(fs::read(&file).unwrap(), b"keep me");
+        assert_eq!(fs::read_dir(&paths.data).unwrap().count(), 1);
     }
 
     #[cfg(unix)]

@@ -5,6 +5,8 @@
 //! `client::ensure`, until `ck supervisor stop`, logout or shutdown. It has no
 //! idle exit and does not start at login.
 
+use std::future::pending;
+use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -53,9 +55,9 @@ const CLIENT_NAME_CHARS: usize = 64;
 ///   `Ok(())` at once and quietly.
 /// - **Detaching:** when `client::ensure` spawned it, the caller first runs
 ///   [`detach`], before any runtime exists.
-/// - **Shutdown** (a `shutdown` request, `SIGTERM` or `SIGINT`): stop accepting,
-///   stop every service, remove the socket, return. When a protected service
-///   will not stop, the shutdown fails and the supervisor keeps running.
+/// - **Shutdown** (a `shutdown` request or signal): stop every service while
+///   still accepting clients, then close the listener and drain connections.
+///   When a protected service will not stop, the supervisor keeps running.
 /// - **Logs:** plain UTC lines on stderr, which `client::ensure` points at
 ///   `logs/supervisor.log`.
 pub async fn run(paths: Paths) -> Result<()> {
@@ -80,7 +82,7 @@ pub async fn run(paths: Paths) -> Result<()> {
     let closed = listener.close();
     drop(lock);
     if served.is_ok() {
-        log::info("stopped listening; every service is stopped");
+        log::info("stopped listening");
     }
     drain(&permits).await;
     served.and(closed)
@@ -118,6 +120,8 @@ async fn serve(
         shared.manager.status().len(),
     ));
 
+    let mut stop_all = pin!(None);
+    let mut requester = None;
     loop {
         let event = tokio::select! {
             accepted = listener.accept() => Event::Accepted(accepted),
@@ -129,16 +133,47 @@ async fn serve(
                 cause: format!("{} asked", request.client),
                 answer: Some(request.answer),
             },
+            outcome = async {
+                match stop_all.as_mut().as_pin_mut() {
+                    Some(stop) => stop.await,
+                    None => pending().await,
+                }
+            } => Event::ShutdownFinished(outcome),
         };
         match event {
             Event::Accepted(accepted) => admit(accepted, permits, &shared).await,
             Event::Shutdown { cause, answer } => {
-                if shut_down(&shared, &cause, answer).await {
-                    // Every service is stopped, so queued and later requests
-                    // already have their answer.
+                if stop_all.is_some() {
+                    if let Some(answer) = answer {
+                        let _ = answer.send(Err(shutdown_in_progress()));
+                    }
+                } else {
+                    log::info(format_args!("shutting down: {cause}"));
+                    shared.stopping.store(true, Ordering::SeqCst);
+                    requester = answer;
+                    stop_all.set(Some(shared.manager.stop_all()));
+                }
+            }
+            Event::ShutdownFinished(outcome) => {
+                stop_all.set(None);
+                let success = outcome.is_ok();
+                if let Err(error) = &outcome {
+                    log::error(format_args!(
+                        "the shutdown failed, so the supervisor keeps running: {error}"
+                    ));
+                    shared.stopping.store(false, Ordering::SeqCst);
+                } else {
+                    // Every service is stopped, so later requests get `Ok`.
+                    // Requests already queued arrived while this shutdown was
+                    // in progress and are duplicates.
                     requests.close();
+                }
+                if let Some(answer) = requester.take() {
+                    let _ = answer.send(outcome);
+                }
+                if success {
                     while let Ok(request) = requests.try_recv() {
-                        let _ = request.answer.send(Ok(()));
+                        let _ = request.answer.send(Err(shutdown_in_progress()));
                     }
                     return Ok(());
                 }
@@ -155,6 +190,7 @@ enum Event {
         /// The connection waiting for the outcome, for a `shutdown` request.
         answer: Option<oneshot::Sender<Result<()>>>,
     },
+    ShutdownFinished(Result<()>),
 }
 
 /// A `shutdown` request, passed from its connection to the accept loop.
@@ -173,29 +209,10 @@ struct Shared {
     shutdowns: mpsc::Sender<ShutdownRequest>,
 }
 
-/// Stops every service. True when all stopped; otherwise the supervisor
-/// stays up and serves again, and `answer` gets the error.
-async fn shut_down(
-    shared: &Shared,
-    cause: &str,
-    answer: Option<oneshot::Sender<Result<()>>>,
-) -> bool {
-    // The accept loop does not run while the services stop: no new
-    // connections are taken, and the open ones are still served.
-    log::info(format_args!("shutting down: {cause}"));
-    shared.stopping.store(true, Ordering::SeqCst);
-    let stopped = shared.manager.stop_all().await;
-    let done = stopped.is_ok();
-    if let Err(error) = &stopped {
-        log::error(format_args!(
-            "the shutdown failed, so the supervisor keeps running: {error}"
-        ));
-        shared.stopping.store(false, Ordering::SeqCst);
+fn shutdown_in_progress() -> Error {
+    Error::SupervisorUnavailable {
+        detail: "a shutdown is already in progress".to_owned(),
     }
-    if let Some(answer) = answer {
-        let _ = answer.send(stopped);
-    }
-    done
 }
 
 /// Hands a new connection to its own task, within [`MAX_CONNECTIONS`].
@@ -347,13 +364,19 @@ impl Shared {
 
     /// Asks the accept loop to shut down, and waits for the outcome.
     async fn shutdown(&self, client: &str) -> Result<()> {
+        if self.shutdowns.is_closed() {
+            // The queue closes only after every service has stopped.
+            return Ok(());
+        }
+        if self.stopping.load(Ordering::SeqCst) {
+            return Err(shutdown_in_progress());
+        }
         let (answer, outcome) = oneshot::channel();
         let request = ShutdownRequest {
             client: client.to_owned(),
             answer,
         };
         if self.shutdowns.send(request).await.is_err() {
-            // The queue closes only after every service has stopped.
             return Ok(());
         }
         outcome.await.unwrap_or_else(|_| {
@@ -383,6 +406,12 @@ fn log_adoption(outcome: &RecordOutcome) {
         }
         RecordOutcome::Discarded { file, reason } => {
             log::warn(format_args!("discarded {}: {reason}", file.display()));
+        }
+        RecordOutcome::Preserved { file, reason } => {
+            log::warn(format_args!(
+                "preserved {}; service start blocked: {reason}",
+                file.display()
+            ));
         }
     }
 }

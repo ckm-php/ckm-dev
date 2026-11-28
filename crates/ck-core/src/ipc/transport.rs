@@ -100,20 +100,38 @@ impl Connection {
 /// other than `endpoint.data` gives
 /// [`Error::WrongSupervisor`](crate::Error::WrongSupervisor).
 pub async fn handshake(connection: &mut Connection, endpoint: &Endpoint) -> Result<HelloReply> {
+    let reply = exchange_hello(connection).await?;
+    check_hello(&reply, endpoint)?;
+    Ok(reply)
+}
+
+/// Like [`handshake`], but returns the validated same-folder reply even when
+/// its protocol differs. Shutdown and its exit probes need the pid.
+pub(crate) async fn handshake_for_shutdown(
+    connection: &mut Connection,
+    endpoint: &Endpoint,
+) -> Result<HelloReply> {
+    let reply = exchange_hello(connection).await?;
+    match check_hello(&reply, endpoint) {
+        Ok(()) | Err(Error::VersionMismatch { .. }) => Ok(reply),
+        Err(error) => Err(error),
+    }
+}
+
+async fn exchange_hello(connection: &mut Connection) -> Result<HelloReply> {
     let hello = Request::Hello {
         protocol: PROTOCOL,
         client: format!("{} {}", branding::COMMAND, env!("CARGO_PKG_VERSION")),
     };
     connection.send(&hello, MAX_REQUEST_BYTES).await?;
-    let reply = connection
+    connection
         .recv::<Response<HelloReply>>(MAX_RESPONSE_BYTES)
         .await?
         .ok_or_else(|| Error::SupervisorUnavailable {
             detail: "it closed the connection without answering".to_owned(),
         })?
-        .into_result()?;
-    check_hello(&reply, endpoint)?;
-    Ok(reply)
+        .into_result()
+        .map_err(Error::from)
 }
 
 /// Checks a `hello` reply against the endpoint this client derived.

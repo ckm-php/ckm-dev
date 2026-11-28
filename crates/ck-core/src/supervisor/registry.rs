@@ -16,7 +16,8 @@ use crate::service::spec::{ServiceId, ServiceSpec, StopSignal};
 ///
 /// ```json
 /// {"services": [{"id": "dummy", "program": "/abs/ck-test-service",
-///   "args": ["--port", "47001"], "port": 47001, "stop": {"signal": "term"},
+///   "args": ["--port", "47001"], "env": [], "port": 47001,
+///   "stop": {"signal": "term"},
 ///   "protected": false, "ready_timeout_ms": 5000, "stop_timeout_ms": 2000}]}
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,6 +34,9 @@ pub struct DevService {
     /// Absolute path of the program.
     pub program: PathBuf,
     pub args: Vec<String>,
+    /// Added after the cleared environment's short allow-list.
+    #[serde(default)]
+    pub env: Vec<(String, String)>,
     pub port: u16,
     pub stop: DevStop,
     pub protected: bool,
@@ -103,7 +107,6 @@ mod dev {
             .collect()
     }
 
-    /// The file has no `env`: test services get only the allow-list.
     fn into_spec(service: DevService) -> ServiceSpec {
         let stop = match service.stop {
             DevStop::Signal(signal) => StopMethod::Signal(signal),
@@ -116,7 +119,11 @@ mod dev {
             id: service.id,
             program: service.program,
             args: service.args.into_iter().map(OsString::from).collect(),
-            env: Vec::new(),
+            env: service
+                .env
+                .into_iter()
+                .map(|(name, value)| (OsString::from(name), OsString::from(value)))
+                .collect(),
             port: service.port,
             stop,
             protected: service.protected,
@@ -158,6 +165,7 @@ mod tests {
                 id: ServiceId::new("dummy").unwrap(),
                 program: program.clone(),
                 args: vec!["--port".to_owned(), "47001".to_owned()],
+                env: Vec::new(),
                 port: 47_001,
                 stop: DevStop::Command(DevStopCommand {
                     program,

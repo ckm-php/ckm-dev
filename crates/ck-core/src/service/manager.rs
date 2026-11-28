@@ -5,8 +5,8 @@
 //!    try a connect. Busy gives `port_in_use`; the port is never changed.
 //! 2. Spawn with an argument list and a cleared environment plus a short
 //!    allow-list, in its own process group (Unix) or a kill-on-close Job
-//!    (Windows). If the Job cannot be assigned, the child is terminated and the
-//!    start fails. Output goes to the service's log.
+//!    (Windows). If Job setup fails, no restart is allowed until the child
+//!    is confirmed gone. Output goes to the service's log.
 //! 3. Write the identity record.
 //! 4. Readiness: a TCP connect every [`READY_POLL_INTERVAL`] while the child is
 //!    alive, up to the spec's `ready_timeout`.
@@ -15,22 +15,26 @@
 //! 1. The graceful step from the spec.
 //! 2. Wait `stop_timeout`.
 //! 3. Still alive and protected: `stop_failed`, and it stays `stopping`.
-//! 4. Otherwise kill the group (Unix) or terminate the Job (Windows), then wait
-//!    up to [`KILL_WAIT`].
+//! 4. An adopted service also stops only gracefully. Otherwise kill the group
+//!    (Unix) or terminate the Job (Windows), then wait up to [`KILL_WAIT`].
 //!
 //! One operation per service at a time; a second one gets `busy`. `status`
 //! reads a snapshot and never waits.
 //!
-//! **Watching.** A task owns each spawned child and notices its exit: a
-//! `running` service becomes `failed`, and a `stopping` one `stopped`. Adopted
-//! processes are checked every [`ADOPTED_CHECK_INTERVAL`] instead. A start that
-//! fails after the spawn ends the child with the stop sequence, so a protected
-//! service that will not stop stays `stopping` with its record. No state that
-//! allows a new start (`stopped`, `failed`) ever has a live process.
+//! **Watching.** A task owns each spawned child and notices its exit. On
+//! Unix it cleans up unprotected groups before reaping. Only after that does
+//! a `running` service become `failed`, or a `stopping` one `stopped`.
+//! Adopted processes are checked every [`ADOPTED_CHECK_INTERVAL`] instead.
+//! A start that fails after the spawn uses the stop sequence, keeping the
+//! record and staying `stopping` if the process cannot be cleaned up.
 //!
 //! The manager expects `layout::ensure` to have created the data folders.
 
 use std::collections::BTreeSet;
+#[cfg(unix)]
+use std::collections::HashMap;
+#[cfg(unix)]
+use std::io;
 use std::path::PathBuf;
 #[cfg(unix)]
 use std::sync::Weak;
@@ -43,16 +47,18 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio::task::JoinHandle;
 
 #[cfg(unix)]
-use ck_sys::unix::Pid;
+use ck_sys::unix::{self, Owner, Pid};
 
 use crate::error::{Error, Result};
 use crate::ipc::protocol::ServiceStatus;
 use crate::paths::Paths;
-#[cfg(unix)]
-use crate::service::identity;
 use crate::service::identity::ProcessIdentity;
-use crate::service::process::{self, Handle, Readiness, Spawned};
-use crate::service::record::{self, RECORD_SCHEMA, ScannedRecord, ServiceRecord};
+#[cfg(unix)]
+use crate::service::identity::{self, IdentityCheck};
+use crate::service::process::{self, Handle, LaunchFailure, Readiness, Spawned};
+#[cfg(unix)]
+use crate::service::record::ScannedRecord;
+use crate::service::record::{self, RECORD_SCHEMA, ServiceRecord};
 use crate::service::spec::{ServiceId, ServiceSpec};
 use crate::service::state::ServiceState;
 
@@ -73,6 +79,86 @@ pub enum RecordOutcome {
     Adopted(ServiceId),
     /// The file was deleted and nothing was signalled.
     Discarded { file: PathBuf, reason: String },
+    /// The file was kept and the service cannot start. Nothing was signalled.
+    Preserved { file: PathBuf, reason: String },
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use std::net::{Ipv4Addr, TcpListener};
+
+    use super::*;
+    use crate::paths::Profile;
+    use crate::service::process::windows_test_support::launch_with_refusing_wait;
+    use crate::service::spec::{DEFAULT_READY_TIMEOUT, DEFAULT_STOP_TIMEOUT, StopMethod};
+    use crate::test_support::TempDir;
+
+    #[tokio::test]
+    async fn a_failed_launch_with_a_refusing_wait_blocks_restart_until_exit_is_confirmed() {
+        let root = TempDir::new("failed-launch");
+        let paths = Paths {
+            home: root.path().to_path_buf(),
+            data: root.path().join("data"),
+            profile: Profile::Isolated,
+        };
+        let program = root.path().join("never-run.exe");
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let spec = ServiceSpec {
+            id: ServiceId::new("test").unwrap(),
+            program: program.clone(),
+            args: vec![],
+            env: vec![],
+            port: listener.local_addr().unwrap().port(),
+            stop: StopMethod::Command {
+                program,
+                args: vec![],
+            },
+            protected: false,
+            ready_timeout: DEFAULT_READY_TIMEOUT,
+            stop_timeout: DEFAULT_STOP_TIMEOUT,
+        };
+        let manager = Manager::new(paths, vec![spec]).unwrap();
+        let service = manager.find("test").unwrap();
+        service.lock().enter(ServiceState::Starting);
+
+        let (allow_exit, confirmation) = tokio::sync::oneshot::channel();
+        let (retry_started, retry) = tokio::sync::oneshot::channel();
+        let failure = launch_with_refusing_wait(confirmation, retry_started).await;
+        assert!(matches!(&failure, LaunchFailure::Unconfirmed { .. }));
+        let error = handle_launch_failure(service, failure);
+        assert!(error.to_string().contains("exit is unconfirmed"));
+        assert_eq!(manager.status()[0].state, ServiceState::Stopping);
+        assert_eq!(manager.status()[0].pid, Some(42));
+        assert!(matches!(
+            manager.start("test").await,
+            Err(Error::StartFailed { reason, .. }) if reason.contains("restart is blocked")
+        ));
+        assert!(matches!(
+            manager.stop("test").await,
+            Err(Error::StopFailed { reason, .. }) if reason.contains("exit is unconfirmed")
+        ));
+        assert!(matches!(
+            manager.stop_all().await,
+            Err(Error::StopFailed { service, .. }) if service == "test"
+        ));
+        tokio::time::timeout(KILL_WAIT, retry)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(manager.status()[0].state, ServiceState::Stopping);
+
+        allow_exit.send(()).unwrap();
+        tokio::time::timeout(KILL_WAIT, async {
+            while manager.status()[0].state != ServiceState::Stopped {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(manager.status()[0].pid, None);
+        assert!(!service.lock().blocked);
+        manager.stop_all().await.unwrap();
+    }
 }
 
 /// Owns every service. It is `Send + Sync`, shared between connections
@@ -108,29 +194,105 @@ impl Manager {
 
     /// Reads the identity records once, at supervisor start.
     ///
-    /// On Unix, a record whose id is registered and whose identity matches the
-    /// live process is adopted. Every other record is deleted and nothing is
-    /// signalled. On Windows every record is deleted.
+    /// On Unix, a record for a registered service can be adopted if its
+    /// identity matches a live, unclaimed group leader outside our group.
+    /// An unverifiable claim preserves all non-structurally-refused claims
+    /// for that pid and blocks their services. Verified conflicts, stale and
+    /// invalid records are deleted.
+    /// Nothing is signalled.
+    /// On Windows every record is deleted.
     ///
     /// On Unix it also starts the liveness check of the adopted processes,
     /// which ends once none is left or the manager is dropped.
     pub async fn adopt(&self) -> Result<Vec<RecordOutcome>> {
-        if self
-            .services
-            .iter()
-            .any(|service| service.lock().process.is_some())
-        {
+        if self.services.iter().any(|service| {
+            let inner = service.lock();
+            inner.process.is_some() || inner.blocked
+        }) {
             return Err(Error::Internal(
                 "records are adopted only before any service starts".to_owned(),
             ));
         }
-        let outcomes = record::scan(&self.paths)?
+        let scanned = record::scan(&self.paths)?;
+        #[cfg(unix)]
+        let outcomes = self.adopt_records(&scanned, identity::verify);
+        #[cfg(windows)]
+        let outcomes = scanned
             .into_iter()
-            .map(|scanned| self.adopt_one(scanned))
+            .map(|entry| {
+                discard(
+                    entry.file,
+                    "services do not outlive the supervisor on Windows".to_owned(),
+                )
+            })
             .collect();
         #[cfg(unix)]
         self.watch_adopted();
         Ok(outcomes)
+    }
+
+    #[cfg(unix)]
+    fn adopt_records(
+        &self,
+        scanned: &[ScannedRecord],
+        verify: impl Fn(Pid, &ProcessIdentity) -> Result<()>,
+    ) -> Vec<RecordOutcome> {
+        let mut pids = HashMap::<Pid, PidClaims>::new();
+        let classified: Vec<_> = scanned
+            .iter()
+            .map(|entry| {
+                let claim = self.classify_record(entry, &verify)?;
+                let claims = pids.entry(claim.adopted.pid).or_default();
+                match &claim.admission {
+                    Ok(()) => claims.admissible += 1,
+                    Err(AdmissionFailure::Unverifiable(error)) => {
+                        claims.unverifiable.get_or_insert_with(|| error.to_string());
+                    }
+                    Err(AdmissionFailure::Refused(_)) => {}
+                }
+                Ok(claim)
+            })
+            .collect();
+
+        // Do not delete or install any record until all same-pid claims have
+        // been considered, including a later lookup failure.
+        scanned
+            .iter()
+            .zip(classified)
+            .map(|(entry, classification)| {
+                let AdoptionClaim {
+                    service,
+                    adopted,
+                    admission,
+                } = match classification {
+                    Ok(claim) => claim,
+                    Err(reason) => return discard(entry.file.clone(), reason),
+                };
+                let claims = &pids[&adopted.pid];
+                if let Some(reason) = &claims.unverifiable {
+                    service.lock().block(ServiceState::Failed, reason.clone());
+                    RecordOutcome::Preserved {
+                        file: entry.file.clone(),
+                        reason: reason.clone(),
+                    }
+                } else if claims.admissible >= 2 {
+                    discard(
+                        entry.file.clone(),
+                        "another registered service records the same live pid".to_owned(),
+                    )
+                } else {
+                    match admission {
+                        Ok(()) => {
+                            service.lock().adopt(adopted);
+                            RecordOutcome::Adopted(service.spec.id.clone())
+                        }
+                        Err(failure) => {
+                            discard(entry.file.clone(), failure.into_error().to_string())
+                        }
+                    }
+                }
+            })
+            .collect()
     }
 
     /// A snapshot of every service. Never waits for an operation.
@@ -165,8 +327,8 @@ impl Manager {
         .await
     }
 
-    /// Stops every service, for shutdown. Fails with `stop_failed` when a
-    /// protected service will not stop; the others are still stopped.
+    /// Stops every service, for shutdown. If one fails to stop, the others
+    /// are still stopped before returning the error.
     pub async fn stop_all(&self) -> Result<()> {
         let mut first_error = None;
         for service in self.services.iter().rev() {
@@ -194,41 +356,56 @@ impl Manager {
             .ok_or_else(|| Error::UnknownService(service.to_owned()))
     }
 
-    fn adopt_one(&self, scanned: ScannedRecord) -> RecordOutcome {
-        match self.try_adopt(scanned.record) {
-            Ok(id) => RecordOutcome::Adopted(id),
-            Err(reason) => discard(scanned.file, reason),
-        }
-    }
-
-    /// Adopts the process a record describes, or says why not. Nothing is
-    /// signalled either way.
     #[cfg(unix)]
-    fn try_adopt(&self, record: Option<ServiceRecord>) -> std::result::Result<ServiceId, String> {
-        let record = record.ok_or("it is not a valid record")?;
-        let service = self
+    fn classify_record(
+        &self,
+        entry: &ScannedRecord,
+        verify: impl Fn(Pid, &ProcessIdentity) -> Result<()>,
+    ) -> std::result::Result<AdoptionClaim<'_>, String> {
+        let Some(record) = entry.record.as_ref() else {
+            return Err("it is not a valid record".to_owned());
+        };
+        let Some(service) = self
             .services
             .iter()
             .find(|service| service.spec.id == record.service)
-            .ok_or("its service is not registered")?;
+        else {
+            return Err("its service is not registered".to_owned());
+        };
         if record.port != service.spec.port {
             return Err(format!(
                 "it was recorded with port {}, but the service now uses port {}",
                 record.port, service.spec.port
             ));
         }
-        let identity = record.identity.ok_or("it has no process identity")?;
+        let Some(identity) = record.identity.as_ref() else {
+            return Err("it has no process identity".to_owned());
+        };
         let pid = Pid::new(record.pid).map_err(|error| error.to_string())?;
-        identity::verify(pid, &identity).map_err(|error| error.to_string())?;
-        service.lock().adopt(pid, identity);
-        Ok(record.service)
-    }
-
-    /// Services on Windows end with the supervisor's Job, so every record is
-    /// stale.
-    #[cfg(windows)]
-    fn try_adopt(&self, _record: Option<ServiceRecord>) -> std::result::Result<ServiceId, String> {
-        Err("services do not outlive the supervisor on Windows".to_owned())
+        let adopted = Adopted {
+            pid,
+            identity: identity.clone(),
+            other_services: self
+                .services
+                .iter()
+                .filter(|other| !Arc::ptr_eq(other, service))
+                .map(Arc::downgrade)
+                .collect(),
+        };
+        let verify_identity = || verify(pid, identity).map_err(AdmissionFailure::identity);
+        let identity = verify_identity();
+        let guards = adopted.check_guards();
+        if let Err(AdmissionFailure::Refused(error)) = guards {
+            return Err(error.to_string());
+        }
+        // A proven exit or identity mismatch is still stale when the group
+        // lookup fails. If both checks pass, recheck identity after the lookup.
+        let admission = identity.and(guards).and_then(|()| verify_identity());
+        Ok(AdoptionClaim {
+            service,
+            adopted,
+            admission,
+        })
     }
 
     /// Checks the adopted processes every [`ADOPTED_CHECK_INTERVAL`] until
@@ -262,6 +439,20 @@ impl Manager {
     }
 }
 
+#[cfg(unix)]
+struct AdoptionClaim<'a> {
+    service: &'a Service,
+    adopted: Adopted,
+    admission: std::result::Result<(), AdmissionFailure>,
+}
+
+#[cfg(unix)]
+#[derive(Default)]
+struct PidClaims {
+    admissible: usize,
+    unverifiable: Option<String>,
+}
+
 /// Deletes a record file that was not adopted. Nothing is signalled.
 fn discard(file: PathBuf, reason: String) -> RecordOutcome {
     let reason = match record::delete(&file) {
@@ -269,6 +460,110 @@ fn discard(file: PathBuf, reason: String) -> RecordOutcome {
         Err(error) => format!("{reason}; deleting it failed: {error}"),
     };
     RecordOutcome::Discarded { file, reason }
+}
+
+/// Distinguishes a proven refusal from an inspection error. The error variant
+/// alone is not enough: malformed OS identity data can also give `Internal`.
+#[cfg(unix)]
+enum AdmissionFailure {
+    Refused(Error),
+    Unverifiable(Error),
+}
+
+#[cfg(unix)]
+impl AdmissionFailure {
+    fn identity(error: Error) -> Self {
+        match error {
+            Error::IdentityMismatch { .. } => Self::Refused(error),
+            _ => Self::Unverifiable(error),
+        }
+    }
+
+    fn into_error(self) -> Error {
+        match self {
+            Self::Refused(error) | Self::Unverifiable(error) => error,
+        }
+    }
+}
+
+/// An adopted leader and the registry entries that must not also claim it.
+#[cfg(unix)]
+#[derive(Debug, Clone)]
+pub(super) struct Adopted {
+    pid: Pid,
+    identity: ProcessIdentity,
+    other_services: Vec<Weak<Service>>,
+}
+
+#[cfg(unix)]
+impl Adopted {
+    pub(super) fn pid(&self) -> Pid {
+        self.pid
+    }
+
+    pub(super) fn has_exited(&self) -> Result<bool> {
+        self.has_exited_with(unix::process_owner)
+    }
+
+    fn has_exited_with(
+        &self,
+        read_owner: impl FnOnce(Pid) -> io::Result<Option<Owner>>,
+    ) -> Result<bool> {
+        match identity::check_with_owner(self.pid, &self.identity, read_owner) {
+            IdentityCheck::Same => Ok(false),
+            IdentityCheck::Gone(_) => Ok(true),
+            IdentityCheck::Unverifiable(error) => Err(error),
+        }
+    }
+
+    /// True only if the recorded process is live and may be asked to stop.
+    pub(super) fn check_before_action(
+        &self,
+        read_owner: impl Fn(Pid) -> io::Result<Option<Owner>>,
+    ) -> Result<bool> {
+        if self.has_exited_with(&read_owner)? {
+            return Ok(false);
+        }
+        self.check_guards().map_err(AdmissionFailure::into_error)?;
+        // Catch an exit or reuse during the group and registry lookups.
+        self.has_exited_with(read_owner).map(|exited| !exited)
+    }
+
+    fn check_guards(&self) -> std::result::Result<(), AdmissionFailure> {
+        let refuse = |reason| {
+            AdmissionFailure::Refused(Error::Internal(format!(
+                "cannot use process {} as a service: {reason}",
+                self.pid
+            )))
+        };
+        if self.pid.get() == std::process::id() {
+            return Err(refuse("it is the supervisor"));
+        }
+        let group = unix::process_group(self.pid).map_err(|error| {
+            AdmissionFailure::Unverifiable(Error::os("look up a service process group", error))
+        })?;
+        let our_group = unix::own_process_group().map_err(|error| {
+            AdmissionFailure::Unverifiable(Error::os("look up the supervisor process group", error))
+        })?;
+        if group == our_group {
+            return Err(refuse("it is in the supervisor process group"));
+        }
+        if group != self.pid {
+            return Err(refuse("it does not lead its own process group"));
+        }
+        for service in self.other_services.iter().filter_map(Weak::upgrade) {
+            let inner = service.lock();
+            if inner.status.pid == Some(self.pid.get())
+                && inner
+                    .process
+                    .as_ref()
+                    .is_some_and(|process| process.exited.is_none())
+            {
+                return Err(refuse("another registered service already uses its pid"));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// One registered service.
@@ -301,6 +596,7 @@ impl Service {
             inner: StdMutex::new(Inner {
                 status,
                 process: None,
+                blocked: false,
                 generations: 0,
             }),
         }
@@ -340,13 +636,10 @@ impl Service {
     /// left to watch.
     #[cfg(unix)]
     fn check_adopted(&self, paths: &Paths) -> bool {
-        let Some((generation, pid, identity)) = self.lock().adopted() else {
+        let Some((generation, adopted)) = self.lock().adopted() else {
             return false;
         };
-        if !matches!(
-            identity::verify(pid, &identity),
-            Err(Error::IdentityMismatch { .. })
-        ) {
+        if !matches!(adopted.has_exited(), Ok(true)) {
             return true;
         }
         let mut inner = self.lock();
@@ -363,6 +656,8 @@ struct Inner {
     /// `Some` while a process may be alive, which is only in `starting`,
     /// `running` or `stopping`.
     process: Option<Process>,
+    /// A process may still exist but cannot be managed as a running service.
+    blocked: bool,
     /// The last generation handed out.
     generations: u64,
 }
@@ -378,6 +673,12 @@ struct Process {
 }
 
 impl Inner {
+    fn block(&mut self, state: ServiceState, reason: String) {
+        self.blocked = true;
+        self.status.last_error = Some(reason);
+        self.enter(state);
+    }
+
     fn enter(&mut self, state: ServiceState) {
         self.status.state = state;
         self.status.since = now();
@@ -404,23 +705,23 @@ impl Inner {
     }
 
     #[cfg(unix)]
-    fn adopt(&mut self, pid: Pid, identity: ProcessIdentity) {
+    fn adopt(&mut self, adopted: Adopted) {
+        let pid = adopted.pid.get();
         let generation = self.next_generation();
-        self.install(generation, Handle::Adopted { pid, identity }, pid.get());
+        self.install(generation, Handle::Adopted(adopted), pid);
         self.status.adopted = true;
         self.enter(ServiceState::Running);
     }
 
-    /// The generation, pid and identity of the adopted process, if that is
-    /// what runs.
+    /// The generation and identity of the adopted process, if that is what runs.
     #[cfg(unix)]
-    fn adopted(&self) -> Option<(u64, Pid, ProcessIdentity)> {
+    fn adopted(&self) -> Option<(u64, Adopted)> {
         match &self.process {
             Some(Process {
                 generation,
-                handle: Handle::Adopted { pid, identity },
+                handle: Handle::Adopted(adopted),
                 ..
-            }) => Some((*generation, *pid, identity.clone())),
+            }) => Some((*generation, adopted.clone())),
             _ => None,
         }
     }
@@ -479,6 +780,19 @@ async fn start_service(
     let spec = &service.spec;
     {
         let mut inner = service.lock();
+        if inner.blocked {
+            return Err(start_failed(
+                spec,
+                format!(
+                    "restart is blocked: {}",
+                    inner
+                        .status
+                        .last_error
+                        .as_deref()
+                        .unwrap_or("exit is unconfirmed")
+                ),
+            ));
+        }
         match inner.status.state {
             ServiceState::Running => return Ok(inner.status.clone()),
             ServiceState::Starting | ServiceState::Stopping => {
@@ -493,13 +807,7 @@ async fn start_service(
 
     let mut spawned = match launch(spec, &paths).await {
         Ok(spawned) => spawned,
-        Err(error) => {
-            // Nothing was left running, so the service is `stopped`.
-            let mut inner = service.lock();
-            inner.status.last_error = Some(error.to_string());
-            inner.enter(ServiceState::Stopped);
-            return Err(error);
-        }
+        Err(failure) => return Err(handle_launch_failure(&service, failure)),
     };
     if let Err(reason) = spawned.confine().await {
         return fail_start(&service, &paths, reason);
@@ -555,12 +863,44 @@ async fn start_service(
     }
 }
 
-/// The steps up to and including the spawn. On an error no process is left
-/// running.
-async fn launch(spec: &ServiceSpec, paths: &Paths) -> Result<Spawned> {
+/// The steps up to and including the spawn.
+async fn launch(spec: &ServiceSpec, paths: &Paths) -> std::result::Result<Spawned, LaunchFailure> {
     spec.validate()?;
     process::check_port(spec).await?;
-    process::spawn(spec, paths)
+    process::spawn(spec, paths).await
+}
+
+fn handle_launch_failure(service: &Arc<Service>, failure: LaunchFailure) -> Error {
+    match failure {
+        LaunchFailure::Clean(error) => {
+            let mut inner = service.lock();
+            inner.status.last_error = Some(error.to_string());
+            inner.enter(ServiceState::Stopped);
+            error
+        }
+        #[cfg(windows)]
+        LaunchFailure::Unconfirmed { error, pid, exit } => {
+            {
+                let mut inner = service.lock();
+                inner.status.pid = Some(pid);
+                inner.block(ServiceState::Stopping, error.to_string());
+            }
+            let service = Arc::downgrade(service);
+            tokio::spawn(async move {
+                // A closed channel without confirmation must leave the
+                // service blocked for the life of this supervisor.
+                if exit.await.is_ok()
+                    && let Some(service) = service.upgrade()
+                {
+                    let mut inner = service.lock();
+                    inner.blocked = false;
+                    inner.status.pid = None;
+                    inner.enter(ServiceState::Stopped);
+                }
+            });
+            error
+        }
+    }
 }
 
 /// The identity to record for a child that nothing has reaped yet.
@@ -617,7 +957,7 @@ fn fail_start(service: &Service, paths: &Paths, reason: String) -> Result<Servic
 }
 
 /// The start failed after the spawn: the child is stopped as a stop would do
-/// it. If it is protected and will not stop, it keeps its record and the
+/// it. If it cannot be stopped or cleaned up, it keeps its record and the
 /// service stays `stopping`.
 async fn abort_start(
     service: &Service,
@@ -653,6 +993,20 @@ async fn stop_service(
     let (generation, handle) = {
         let mut inner = service.lock();
         let Some(process) = &inner.process else {
+            #[cfg(windows)]
+            if inner.blocked
+                && inner.status.pid.is_some()
+                && inner.status.state == ServiceState::Stopping
+            {
+                return Err(Error::StopFailed {
+                    service: service.spec.id.to_string(),
+                    reason: inner
+                        .status
+                        .last_error
+                        .clone()
+                        .unwrap_or_else(|| "exit is unconfirmed".to_owned()),
+                });
+            }
             return Ok(inner.status.clone());
         };
         let current = (process.generation, process.handle.clone());
@@ -662,8 +1016,8 @@ async fn stop_service(
     let halted = process::halt(&service.spec, &paths, &handle).await;
     let mut inner = service.lock();
     match halted {
-        // Still running (protected, so never killed, or the kill did not
-        // work): it stays `stopping` with its record.
+        // Still running or waiting for group cleanup: keep its record and
+        // do not let another start through.
         Err(reason) if inner.is_current(generation) => {
             inner.status.last_error = Some(reason.clone());
             Err(Error::StopFailed {
@@ -683,6 +1037,8 @@ async fn stop_service(
 
 #[cfg(all(test, unix))]
 mod tests {
+    use std::net::{Ipv4Addr, TcpListener};
+    use std::os::unix::process::CommandExt;
     use std::process::{Child, Command};
 
     use super::*;
@@ -703,6 +1059,233 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn adoption_refuses_unsafe_groups_and_conflicting_live_records() {
+        let root = TempDir::new("adoption-guards");
+        let paths = Paths {
+            home: root.path().to_path_buf(),
+            data: root.path().join("data"),
+            profile: Profile::Isolated,
+        };
+        std::fs::create_dir_all(paths.records_dir()).unwrap();
+        let _spawns = crate::test_support::spawn_guard();
+        let sleep = || {
+            let mut command = Command::new("/bin/sleep");
+            command.arg("30");
+            command
+        };
+        let our_group = OwnChild(sleep().spawn().unwrap());
+        let other_leader = OwnChild(sleep().process_group(0).spawn().unwrap());
+        let unverifiable = OwnChild(sleep().process_group(0).spawn().unwrap());
+        let other_member = OwnChild(
+            sleep()
+                .process_group(i32::try_from(other_leader.0.id()).unwrap())
+                .spawn()
+                .unwrap(),
+        );
+        let cases = [
+            ("own-pid", std::process::id(), "it is the supervisor"),
+            (
+                "own-group",
+                our_group.0.id(),
+                "in the supervisor process group",
+            ),
+            (
+                "nonleader",
+                other_member.0.id(),
+                "does not lead its own process group",
+            ),
+            ("alias", other_leader.0.id(), "records the same live pid"),
+            (
+                "protected",
+                other_leader.0.id(),
+                "records the same live pid",
+            ),
+            ("uncertain-protected", unverifiable.0.id(), "read the owner"),
+            ("uncertain-z-alias", unverifiable.0.id(), "read the owner"),
+        ];
+        let listeners = cases.map(|_| TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap());
+        let mut specs = Vec::new();
+        let unavailable = PathBuf::from("/test/unavailable-credentials");
+        for ((name, pid, _), listener) in cases.iter().zip(&listeners) {
+            let port = listener.local_addr().unwrap().port();
+            let id = ServiceId::new(*name).unwrap();
+            let mut identity = identity::read(Pid::new(*pid).unwrap()).unwrap().unwrap();
+            if *name == "uncertain-z-alias" {
+                identity.exe = Some(unavailable.clone());
+            }
+            record::write(
+                &paths,
+                &ServiceRecord {
+                    schema: RECORD_SCHEMA,
+                    service: id.clone(),
+                    port,
+                    pid: *pid,
+                    identity: Some(identity),
+                },
+            )
+            .unwrap();
+            specs.push(ServiceSpec {
+                id,
+                program: PathBuf::from("/bin/sleep"),
+                args: Vec::new(),
+                env: Vec::new(),
+                port,
+                stop: StopMethod::Signal(StopSignal::Term),
+                protected: name.ends_with("protected"),
+                ready_timeout: DEFAULT_READY_TIMEOUT,
+                stop_timeout: DEFAULT_STOP_TIMEOUT,
+            });
+        }
+        drop(_spawns);
+
+        let manager = Manager::new(paths.clone(), specs.clone()).unwrap();
+        let scanned = record::scan(&paths).unwrap();
+        let alias_reads = std::cell::Cell::new(0);
+        let outcomes = manager.adopt_records(&scanned, |pid, identity| {
+            if identity.exe.as_ref() == Some(&unavailable) {
+                alias_reads.set(alias_reads.get() + 1);
+                // The alias verifies once, then its next lookup fails. An
+                // earlier claim for the same PID must not be deleted.
+                if alias_reads.get() == 2 {
+                    return Err(Error::os(
+                        "read the owner of a process",
+                        io::ErrorKind::PermissionDenied.into(),
+                    ));
+                }
+            }
+            identity::verify(pid, identity)
+        });
+        assert_eq!(outcomes.len(), cases.len());
+        for (name, _, expected) in cases {
+            let file = paths.record_file(&ServiceId::new(name).unwrap());
+            let preserve = name.starts_with("uncertain");
+            assert!(
+                outcomes.iter().any(|outcome| match outcome {
+                    RecordOutcome::Preserved {
+                        file: found,
+                        reason,
+                    } if preserve => {
+                        *found == file && reason.contains(expected)
+                    }
+                    RecordOutcome::Discarded {
+                        file: found,
+                        reason,
+                    } if !preserve => {
+                        *found == file && reason.contains(expected)
+                    }
+                    _ => false,
+                }),
+                "expected {name} to be refused: {outcomes:?}"
+            );
+            let status = manager.find(name).unwrap().lock().status.clone();
+            assert_eq!(status.pid, None);
+            let start = manager.start(name).await;
+            if preserve {
+                assert_eq!(status.state, ServiceState::Failed);
+                assert!(matches!(
+                    start,
+                    Err(Error::StartFailed { reason, .. }) if reason.contains("restart is blocked")
+                ));
+            } else {
+                assert_eq!(status.state, ServiceState::Stopped);
+                // Reaching the normal port check proves the start is not blocked.
+                assert!(matches!(start, Err(Error::PortInUse { .. })), "{start:?}");
+            }
+        }
+        let preserved: Vec<_> = scanned
+            .into_iter()
+            .filter(|entry| {
+                entry
+                    .record
+                    .as_ref()
+                    .is_some_and(|record| record.service.as_str().starts_with("uncertain"))
+            })
+            .collect();
+        assert_eq!(record::scan(&paths).unwrap(), preserved);
+        manager.stop_all().await.unwrap(); // No managed pid to stop.
+        drop(manager);
+
+        let manager = Manager::new(paths.clone(), specs.clone()).unwrap();
+        let outcomes = manager.adopt().await.unwrap();
+        assert_eq!(outcomes.len(), 2);
+        assert!(outcomes.iter().all(|outcome| matches!(
+            outcome,
+            RecordOutcome::Discarded { reason, .. } if reason.contains("records the same live pid")
+        )));
+        for name in ["uncertain-protected", "uncertain-z-alias"] {
+            assert!(matches!(
+                manager.start(name).await,
+                Err(Error::PortInUse { .. })
+            ));
+        }
+        assert!(record::scan(&paths).unwrap().is_empty());
+        drop(manager);
+
+        let manager = Manager::new(paths, specs).unwrap();
+        assert!(manager.adopt().await.unwrap().is_empty());
+        assert!(!unix::exited_without_reaping(Pid::new(unverifiable.0.id()).unwrap()).unwrap());
+    }
+
+    #[tokio::test]
+    async fn adopted_stop_command_is_not_launched_if_credentials_do_not_verify() {
+        let root = TempDir::new("adopted-stop");
+        let paths = Paths {
+            home: root.path().to_path_buf(),
+            data: root.path().join("data"),
+            profile: Profile::Isolated,
+        };
+        crate::layout::ensure(&paths).unwrap();
+        let mut child = {
+            let _spawns = crate::test_support::spawn_guard();
+            OwnChild(
+                Command::new("/bin/sleep")
+                    .arg("30")
+                    .process_group(0)
+                    .spawn()
+                    .unwrap(),
+            )
+        };
+        let pid = Pid::new(child.0.id()).unwrap();
+        let handle = Handle::Adopted(Adopted {
+            pid,
+            identity: identity::read(pid).unwrap().unwrap(),
+            other_services: vec![],
+        });
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let spec = ServiceSpec {
+            id: ServiceId::new("sleeper").unwrap(),
+            program: PathBuf::from("/bin/sleep"),
+            args: vec![],
+            env: vec![],
+            port: listener.local_addr().unwrap().port(),
+            stop: StopMethod::Command {
+                program: PathBuf::from("/usr/bin/true"),
+                args: vec![],
+            },
+            protected: false,
+            ready_timeout: DEFAULT_READY_TIMEOUT,
+            stop_timeout: DEFAULT_STOP_TIMEOUT,
+        };
+        let owner = unix::process_owner(pid).unwrap().unwrap();
+        let different = Owner {
+            effective: unix::effective_uid().wrapping_add(1),
+            ..owner
+        };
+        process::halt_with_owner(&spec, &paths, &handle, |_| Ok(Some(different)))
+            .await
+            .unwrap();
+        let error = process::halt_with_owner(&spec, &paths, &handle, |_| {
+            Err(io::ErrorKind::PermissionDenied.into())
+        })
+        .await
+        .unwrap_err();
+        assert!(error.contains("cannot verify the service before its stop command"));
+        // Preparing the helper would have opened the log synchronously.
+        assert!(!paths.service_log(&spec.id).exists());
+        assert!(child.0.try_wait().unwrap().is_none());
+    }
+
+    #[tokio::test]
     async fn a_record_with_another_start_time_is_deleted_and_never_signalled() {
         let root = TempDir::new("manager");
         let paths = Paths {
@@ -714,7 +1297,13 @@ mod tests {
 
         let mut child = {
             let _spawns = crate::test_support::spawn_guard();
-            OwnChild(Command::new("sleep").arg("30").spawn().unwrap())
+            OwnChild(
+                Command::new("sleep")
+                    .arg("30")
+                    .process_group(0)
+                    .spawn()
+                    .unwrap(),
+            )
         };
         let pid = Pid::new(child.0.id()).unwrap();
         let real = identity::read(pid).unwrap().expect("the child runs");
@@ -732,7 +1321,8 @@ mod tests {
         // Registered with the same id and port, so only the identity can
         // decide.
         let id = ServiceId::new("sleeper").unwrap();
-        let port = 47_999;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
         record::write(
             &paths,
             &ServiceRecord {
@@ -763,7 +1353,8 @@ mod tests {
             matches!(
                 outcomes.as_slice(),
                 [RecordOutcome::Discarded { file, reason }]
-                    if *file == paths.record_file(&id) && reason.contains("not the recorded process")
+                    if *file == paths.record_file(&id)
+                        && reason.contains("it started at a different time")
             ),
             "{outcomes:?}"
         );

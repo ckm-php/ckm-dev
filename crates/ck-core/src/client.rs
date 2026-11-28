@@ -9,12 +9,12 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use serde::de::DeserializeOwned;
-use tokio::time::{Instant, sleep, timeout};
+use tokio::time::{Instant, sleep, sleep_until, timeout, timeout_at};
 
 use crate::error::{Error, Result};
 use crate::ipc::endpoint::Endpoint;
 use crate::ipc::protocol::{Empty, HelloReply, Request, Response, ServiceStatus, StatusReply};
-use crate::ipc::transport::{Connection, handshake};
+use crate::ipc::transport::{Connection, handshake, handshake_for_shutdown};
 use crate::ipc::{MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES};
 use crate::layout;
 use crate::paths::{DATA_VAR, HOME_VAR, Paths, Profile};
@@ -37,7 +37,8 @@ const CALL_DEADLINE: Duration = Duration::from_secs(60);
 /// service has stopped, one after the other.
 const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(120);
 
-/// How long `shutdown` waits, after the reply, for the endpoint to go away.
+/// How long `shutdown` waits, after the reply, for the original supervisor
+/// to stop listening.
 const EXIT_WAIT: Duration = Duration::from_secs(15);
 
 /// How often `ensure` and `shutdown` look again.
@@ -123,18 +124,12 @@ pub async fn shutdown(paths: &Paths) -> Result<bool> {
         Err(error) => return Err(error),
     };
 
-    // The data folder is checked before the protocol, so a version mismatch
-    // still means our supervisor, which understands `shutdown`.
-    let greeted = within(
+    let original = within(
         CONNECT_DEADLINE,
         "the supervisor to answer",
-        handshake(&mut connection, &endpoint),
+        handshake_for_shutdown(&mut connection, &endpoint),
     )
-    .await;
-    match greeted {
-        Ok(_) | Err(Error::VersionMismatch { .. }) => {}
-        Err(error) => return Err(error),
-    }
+    .await?;
 
     let answer = within(
         SHUTDOWN_DEADLINE,
@@ -146,7 +141,7 @@ pub async fn shutdown(paths: &Paths) -> Result<bool> {
     // the connection go.
     drop(connection);
     answer?.into_result()?;
-    wait_until_gone(&endpoint).await?;
+    wait_until_gone(&endpoint, original.pid).await?;
     Ok(true)
 }
 
@@ -302,27 +297,56 @@ fn log_tail(path: &Path) -> String {
     lines[skip..].join("\n")
 }
 
-/// Polls until nothing answers at `endpoint`, for up to [`EXIT_WAIT`].
-///
-/// Only "not running" means gone. Any other result means it is still there:
-/// on Windows, for example, the pipe is busy while its last connections close.
-async fn wait_until_gone(endpoint: &Endpoint) -> Result<()> {
+/// Polls until the endpoint has no listener or a replacement answers.
+async fn wait_until_gone(endpoint: &Endpoint, original_pid: u32) -> Result<()> {
     let deadline = Instant::now() + EXIT_WAIT;
     loop {
-        let probe = within(
-            CONNECT_DEADLINE,
-            "the supervisor to answer",
-            Connection::open(endpoint),
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let probe = timeout_at(
+            deadline.min(now + CONNECT_DEADLINE),
+            ExitProbe::at(endpoint),
         )
         .await;
-        if let Err(Error::SupervisorUnavailable { .. }) = probe {
+        if Instant::now() >= deadline {
+            break;
+        }
+        if probe.is_ok_and(|probe| probe.confirms_exit(original_pid)) {
             return Ok(());
         }
-        drop(probe);
-        if Instant::now() >= deadline {
-            return Err(Error::Timeout("the supervisor to exit"));
+        sleep_until(deadline.min(Instant::now() + POLL_INTERVAL)).await;
+    }
+    Err(Error::Timeout("the supervisor to exit"))
+}
+
+/// `SupervisorUnavailable` from opening means no listener. The same error
+/// during `hello` can just mean a busy supervisor dropped the connection.
+enum ExitProbe {
+    OpenFailed(Error),
+    Greeted(Result<HelloReply>),
+}
+
+impl ExitProbe {
+    async fn at(endpoint: &Endpoint) -> Self {
+        match Connection::open(endpoint).await {
+            Ok(mut connection) => {
+                Self::Greeted(handshake_for_shutdown(&mut connection, endpoint).await)
+            }
+            Err(error) => Self::OpenFailed(error),
         }
-        sleep(POLL_INTERVAL).await;
+    }
+
+    fn confirms_exit(self, original_pid: u32) -> bool {
+        if original_pid == 0 {
+            return false;
+        }
+        match self {
+            Self::OpenFailed(Error::SupervisorUnavailable { .. }) => true,
+            Self::Greeted(Ok(hello)) => hello.pid != 0 && hello.pid != original_pid,
+            _ => false,
+        }
     }
 }
 
@@ -425,5 +449,75 @@ mod windows {
         Ok(supervisor_command(exe, paths)?
             .creation_flags(flags)
             .spawn())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::ipc::protocol::PROTOCOL;
+    use crate::paths::BuildKind;
+
+    #[test]
+    fn only_an_absent_listener_or_a_valid_replacement_confirms_exit() {
+        let original_pid = 42;
+        let hello = HelloReply {
+            protocol: PROTOCOL,
+            version: "0.1.0".to_owned(),
+            pid: original_pid,
+            build: BuildKind::Debug,
+            data_dir: PathBuf::from("expected"),
+        };
+        let inconclusive = [
+            (
+                "busy pipe",
+                ExitProbe::OpenFailed(Error::os(
+                    "connect to the pipe",
+                    io::ErrorKind::WouldBlock.into(),
+                )),
+            ),
+            ("peer rejected", ExitProbe::OpenFailed(Error::PeerRejected)),
+            (
+                "EOF during hello",
+                ExitProbe::Greeted(Err(Error::SupervisorUnavailable {
+                    detail: "it closed the connection without answering".to_owned(),
+                })),
+            ),
+            (
+                "malformed hello",
+                ExitProbe::Greeted(Err(Error::Malformed(
+                    serde_json::from_str::<HelloReply>("{}").unwrap_err(),
+                ))),
+            ),
+            (
+                "wrong folder",
+                ExitProbe::Greeted(Err(Error::WrongSupervisor {
+                    expected: hello.data_dir.clone(),
+                    actual: PathBuf::from("other"),
+                })),
+            ),
+            ("same pid", ExitProbe::Greeted(Ok(hello.clone()))),
+            (
+                "zero pid",
+                ExitProbe::Greeted(Ok(HelloReply {
+                    pid: 0,
+                    ..hello.clone()
+                })),
+            ),
+        ];
+        for (case, probe) in inconclusive {
+            assert!(!probe.confirms_exit(original_pid), "{case}");
+        }
+        assert!(ExitProbe::OpenFailed(not_running()).confirms_exit(original_pid));
+        assert!(
+            ExitProbe::Greeted(Ok(HelloReply {
+                pid: original_pid + 1,
+                ..hello
+            }))
+            .confirms_exit(original_pid)
+        );
     }
 }

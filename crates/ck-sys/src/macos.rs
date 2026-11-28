@@ -1,6 +1,6 @@
 //! macOS process identity through libproc (`proc_pidinfo`, `proc_pidpath`).
 //!
-//! Linux reads the same facts from `/proc` with safe std code in `ck-core`.
+//! Linux reads the same facts from `/proc` with safe std code.
 
 use std::ffi::OsStr;
 use std::io;
@@ -8,18 +8,38 @@ use std::mem;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 
-use crate::unix::Pid;
+use crate::unix::{Owner, Pid};
 
 /// The start time of `pid`, in microseconds since the Unix epoch.
 ///
-/// `Ok(None)` when no such process exists. Together with the executable path
-/// it tells one process from a later one that reuses its pid.
-///
+/// `Ok(None)` when no such process exists or it is a zombie.
+pub fn process_start_time(pid: Pid) -> io::Result<Option<u64>> {
+    let Some(info) = bsd_info(pid, false)?.filter(|info| info.pbi_status != libc::SZOMB) else {
+        return Ok(None);
+    };
+    let micros = info
+        .pbi_start_tvsec
+        .checked_mul(1_000_000)
+        .and_then(|seconds| seconds.checked_add(info.pbi_start_tvusec))
+        .ok_or_else(|| io::Error::other(format!("start time of pid {pid} is out of range")))?;
+    Ok(Some(micros))
+}
+
+/// Reads the kernel-reported credentials for `pid`, including for an unreaped
+/// child that still pins its group. `None` if it no longer exists.
+pub fn process_owner(pid: Pid) -> io::Result<Option<Owner>> {
+    Ok(bsd_info(pid, true)?.map(|info| Owner {
+        real: info.pbi_ruid,
+        effective: info.pbi_uid,
+        saved: info.pbi_svuid,
+    }))
+}
+
 /// Safety contract: calls `proc_pidinfo(PROC_PIDTBSDINFO)` with a zeroed
 /// `proc_bsdinfo` owned by this function and its exact size, and reads the
 /// struct only when the call reports that it filled all of it.
 #[allow(unsafe_code, reason = "libproc has no safe wrapper in std or libc")]
-pub fn process_start_time(pid: Pid) -> io::Result<Option<u64>> {
+fn bsd_info(pid: Pid, include_exited: bool) -> io::Result<Option<libc::proc_bsdinfo>> {
     // SAFETY: `proc_bsdinfo` holds only integers and integer arrays, for which
     // all-zero bytes are a valid value.
     let mut info: libc::proc_bsdinfo = unsafe { mem::zeroed() };
@@ -28,8 +48,16 @@ pub fn process_start_time(pid: Pid) -> io::Result<Option<u64>> {
     let buffer = (&raw mut info).cast::<libc::c_void>();
     // SAFETY: `buffer` points at `info`, which this function owns and which is
     // exactly `size` bytes long.
-    let written =
-        unsafe { libc::proc_pidinfo(pid.as_raw(), libc::PROC_PIDTBSDINFO, 0, buffer, size) };
+    // A nonzero argument to PROC_PIDTBSDINFO includes unreaped zombies.
+    let written = unsafe {
+        libc::proc_pidinfo(
+            pid.as_raw(),
+            libc::PROC_PIDTBSDINFO,
+            u64::from(include_exited),
+            buffer,
+            size,
+        )
+    };
     if written <= 0 {
         return gone_or_error();
     }
@@ -38,12 +66,7 @@ pub fn process_start_time(pid: Pid) -> io::Result<Option<u64>> {
             "proc_pidinfo returned {written} of {size} bytes for pid {pid}"
         )));
     }
-    let micros = info
-        .pbi_start_tvsec
-        .checked_mul(1_000_000)
-        .and_then(|seconds| seconds.checked_add(info.pbi_start_tvusec))
-        .ok_or_else(|| io::Error::other(format!("start time of pid {pid} is out of range")))?;
-    Ok(Some(micros))
+    Ok(Some(info))
 }
 
 /// The absolute path of the executable that `pid` runs.

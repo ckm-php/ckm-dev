@@ -154,6 +154,9 @@ pub enum StopMethod {
     Signal(StopSignal),
     /// Run this command and wait for the service to exit, as `nginx -s quit`
     /// will be. Any OS.
+    ///
+    /// Every helper must target the verified instance, owned or adopted, not
+    /// a stale pidfile or a bare port.
     Command {
         /// Absolute path, never looked up on `PATH`.
         program: PathBuf,

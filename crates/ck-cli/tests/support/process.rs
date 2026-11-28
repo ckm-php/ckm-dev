@@ -15,8 +15,8 @@ mod unix {
 
     use crate::support::Program;
 
-    /// A process known by its start time and executable (and boot id on
-    /// Linux), the identity `ck` itself checks before it signals.
+    /// A process known by its pid and start time (and boot id on Linux).
+    /// The same-user check also applies before signalling it.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct Proc {
         pid: Pid,

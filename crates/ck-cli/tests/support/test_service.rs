@@ -12,6 +12,11 @@
 //!   `ignored stop (<how>)` on stdout, which is the service log.
 //! - `--stop --port N`: send `stop\n` to the service on port N, then exit. This
 //!   is the stop command on Windows, which has no signals.
+//! - `--report-env`: print the child's working folder, `PATH` and
+//!   `CK_TEST_EXTRA` to stdout, which the supervisor sends to the service log.
+//!   `--stop` prefixes each line with `stop-`.
+//! - `--spawn-worker-on-port N` (Unix): spawn a worker in the same group that
+//!   reports its pid to the test on port N and lives until that socket closes.
 
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr};
@@ -52,6 +57,32 @@ struct Args {
     /// Send `stop` to the service on --port, then exit.
     #[arg(long)]
     stop: bool,
+    /// Print the working folder, PATH and CK_TEST_EXTRA to the service log.
+    #[arg(long)]
+    report_env: bool,
+    #[cfg(unix)]
+    #[arg(long)]
+    spawn_worker_on_port: Option<u16>,
+    #[cfg(unix)]
+    #[arg(long, hide = true)]
+    worker: bool,
+}
+
+/// Prints what the supervisor gave this child. `PATH` must be absent, the
+/// working folder must be the profile's data folder, and `CK_TEST_EXTRA` must
+/// come from the service spec.
+fn print_child_env(prefix: &str) {
+    let cwd = std::env::current_dir()
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|error| format!("<unreadable: {error}>"));
+    let shown = |name: &str| {
+        std::env::var_os(name)
+            .map(|value| value.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "<unset>".to_owned())
+    };
+    println!("{prefix}cwd={cwd}");
+    println!("{prefix}path={}", shown("PATH"));
+    println!("{prefix}extra={}", shown("CK_TEST_EXTRA"));
 }
 
 fn main() -> ExitCode {
@@ -66,11 +97,57 @@ fn main() -> ExitCode {
         exit_after_ms,
         ignore_stop,
         stop,
+        report_env,
+        #[cfg(unix)]
+        spawn_worker_on_port,
+        #[cfg(unix)]
+        worker,
     } = Args::parse();
+    #[cfg(unix)]
+    {
+        if worker {
+            return worker_connection(port).map_or(ExitCode::FAILURE, |()| ExitCode::SUCCESS);
+        }
+        if let Some(port) = spawn_worker_on_port
+            && let Err(error) = spawn_worker(port)
+        {
+            eprintln!("ck-test-service: cannot spawn a worker: {error}");
+            return ExitCode::FAILURE;
+        }
+    }
+    if report_env {
+        print_child_env(if stop { "stop-" } else { "" });
+    }
     if stop {
         send_stop(port)
     } else {
         serve(port, ready_delay_ms, exit_after_ms, ignore_stop)
+    }
+}
+
+#[cfg(unix)]
+fn spawn_worker(port: u16) -> io::Result<()> {
+    // No new process group: this worker follows the leader's group. The test's
+    // socket owns its fallback lifetime even if the leader dies first.
+    let _worker = std::process::Command::new(std::env::current_exe()?)
+        .args(["--worker", "--port", &port.to_string()])
+        .spawn()?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn worker_connection(port: u16) -> io::Result<()> {
+    let mut stream = std::net::TcpStream::connect_timeout(&loopback(port), IO_TIMEOUT)?;
+    stream.write_all(&std::process::id().to_ne_bytes())?;
+    // No data is expected. EOF also cleans up the worker if the test fails
+    // before the supervisor can signal it.
+    if stream.read(&mut [0])? == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected worker control message",
+        ))
     }
 }
 

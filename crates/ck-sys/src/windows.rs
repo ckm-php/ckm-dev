@@ -1,33 +1,41 @@
-//! Windows security, named-pipe and Job Object calls.
+//! Windows security, named-pipe and process calls.
 
 use std::ffi::{OsStr, c_void};
+use std::fs::{File, OpenOptions};
 use std::io;
 use std::mem;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::path::Path;
+use std::path::{Component, Path, Prefix};
 use std::ptr;
 
 use tokio::net::windows::named_pipe::{NamedPipeClient, NamedPipeServer, ServerOptions};
 use tokio::process::Child;
 use windows_sys::Win32::Foundation::{
-    ERROR_SUCCESS, FALSE, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, LocalFree,
-    SetHandleInformation,
+    ERROR_NO_MORE_FILES, ERROR_SUCCESS, FALSE, GENERIC_ALL, GENERIC_WRITE, HANDLE,
+    HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, LocalFree, SetHandleInformation,
 };
 use windows_sys::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-    GetNamedSecurityInfoW, GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT, SE_KERNEL_OBJECT,
-    SetNamedSecurityInfoW,
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
+    SDDL_REVISION_1, SE_FILE_OBJECT, SE_KERNEL_OBJECT, SE_OBJECT_TYPE,
 };
 use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, EqualSid, GetAce,
-    GetSecurityDescriptorControl, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner,
-    GetTokenInformation, INHERITED_ACE, OWNER_SECURITY_INFORMATION,
-    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED,
-    SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    GetSecurityDescriptorControl, GetTokenInformation, INHERIT_ONLY_ACE, INHERITED_ACE,
+    OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES,
+    TOKEN_QUERY, TOKEN_USER, TokenUser,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateDirectoryW, DELETE, FILE_APPEND_DATA, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DELETE_CHILD,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+    FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
 };
 use windows_sys::Win32::System::Console::{
     GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+};
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
 };
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
@@ -36,24 +44,45 @@ use windows_sys::Win32::System::JobObjects::{
 };
 use windows_sys::Win32::System::Pipes::{GetNamedPipeClientProcessId, GetNamedPipeServerProcessId};
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcess, OpenProcess, OpenProcessToken, OpenThread,
+    PROCESS_QUERY_LIMITED_INFORMATION, ResumeThread, THREAD_SUSPEND_RESUME,
 };
 use windows_sys::core::PWSTR;
 
 /// Process creation flags for `Command::creation_flags`, so that `ck-core`
-/// needs no `windows-sys` of its own. The detached supervisor uses all three
-/// (retrying without breakaway when the caller's Job forbids it).
+/// needs no `windows-sys` of its own.
 pub use windows_sys::Win32::System::Threading::{
-    CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW,
+    CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_SUSPENDED,
 };
 
 /// Every instance of a pipe is in use; a client retries. A `u32`, while
 /// `io::Error::raw_os_error` gives an `i32`.
 pub use windows_sys::Win32::Foundation::ERROR_PIPE_BUSY;
 
-/// `ACCESS_ALLOWED_ACE_TYPE`; windows-sys keeps it behind a feature this crate
-/// does not enable.
+// These ACE types live behind a windows-sys feature this crate doesn't use.
 const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+const ACCESS_DENIED_ACE_TYPE: u8 = 1;
+const ACCESS_DENIED_OBJECT_ACE_TYPE: u8 = 6;
+const ACCESS_DENIED_CALLBACK_ACE_TYPE: u8 = 10;
+const ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE: u8 = 12;
+
+// Include DELETE_CHILD: a writable parent can let someone replace a child
+// even when the child's own DACL grants no access.
+const DIRECTORY_MUTATION: u32 = GENERIC_ALL
+    | GENERIC_WRITE
+    | DELETE
+    | WRITE_DAC
+    | WRITE_OWNER
+    | FILE_WRITE_DATA
+    | FILE_APPEND_DATA
+    | FILE_WRITE_EA
+    | FILE_WRITE_ATTRIBUTES
+    | FILE_DELETE_CHILD;
+
+// On a directory FILE_APPEND_DATA means FILE_ADD_SUBDIRECTORY. A default
+// local volume root may grant just that to Authenticated Users; creating a
+// new sibling cannot replace or retarget an existing ancestor.
+const MUTATION_BEYOND_CREATE: u32 = DIRECTORY_MUTATION & !FILE_APPEND_DATA;
 
 /// LocalSystem and BUILTIN\Administrators, the two accounts besides the
 /// current user that a private folder admits.
@@ -159,7 +188,7 @@ pub fn pipe_server_is_current_user(pipe: &NamedPipeClient) -> io::Result<bool> {
     if !runs_as_current_user(pid)? {
         return Ok(false);
     }
-    let pipe_security = SecurityInfo::read(Object::Handle(pipe.as_raw_handle()))?;
+    let pipe_security = SecurityInfo::read(pipe.as_raw_handle(), SE_KERNEL_OBJECT)?;
     Ok(pipe_security.owner_is(&ProcessUser::current()?))
 }
 
@@ -174,110 +203,122 @@ fn runs_as_current_user(pid: u32) -> io::Result<bool> {
     Ok(ProcessUser::current()?.same_user(&peer))
 }
 
-/// Makes the folder `path` private, creating it first when it is missing.
+/// Creates one private folder. The parent must exist; an existing folder
+/// is never changed. Callers must have a trusted path to the parent.
 ///
-/// It sets the current user as owner and a protected DACL (no entries
+/// The creation call sets the current user as owner and a protected DACL (no entries
 /// inherited from the parent) that gives full control to the current user,
 /// SYSTEM and Administrators only, and is inherited by every file and folder
 /// inside. The explicit owner matters on an elevated token, whose new objects
 /// may otherwise be owned by Administrators and fail [`is_private_dir`].
-///
-/// Safety contract: builds the descriptor from SDDL with
-/// `ConvertStringSecurityDescriptorToSecurityDescriptorW`, applies its DACL
-/// and then its owner with two `SetNamedSecurityInfoW` calls on a
-/// NUL-terminated wide copy of `path` owned by this function, and frees the
-/// descriptor with `LocalFree`.
 #[allow(
     unsafe_code,
-    reason = "folder DACLs are set through Win32 calls with no safe wrapper"
+    reason = "std cannot pass a security descriptor when creating a folder"
 )]
-pub fn make_private_dir(path: &Path) -> io::Result<()> {
-    std::fs::create_dir_all(path)?;
+pub fn create_private_dir(path: &Path) -> io::Result<()> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing folder name"))?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    // Canonicalizing the parent gives Win32 a verbatim path, including for
+    // directories beyond MAX_PATH. The last component must not exist yet.
+    let wide_path = wide_nul(std::fs::canonicalize(parent)?.join(name).as_os_str())?;
     let sid = current_user_sid()?;
     let descriptor = security_descriptor(&format!(
         "O:{sid}D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
     ))?;
 
-    let mut owner: PSID = ptr::null_mut();
-    let mut owner_defaulted = FALSE;
-    // SAFETY: the descriptor is owned by `descriptor` and alive; both
-    // out-parameters are locals.
-    let found = unsafe {
-        GetSecurityDescriptorOwner(descriptor.0, &raw mut owner, &raw mut owner_defaulted)
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: size_u32::<SECURITY_ATTRIBUTES>()?,
+        lpSecurityDescriptor: descriptor.0,
+        bInheritHandle: FALSE,
     };
-    if found == FALSE {
+    // SAFETY: the NUL-terminated path, SECURITY_ATTRIBUTES and its descriptor
+    // all remain alive for the call.
+    let created = unsafe { CreateDirectoryW(wide_path.as_ptr(), &raw const attributes) };
+    if created == FALSE {
         return Err(io::Error::last_os_error());
-    }
-    if owner.is_null() {
-        return Err(io::Error::other(
-            "the private folder's security descriptor has no owner",
-        ));
-    }
-
-    let mut present = FALSE;
-    let mut dacl: *mut ACL = ptr::null_mut();
-    let mut defaulted = FALSE;
-    // SAFETY: the descriptor is owned by `descriptor` and alive; the three
-    // out-parameters are locals.
-    let found = unsafe {
-        GetSecurityDescriptorDacl(
-            descriptor.0,
-            &raw mut present,
-            &raw mut dacl,
-            &raw mut defaulted,
-        )
-    };
-    if found == FALSE {
-        return Err(io::Error::last_os_error());
-    }
-    // A missing or NULL DACL would grant everyone access.
-    if present == FALSE || dacl.is_null() {
-        return Err(io::Error::other(
-            "the private folder's security descriptor has no DACL",
-        ));
-    }
-
-    let wide_path = wide_nul(path.as_os_str())?;
-    // The DACL goes first: setting the owner needs WRITE_OWNER, which the
-    // user may only hold once this DACL grants full control.
-    // SAFETY: `wide_path` is NUL-terminated and `dacl` points into
-    // `descriptor`; both outlive the call. Owner, group and SACL are null, so
-    // they are left unchanged.
-    let status = unsafe {
-        SetNamedSecurityInfoW(
-            wide_path.as_ptr(),
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-            ptr::null_mut(),
-            ptr::null_mut(),
-            dacl,
-            ptr::null(),
-        )
-    };
-    if status != ERROR_SUCCESS {
-        return Err(io::Error::from_raw_os_error(status.cast_signed()));
-    }
-    // SAFETY: `wide_path` is NUL-terminated and `owner` points into
-    // `descriptor`; both outlive the call. Group, DACL and SACL are null, so
-    // they are left unchanged.
-    let status = unsafe {
-        SetNamedSecurityInfoW(
-            wide_path.as_ptr(),
-            SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION,
-            owner,
-            ptr::null_mut(),
-            ptr::null(),
-            ptr::null(),
-        )
-    };
-    if status != ERROR_SUCCESS {
-        return Err(io::Error::from_raw_os_error(status.cast_signed()));
     }
     Ok(())
 }
 
-/// Whether the folder `path` is private as [`make_private_dir`] leaves it: the
+/// Whether this entry is a Windows reparse point, such as a junction.
+pub fn is_reparse_point(meta: &std::fs::Metadata) -> bool {
+    meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+/// Checks one ancestor without following a reparse point at its final
+/// component. Call from the volume root down so its parents are already
+/// trusted. The owner and any ACE granting mutation must be trusted, even in
+/// an inherited DACL. A local volume root may grant others only the
+/// create-subdirectory right. Unsupported ACEs fail closed.
+pub fn is_trusted_ancestor(path: &Path) -> io::Result<bool> {
+    let dir = open_for_security(path)?;
+    if !is_real_dir(&dir.metadata()?) {
+        return Ok(false);
+    }
+    let security = SecurityInfo::read(dir.as_raw_handle(), SE_FILE_OBJECT)?;
+    let own = current_user_sid()?;
+    let trusted = |sid: &str| sid == own || sid == SYSTEM_SID || sid == ADMINISTRATORS_SID;
+    if security.owner.is_null() || !trusted(&sid_to_string(security.owner)?) {
+        return Ok(false);
+    }
+    let local_root = is_local_volume_root(path);
+    Ok(security.aces()?.is_some_and(|aces| {
+        aces.iter().all(|ace| {
+            if ace.flags & INHERIT_ONLY_ACE != 0 {
+                // This ACE cannot grant access here. Check it where inherited.
+                return true;
+            }
+            match ace.kind {
+                ACCESS_ALLOWED_ACE_TYPE => {
+                    !unsafe_ancestor_mutation(ace.mask, local_root)
+                        || ace.allowed_sid.as_deref().is_some_and(trusted)
+                }
+                ACCESS_DENIED_ACE_TYPE
+                | ACCESS_DENIED_OBJECT_ACE_TYPE
+                | ACCESS_DENIED_CALLBACK_ACE_TYPE
+                | ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE => true,
+                _ => false,
+            }
+        })
+    }))
+}
+
+/// Whether an allow ACE gives an untrusted SID a mutation right this ancestor
+/// must not grant. Only a verified local volume root may grant the
+/// create-subdirectory right; every other mutation is refused everywhere.
+fn unsafe_ancestor_mutation(mask: u32, local_root: bool) -> bool {
+    mask & DIRECTORY_MUTATION != 0 && !(local_root && (mask & MUTATION_BEYOND_CREATE) == 0)
+}
+
+/// Whether `path` is a disk or verbatim-disk volume root, not a UNC share or
+/// any nested directory.
+fn is_local_volume_root(path: &Path) -> bool {
+    let mut components = path.components();
+    let Some(Component::Prefix(prefix)) = components.next() else {
+        return false;
+    };
+    matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+        && matches!(components.next(), Some(Component::RootDir))
+        && components.next().is_none()
+}
+
+fn open_for_security(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+}
+
+fn is_real_dir(meta: &std::fs::Metadata) -> bool {
+    meta.is_dir() && !is_reparse_point(meta)
+}
+
+/// Whether the folder `path` is private as [`create_private_dir`] leaves it: the
 /// current user owns it, its DACL is protected, and every entry is an explicit
 /// allow entry for the current user, SYSTEM or Administrators, with one for
 /// the current user.
@@ -285,7 +326,11 @@ pub fn make_private_dir(path: &Path) -> io::Result<()> {
 /// Safety contract: reads the owner and DACL through [`SecurityInfo`], which
 /// owns the descriptor they point into.
 pub fn is_private_dir(path: &Path) -> io::Result<bool> {
-    let security = SecurityInfo::read(Object::Path(path))?;
+    let dir = open_for_security(path)?;
+    if !is_real_dir(&dir.metadata()?) {
+        return Ok(false);
+    }
+    let security = SecurityInfo::read(dir.as_raw_handle(), SE_FILE_OBJECT)?;
     let user = ProcessUser::current()?;
     if !security.owner_is(&user) || !security.dacl_protected()? {
         return Ok(false);
@@ -296,7 +341,7 @@ pub fn is_private_dir(path: &Path) -> io::Result<bool> {
     let own = user.sid_string()?;
     let mut admits_user = false;
     for ace in aces {
-        let Some(sid) = ace.allowed_sid.filter(|_| !ace.inherited) else {
+        let Some(sid) = ace.allowed_sid.filter(|_| ace.flags & INHERITED_ACE == 0) else {
             return Ok(false);
         };
         if sid == own {
@@ -312,7 +357,8 @@ pub fn is_private_dir(path: &Path) -> io::Result<bool> {
 ///
 /// Safety contract: as [`is_private_dir`].
 pub fn is_owned_by_current_user(path: &Path) -> io::Result<bool> {
-    let security = SecurityInfo::read(Object::Path(path))?;
+    let file = open_for_security(path)?;
+    let security = SecurityInfo::read(file.as_raw_handle(), SE_FILE_OBJECT)?;
     Ok(security.owner_is(&ProcessUser::current()?))
 }
 
@@ -368,7 +414,7 @@ impl Job {
         Ok(Self { handle })
     }
 
-    /// Puts the running `child` into this Job.
+    /// Puts the `child` into this Job. A service must still be suspended.
     ///
     /// On failure the caller must terminate the child: a service never runs
     /// outside a Job. Fails when the child has already exited.
@@ -406,6 +452,81 @@ impl Job {
         }
         Ok(())
     }
+}
+
+/// Resumes the sole initial thread of a child created with `CREATE_SUSPENDED`.
+///
+/// Call only for a newly created, still-suspended child whose process handle
+/// the caller keeps open to prevent PID reuse. No other code should manipulate
+/// its threads during startup. Assign a service child to its Job first, and
+/// terminate it on error rather than retrying the resume.
+///
+/// Safety contract: reads the thread ID from a Toolhelp snapshot and opens
+/// only a non-inheritable handle with `THREAD_SUSPEND_RESUME`. The child is
+/// newly created and still suspended, so its sole initial thread cannot have
+/// exited and had its thread id recycled. The snapshot and thread handles are
+/// owned and closed on every path.
+#[allow(unsafe_code, reason = "Win32 thread resume has no safe wrapper")]
+pub fn resume_initial_thread(pid: u32) -> io::Result<()> {
+    let tid = initial_thread_id(pid)?;
+    // SAFETY: OpenThread takes no pointers; a null result is checked below.
+    let raw = unsafe { OpenThread(THREAD_SUSPEND_RESUME, FALSE, tid) };
+    if raw.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `raw` is a new thread handle that nothing else owns.
+    let thread = unsafe { OwnedHandle::from_raw_handle(raw) };
+    // SAFETY: `thread` owns the open handle with THREAD_SUSPEND_RESUME access.
+    let previous = unsafe { ResumeThread(thread.as_raw_handle()) };
+    match previous {
+        1 => Ok(()),
+        u32::MAX => Err(io::Error::last_os_error()),
+        _ => Err(io::Error::other(format!(
+            "expected an initial thread suspend count of 1, got {previous}"
+        ))),
+    }
+}
+
+/// Finds the one thread belonging to `pid` in a system-wide snapshot.
+#[allow(unsafe_code, reason = "Toolhelp thread snapshots have no safe wrapper")]
+fn initial_thread_id(pid: u32) -> io::Result<u32> {
+    let size = size_u32::<THREADENTRY32>()?;
+    // SAFETY: the flags request only threads, so Windows ignores the PID.
+    // The invalid-handle sentinel is checked below.
+    let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, pid) };
+    if raw == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `raw` is a new snapshot handle that nothing else owns.
+    let snapshot = unsafe { OwnedHandle::from_raw_handle(raw) };
+
+    let mut entry = THREADENTRY32 {
+        dwSize: size,
+        ..Default::default()
+    };
+    // SAFETY: the snapshot is open and `entry` is a sized local out-parameter.
+    let mut found = unsafe { Thread32First(snapshot.as_raw_handle(), &raw mut entry) };
+    let mut tid = None;
+    while found != FALSE {
+        if entry.dwSize != size {
+            return Err(io::Error::other(
+                "the thread snapshot returned an incomplete entry",
+            ));
+        }
+        if entry.th32OwnerProcessID == pid && tid.replace(entry.th32ThreadID).is_some() {
+            return Err(io::Error::other(
+                "the suspended child has more than one thread",
+            ));
+        }
+        entry.dwSize = size;
+        // SAFETY: the snapshot stays open and `entry` is reset to its full size.
+        found = unsafe { Thread32Next(snapshot.as_raw_handle(), &raw mut entry) };
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() != Some(ERROR_NO_MORE_FILES.cast_signed()) {
+        return Err(error);
+    }
+    tid.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "the suspended child has no thread"))
 }
 
 /// Marks this process's standard input, output and error handles as not
@@ -472,14 +593,6 @@ fn security_descriptor(sddl: &str) -> io::Result<LocalMemory> {
     Ok(LocalMemory(descriptor))
 }
 
-/// What [`SecurityInfo::read`] reads from.
-enum Object<'a> {
-    /// A kernel object, such as a pipe, through a handle the caller keeps open.
-    Handle(HANDLE),
-    /// A file or folder, by path.
-    Path(&'a Path),
-}
-
 /// The owner and DACL of an object, read back from the system.
 struct SecurityInfo {
     /// Owns the self-relative descriptor that `owner` and `dacl` point into.
@@ -492,55 +605,36 @@ struct SecurityInfo {
 
 /// One entry of a DACL.
 struct Ace {
+    kind: u8,
+    flags: u32,
+    /// Access mask for a plain allow entry.
+    mask: u32,
     /// The SID in string form for an allow entry; `None` for any other kind.
     allowed_sid: Option<String>,
-    /// Inherited from a parent rather than set on the object.
-    inherited: bool,
 }
 
 impl SecurityInfo {
-    /// Reads the owner and DACL of `object`.
+    /// Reads the owner and DACL from a handle the caller keeps open.
     #[allow(unsafe_code, reason = "security descriptors are read through Win32")]
-    fn read(object: Object<'_>) -> io::Result<Self> {
+    fn read(handle: HANDLE, kind: SE_OBJECT_TYPE) -> io::Result<Self> {
         let which = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
         let mut owner: PSID = ptr::null_mut();
         let mut dacl: *mut ACL = ptr::null_mut();
         let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
-        let status = match object {
-            Object::Handle(handle) => {
-                // SAFETY: the caller keeps `handle` open for the call; `owner`,
-                // `dacl` and `descriptor` are local out-parameters, and group
-                // and SACL are null because they are not requested.
-                unsafe {
-                    GetSecurityInfo(
-                        handle,
-                        SE_KERNEL_OBJECT,
-                        which,
-                        &raw mut owner,
-                        ptr::null_mut(),
-                        &raw mut dacl,
-                        ptr::null_mut(),
-                        &raw mut descriptor,
-                    )
-                }
-            }
-            Object::Path(path) => {
-                let wide = wide_nul(path.as_os_str())?;
-                // SAFETY: `wide` is NUL-terminated and outlives the call; the
-                // out-parameters are as above.
-                unsafe {
-                    GetNamedSecurityInfoW(
-                        wide.as_ptr(),
-                        SE_FILE_OBJECT,
-                        which,
-                        &raw mut owner,
-                        ptr::null_mut(),
-                        &raw mut dacl,
-                        ptr::null_mut(),
-                        &raw mut descriptor,
-                    )
-                }
-            }
+        // SAFETY: the caller keeps `handle` open for the call; `owner`,
+        // `dacl` and `descriptor` are local out-parameters, and group
+        // and SACL are null because they are not requested.
+        let status = unsafe {
+            GetSecurityInfo(
+                handle,
+                kind,
+                which,
+                &raw mut owner,
+                ptr::null_mut(),
+                &raw mut dacl,
+                ptr::null_mut(),
+                &raw mut descriptor,
+            )
         };
         if status != ERROR_SUCCESS {
             return Err(io::Error::from_raw_os_error(status.cast_signed()));
@@ -604,19 +698,24 @@ impl SecurityInfo {
             // SAFETY: `ace` points at an entry inside the live ACL, and every
             // entry starts with an ACE_HEADER.
             let ace_header = unsafe { ace.cast::<ACE_HEADER>().read() };
-            let allowed_sid = if ace_header.AceType == ACCESS_ALLOWED_ACE_TYPE {
+            let (mask, allowed_sid) = if ace_header.AceType == ACCESS_ALLOWED_ACE_TYPE {
+                // SAFETY: the OS returned an allow ACE, which starts with
+                // ACCESS_ALLOWED_ACE, inside the live ACL.
+                let allow = unsafe { ace.cast::<ACCESS_ALLOWED_ACE>().read() };
                 // An allow entry stores its SID at `SidStart`, inside the ACL.
                 let sid = ace
                     .cast::<u8>()
                     .wrapping_add(mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart))
                     .cast::<c_void>();
-                Some(sid_to_string(sid)?)
+                (allow.Mask, Some(sid_to_string(sid)?))
             } else {
-                None
+                (0, None)
             };
             aces.push(Ace {
+                kind: ace_header.AceType,
+                flags: u32::from(ace_header.AceFlags),
+                mask,
                 allowed_sid,
-                inherited: u32::from(ace_header.AceFlags) & INHERITED_ACE != 0,
             });
         }
         Ok(Some(aces))
@@ -783,9 +882,12 @@ fn size_u32<T>() -> io::Result<u32> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use tokio::net::windows::named_pipe::ClientOptions;
+    use tokio::process::Command;
+    use tokio::time;
 
     use super::*;
 
@@ -795,6 +897,25 @@ mod tests {
             .unwrap()
             .as_nanos();
         format!("{prefix}-{}-{nanos}", std::process::id())
+    }
+
+    #[tokio::test]
+    async fn a_suspended_child_exits_only_after_resume() {
+        let cmd = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\cmd.exe");
+        let mut child = Command::new(cmd)
+            .args(["/d", "/c", "exit", "0"])
+            .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        assert!(child.try_wait().unwrap().is_none());
+
+        resume_initial_thread(child.id().unwrap()).unwrap();
+        let status = time::timeout(Duration::from_secs(10), child.wait())
+            .await
+            .expect("the resumed child should exit")
+            .unwrap();
+        assert!(status.success(), "{status}");
     }
 
     #[test]
@@ -809,7 +930,7 @@ mod tests {
             assert!(private_pipe_server(&name, true).is_err());
 
             let user = ProcessUser::current().unwrap();
-            let pipe = SecurityInfo::read(Object::Handle(server.as_raw_handle())).unwrap();
+            let pipe = SecurityInfo::read(server.as_raw_handle(), SE_KERNEL_OBJECT).unwrap();
             assert!(pipe.owner_is(&user));
             let aces = pipe.aces().unwrap().unwrap();
             assert_eq!(aces.len(), 1);
@@ -823,26 +944,43 @@ mod tests {
     }
 
     #[test]
-    fn private_dir_gets_a_protected_dacl_with_explicit_entries_only() {
+    fn a_local_volume_root_may_grant_only_create_subdirectory() {
+        assert!(is_local_volume_root(Path::new(r"C:\")));
+        assert!(is_local_volume_root(Path::new(r"\\?\C:\")));
+        assert!(!is_local_volume_root(Path::new(r"C:\Users")));
+        assert!(!is_local_volume_root(Path::new(r"\\server\share\")));
+
+        assert!(!unsafe_ancestor_mutation(FILE_APPEND_DATA, true));
+        assert!(unsafe_ancestor_mutation(FILE_APPEND_DATA, false));
+        assert!(unsafe_ancestor_mutation(
+            FILE_APPEND_DATA | FILE_WRITE_DATA,
+            true
+        ));
+        assert!(unsafe_ancestor_mutation(FILE_APPEND_DATA | WRITE_DAC, true));
+    }
+
+    #[test]
+    fn private_dir_is_created_with_a_protected_dacl_and_explicit_entries_only() {
         let path = std::env::temp_dir().join(unique("ck-sys-test"));
-        std::fs::create_dir(&path).unwrap();
-        let plain = is_private_dir(&path);
-        make_private_dir(&path).unwrap();
+        create_private_dir(&path).unwrap();
+        let recreate = create_private_dir(&path);
         let private = is_private_dir(&path);
-        let folder = SecurityInfo::read(Object::Path(&path)).unwrap();
+        let dir = open_for_security(&path).unwrap();
+        let folder = SecurityInfo::read(dir.as_raw_handle(), SE_FILE_OBJECT).unwrap();
         let protected = folder.dacl_protected().unwrap();
         let aces = folder.aces().unwrap().unwrap();
         let own = ProcessUser::current().unwrap().sid_string().unwrap();
         drop(folder);
+        drop(dir);
         std::fs::remove_dir(&path).unwrap();
 
-        assert!(!plain.unwrap(), "a folder that inherits its parent's DACL");
+        assert_eq!(recreate.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
         assert!(private.unwrap());
         assert!(protected);
         assert_eq!(aces.len(), 3);
         assert!(
             aces.iter()
-                .all(|ace| ace.allowed_sid.is_some() && !ace.inherited)
+                .all(|ace| ace.allowed_sid.is_some() && ace.flags & INHERITED_ACE == 0)
         );
         assert!(
             aces.iter()

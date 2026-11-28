@@ -58,15 +58,15 @@ pub struct InstalledRuntime {
 /// 2. Takes the artifact for this computer from [`Catalog::artifact`], which
 ///    refuses an expired catalog at `now`. This comes before the lock, so an
 ///    expired catalog requests, locks and changes nothing.
-/// 3. On Unix, checks that `runtimes/`, `downloads/` and `runtimes/.staging/`
+/// 3. Checks that `runtimes/`, `downloads/` and `runtimes/.staging/`
 ///    are private folders ([`Error::NotPrivate`]), then takes the version's
 ///    lock.
 /// 4. Under the lock, checks the folder again, then removes this version's
 ///    leftovers ([`crate::layout::is_leftover`]) from both folders.
 /// 5. Fetches under `TransportPolicy::current(paths.profile)`, unpacks into a
-///    new [`Paths::new_staging_dir`], and renames it into place. On Unix,
-///    `runtimes/<name>/` must be a private folder too, and the folders that
-///    hold the new entry are synced after the rename. On Windows
+///    new [`Paths::new_staging_dir`], and renames it into place.
+///    `runtimes/<name>/` must be a private folder too. On Unix, the folders
+///    that hold the new entry are synced after the rename. On Windows
 ///    the rename is retried for a bounded time while another process has a
 ///    file inside open.
 ///
@@ -285,7 +285,7 @@ fn remove_leftovers(dir: &Path, name: &RuntimeName, version: &RuntimeVersion) ->
 }
 
 /// Renames the unpacked `staging` folder to `dest`, creating
-/// `runtimes/<name>/` (0700 on Unix, and checked as a private folder) when
+/// `runtimes/<name>/` (created and checked as a private folder) when
 /// it is missing, then syncs the folders that hold the new entries (Unix).
 ///
 /// The caller holds the version's lock and found nothing at `dest`. A rename
@@ -419,18 +419,16 @@ mod windows {
     const RENAME_TRIES: u32 = 10;
     const RENAME_PAUSE: Duration = Duration::from_millis(100);
 
-    /// These folders inherit the data folder's protected DACL, but a link
-    /// planted there would send cleanup and installs outside it. Check every
-    /// one before the lock is taken or any leftover is removed.
+    /// Check each managed folder before taking the lock or touching leftovers.
     pub(super) fn check_private_folders(paths: &Paths) -> Result<()> {
-        layout::check_real_dir(&paths.downloads_dir())?;
-        layout::check_real_dir(&paths.runtimes_dir())?;
-        layout::check_real_dir(&paths.staging_dir())
+        layout::check_private_dir(&paths.downloads_dir())?;
+        layout::check_private_dir(&paths.runtimes_dir())?;
+        layout::check_private_dir(&paths.staging_dir())
     }
 
     /// The same check for `runtimes/<name>/` before a rename into it.
     pub(super) fn check_private_folder(dir: &Path) -> Result<()> {
-        layout::check_real_dir(dir)
+        layout::check_private_dir(dir)
     }
 
     /// A rename, retried for a bounded time while another process has a file

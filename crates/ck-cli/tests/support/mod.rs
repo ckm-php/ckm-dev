@@ -67,14 +67,20 @@ impl Program {
 
 /// Spawns `command` under [`SPAWN_LOCK`].
 pub fn spawn(command: &mut Command) -> io::Result<Child> {
-    let _guard = SPAWN_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-    command.spawn()
+    with_spawn_guard(|| command.spawn())
 }
 
 /// A listener on a free loopback port, bound under [`SPAWN_LOCK`].
 pub fn hold_port() -> TcpListener {
+    with_spawn_guard(|| {
+        TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind a free loopback port")
+    })
+}
+
+/// Runs a synchronous socket bind or spawn without racing another test's spawn.
+pub fn with_spawn_guard<T>(operation: impl FnOnce() -> T) -> T {
     let _guard = SPAWN_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-    TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind a free loopback port")
+    operation()
 }
 
 /// `N` different loopback ports that were free a moment ago. The listeners are
@@ -102,6 +108,7 @@ pub fn dummy(id: &str, port: u16) -> DevService {
         id: ServiceId::new(id).unwrap_or_else(|error| panic!("{error}")),
         program,
         args: vec!["--port".to_owned(), port_arg],
+        env: Vec::new(),
         port,
         stop,
         protected: false,
@@ -314,6 +321,13 @@ impl TestProfile {
     /// Runs `ck supervisor run` as this test's child, with its output in a
     /// file, and waits until it answers.
     pub fn run_supervisor(&mut self) {
+        self.run_supervisor_with(|_| {});
+    }
+
+    /// The same, with `configure` setting the supervisor's own working folder
+    /// or environment before it starts. Tests use it to prove what a service
+    /// does not inherit.
+    pub fn run_supervisor_with(&mut self, configure: impl FnOnce(&mut Command)) {
         assert!(self.supervisor.is_none(), "a supervisor child already runs");
         let output = self
             .root
@@ -328,6 +342,7 @@ impl TestProfile {
             .stdin(Stdio::null())
             .stdout(file)
             .stderr(file_for_errors);
+        configure(&mut command);
         let child = spawn(&mut command)
             .unwrap_or_else(|error| panic!("cannot run the supervisor: {error}"));
         let pid = child.id();

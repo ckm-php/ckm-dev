@@ -4,6 +4,7 @@
 use std::fmt;
 use std::fs;
 use std::io;
+use std::mem::MaybeUninit;
 
 /// A process id that is safe to pass to `kill(2)` and `killpg(2)`.
 ///
@@ -107,6 +108,68 @@ pub fn effective_uid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
+/// A process's real, effective and saved user ids.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Owner {
+    pub real: u32,
+    pub effective: u32,
+    pub saved: u32,
+}
+
+/// Probes a single pid without delivering a signal. Only `ESRCH` proves
+/// absence: permission and other errors leave its existence unverified.
+#[allow(
+    unsafe_code,
+    reason = "std has no non-signalling process existence probe"
+)]
+pub fn process_exists(pid: Pid) -> io::Result<bool> {
+    // SAFETY: Pid guarantees a single positive process id, and signal 0
+    // checks existence/permission without delivering a signal.
+    let result = unsafe { libc::kill(pid.as_raw(), 0) };
+    delivery(result).map(|delivery| delivery == Delivery::Sent)
+}
+
+/// Reads the kernel-reported credentials for `pid`; `None` if it no longer
+/// exists.
+#[cfg(target_os = "linux")]
+pub fn process_owner(pid: Pid) -> io::Result<Option<Owner>> {
+    let status = match fs::read(format!("/proc/{pid}/status")) {
+        Ok(status) => status,
+        Err(error) if error.kind() == io::ErrorKind::NotFound && !process_exists(pid)? => {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    parse_owner(&status).map(Some).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("/proc/{pid}/status has no valid Uid field"),
+        )
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn parse_owner(status: &[u8]) -> Option<Owner> {
+    // The process name can contain non-UTF-8 bytes; decode only the Uid row.
+    let uids = status
+        .split(|&byte| byte == b'\n')
+        .find_map(|line| line.strip_prefix(b"Uid:"))?;
+    let mut uids = std::str::from_utf8(uids).ok()?.split_ascii_whitespace();
+    Some(Owner {
+        real: uids.next()?.parse().ok()?,
+        effective: uids.next()?.parse().ok()?,
+        saved: uids.next()?.parse().ok()?,
+    })
+}
+
+#[cfg(target_os = "macos")]
+pub use crate::macos::process_owner;
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn process_owner(_pid: Pid) -> io::Result<Option<Owner>> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 /// Makes this process the leader of a new session and process group, detached
 /// from any controlling terminal (`setsid`).
 ///
@@ -171,6 +234,83 @@ pub fn close_inherited_fds() -> io::Result<()> {
     Ok(())
 }
 
+/// The state of a direct child as seen without reaping it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChildExit {
+    Running,
+    /// The exited child still pins its pid, provided no other caller reaps it.
+    Unreaped,
+    /// `ECHILD`: this pid is no longer waitable by the caller.
+    NotWaitable,
+}
+
+/// Whether a direct child has exited, without reaping it. `ECHILD` counts as
+/// exited. Use [`child_exit`] if you also need to know whether the pid is pinned.
+pub fn exited_without_reaping(pid: Pid) -> io::Result<bool> {
+    child_exit(pid).map(|state| state != ChildExit::Running)
+}
+
+/// Checks whether a direct child has exited and is still waitable.
+#[allow(unsafe_code, reason = "std has no non-reaping exit check")]
+pub fn child_exit(pid: Pid) -> io::Result<ChildExit> {
+    // Some kernels leave siginfo untouched when WNOHANG finds no exit.
+    let mut info = MaybeUninit::<libc::siginfo_t>::zeroed();
+    let options = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+    // SAFETY: `info` is writable, correctly aligned storage for a siginfo_t,
+    // and Pid guarantees `pid` is a positive, representable process id.
+    let result = unsafe { libc::waitid(libc::P_PID, pid.get(), info.as_mut_ptr(), options) };
+    if result == -1 {
+        let error = io::Error::last_os_error();
+        return if error.raw_os_error() == Some(libc::ECHILD) {
+            Ok(ChildExit::NotWaitable)
+        } else {
+            Err(error)
+        };
+    }
+    // SAFETY: zero is valid for the fields of siginfo_t, and `waitid` either
+    // wrote a valid child result or left the zero-initialized storage intact.
+    let info = unsafe { info.assume_init() };
+    // SAFETY: a nonzero pid here can only come from a child exit (WEXITED);
+    // a zero-initialized siginfo_t also has a readable, zero si_pid.
+    let reported = unsafe { info.si_pid() };
+    match reported {
+        0 => Ok(ChildExit::Running),
+        reported if reported == pid.as_raw() => Ok(ChildExit::Unreaped),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "waitid returned an unexpected pid",
+        )),
+    }
+}
+
+/// The actual process group of `pid` (`getpgid`). A missing process or a
+/// group id that cannot safely be signalled is an error.
+#[allow(unsafe_code, reason = "std has no process group lookup")]
+pub fn process_group(pid: Pid) -> io::Result<Pid> {
+    // SAFETY: `getpgid` touches no memory, and `Pid` wraps a valid pid_t.
+    let group = unsafe { libc::getpgid(pid.as_raw()) };
+    if group == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    group_id(group)
+}
+
+/// The caller's actual process group (`getpgrp`). A group id that cannot
+/// safely be signalled is an error.
+#[allow(unsafe_code, reason = "std has no call for the caller's process group")]
+pub fn own_process_group() -> io::Result<Pid> {
+    // SAFETY: `getpgrp` takes no arguments and touches no memory.
+    let group = unsafe { libc::getpgrp() };
+    group_id(group)
+}
+
+/// Uses [`Pid::new`]'s 0 and 1 exclusions: `killpg(0)` would signal our own
+/// group and `killpg(1)` would signal init.
+fn group_id(group: libc::pid_t) -> io::Result<Pid> {
+    Pid::new(group.cast_unsigned())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "unsafe process group id"))
+}
+
 /// Sends `signal` to the single process `pid` (`kill(pid, sig)`).
 ///
 /// The caller must have checked that `pid` is still the process it means:
@@ -226,6 +366,8 @@ fn delivery(result: libc::c_int) -> io::Result<Delivery> {
 pub(crate) mod tests {
     use std::os::unix::process::{CommandExt, ExitStatusExt};
     use std::process::{Child, Command};
+    use std::thread;
+    use std::time::{Duration, Instant};
 
     use super::*;
 
@@ -248,6 +390,81 @@ pub(crate) mod tests {
         }
         let own = std::process::id();
         assert_eq!(Pid::new(own).map(Pid::get), Ok(own));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn owner_is_read_while_a_child_is_live_and_none_once_reaped() {
+        let uid = effective_uid();
+        let mut child = Reap(Command::new("/bin/sleep").arg("30").spawn().unwrap());
+        let pid = Pid::new(child.0.id()).unwrap();
+        assert_eq!(
+            process_owner(pid).unwrap(),
+            Some(Owner {
+                real: uid,
+                effective: uid,
+                saved: uid,
+            })
+        );
+        child.0.kill().unwrap();
+        child.0.wait().unwrap();
+        assert_eq!(process_owner(pid).unwrap(), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn owner_parser_reads_only_the_uid_row() {
+        assert_eq!(
+            parse_owner(b"Name:\t\xff\nUid:\t1000\t1001\t1002\t1003\n"),
+            Some(Owner {
+                real: 1000,
+                effective: 1001,
+                saved: 1002,
+            })
+        );
+        assert_eq!(parse_owner(b"Uid:\t1000\t1001\n"), None);
+    }
+
+    #[test]
+    fn exit_probe_leaves_the_child_reapable() {
+        let mut child = Reap(Command::new("sleep").arg("30").spawn().unwrap());
+        let pid = Pid::new(child.0.id()).unwrap();
+        assert!(!exited_without_reaping(pid).unwrap());
+        assert_eq!(signal_process(pid, Signal::Term).unwrap(), Delivery::Sent);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !exited_without_reaping(pid).unwrap() {
+            assert!(Instant::now() < deadline, "the child did not exit");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(child.0.wait().unwrap().signal(), Some(libc::SIGTERM));
+        assert!(exited_without_reaping(pid).unwrap(), "ECHILD means exited");
+    }
+
+    #[test]
+    fn group_lookups_distinguish_inherited_and_new_groups() {
+        let ours = own_process_group().unwrap();
+        let own_pid = Pid::new(std::process::id()).unwrap();
+        assert_eq!(process_group(own_pid).unwrap(), ours);
+        let member = Reap(Command::new("sleep").arg("30").spawn().unwrap());
+        let member_pid = Pid::new(member.0.id()).unwrap();
+        assert_eq!(process_group(member_pid).unwrap(), ours);
+
+        let mut leader = Reap(
+            Command::new("sleep")
+                .arg("30")
+                .process_group(0)
+                .spawn()
+                .unwrap(),
+        );
+        let leader_pid = Pid::new(leader.0.id()).unwrap();
+        assert_ne!(leader_pid, ours);
+        assert_eq!(process_group(leader_pid).unwrap(), leader_pid);
+        leader.0.kill().unwrap();
+        leader.0.wait().unwrap();
+        assert_eq!(
+            process_group(leader_pid).unwrap_err().raw_os_error(),
+            Some(libc::ESRCH)
+        );
     }
 
     #[test]
