@@ -28,11 +28,39 @@ pub fn process_start_time(pid: Pid) -> io::Result<Option<u64>> {
 /// Reads the kernel-reported credentials for `pid`, including for an unreaped
 /// child that still pins its group. `None` if it no longer exists.
 pub fn process_owner(pid: Pid) -> io::Result<Option<Owner>> {
-    Ok(bsd_info(pid, true)?.map(|info| Owner {
-        real: info.pbi_ruid,
-        effective: info.pbi_uid,
-        saved: info.pbi_svuid,
-    }))
+    let Some(short) = short_bsd_info(pid, true)? else {
+        return Ok(None);
+    };
+    // A zombie loses the credential reference the full record reads. Its short
+    // record still carries the three uids, which is enough for the identity
+    // check made before its process group is cleaned up.
+    if short.pbsi_status == libc::SZOMB {
+        return Ok(Some(Owner {
+            real: short.pbsi_ruid,
+            effective: short.pbsi_uid,
+            saved: short.pbsi_svuid,
+        }));
+    }
+    match bsd_info(pid, true) {
+        Ok(info) => Ok(info.map(|info| Owner {
+            real: info.pbi_ruid,
+            effective: info.pbi_uid,
+            saved: info.pbi_svuid,
+        })),
+        Err(error) if error.raw_os_error() == Some(libc::EPERM) => {
+            // The process may have become a zombie between the two lookups.
+            // Only then is the short record an acceptable substitute.
+            match short_bsd_info(pid, true)? {
+                Some(info) if info.pbsi_status == libc::SZOMB => Ok(Some(Owner {
+                    real: info.pbsi_ruid,
+                    effective: info.pbsi_uid,
+                    saved: info.pbsi_svuid,
+                })),
+                _ => Err(error),
+            }
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Safety contract: calls `proc_pidinfo(PROC_PIDTBSDINFO)` with a zeroed
@@ -53,6 +81,44 @@ fn bsd_info(pid: Pid, include_exited: bool) -> io::Result<Option<libc::proc_bsdi
         libc::proc_pidinfo(
             pid.as_raw(),
             libc::PROC_PIDTBSDINFO,
+            u64::from(include_exited),
+            buffer,
+            size,
+        )
+    };
+    if written <= 0 {
+        return gone_or_error();
+    }
+    if written != size {
+        return Err(io::Error::other(format!(
+            "proc_pidinfo returned {written} of {size} bytes for pid {pid}"
+        )));
+    }
+    Ok(Some(info))
+}
+
+/// Reads the short BSD record, which macOS exempts from the same-user check
+/// and which keeps the uids of an unreaped zombie. Live processes use the full
+/// record in [`process_owner`] instead.
+///
+/// Safety contract: calls `proc_pidinfo(PROC_PIDT_SHORTBSDINFO)` with a zeroed
+/// `proc_bsdshortinfo` owned by this function and its exact size, and reads the
+/// struct only when the call reports that it filled all of it.
+#[allow(unsafe_code, reason = "libproc has no safe wrapper in std or libc")]
+fn short_bsd_info(pid: Pid, include_exited: bool) -> io::Result<Option<libc::proc_bsdshortinfo>> {
+    // SAFETY: `proc_bsdshortinfo` holds only integers and integer arrays, for
+    // which all-zero bytes are a valid value.
+    let mut info: libc::proc_bsdshortinfo = unsafe { mem::zeroed() };
+    let size = libc::c_int::try_from(mem::size_of::<libc::proc_bsdshortinfo>())
+        .map_err(io::Error::other)?;
+    let buffer = (&raw mut info).cast::<libc::c_void>();
+    // SAFETY: `buffer` points at `info`, which this function owns and which is
+    // exactly `size` bytes long.
+    // A nonzero argument to PROC_PIDT_SHORTBSDINFO includes unreaped zombies.
+    let written = unsafe {
+        libc::proc_pidinfo(
+            pid.as_raw(),
+            libc::PROC_PIDT_SHORTBSDINFO,
             u64::from(include_exited),
             buffer,
             size,
@@ -109,10 +175,12 @@ fn gone_or_error<T>() -> io::Result<Option<T>> {
 #[cfg(test)]
 mod tests {
     use std::process::Command;
+    use std::thread;
+    use std::time::{Duration, Instant};
 
     use super::*;
     use crate::unix::tests::Reap;
-    use crate::unix::{Delivery, Signal, signal_process};
+    use crate::unix::{ChildExit, Delivery, Signal, child_exit, effective_uid, signal_process};
 
     #[test]
     fn identity_is_read_while_alive_and_none_once_reaped() {
@@ -130,5 +198,29 @@ mod tests {
         assert!(!child.0.wait().unwrap().success());
         assert_eq!(process_start_time(pid).unwrap(), None);
         assert_eq!(process_exe(pid).unwrap(), None);
+    }
+
+    #[test]
+    fn owner_is_read_from_an_unreaped_child() {
+        let child = Reap(Command::new("sleep").arg("30").spawn().unwrap());
+        let pid = Pid::new(child.0.id()).unwrap();
+        let owner = process_owner(pid).unwrap().unwrap();
+        assert_eq!(owner.effective, effective_uid());
+
+        assert_eq!(signal_process(pid, Signal::Term).unwrap(), Delivery::Sent);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match child_exit(pid).unwrap() {
+                ChildExit::Running => {
+                    assert!(Instant::now() < deadline, "the child did not exit");
+                    thread::sleep(Duration::from_millis(10));
+                }
+                ChildExit::Unreaped => break,
+                ChildExit::NotWaitable => {
+                    panic!("the child was reaped before its owner was read")
+                }
+            }
+        }
+        assert_eq!(process_owner(pid).unwrap(), Some(owner));
     }
 }

@@ -270,6 +270,15 @@ fn services_get_the_data_folder_and_no_inherited_path() {
     profile.start("env");
 
     let id = ServiceId::new("env").expect("a valid id");
+    // macOS reports `/private/var/...` for a temp path spelled `/var/...`.
+    #[cfg(target_os = "macos")]
+    let expected_data = profile
+        .paths()
+        .data
+        .canonicalize()
+        .unwrap_or_else(|error| panic!("cannot resolve the data folder: {error}"));
+    #[cfg(not(target_os = "macos"))]
+    let expected_data = profile.paths().data.clone();
     let log_path = profile.paths().service_log(&id);
     let read_log = || {
         fs::read_to_string(&log_path)
@@ -277,7 +286,7 @@ fn services_get_the_data_folder_and_no_inherited_path() {
     };
     let log = read_log();
     assert!(
-        log.contains(&format!("cwd={}", profile.paths().data.display())),
+        log.contains(&format!("cwd={}", expected_data.display())),
         "the service runs in the data folder: {log}"
     );
     assert!(log.contains("path=<unset>"), "PATH is not inherited: {log}");
@@ -299,7 +308,7 @@ fn services_get_the_data_folder_and_no_inherited_path() {
         });
         let log = read_log();
         assert!(
-            log.contains(&format!("stop-cwd={}", profile.paths().data.display())),
+            log.contains(&format!("stop-cwd={}", expected_data.display())),
             "the stop command runs in the data folder: {log}"
         );
         assert!(

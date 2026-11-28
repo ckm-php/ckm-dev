@@ -1,10 +1,10 @@
 //! Windows security, named-pipe and process calls.
 
-use std::ffi::{OsStr, c_void};
+use std::ffi::{OsStr, OsString, c_void};
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::mem;
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Component, Path, Prefix};
@@ -13,8 +13,8 @@ use std::ptr;
 use tokio::net::windows::named_pipe::{NamedPipeClient, NamedPipeServer, ServerOptions};
 use tokio::process::Child;
 use windows_sys::Win32::Foundation::{
-    ERROR_NO_MORE_FILES, ERROR_SUCCESS, FALSE, GENERIC_ALL, GENERIC_WRITE, HANDLE,
-    HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, LocalFree, SetHandleInformation,
+    ERROR_NO_MORE_FILES, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, FALSE, GENERIC_ALL, GENERIC_WRITE,
+    HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, LocalFree, SetHandleInformation,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
@@ -29,7 +29,8 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::Storage::FileSystem::{
     CreateDirectoryW, DELETE, FILE_APPEND_DATA, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DELETE_CHILD,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
-    FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
+    FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, GetFinalPathNameByHandleW, READ_CONTROL,
+    VOLUME_NAME_GUID, WRITE_DAC, WRITE_OWNER,
 };
 use windows_sys::Win32::System::Console::{
     GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
@@ -79,10 +80,12 @@ const DIRECTORY_MUTATION: u32 = GENERIC_ALL
     | FILE_WRITE_ATTRIBUTES
     | FILE_DELETE_CHILD;
 
-// On a directory FILE_APPEND_DATA means FILE_ADD_SUBDIRECTORY. A default
-// local volume root may grant just that to Authenticated Users; creating a
-// new sibling cannot replace or retarget an existing ancestor.
-const MUTATION_BEYOND_CREATE: u32 = DIRECTORY_MUTATION & !FILE_APPEND_DATA;
+// On a directory FILE_APPEND_DATA means FILE_ADD_SUBDIRECTORY and
+// FILE_WRITE_DATA means FILE_ADD_FILE. A default local volume root may grant
+// both to Authenticated Users; creating a new sibling cannot replace or
+// retarget an existing ancestor.
+const CREATE_RIGHTS: u32 = FILE_APPEND_DATA | FILE_WRITE_DATA;
+const MUTATION_BEYOND_CREATE: u32 = DIRECTORY_MUTATION & !CREATE_RIGHTS;
 
 /// LocalSystem and BUILTIN\Administrators, the two accounts besides the
 /// current user that a private folder admits.
@@ -254,7 +257,7 @@ pub fn is_reparse_point(meta: &std::fs::Metadata) -> bool {
 /// component. Call from the volume root down so its parents are already
 /// trusted. The owner and any ACE granting mutation must be trusted, even in
 /// an inherited DACL. A local volume root may grant others only the
-/// create-subdirectory right. Unsupported ACEs fail closed.
+/// create-subdirectory and create-file rights. Unsupported ACEs fail closed.
 pub fn is_trusted_ancestor(path: &Path) -> io::Result<bool> {
     let dir = open_for_security(path)?;
     if !is_real_dir(&dir.metadata()?) {
@@ -266,7 +269,7 @@ pub fn is_trusted_ancestor(path: &Path) -> io::Result<bool> {
     if security.owner.is_null() || !trusted(&sid_to_string(security.owner)?) {
         return Ok(false);
     }
-    let local_root = is_local_volume_root(path);
+    let local_root = is_local_volume_root(&dir, path)?;
     Ok(security.aces()?.is_some_and(|aces| {
         aces.iter().all(|ace| {
             if ace.flags & INHERIT_ONLY_ACE != 0 {
@@ -289,15 +292,33 @@ pub fn is_trusted_ancestor(path: &Path) -> io::Result<bool> {
 }
 
 /// Whether an allow ACE gives an untrusted SID a mutation right this ancestor
-/// must not grant. Only a verified local volume root may grant the
-/// create-subdirectory right; every other mutation is refused everywhere.
+/// must not grant. Only a verified local volume root may grant the two create
+/// rights; every other mutation is refused everywhere.
 fn unsafe_ancestor_mutation(mask: u32, local_root: bool) -> bool {
     mask & DIRECTORY_MUTATION != 0 && !(local_root && (mask & MUTATION_BEYOND_CREATE) == 0)
 }
 
-/// Whether `path` is a disk or verbatim-disk volume root, not a UNC share or
-/// any nested directory.
-fn is_local_volume_root(path: &Path) -> bool {
+/// Whether the opened directory really is a local volume root. A drive letter
+/// alone is not enough: a mapped drive or `SUBST` alias can look like `X:\`.
+/// The handle's final GUID path must be exactly a volume root with no
+/// components under it.
+fn is_local_volume_root(dir: &File, path: &Path) -> io::Result<bool> {
+    if !has_local_volume_root_shape(path) {
+        return Ok(false);
+    }
+    match final_guid_path(dir.as_raw_handle()) {
+        Ok(final_path) => Ok(is_volume_guid_root(&final_path)),
+        // A mapped drive has no volume GUID. It simply does not qualify for
+        // the root exception; its ACL still has to pass the normal check.
+        Err(error) if error.raw_os_error() == Some(ERROR_PATH_NOT_FOUND as i32) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether `path` has the shape of a disk or verbatim-disk volume root, not a
+/// UNC share or any nested directory. The handle check above still decides
+/// whether that letter is a real local volume.
+fn has_local_volume_root_shape(path: &Path) -> bool {
     let mut components = path.components();
     let Some(Component::Prefix(prefix)) = components.next() else {
         return false;
@@ -305,6 +326,47 @@ fn is_local_volume_root(path: &Path) -> bool {
     matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
         && matches!(components.next(), Some(Component::RootDir))
         && components.next().is_none()
+}
+
+/// The final path of `handle` as a volume GUID path.
+///
+/// Safety contract: calls `GetFinalPathNameByHandleW` with an owned buffer and
+/// passes its exact capacity; a reported need for more room is retried.
+#[allow(unsafe_code, reason = "Windows has no safe final-path wrapper in std")]
+fn final_guid_path(handle: HANDLE) -> io::Result<OsString> {
+    let mut capacity = 256_u32;
+    loop {
+        let mut buffer = vec![0_u16; usize::try_from(capacity).map_err(io::Error::other)?];
+        // SAFETY: `buffer` points at writable, correctly aligned storage of
+        // `capacity` u16s, and `handle` is owned by the caller.
+        let written = unsafe {
+            GetFinalPathNameByHandleW(handle, buffer.as_mut_ptr(), capacity, VOLUME_NAME_GUID)
+        };
+        if written == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if written >= capacity {
+            capacity = written.saturating_add(1);
+            continue;
+        }
+        let written = usize::try_from(written).map_err(io::Error::other)?;
+        buffer.truncate(written);
+        return Ok(OsString::from_wide(&buffer));
+    }
+}
+
+/// Whether a final path is exactly `\\?\Volume{GUID}\`, with nothing below it.
+fn is_volume_guid_root(path: &OsStr) -> bool {
+    let Some(text) = path.to_str() else {
+        return false;
+    };
+    let Some(rest) = text.strip_prefix(r"\\?\Volume") else {
+        return false;
+    };
+    let Some((volume, remainder)) = rest.split_once('\\') else {
+        return false;
+    };
+    volume.starts_with('{') && volume.ends_with('}') && remainder.is_empty()
 }
 
 fn open_for_security(path: &Path) -> io::Result<File> {
@@ -944,19 +1006,44 @@ mod tests {
     }
 
     #[test]
-    fn a_local_volume_root_may_grant_only_create_subdirectory() {
-        assert!(is_local_volume_root(Path::new(r"C:\")));
-        assert!(is_local_volume_root(Path::new(r"\\?\C:\")));
-        assert!(!is_local_volume_root(Path::new(r"C:\Users")));
-        assert!(!is_local_volume_root(Path::new(r"\\server\share\")));
+    fn a_local_volume_root_may_grant_only_create_rights() {
+        assert!(has_local_volume_root_shape(Path::new(r"C:\")));
+        assert!(has_local_volume_root_shape(Path::new(r"\\?\C:\")));
+        assert!(!has_local_volume_root_shape(Path::new(r"C:\Users")));
+        assert!(!has_local_volume_root_shape(Path::new(r"\\server\share\")));
 
         assert!(!unsafe_ancestor_mutation(FILE_APPEND_DATA, true));
-        assert!(unsafe_ancestor_mutation(FILE_APPEND_DATA, false));
-        assert!(unsafe_ancestor_mutation(
+        assert!(!unsafe_ancestor_mutation(FILE_WRITE_DATA, true));
+        assert!(!unsafe_ancestor_mutation(
             FILE_APPEND_DATA | FILE_WRITE_DATA,
             true
         ));
+        assert!(unsafe_ancestor_mutation(FILE_APPEND_DATA, false));
+        assert!(unsafe_ancestor_mutation(FILE_WRITE_DATA, false));
         assert!(unsafe_ancestor_mutation(FILE_APPEND_DATA | WRITE_DAC, true));
+    }
+
+    #[test]
+    fn a_volume_guid_root_has_no_components_below_it() {
+        let root = OsStr::new(r"\\?\Volume{00000000-0000-0000-0000-000000000000}\");
+        assert!(is_volume_guid_root(root));
+        assert!(!is_volume_guid_root(OsStr::new(
+            r"\\?\Volume{00000000-0000-0000-0000-000000000000}\subst"
+        )));
+        assert!(!is_volume_guid_root(OsStr::new(r"\\?\C:\")));
+        assert!(!is_volume_guid_root(OsStr::new(r"\\?\UNC\server\share\")));
+    }
+
+    #[test]
+    fn a_drive_root_is_accepted_only_when_its_handle_is_a_local_volume_root() {
+        let current = std::env::current_dir().unwrap();
+        let root = current.ancestors().last().unwrap();
+        let dir = open_for_security(root).unwrap();
+        assert!(
+            is_local_volume_root(&dir, root).unwrap(),
+            "{} is a local volume root",
+            root.display()
+        );
     }
 
     #[test]
