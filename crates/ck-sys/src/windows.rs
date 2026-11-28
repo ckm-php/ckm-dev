@@ -94,10 +94,12 @@ const ROOT_ONLY_MUTATION: u32 = DELETE | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES;
 const ROOT_SAFE_MUTATION: u32 = CREATE_RIGHTS | ROOT_ONLY_MUTATION;
 const MUTATION_BEYOND_ROOT_SAFE: u32 = DIRECTORY_MUTATION & !ROOT_SAFE_MUTATION;
 
-/// LocalSystem and BUILTIN\Administrators, the two accounts besides the
-/// current user that a private folder admits.
+/// LocalSystem, BUILTIN\Administrators and TrustedInstaller, the accounts
+/// besides the current user that a trusted ancestor admits.
 const SYSTEM_SID: &str = "S-1-5-18";
 const ADMINISTRATORS_SID: &str = "S-1-5-32-544";
+const TRUSTED_INSTALLER_SID: &str =
+    "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
 
 /// The current user's SID in string form (`S-1-5-21-…`), from the process token.
 ///
@@ -274,7 +276,9 @@ pub fn is_trusted_ancestor(path: &Path) -> io::Result<bool> {
     }
     let security = SecurityInfo::read(dir.as_raw_handle(), SE_FILE_OBJECT)?;
     let own = current_user_sid()?;
-    let trusted = |sid: &str| sid == own || sid == SYSTEM_SID || sid == ADMINISTRATORS_SID;
+    let trusted = |sid: &str| {
+        sid == own || sid == SYSTEM_SID || sid == ADMINISTRATORS_SID || sid == TRUSTED_INSTALLER_SID
+    };
     if security.owner.is_null() || !trusted(&sid_to_string(security.owner)?) {
         return Ok(false);
     }

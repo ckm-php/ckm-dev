@@ -1027,7 +1027,8 @@ mod tests {
                 assert_eq!((group, signal), (pid, Signal::Kill));
                 assert_eq!(unix::child_exit(pid).unwrap(), ChildExit::Unreaped);
                 if may_succeed.get() {
-                    unix::signal_group(group, signal)
+                    // The production wrapper treats macOS's lone-zombie EPERM as exit.
+                    unix::signal_group_after_owner_check(group, signal)
                 } else {
                     cleanup_failed.notify_one();
                     Err(io::ErrorKind::PermissionDenied.into())
