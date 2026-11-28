@@ -531,7 +531,13 @@ async fn run_watcher(
     #[cfg(unix)] read_owner: impl Fn(Pid) -> io::Result<Option<Owner>>,
 ) {
     #[cfg(unix)]
-    let status = wait_owned_exit(&mut spawned, &mut requests, read_owner, unix::signal_group).await;
+    let status = wait_owned_exit(
+        &mut spawned,
+        &mut requests,
+        read_owner,
+        unix::signal_group_after_owner_check,
+    )
+    .await;
     #[cfg(windows)]
     let status = loop {
         tokio::select! {

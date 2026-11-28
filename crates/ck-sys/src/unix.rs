@@ -349,6 +349,37 @@ pub fn signal_group(pid: Pid, signal: Signal) -> io::Result<Delivery> {
     delivery(result)
 }
 
+/// Sends `signal` to a group whose leader the caller has verified and already
+/// confirmed as an unreaped child with [`child_exit`].
+///
+/// On macOS, POSIX `killpg` returns `EPERM` when the group has no signallable
+/// live member; an unreaped zombie leader is skipped. For pre-reap cleanup
+/// that means the group is already gone, but only when a read-only membership
+/// probe confirms that the lone pinned leader is all that remains. Every
+/// other result, including a failed probe, keeps the original error.
+///
+/// This is not the general group kill: a live leader must still report a real
+/// signal error, even if its credentials changed after the caller's check.
+#[cfg(target_os = "macos")]
+pub fn signal_group_after_owner_check(pid: Pid, signal: Signal) -> io::Result<Delivery> {
+    match signal_group(pid, signal) {
+        Err(error) if error.raw_os_error() == Some(libc::EPERM) => {
+            match crate::macos::group_has_only_leader(pid) {
+                Ok(true) => Ok(Delivery::NoSuchProcess),
+                Ok(false) | Err(_) => Err(error),
+            }
+        }
+        other => other,
+    }
+}
+
+/// The cleanup wrapper is a direct pass-through where a zombie group still
+/// reports `ESRCH`, so no probe is needed.
+#[cfg(not(target_os = "macos"))]
+pub fn signal_group_after_owner_check(pid: Pid, signal: Signal) -> io::Result<Delivery> {
+    signal_group(pid, signal)
+}
+
 /// Maps the return value of `kill` or `killpg`; `ESRCH` means the target is gone.
 fn delivery(result: libc::c_int) -> io::Result<Delivery> {
     if result == 0 {

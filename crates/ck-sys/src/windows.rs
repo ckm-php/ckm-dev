@@ -85,7 +85,14 @@ const DIRECTORY_MUTATION: u32 = GENERIC_ALL
 // both to Authenticated Users; creating a new sibling cannot replace or
 // retarget an existing ancestor.
 const CREATE_RIGHTS: u32 = FILE_APPEND_DATA | FILE_WRITE_DATA;
-const MUTATION_BEYOND_CREATE: u32 = DIRECTORY_MUTATION & !CREATE_RIGHTS;
+
+// Modern system-drive roots also grant Authenticated Users Modify. Its other
+// mutation bits act on the root object itself: a mounted volume root cannot
+// be deleted or renamed, and none of them grants deletion, ownership or
+// access-rule changes to an existing child.
+const ROOT_ONLY_MUTATION: u32 = DELETE | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES;
+const ROOT_SAFE_MUTATION: u32 = CREATE_RIGHTS | ROOT_ONLY_MUTATION;
+const MUTATION_BEYOND_ROOT_SAFE: u32 = DIRECTORY_MUTATION & !ROOT_SAFE_MUTATION;
 
 /// LocalSystem and BUILTIN\Administrators, the two accounts besides the
 /// current user that a private folder admits.
@@ -257,7 +264,9 @@ pub fn is_reparse_point(meta: &std::fs::Metadata) -> bool {
 /// component. Call from the volume root down so its parents are already
 /// trusted. The owner and any ACE granting mutation must be trusted, even in
 /// an inherited DACL. A local volume root may grant others only the
-/// create-subdirectory and create-file rights. Unsupported ACEs fail closed.
+/// create-subdirectory and create-file rights, plus the root-object rights
+/// that a default system-drive ACL carries with Modify. Unsupported ACEs fail
+/// closed.
 pub fn is_trusted_ancestor(path: &Path) -> io::Result<bool> {
     let dir = open_for_security(path)?;
     if !is_real_dir(&dir.metadata()?) {
@@ -292,10 +301,11 @@ pub fn is_trusted_ancestor(path: &Path) -> io::Result<bool> {
 }
 
 /// Whether an allow ACE gives an untrusted SID a mutation right this ancestor
-/// must not grant. Only a verified local volume root may grant the two create
-/// rights; every other mutation is refused everywhere.
+/// must not grant. Only a verified local volume root may grant the create
+/// rights and root-object Modify bits; every other mutation is refused
+/// everywhere.
 fn unsafe_ancestor_mutation(mask: u32, local_root: bool) -> bool {
-    mask & DIRECTORY_MUTATION != 0 && !(local_root && (mask & MUTATION_BEYOND_CREATE) == 0)
+    mask & DIRECTORY_MUTATION != 0 && !(local_root && (mask & MUTATION_BEYOND_ROOT_SAFE) == 0)
 }
 
 /// Whether the opened directory really is a local volume root. A drive letter
@@ -1006,21 +1016,46 @@ mod tests {
     }
 
     #[test]
-    fn a_local_volume_root_may_grant_only_create_rights() {
+    fn a_local_volume_root_may_grant_only_safe_root_object_rights() {
         assert!(has_local_volume_root_shape(Path::new(r"C:\")));
         assert!(has_local_volume_root_shape(Path::new(r"\\?\C:\")));
         assert!(!has_local_volume_root_shape(Path::new(r"C:\Users")));
         assert!(!has_local_volume_root_shape(Path::new(r"\\server\share\")));
 
+        let root_modify = CREATE_RIGHTS | DELETE | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES;
         assert!(!unsafe_ancestor_mutation(FILE_APPEND_DATA, true));
         assert!(!unsafe_ancestor_mutation(FILE_WRITE_DATA, true));
-        assert!(!unsafe_ancestor_mutation(
-            FILE_APPEND_DATA | FILE_WRITE_DATA,
-            true
-        ));
-        assert!(unsafe_ancestor_mutation(FILE_APPEND_DATA, false));
-        assert!(unsafe_ancestor_mutation(FILE_WRITE_DATA, false));
-        assert!(unsafe_ancestor_mutation(FILE_APPEND_DATA | WRITE_DAC, true));
+        assert!(!unsafe_ancestor_mutation(CREATE_RIGHTS, true));
+        assert!(!unsafe_ancestor_mutation(root_modify, true));
+        assert!(unsafe_ancestor_mutation(root_modify, false));
+        for safe in [FILE_APPEND_DATA, FILE_WRITE_DATA, CREATE_RIGHTS] {
+            assert!(
+                unsafe_ancestor_mutation(safe, false),
+                "a nested folder must refuse {safe:#x}"
+            );
+        }
+        for root_only in [DELETE, FILE_WRITE_EA, FILE_WRITE_ATTRIBUTES] {
+            assert!(
+                unsafe_ancestor_mutation(root_only, false),
+                "a nested folder must refuse {root_only:#x}"
+            );
+        }
+        for dangerous in [
+            FILE_DELETE_CHILD,
+            WRITE_DAC,
+            WRITE_OWNER,
+            GENERIC_WRITE,
+            GENERIC_ALL,
+        ] {
+            assert!(
+                unsafe_ancestor_mutation(dangerous, true),
+                "a local volume root must refuse {dangerous:#x} on its own"
+            );
+            assert!(
+                unsafe_ancestor_mutation(root_modify | dangerous, true),
+                "a local volume root must refuse {dangerous:#x} with Modify"
+            );
+        }
     }
 
     #[test]

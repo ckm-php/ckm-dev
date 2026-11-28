@@ -63,6 +63,38 @@ pub fn process_owner(pid: Pid) -> io::Result<Option<Owner>> {
     }
 }
 
+/// Whether a process group contains exactly its pinned leader and no other
+/// pid, including unreaped zombies. A full buffer, an empty result and any
+/// extra pid all answer `false`; a failed lookup is an error.
+#[allow(
+    unsafe_code,
+    reason = "libproc has no safe wrapper for process-group membership"
+)]
+pub(super) fn group_has_only_leader(leader: Pid) -> io::Result<bool> {
+    const CAPACITY: usize = 64;
+    let mut pids = [0 as libc::pid_t; CAPACITY];
+    let size = libc::c_int::try_from(CAPACITY * mem::size_of::<libc::pid_t>())
+        .map_err(io::Error::other)?;
+    // SAFETY: `pids` is writable, correctly aligned storage for `size` bytes,
+    // exactly its capacity of pid_t entries. `proc_listpgrppids` writes at
+    // most that many pids and reports how many it wrote.
+    let count = unsafe {
+        libc::proc_listpgrppids(
+            leader.as_raw(),
+            pids.as_mut_ptr().cast::<libc::c_void>(),
+            size,
+        )
+    };
+    if count < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let count = usize::try_from(count).map_err(io::Error::other)?;
+    if count == 0 || count >= CAPACITY {
+        return Ok(false);
+    }
+    Ok(count == 1 && pids[0] == leader.as_raw())
+}
+
 /// Safety contract: calls `proc_pidinfo(PROC_PIDTBSDINFO)` with a zeroed
 /// `proc_bsdinfo` owned by this function and its exact size, and reads the
 /// struct only when the call reports that it filled all of it.
@@ -174,6 +206,7 @@ fn gone_or_error<T>() -> io::Result<Option<T>> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::process::CommandExt;
     use std::process::Command;
     use std::thread;
     use std::time::{Duration, Instant};
@@ -222,5 +255,88 @@ mod tests {
             }
         }
         assert_eq!(process_owner(pid).unwrap(), Some(owner));
+    }
+
+    #[test]
+    #[allow(
+        unsafe_code,
+        reason = "placing a test child in an existing group needs pre_exec"
+    )]
+    fn a_live_worker_keeps_the_group_from_counting_as_only_the_leader() {
+        let leader = Reap(
+            Command::new("sleep")
+                .arg("30")
+                .process_group(0)
+                .spawn()
+                .unwrap(),
+        );
+        let leader_pid = Pid::new(leader.0.id()).unwrap();
+        let mut worker = Reap({
+            let mut command = Command::new("sleep");
+            command.arg("30");
+            let join_leader_group = move || {
+                // SAFETY: `setpgid` touches no Rust memory and only changes the
+                // calling child, which has just forked and not yet execed.
+                if unsafe { libc::setpgid(0, leader_pid.as_raw()) } == -1 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            };
+            // SAFETY: `pre_exec` runs after fork and before exec in the child;
+            // the callback owns only a copied pid and raw OS calls.
+            unsafe {
+                command.pre_exec(join_leader_group);
+            }
+            command.spawn().unwrap()
+        });
+        assert!(!group_has_only_leader(leader_pid).unwrap());
+
+        worker.0.kill().unwrap();
+        let worker_pid = Pid::new(worker.0.id()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match child_exit(worker_pid).unwrap() {
+                ChildExit::Running => {
+                    assert!(Instant::now() < deadline, "the worker did not exit");
+                    thread::sleep(Duration::from_millis(10));
+                }
+                ChildExit::Unreaped => break,
+                ChildExit::NotWaitable => panic!("the worker was reaped too early"),
+            }
+        }
+        assert!(!group_has_only_leader(leader_pid).unwrap());
+
+        worker.0.wait().unwrap();
+        assert!(group_has_only_leader(leader_pid).unwrap());
+    }
+
+    #[test]
+    fn a_lone_zombie_leader_is_recognized_until_it_is_reaped() {
+        let mut leader = Reap(
+            Command::new("sleep")
+                .arg("30")
+                .process_group(0)
+                .spawn()
+                .unwrap(),
+        );
+        let pid = Pid::new(leader.0.id()).unwrap();
+
+        assert_eq!(signal_process(pid, Signal::Term).unwrap(), Delivery::Sent);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match child_exit(pid).unwrap() {
+                ChildExit::Running => {
+                    assert!(Instant::now() < deadline, "the child did not exit");
+                    thread::sleep(Duration::from_millis(10));
+                }
+                ChildExit::Unreaped => break,
+                ChildExit::NotWaitable => panic!("the child was reaped too early"),
+            }
+        }
+        assert!(group_has_only_leader(pid).unwrap());
+
+        leader.0.wait().unwrap();
+        assert!(!group_has_only_leader(pid).unwrap());
     }
 }
