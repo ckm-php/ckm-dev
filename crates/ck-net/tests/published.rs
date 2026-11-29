@@ -34,6 +34,7 @@ use std::env;
 use std::fs::{self, DirBuilder};
 use std::path::{Path, PathBuf};
 use std::process;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use ck_core::Error;
@@ -297,12 +298,15 @@ struct TempRoot(PathBuf);
 
 impl TempRoot {
     fn create(label: &str) -> Self {
-        // The time keeps a folder left by an earlier run with the same pid
-        // from being reused: creating it fails instead.
+        // The time and an in-process counter keep a folder left by an
+        // earlier run of the same pid from being reused, and two tests
+        // starting at once from sharing a name: creating it fails instead.
+        static NEXT: AtomicU64 = AtomicU64::new(0);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |since| since.subsec_nanos());
-        let path = env::temp_dir().join(format!("{label}-{}-{nanos}", process::id()));
+        let index = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = env::temp_dir().join(format!("{label}-{}-{nanos}-{index}", process::id()));
         private_dir_builder()
             .create(&path)
             .unwrap_or_else(|error| panic!("cannot create {}: {error}", path.display()));
