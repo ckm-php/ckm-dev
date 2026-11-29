@@ -3,6 +3,7 @@
 pub mod branding;
 pub mod catalog;
 pub mod client;
+pub mod config;
 pub mod download;
 pub mod error;
 pub mod extract;
@@ -10,6 +11,7 @@ pub mod install;
 pub mod ipc;
 pub mod layout;
 pub mod paths;
+pub mod ports;
 pub mod runtime;
 pub mod service;
 pub mod supervisor;

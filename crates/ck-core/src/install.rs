@@ -53,8 +53,8 @@ pub struct InstalledRuntime {
 ///
 /// 1. When the folder exists, returns [`InstallOutcome::AlreadyPresent`]
 ///    without reading the catalog, fetching or locking. An installed version
-///    stays usable when the catalog has expired or no longer lists it, so
-///    bundled defaults keep working offline (D5).
+///    stays usable when the catalog has expired or no longer lists it, so an
+///    already installed runtime keeps working offline (D5).
 /// 2. Takes the artifact for this computer from [`Catalog::artifact`], which
 ///    refuses an expired catalog at `now`. This comes before the lock, so an
 ///    expired catalog requests, locks and changes nothing.

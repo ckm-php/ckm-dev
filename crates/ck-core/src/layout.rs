@@ -9,11 +9,16 @@
 //! <data>/state/dev-services.json   debug builds in a test profile only
 //! <data>/state/catalog-state.json  sequence and payload SHA-256 of the accepted catalog
 //! <data>/state/catalog.lock        empty; locked while a catalog is accepted
+//! <data>/state/phpmyadmin-secret   phpMyAdmin's cookie key (see the config module)
 //! <data>/catalog/catalog.json      the accepted catalog: its exact signed envelope
 //! <data>/downloads/<name>-<version>.lock                 empty; locked for an install or uninstall
 //! <data>/downloads/<name>-<version>.<pid>.<n>.part       a download in progress
 //! <data>/runtimes/<name>/<version>/                      an installed runtime version
 //! <data>/runtimes/.staging/<name>-<version>.<pid>.<n>/   an unpack or removal in progress
+//! <data>/config/                   generated service configs (the config module)
+//! <data>/web/phpmyadmin/           web root Nginx serves phpMyAdmin from (M3b installs it)
+//! <data>/db/mysql/                 MySQL's datadir, outside `runtimes/` so upgrades and
+//!                                  uninstalls never touch the databases
 //! ```
 //!
 //! On Unix, folders are 0700 and files 0600. On Windows managed folders are
@@ -42,6 +47,10 @@ const CATALOG_DIR: &str = "catalog";
 const DOWNLOADS_DIR: &str = "downloads";
 const RUNTIMES_DIR: &str = "runtimes";
 const STAGING_DIR: &str = ".staging";
+const CONFIG_DIR: &str = "config";
+const WEB_DIR: &str = "web";
+const DB_DIR: &str = "db";
+const MYSQL_DATA_DIR_NAME: &str = "mysql";
 const PART_SUFFIX: &str = ".part";
 
 #[cfg(unix)]
@@ -161,6 +170,33 @@ impl Paths {
         self.staging_dir().join(unique_name(name, version))
     }
 
+    /// `<data>/config`: the generated service configs (see the config module).
+    pub fn config_dir(&self) -> PathBuf {
+        self.data.join(CONFIG_DIR)
+    }
+
+    /// `<data>/web`: the web roots Nginx serves, starting with phpMyAdmin's.
+    pub fn web_dir(&self) -> PathBuf {
+        self.data.join(WEB_DIR)
+    }
+
+    /// `<data>/db`: the databases, outside `runtimes/` so runtime upgrades
+    /// and uninstalls never touch them.
+    pub fn db_dir(&self) -> PathBuf {
+        self.data.join(DB_DIR)
+    }
+
+    /// `<data>/db/mysql`: MySQL's datadir.
+    pub fn mysql_data_dir(&self) -> PathBuf {
+        self.db_dir().join(MYSQL_DATA_DIR_NAME)
+    }
+
+    /// `<data>/state/phpmyadmin-secret`: phpMyAdmin's cookie key, created
+    /// once by the config module and reused.
+    pub fn phpmyadmin_secret_file(&self) -> PathBuf {
+        self.state_dir().join("phpmyadmin-secret")
+    }
+
     /// `<data>/logs/services`
     fn service_logs_dir(&self) -> PathBuf {
         self.logs_dir().join(SERVICES_DIR)
@@ -230,6 +266,10 @@ pub fn ensure(paths: &Paths) -> Result<()> {
         paths.downloads_dir(),
         paths.runtimes_dir(),
         paths.staging_dir(),
+        paths.config_dir(),
+        paths.web_dir(),
+        paths.db_dir(),
+        paths.mysql_data_dir(),
     ] {
         ensure_private_dir(&dir)?;
     }
@@ -260,7 +300,9 @@ pub fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
     result
 }
 
-fn ensure_private_dir(path: &Path) -> Result<()> {
+/// Creates and checks one folder the generated configs land in, refusing a
+/// planted link before anything is created through it.
+pub(crate) fn ensure_private_dir(path: &Path) -> Result<()> {
     let exists = real_dir_exists(path)?;
     if cfg!(unix) || !exists {
         create_private_dir(path)?;
@@ -701,6 +743,56 @@ mod tests {
         assert!(matches!(ensure(&paths), Err(Error::NotPrivate { .. })));
         // Nothing was created through the link.
         assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn ensure_creates_the_web_stack_folders_privately() {
+        let root = TempDir::new("layout");
+        let paths = profile(&root);
+        ensure(&paths).unwrap();
+        #[cfg(windows)]
+        assert!(ck_sys::windows::is_private_dir(&paths.data).unwrap());
+        for dir in [
+            paths.config_dir(),
+            paths.web_dir(),
+            paths.db_dir(),
+            paths.mysql_data_dir(),
+        ] {
+            check_private_dir(&dir).unwrap();
+        }
+        ensure(&paths).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_refuses_a_planted_link_inside_any_web_stack_folder() {
+        let root = TempDir::new("layout");
+        let paths = profile(&root);
+        let elsewhere = root.path().join("elsewhere");
+        create_private_dir(&elsewhere).unwrap();
+        create_private_dir(&paths.data).unwrap();
+        for dir in [
+            paths.config_dir(),
+            paths.web_dir(),
+            paths.db_dir(),
+            paths.mysql_data_dir(),
+        ] {
+            // A folder inside `db/` needs its parent first; the others sit in
+            // the data folder's root.
+            if dir.parent() != Some(paths.data.as_path()) {
+                create_private_dir(dir.parent().unwrap()).unwrap();
+            }
+            std::os::unix::fs::symlink(&elsewhere, &dir).unwrap();
+
+            assert!(
+                matches!(ensure(&paths), Err(Error::NotPrivate { path, .. }) if path == dir),
+                "a link at {} must be refused",
+                dir.display()
+            );
+            // Nothing was created through the link.
+            assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
+            fs::remove_file(&dir).unwrap();
+        }
     }
 
     #[test]

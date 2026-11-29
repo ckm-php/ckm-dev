@@ -9,8 +9,13 @@ publish.workspace = true
 base64.workspace = true
 ck-sys.workspace = true
 dirs.workspace = true
+# No feature flags: the release test build (T18) must link the same
+# ed25519-dalek as the app.
 ed25519-dalek.workspace = true
 flate2.workspace = true
+# OS randomness, for phpMyAdmin's cookie key (the config module) and the
+# throwaway test signing keys.
+getrandom.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -20,11 +25,6 @@ time.workspace = true
 tokio.workspace = true
 url.workspace = true
 zip.workspace = true
-
-# Test keys only. Signing needs no ed25519-dalek feature, so the release test
-# build (T18) links the same ed25519-dalek as the app.
-[dev-dependencies]
-getrandom.workspace = true
 
 [lints]
 workspace = true

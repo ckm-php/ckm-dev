@@ -1,0 +1,1300 @@
+//! Generated service configs under `<data>/config/` (M3a, round 15).
+//!
+//! ```text
+//! <data>/config/php-<line>.ini             one ini per installed PHP line
+//! <data>/config/php-fpm.d/<line>.conf      one FPM pool per installed PHP line
+//! <data>/config/nginx.conf                  Nginx on the web port, loopback only
+//! <data>/config/mysql.cnf                   MySQL on its fixed port, loopback only
+//! <data>/config/phpmyadmin/config.inc.php   phpMyAdmin pointing at MySQL
+//! ```
+//!
+//! The renderer is pure: the same data folder, the same installed runtimes
+//! and the same phpMyAdmin secret give the same bytes, on every OS and on
+//! every run. [`generate`] writes what it rendered atomically and privately
+//! through [`layout::write_atomic`], after creating the folders the files
+//! land in the same way [`layout::ensure`] creates its own.
+//!
+//! The service registry (M3a checkpoint 3) reads the same list of PHP lines
+//! through [`php_lines`] and starts every service with the files named
+//! here, through the path helpers below, so the generated configs and the
+//! registered specs can never drift apart.
+//!
+//! Rules every file follows:
+//!
+//! - Every service binds `127.0.0.1` only (D20).
+//! - The D24 relocation contract: the ini carries `extension_dir`,
+//!   `openssl.cafile`, `curl.cainfo` and `include_path`, and the adapter
+//!   starts PHP-FPM in the foreground with
+//!   `php-fpm -p <prefix> -y <conf> -c <ini> -F`. Nothing about an install
+//!   location is baked into any file; every path is this profile's own,
+//!   spelled absolutely.
+//! - PHP-FPM listens on loopback TCP, not a Unix socket, so the manager's
+//!   readiness probe can connect to it.
+//! - Paths inside the files are forward-slashed on every OS: the ini, cnf
+//!   and conf formats treat a backslash as an escape, and PHP, Nginx and
+//!   MySQL all accept forward slashes on Windows.
+//! - Every path is validated, quoted and escaped by the `ConfigPath`
+//!   renderer before it lands in a file. A data path that is not valid
+//!   UTF-8, or that holds a control character such as a newline, is
+//!   refused rather than written; quoting follows each format (Nginx and
+//!   PHP expand `$`, so it is escaped there, while a MySQL option file and
+//!   a single-quoted PHP string do not).
+//! - One ini and one pool per PHP minor line, because each line's `ext/`
+//!   and CA bundle are its own. Enabling a line's default extension set is
+//!   M2d's work (D9); the ini here carries only the relocation contract.
+//!
+//! The one input that must not be deterministic is phpMyAdmin's cookie key:
+//! 32 random bytes in `<data>/state/phpmyadmin-secret`, created on first
+//! use and reused after that, so regeneration never logs the user out.
+//!
+//! [`generate`] expects [`layout::ensure`] to have created the data
+//! folders, like the install module does. A failure stops at the file that
+//! failed; every file already written is whole, and the next call
+//! regenerates all of them.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use crate::catalog::schema::RuntimeVersion;
+use crate::error::{Error, Result};
+use crate::install::InstalledRuntime;
+use crate::layout;
+use crate::paths::Paths;
+use crate::ports;
+use crate::service::spec::ServiceId;
+
+/// Generates every service config for the installed runtimes.
+///
+/// The files name only what this call's inputs spell: the data folder, the
+/// installed runtimes and phpMyAdmin's stored secret. A line with no fixed
+/// FPM port is an error, never a silently different port (D15, D20).
+pub fn generate(paths: &Paths, installed: &[InstalledRuntime]) -> Result<()> {
+    let php = php_lines(paths, installed)?;
+    let secret = phpmyadmin_secret(paths)?;
+    let files = render(paths, &php, &secret)?;
+    // The folders the files land in. Their parents exist ([`layout::ensure`]);
+    // a folder that already exists is checked, never repaired.
+    for (path, _) in &files {
+        layout::ensure_private_dir(path.parent().expect("a file path has a parent"))?;
+    }
+    // phpMyAdmin's TempDir is not a generated file, but the generated config
+    // names it, so it is created the same private way.
+    layout::ensure_private_dir(&phpmyadmin_web_dir(paths))?;
+    layout::ensure_private_dir(&phpmyadmin_tmp_dir(paths))?;
+    for (path, contents) in &files {
+        layout::write_atomic(path, contents.as_bytes())?;
+    }
+    Ok(())
+}
+
+/// One installed PHP line to serve: its newest installed patch and the
+/// folder that patch is installed in.
+///
+/// The service registry reads the same list, so the generated configs and
+/// the registered `php-<line>` services always agree on which patch of
+/// each line runs.
+pub(crate) struct PhpLine {
+    /// The minor line, as the port map and the file names spell it ("8.5").
+    pub(crate) line: String,
+    pub(crate) version: RuntimeVersion,
+    /// `<data>/runtimes/php/<version>`.
+    pub(crate) root: PathBuf,
+}
+
+/// The installed PHP lines, sorted by line, each with its newest installed
+/// patch: a side-by-side patch upgrade regenerates to the newest (D8).
+///
+/// Only versions in the shape the builds ship (D24) can be ordered or
+/// mapped to a line; anything else installed under `php` is skipped, the
+/// same way an unparseable folder name is skipped when the install layout
+/// is listed. A line with no fixed FPM port is an error.
+pub(crate) fn php_lines(paths: &Paths, installed: &[InstalledRuntime]) -> Result<Vec<PhpLine>> {
+    // (major, minor) -> (patch, revision, version, root), so each line keeps
+    // its highest patch and build revision.
+    let mut newest: BTreeMap<(u32, u32), (u32, u32, RuntimeVersion, PathBuf)> = BTreeMap::new();
+    for runtime in installed {
+        if runtime.name.as_str() != "php" {
+            continue;
+        }
+        let Some(parsed) = PhpVersion::parse(runtime.version.as_str()) else {
+            continue;
+        };
+        let key = (parsed.major, parsed.minor);
+        let rank = (parsed.patch, parsed.revision);
+        let kept = newest
+            .get(&key)
+            .map(|(patch, revision, ..)| (*patch, *revision));
+        if kept.is_none_or(|kept| rank > kept) {
+            newest.insert(
+                key,
+                (
+                    parsed.patch,
+                    parsed.revision,
+                    runtime.version.clone(),
+                    paths.runtime_dir(&runtime.name, &runtime.version),
+                ),
+            );
+        }
+    }
+    let php: Vec<PhpLine> = newest
+        .into_iter()
+        .map(|((major, minor), (_, _, version, root))| PhpLine {
+            line: format!("{major}.{minor}"),
+            version,
+            root,
+        })
+        .collect();
+    if let Some(line) = php.iter().find(|line| ports::php_fpm(&line.line).is_none()) {
+        return Err(Error::Internal(format!(
+            "PHP {} has no fixed PHP-FPM port; ports are never assigned silently (D15)",
+            line.line
+        )));
+    }
+    Ok(php)
+}
+
+/// One installed PHP version in the shape the builds ship (D24): `X.Y.Z`
+/// with an optional `-ck<N>` build revision, such as `8.5.13-ck1`.
+#[derive(Debug, PartialEq, Eq)]
+struct PhpVersion {
+    major: u32,
+    minor: u32,
+    patch: u32,
+    revision: u32,
+}
+
+impl PhpVersion {
+    /// `None` when the version is not `X.Y.Z` or `X.Y.Z-ck<N>`: a line id
+    /// such as `8.5`, or any other folder name, gets no config.
+    fn parse(text: &str) -> Option<Self> {
+        let (triple, revision) = match text.split_once('-') {
+            Some((triple, suffix)) => (triple, suffix.strip_prefix("ck")?.parse().ok()?),
+            None => (text, 0),
+        };
+        let mut numbers = triple.split('.');
+        let mut number = || numbers.next()?.parse::<u32>().ok();
+        let major = number()?;
+        let minor = number()?;
+        let patch = number()?;
+        numbers.next().is_none().then_some(Self {
+            major,
+            minor,
+            patch,
+            revision,
+        })
+    }
+}
+
+/// Every generated file, in write order: (path, contents). Pure: builds
+/// strings only, so the same inputs give the same bytes on every OS.
+///
+/// The service adapters start each service with these exact files, so every
+/// path is built by the helper that also names it for them. A path that is
+/// not valid UTF-8 or holds a control character is refused here, before any
+/// file is written.
+fn render(paths: &Paths, php: &[PhpLine], secret: &[u8; 32]) -> Result<Vec<(PathBuf, String)>> {
+    let mut files = Vec::new();
+    for line in php {
+        files.push((php_ini_path(paths, &line.line), render_php_ini(line)?));
+        files.push((
+            php_fpm_conf_path(paths, &line.line),
+            render_php_fpm(paths, line)?,
+        ));
+    }
+    files.push((nginx_conf_path(paths), render_nginx(paths, php)?));
+    files.push((mysql_cnf_path(paths), render_mysql(paths)?));
+    files.push((
+        paths.config_dir().join("phpmyadmin").join("config.inc.php"),
+        render_phpmyadmin(paths, secret)?,
+    ));
+    Ok(files)
+}
+
+/// `<data>/config/php-<line>.ini`: the line's ini. The PHP-FPM adapter
+/// starts the line's service with `-c` on this file (D24).
+pub(crate) fn php_ini_path(paths: &Paths, line: &str) -> PathBuf {
+    paths.config_dir().join(format!("php-{line}.ini"))
+}
+
+/// `<data>/config/php-fpm.d/<line>.conf`: the line's FPM pool. The PHP-FPM
+/// adapter starts the line's service with `-y` on this file (D24).
+pub(crate) fn php_fpm_conf_path(paths: &Paths, line: &str) -> PathBuf {
+    paths
+        .config_dir()
+        .join("php-fpm.d")
+        .join(format!("{line}.conf"))
+}
+
+/// `<data>/config/nginx.conf`: the config the Nginx adapter starts the
+/// service with (`-c`) and stops it through (`-s quit`).
+pub(crate) fn nginx_conf_path(paths: &Paths) -> PathBuf {
+    paths.config_dir().join("nginx.conf")
+}
+
+/// `<data>/config/mysql.cnf`: the defaults file `mysqld` starts with and
+/// `mysqladmin`, its stop helper, shuts it down through.
+pub(crate) fn mysql_cnf_path(paths: &Paths) -> PathBuf {
+    paths.config_dir().join("mysql.cnf")
+}
+
+/// `<data>/config/php-<line>.ini`: the line's ini, carrying the D24
+/// relocation contract and the one setting a dev machine otherwise varies.
+fn render_php_ini(line: &PhpLine) -> Result<String> {
+    let ext = ConfigPath::new(&line.root.join("ext"))?;
+    let cafile = ConfigPath::new(&line.root.join("etc").join("ssl").join("cert.pem"))?;
+    Ok(format!(
+        r#"; Generated by CK Dev for PHP {line} ({version}). Do not edit: this
+; file is regenerated from the installed runtimes at every start.
+
+; The D24 relocation contract: nothing about the install location is baked
+; into the PHP build, so the app passes these paths at run time.
+extension_dir = {ext}
+openssl.cafile = {cafile}
+curl.cainfo = {cafile}
+include_path = "."
+
+; One deterministic setting, so the machine's own zone does not leak in.
+date.timezone = UTC
+"#,
+        line = line.line,
+        version = line.version,
+        ext = ext.php(),
+        cafile = cafile.php(),
+    ))
+}
+
+/// `<data>/config/php-fpm.d/<line>.conf`: the line's FPM pool. The pid and
+/// log names use the line's service id, so FPM's own files sit beside the
+/// manager's records and logs for the same service.
+fn render_php_fpm(paths: &Paths, line: &PhpLine) -> Result<String> {
+    let port = ports::php_fpm(&line.line).expect("php_lines refused a line with no port");
+    let id = fpm_service_id(&line.line);
+    let pid = ConfigPath::new(&paths.run_dir().join(format!("{id}.pid")))?.php();
+    let log = ConfigPath::new(&paths.service_log(&id))?.php();
+    Ok(format!(
+        r#"; Generated by CK Dev for PHP {line} ({version}). Do not edit: this
+; file is regenerated from the installed runtimes at every start.
+;
+; The adapter starts php-fpm in the foreground, passing this file and the
+; line's ini at run time (D24): php-fpm -p <prefix> -y <this file> -c <ini>
+; -F. Every path below is absolute, so none depends on the prefix.
+
+[global]
+pid = {pid}
+error_log = {log}
+
+[www]
+; Loopback TCP only (D20): the manager's readiness probe connects here.
+listen = 127.0.0.1:{port}
+listen.allowed_clients = 127.0.0.1
+pm = dynamic
+pm.max_children = 5
+pm.start_servers = 2
+pm.min_spare_servers = 1
+pm.max_spare_servers = 3
+; Worker stderr reaches the service log instead of /dev/null.
+catch_workers_output = yes
+"#,
+        line = line.line,
+        version = line.version,
+        pid = pid,
+        log = log,
+        port = port,
+    ))
+}
+
+/// `<data>/config/nginx.conf`: Nginx serving phpMyAdmin on the web port,
+/// with one upstream per installed PHP line.
+fn render_nginx(paths: &Paths, php: &[PhpLine]) -> Result<String> {
+    let mut upstreams = php
+        .iter()
+        .map(|line| {
+            format!(
+                "    upstream {name} {{\n        server 127.0.0.1:{port};\n    }}\n",
+                name = upstream_name(&line.line),
+                port = ports::php_fpm(&line.line).expect("php_lines refused a line with no port"),
+            )
+        })
+        .collect::<String>();
+    if upstreams.is_empty() {
+        upstreams = "    # No PHP line is installed yet, so there is no upstream.\n".to_owned();
+    }
+    let php_location = match php.last() {
+        Some(newest) => format!(
+            r#"        # phpMyAdmin runs on the newest installed PHP line.
+        location ~ \.php$ {{
+            try_files $uri =404;
+            fastcgi_pass {upstream};
+            fastcgi_param SCRIPT_FILENAME $request_filename;
+            fastcgi_param QUERY_STRING $query_string;
+            fastcgi_param REQUEST_METHOD $request_method;
+            fastcgi_param CONTENT_TYPE $content_type;
+            fastcgi_param CONTENT_LENGTH $content_length;
+            fastcgi_param SCRIPT_NAME $fastcgi_script_name;
+            fastcgi_param REQUEST_URI $request_uri;
+            fastcgi_param DOCUMENT_URI $document_uri;
+            fastcgi_param DOCUMENT_ROOT $document_root;
+            fastcgi_param SERVER_PROTOCOL $server_protocol;
+            fastcgi_param REQUEST_SCHEME $scheme;
+            fastcgi_param HTTPS $https if_not_empty;
+            fastcgi_param GATEWAY_INTERFACE CGI/1.1;
+            fastcgi_param SERVER_SOFTWARE nginx/$nginx_version;
+            fastcgi_param REMOTE_ADDR $remote_addr;
+            fastcgi_param REMOTE_PORT $remote_port;
+            fastcgi_param SERVER_ADDR $server_addr;
+            fastcgi_param SERVER_PORT $server_port;
+            fastcgi_param SERVER_NAME $server_name;
+            fastcgi_param REDIRECT_STATUS 200;
+        }}
+"#,
+            upstream = upstream_name(&newest.line)
+        ),
+        None => "        # No PHP line is installed yet: static files only.\n".to_owned(),
+    };
+    let id = ServiceId::new("nginx").expect("\"nginx\" is a valid service id");
+    let pid = ConfigPath::new(&paths.run_dir().join(format!("{id}.pid")))?.nginx();
+    let log = ConfigPath::new(&paths.service_log(&id))?.nginx();
+    let phpmyadmin = ConfigPath::new(&phpmyadmin_web_dir(paths))?.nginx();
+    Ok(format!(
+        r#"# Generated by CK Dev. Do not edit: this file is regenerated from the
+# installed runtimes at every start. The adapter starts nginx with this file
+# only.
+
+worker_processes 1;
+pid {pid};
+error_log {log};
+
+events {{
+    worker_connections 256;
+}}
+
+http {{
+    # The mime types phpMyAdmin's pages use, inlined so the file needs
+    # nothing from the runtime's own folder.
+    types {{
+        text/html html htm;
+        text/css css;
+        text/javascript js;
+        application/json json;
+        image/png png;
+        image/jpeg jpg jpeg;
+        image/gif gif;
+        image/svg+xml svg svgz;
+        image/x-icon ico;
+        font/woff woff;
+        font/woff2 woff2;
+    }}
+    default_type application/octet-stream;
+
+    access_log off;
+    client_max_body_size 64m;
+    # phpMyAdmin's imports run long.
+    fastcgi_read_timeout 300s;
+
+    # One upstream per installed PHP line, on its fixed port.
+{upstreams}
+    server {{
+        listen 127.0.0.1:{web};
+        server_name localhost;
+        root {phpmyadmin};
+        index index.php index.html;
+
+        # phpMyAdmin's own files must never be served.
+        location = /config.inc.php {{
+            deny all;
+        }}
+        # The scratch folder the generated config.inc.php names.
+        location ^~ /tmp/ {{
+            deny all;
+        }}
+        location ~ ^/(libraries|templates|vendor|setup)/ {{
+            deny all;
+        }}
+        location ~ /\. {{
+            deny all;
+        }}
+
+        location / {{
+            try_files $uri $uri/ =404;
+        }}
+
+{php_location}    }}
+}}
+"#,
+        pid = pid,
+        log = log,
+        web = ports::WEB,
+        upstreams = upstreams,
+        php_location = php_location,
+        phpmyadmin = phpmyadmin,
+    ))
+}
+
+/// `<data>/config/mysql.cnf`: MySQL on its fixed loopback port, with its
+/// datadir outside `runtimes/`, so upgrades and uninstalls never touch the
+/// databases. `[client]` makes `mysqladmin shutdown` (the stop command)
+/// connect to this instance with no arguments.
+fn render_mysql(paths: &Paths) -> Result<String> {
+    let id = ServiceId::new("mysql").expect("\"mysql\" is a valid service id");
+    let datadir = ConfigPath::new(&paths.mysql_data_dir())?.mysql();
+    let socket = ConfigPath::new(&paths.run_dir().join("mysql.sock"))?.mysql();
+    let pid = ConfigPath::new(&paths.run_dir().join(format!("{id}.pid")))?.mysql();
+    let log = ConfigPath::new(&paths.service_log(&id))?.mysql();
+    Ok(format!(
+        r#"# Generated by CK Dev. Do not edit: this file is regenerated from the
+# installed runtimes at every start. The adapter starts mysqld with
+# --defaults-file=<this file>.
+
+[client]
+# mysqladmin, the stop command, connects over loopback TCP (D20).
+host = 127.0.0.1
+port = {port}
+
+[mysqld]
+bind-address = 127.0.0.1
+# MySQL 8's X protocol has its own address, and it is loopback too (D20). A
+# MariaDB runtime, if one is ever shipped, needs this file changed.
+mysqlx_bind_address = 127.0.0.1
+port = {port}
+# The datadir lives outside runtimes/, so upgrades and uninstalls never
+# touch the databases.
+datadir = {datadir}
+socket = {socket}
+pid-file = {pid}
+log-error = {log}
+"#,
+        port = ports::MYSQL,
+        datadir = datadir,
+        socket = socket,
+        pid = pid,
+        log = log,
+    ))
+}
+
+/// `<data>/config/phpmyadmin/config.inc.php`: phpMyAdmin pointing at
+/// MySQL. Cookie login, with the profile's stored key, and no call home.
+fn render_phpmyadmin(paths: &Paths, secret: &[u8; 32]) -> Result<String> {
+    let temp = ConfigPath::new(&phpmyadmin_tmp_dir(paths))?.php_code();
+    Ok(format!(
+        r#"<?php
+// Generated by CK Dev. Do not edit: this file is regenerated from the
+// installed runtimes at every start.
+
+// The cookie login key: random once per profile, stored in
+// <data>/state/phpmyadmin-secret, and reused, so logins survive it.
+$cfg['blowfish_secret'] = '{secret}';
+$i = 1;
+$cfg['Servers'][$i]['auth_type'] = 'cookie';
+$cfg['Servers'][$i]['host'] = '127.0.0.1';
+$cfg['Servers'][$i]['port'] = '{port}';
+$cfg['Servers'][$i]['AllowNoPassword'] = false;
+// phpMyAdmin's scratch folder; Nginx refuses /tmp/.
+$cfg['TempDir'] = {temp};
+// No version-check call home: the app makes no unrequested network calls.
+$cfg['VersionCheck'] = false;
+"#,
+        secret = hex(secret),
+        port = ports::MYSQL,
+        temp = temp,
+    ))
+}
+
+/// The service id of one PHP line: `php-8-5` for `8.5`. The registry
+/// (M3a checkpoint 3) registers the line's service under the same id, and
+/// FPM's pid and log names use it.
+pub(crate) fn fpm_service_id(line: &str) -> ServiceId {
+    ServiceId::new(format!("php-{}", line.replace('.', "-")))
+        .expect("a PHP line id is a valid service id")
+}
+
+/// The Nginx upstream name of one PHP line: `php_8_5` for `8.5`.
+fn upstream_name(line: &str) -> String {
+    format!("php_{}", line.replace('.', "_"))
+}
+
+/// `<data>/web/phpmyadmin`: the web root Nginx serves phpMyAdmin from.
+/// M3b installs the application's files here.
+fn phpmyadmin_web_dir(paths: &Paths) -> PathBuf {
+    paths.web_dir().join("phpmyadmin")
+}
+
+/// `<data>/web/phpmyadmin/tmp`: phpMyAdmin's scratch folder, named by the
+/// generated config. Nginx refuses requests under `/tmp/`.
+fn phpmyadmin_tmp_dir(paths: &Paths) -> PathBuf {
+    phpmyadmin_web_dir(paths).join("tmp")
+}
+
+/// A path the generated configs will spell, validated and normalized, ready
+/// to be quoted for one config format.
+///
+/// The data folder can be anywhere the OS puts it — on macOS it is
+/// `~/Library/Application Support/ck-dev`, with a space — and, on a hostile
+/// input, it may hold quotes, backslashes, `$` or control characters. A
+/// value written unquoted or unescaped would break the file it lands in, or
+/// escape its own line. So every path the renderer writes goes through here:
+///
+/// - [`ConfigPath::new`] refuses a path that is not valid UTF-8 (nothing is
+///   silently replaced with U+FFFD) and one that holds a control character
+///   (a newline, carriage return or NUL could escape its line).
+/// - On Windows the `\` separator is turned into `/`; on Unix a literal
+///   backslash is a real filename character and is left alone, so the
+///   quoting helpers below can escape it.
+/// - The quoting helpers wrap the value the way each format reads it.
+#[derive(Debug)]
+struct ConfigPath(String);
+
+impl ConfigPath {
+    /// Validates and normalizes `path` for the generated configs.
+    fn new(path: &Path) -> Result<Self> {
+        let text = path.to_str().ok_or_else(|| {
+            Error::Internal(format!(
+                "the data folder path {} is not valid UTF-8 and cannot be written into a config",
+                path.to_string_lossy().escape_debug()
+            ))
+        })?;
+        if let Some(control) = text.chars().find(|c| c.is_control()) {
+            return Err(Error::Internal(format!(
+                "the data folder path {} holds the control character {control:?} and cannot be written into a config",
+                text.escape_debug()
+            )));
+        }
+        Ok(Self(text.replace(std::path::MAIN_SEPARATOR_STR, "/")))
+    }
+
+    /// Double-quoted for Nginx, which expands `$variables` inside quoted
+    /// strings: `\`, `"` and `$` are escaped.
+    fn nginx(&self) -> String {
+        self.double_quoted(&['$'])
+    }
+
+    /// Double-quoted for a MySQL option file, which does not expand
+    /// variables and where `\$` is not a valid escape: `\` and `"` are
+    /// escaped and `$` is left alone.
+    fn mysql(&self) -> String {
+        self.double_quoted(&[])
+    }
+
+    /// Double-quoted for PHP-FPM conf and php.ini: `\`, `"` and `$` are
+    /// escaped.
+    fn php(&self) -> String {
+        self.double_quoted(&['$'])
+    }
+
+    /// Single-quoted for PHP code (phpMyAdmin's `config.inc.php`): `\` and
+    /// `'` are escaped, and `$` is left alone because it is literal inside
+    /// single quotes.
+    fn php_code(&self) -> String {
+        let mut quoted = String::with_capacity(self.0.len() + 2);
+        quoted.push('\'');
+        for c in self.0.chars() {
+            if c == '\\' || c == '\'' {
+                quoted.push('\\');
+            }
+            quoted.push(c);
+        }
+        quoted.push('\'');
+        quoted
+    }
+
+    /// Double-quoted, always escaping `\` and `"` plus `extra`.
+    fn double_quoted(&self, extra: &[char]) -> String {
+        let mut quoted = String::with_capacity(self.0.len() + 2);
+        quoted.push('"');
+        for c in self.0.chars() {
+            if c == '\\' || c == '"' || extra.contains(&c) {
+                quoted.push('\\');
+            }
+            quoted.push(c);
+        }
+        quoted.push('"');
+        quoted
+    }
+}
+
+/// The phpMyAdmin cookie key: `<data>/state/phpmyadmin-secret`, 32 random
+/// bytes, created once and reused, so regeneration never logs the user out.
+/// A secret file of any other length is refused, not replaced.
+fn phpmyadmin_secret(paths: &Paths) -> Result<[u8; 32]> {
+    let path = paths.phpmyadmin_secret_file();
+    match fs::read(&path) {
+        Ok(bytes) => bytes.try_into().map_err(|bytes: Vec<u8>| {
+            Error::Internal(format!(
+                "{} holds {} bytes, not the 32 of phpMyAdmin's cookie key",
+                path.display(),
+                bytes.len()
+            ))
+        }),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let mut secret = [0u8; 32];
+            getrandom::fill(&mut secret)
+                .map_err(|e| Error::Internal(format!("cannot read the OS randomness: {e}")))?;
+            layout::write_atomic(&path, &secret)?;
+            Ok(secret)
+        }
+        Err(e) => Err(Error::io("read", &path, e)),
+    }
+}
+
+/// `bytes` as lower-case hex, the form phpMyAdmin's cookie key takes.
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::schema::{RuntimeName, RuntimeVersion};
+    use crate::paths::Profile;
+    use crate::test_support::TempDir;
+
+    /// A synthetic data folder with a space in it, like macOS's
+    /// `~/Library/Application Support`. `render` only builds strings, so
+    /// the test bytes are the same on every OS.
+    fn fixture_paths() -> Paths {
+        Paths {
+            home: PathBuf::from("/ck-fixture-home"),
+            data: PathBuf::from("/ck-fixture/Application Support"),
+            profile: Profile::Isolated,
+        }
+    }
+
+    /// The installed runtimes a fixture lists. `name` may be any runtime.
+    fn installed(name: &str, versions: &[&str]) -> Vec<InstalledRuntime> {
+        let name = RuntimeName::new(name).unwrap();
+        versions
+            .iter()
+            .map(|version| InstalledRuntime {
+                name: name.clone(),
+                version: RuntimeVersion::new(*version).unwrap(),
+            })
+            .collect()
+    }
+
+    /// A fixed test key: bytes `0..=31`, hex `000102…1f`.
+    fn test_secret() -> [u8; 32] {
+        core::array::from_fn(|i| i as u8)
+    }
+
+    /// An isolated profile with its data folders created.
+    fn profile(tag: &str) -> (TempDir, Paths) {
+        let root = TempDir::new(tag);
+        let paths = Paths {
+            home: root.path().to_path_buf(),
+            data: root.path().join("data"),
+            profile: Profile::Isolated,
+        };
+        layout::ensure(&paths).unwrap();
+        (root, paths)
+    }
+
+    /// Every file under `dir`, sorted, with its contents.
+    fn tree(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        fn walk(dir: &Path, out: &mut Vec<(PathBuf, Vec<u8>)>) {
+            let mut entries: Vec<_> = fs::read_dir(dir).unwrap().collect();
+            entries.sort_by_key(|entry| entry.as_ref().unwrap().file_name());
+            for entry in entries {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                if entry.file_type().unwrap().is_dir() {
+                    walk(&path, out);
+                } else {
+                    let bytes = fs::read(&path).unwrap();
+                    out.push((path, bytes));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(dir, &mut out);
+        out
+    }
+
+    #[test]
+    fn php_versions_parse_the_d24_shape() {
+        let cases = [
+            ("8.5.13", (8, 5, 13, 0)),
+            ("8.5.13-ck1", (8, 5, 13, 1)),
+            ("7.4.33-ck12", (7, 4, 33, 12)),
+        ];
+        for (text, (major, minor, patch, revision)) in cases {
+            assert_eq!(
+                PhpVersion::parse(text),
+                Some(PhpVersion {
+                    major,
+                    minor,
+                    patch,
+                    revision
+                }),
+                "{text}"
+            );
+        }
+        for other in [
+            "8.5",
+            "8",
+            "8.5.13.1",
+            "8.5.13-x1",
+            "8.5.13-ck",
+            "x.y.z",
+            "",
+        ] {
+            assert_eq!(PhpVersion::parse(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn config_paths_are_forward_slashed_and_quoted() {
+        // A plain Unix path is unchanged apart from the double quotes.
+        assert_eq!(
+            ConfigPath::new(Path::new("/data/config")).unwrap().php(),
+            r#""/data/config""#
+        );
+        // On Windows the `\` separator is turned into `/`; on Unix a literal
+        // backslash is a filename character, so it is left alone and only
+        // escaped by quoting.
+        let path = ConfigPath::new(Path::new(r"C:\Users\Dev\ck-dev")).unwrap();
+        if cfg!(windows) {
+            assert_eq!(path.php(), r#""C:/Users/Dev/ck-dev""#);
+        } else {
+            assert_eq!(path.php(), r#""C:\\Users\\Dev\\ck-dev""#);
+        }
+    }
+
+    #[test]
+    fn quoting_escapes_quotes_backslashes_and_dollars_per_format() {
+        let path = ConfigPath::new(Path::new(r#"/data/a"b\c$d"#)).unwrap();
+        // Nginx and PHP-FPM/ini expand `$`, so it is escaped, as are `\` and `"`.
+        assert_eq!(path.nginx(), r#""/data/a\"b\\c\$d""#);
+        assert_eq!(path.php(), r#""/data/a\"b\\c\$d""#);
+        // A MySQL option file does not expand variables and `\$` is not a
+        // valid escape there, so `$` is left alone.
+        assert_eq!(path.mysql(), r#""/data/a\"b\\c$d""#);
+        // phpMyAdmin's config is PHP: single quotes, `\` and `'` escaped, `$`
+        // literal inside them.
+        assert_eq!(path.php_code(), r#"'/data/a"b\\c$d'"#);
+    }
+
+    #[test]
+    fn a_path_with_a_control_character_is_refused() {
+        for control in ['\n', '\r', '\0', '\t'] {
+            let text = format!("/data/a{control}b");
+            let path = Path::new(&text);
+            let result = ConfigPath::new(path);
+            assert!(
+                matches!(result, Err(Error::Internal(ref message)) if message.contains("control character")),
+                "{control:?}: {result:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_non_utf8_path_is_refused() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let path = Path::new(OsStr::from_bytes(b"/data/\xFF"));
+        let result = ConfigPath::new(path);
+        assert!(
+            matches!(result, Err(Error::Internal(ref message)) if message.contains("not valid UTF-8")),
+            "{result:?}"
+        );
+        // On Windows every path is UTF-16 and its only non-UTF-8 shape, an
+        // unpaired surrogate, is not constructible here; the same `to_str`
+        // check covers it.
+    }
+
+    /// Two PHP lines (one with a build revision) and one other runtime.
+    #[test]
+    fn a_fixture_set_renders_the_exact_bytes() {
+        let paths = fixture_paths();
+        let installed = [
+            installed("node", &["22.11.0"]),
+            installed("php", &["8.5.13-ck1"]),
+            installed("php", &["8.4.8"]),
+        ]
+        .concat();
+        let php = php_lines(&paths, &installed).unwrap();
+        let rendered = render(&paths, &php, &test_secret()).unwrap();
+
+        let expected: [(&str, &str); 7] = [
+            (
+                "/ck-fixture/Application Support/config/php-8.4.ini",
+                "; Generated by CK Dev for PHP 8.4 (8.4.8). Do not edit: this
+; file is regenerated from the installed runtimes at every start.
+
+; The D24 relocation contract: nothing about the install location is baked
+; into the PHP build, so the app passes these paths at run time.
+extension_dir = \"/ck-fixture/Application Support/runtimes/php/8.4.8/ext\"
+openssl.cafile = \"/ck-fixture/Application Support/runtimes/php/8.4.8/etc/ssl/cert.pem\"
+curl.cainfo = \"/ck-fixture/Application Support/runtimes/php/8.4.8/etc/ssl/cert.pem\"
+include_path = \".\"
+
+; One deterministic setting, so the machine's own zone does not leak in.
+date.timezone = UTC
+",
+            ),
+            (
+                "/ck-fixture/Application Support/config/php-fpm.d/8.4.conf",
+                "; Generated by CK Dev for PHP 8.4 (8.4.8). Do not edit: this
+; file is regenerated from the installed runtimes at every start.
+;
+; The adapter starts php-fpm in the foreground, passing this file and the
+; line's ini at run time (D24): php-fpm -p <prefix> -y <this file> -c <ini>
+; -F. Every path below is absolute, so none depends on the prefix.
+
+[global]
+pid = \"/ck-fixture/Application Support/run/php-8-4.pid\"
+error_log = \"/ck-fixture/Application Support/logs/services/php-8-4.log\"
+
+[www]
+; Loopback TCP only (D20): the manager's readiness probe connects here.
+listen = 127.0.0.1:19084
+listen.allowed_clients = 127.0.0.1
+pm = dynamic
+pm.max_children = 5
+pm.start_servers = 2
+pm.min_spare_servers = 1
+pm.max_spare_servers = 3
+; Worker stderr reaches the service log instead of /dev/null.
+catch_workers_output = yes
+",
+            ),
+            (
+                "/ck-fixture/Application Support/config/php-8.5.ini",
+                "; Generated by CK Dev for PHP 8.5 (8.5.13-ck1). Do not edit: this
+; file is regenerated from the installed runtimes at every start.
+
+; The D24 relocation contract: nothing about the install location is baked
+; into the PHP build, so the app passes these paths at run time.
+extension_dir = \"/ck-fixture/Application Support/runtimes/php/8.5.13-ck1/ext\"
+openssl.cafile = \"/ck-fixture/Application Support/runtimes/php/8.5.13-ck1/etc/ssl/cert.pem\"
+curl.cainfo = \"/ck-fixture/Application Support/runtimes/php/8.5.13-ck1/etc/ssl/cert.pem\"
+include_path = \".\"
+
+; One deterministic setting, so the machine's own zone does not leak in.
+date.timezone = UTC
+",
+            ),
+            (
+                "/ck-fixture/Application Support/config/php-fpm.d/8.5.conf",
+                "; Generated by CK Dev for PHP 8.5 (8.5.13-ck1). Do not edit: this
+; file is regenerated from the installed runtimes at every start.
+;
+; The adapter starts php-fpm in the foreground, passing this file and the
+; line's ini at run time (D24): php-fpm -p <prefix> -y <this file> -c <ini>
+; -F. Every path below is absolute, so none depends on the prefix.
+
+[global]
+pid = \"/ck-fixture/Application Support/run/php-8-5.pid\"
+error_log = \"/ck-fixture/Application Support/logs/services/php-8-5.log\"
+
+[www]
+; Loopback TCP only (D20): the manager's readiness probe connects here.
+listen = 127.0.0.1:19085
+listen.allowed_clients = 127.0.0.1
+pm = dynamic
+pm.max_children = 5
+pm.start_servers = 2
+pm.min_spare_servers = 1
+pm.max_spare_servers = 3
+; Worker stderr reaches the service log instead of /dev/null.
+catch_workers_output = yes
+",
+            ),
+            (
+                "/ck-fixture/Application Support/config/nginx.conf",
+                r#"# Generated by CK Dev. Do not edit: this file is regenerated from the
+# installed runtimes at every start. The adapter starts nginx with this file
+# only.
+
+worker_processes 1;
+pid "/ck-fixture/Application Support/run/nginx.pid";
+error_log "/ck-fixture/Application Support/logs/services/nginx.log";
+
+events {
+    worker_connections 256;
+}
+
+http {
+    # The mime types phpMyAdmin's pages use, inlined so the file needs
+    # nothing from the runtime's own folder.
+    types {
+        text/html html htm;
+        text/css css;
+        text/javascript js;
+        application/json json;
+        image/png png;
+        image/jpeg jpg jpeg;
+        image/gif gif;
+        image/svg+xml svg svgz;
+        image/x-icon ico;
+        font/woff woff;
+        font/woff2 woff2;
+    }
+    default_type application/octet-stream;
+
+    access_log off;
+    client_max_body_size 64m;
+    # phpMyAdmin's imports run long.
+    fastcgi_read_timeout 300s;
+
+    # One upstream per installed PHP line, on its fixed port.
+    upstream php_8_4 {
+        server 127.0.0.1:19084;
+    }
+    upstream php_8_5 {
+        server 127.0.0.1:19085;
+    }
+
+    server {
+        listen 127.0.0.1:8900;
+        server_name localhost;
+        root "/ck-fixture/Application Support/web/phpmyadmin";
+        index index.php index.html;
+
+        # phpMyAdmin's own files must never be served.
+        location = /config.inc.php {
+            deny all;
+        }
+        # The scratch folder the generated config.inc.php names.
+        location ^~ /tmp/ {
+            deny all;
+        }
+        location ~ ^/(libraries|templates|vendor|setup)/ {
+            deny all;
+        }
+        location ~ /\. {
+            deny all;
+        }
+
+        location / {
+            try_files $uri $uri/ =404;
+        }
+
+        # phpMyAdmin runs on the newest installed PHP line.
+        location ~ \.php$ {
+            try_files $uri =404;
+            fastcgi_pass php_8_5;
+            fastcgi_param SCRIPT_FILENAME $request_filename;
+            fastcgi_param QUERY_STRING $query_string;
+            fastcgi_param REQUEST_METHOD $request_method;
+            fastcgi_param CONTENT_TYPE $content_type;
+            fastcgi_param CONTENT_LENGTH $content_length;
+            fastcgi_param SCRIPT_NAME $fastcgi_script_name;
+            fastcgi_param REQUEST_URI $request_uri;
+            fastcgi_param DOCUMENT_URI $document_uri;
+            fastcgi_param DOCUMENT_ROOT $document_root;
+            fastcgi_param SERVER_PROTOCOL $server_protocol;
+            fastcgi_param REQUEST_SCHEME $scheme;
+            fastcgi_param HTTPS $https if_not_empty;
+            fastcgi_param GATEWAY_INTERFACE CGI/1.1;
+            fastcgi_param SERVER_SOFTWARE nginx/$nginx_version;
+            fastcgi_param REMOTE_ADDR $remote_addr;
+            fastcgi_param REMOTE_PORT $remote_port;
+            fastcgi_param SERVER_ADDR $server_addr;
+            fastcgi_param SERVER_PORT $server_port;
+            fastcgi_param SERVER_NAME $server_name;
+            fastcgi_param REDIRECT_STATUS 200;
+        }
+    }
+}
+"#,
+            ),
+            (
+                "/ck-fixture/Application Support/config/mysql.cnf",
+                "# Generated by CK Dev. Do not edit: this file is regenerated from the
+# installed runtimes at every start. The adapter starts mysqld with
+# --defaults-file=<this file>.
+
+[client]
+# mysqladmin, the stop command, connects over loopback TCP (D20).
+host = 127.0.0.1
+port = 13306
+
+[mysqld]
+bind-address = 127.0.0.1
+# MySQL 8's X protocol has its own address, and it is loopback too (D20). A
+# MariaDB runtime, if one is ever shipped, needs this file changed.
+mysqlx_bind_address = 127.0.0.1
+port = 13306
+# The datadir lives outside runtimes/, so upgrades and uninstalls never
+# touch the databases.
+datadir = \"/ck-fixture/Application Support/db/mysql\"
+socket = \"/ck-fixture/Application Support/run/mysql.sock\"
+pid-file = \"/ck-fixture/Application Support/run/mysql.pid\"
+log-error = \"/ck-fixture/Application Support/logs/services/mysql.log\"
+",
+            ),
+            (
+                "/ck-fixture/Application Support/config/phpmyadmin/config.inc.php",
+                r#"<?php
+// Generated by CK Dev. Do not edit: this file is regenerated from the
+// installed runtimes at every start.
+
+// The cookie login key: random once per profile, stored in
+// <data>/state/phpmyadmin-secret, and reused, so logins survive it.
+$cfg['blowfish_secret'] = '000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f';
+$i = 1;
+$cfg['Servers'][$i]['auth_type'] = 'cookie';
+$cfg['Servers'][$i]['host'] = '127.0.0.1';
+$cfg['Servers'][$i]['port'] = '13306';
+$cfg['Servers'][$i]['AllowNoPassword'] = false;
+// phpMyAdmin's scratch folder; Nginx refuses /tmp/.
+$cfg['TempDir'] = '/ck-fixture/Application Support/web/phpmyadmin/tmp';
+// No version-check call home: the app makes no unrequested network calls.
+$cfg['VersionCheck'] = false;
+"#,
+            ),
+        ];
+        assert_eq!(rendered.len(), expected.len());
+        for ((path, contents), (want_path, want_contents)) in rendered.iter().zip(expected) {
+            assert_eq!(path, Path::new(want_path));
+            assert_eq!(contents, want_contents);
+        }
+    }
+
+    /// The macOS data folder has a space (`Application Support`); every path
+    /// value the files name is quoted, so that space cannot break the line.
+    #[test]
+    fn a_data_path_with_spaces_is_quoted_in_every_generated_file() {
+        let paths = fixture_paths();
+        let php = php_lines(&paths, &installed("php", &["8.5.13-ck1"])).unwrap();
+        let rendered = render(&paths, &php, &test_secret()).unwrap();
+        let by_path = |name: &str| {
+            rendered
+                .iter()
+                .find(|(path, _)| path.ends_with(name))
+                .map(|(_, contents)| contents)
+                .unwrap_or_else(|| panic!("no generated file named {name}"))
+        };
+
+        let support = "/ck-fixture/Application Support/";
+        assert!(by_path("php-8.5.ini").contains(&format!(
+            "extension_dir = \"{support}runtimes/php/8.5.13-ck1/ext\""
+        )));
+        assert!(by_path("8.5.conf").contains(&format!("pid = \"{support}run/php-8-5.pid\"")));
+        assert!(by_path("nginx.conf").contains(&format!("root \"{support}web/phpmyadmin\";")));
+        assert!(by_path("mysql.cnf").contains(&format!("datadir = \"{support}db/mysql\"")));
+        assert!(
+            by_path("config.inc.php")
+                .contains(&format!("$cfg['TempDir'] = '{support}web/phpmyadmin/tmp';"))
+        );
+    }
+
+    #[test]
+    fn each_line_serves_from_its_newest_patch_and_fixed_port() {
+        let paths = fixture_paths();
+        // Three patches of 8.5 (one with a build revision), a stray line id
+        // with no patch, and another runtime entirely.
+        let installed = [
+            installed("php", &["8.5.13-ck2"]),
+            installed("php", &["8.5.12", "8.5.13-ck1", "8.5"]),
+            installed("php", &["8.4.8", "8.0.30"]),
+            installed("node", &["22.11.0"]),
+        ]
+        .concat();
+        let php = php_lines(&paths, &installed).unwrap();
+        let rendered = render(&paths, &php, &test_secret()).unwrap();
+        let by_path = |name: &str| {
+            rendered
+                .iter()
+                .find(|(path, _)| path.ends_with(name))
+                .map(|(_, contents)| contents)
+                .unwrap_or_else(|| panic!("no generated file named {name}"))
+        };
+
+        // One ini and one pool per line, sorted by line.
+        assert_eq!(
+            php.iter()
+                .map(|line| line.line.as_str())
+                .collect::<Vec<_>>(),
+            ["8.0", "8.4", "8.5"]
+        );
+        // The newest patch of 8.5 is 8.5.13-ck2, not the plain 8.5.13-ck1.
+        let ini = by_path("php-8.5.ini");
+        assert!(ini.contains(
+            "extension_dir = \"/ck-fixture/Application Support/runtimes/php/8.5.13-ck2/ext\""
+        ));
+        assert!(!ini.contains("8.5.13-ck1"));
+
+        // Every pool listens on loopback TCP, on its own fixed port.
+        for (line, port) in [("8.0", 19_080), ("8.4", 19_084), ("8.5", 19_085)] {
+            let conf = by_path(&format!("{line}.conf"));
+            assert!(
+                conf.contains(&format!("listen = 127.0.0.1:{port}")),
+                "{line} does not listen on {port}"
+            );
+        }
+
+        // Nginx has one upstream per line and passes phpMyAdmin to the
+        // newest; every address every file names is loopback.
+        let nginx = by_path("nginx.conf");
+        for (line, port) in [("8.0", 19_080), ("8.4", 19_084), ("8.5", 19_085)] {
+            let name = upstream_name(line);
+            let server = format!("server 127.0.0.1:{port};");
+            assert!(
+                nginx.contains(&format!("upstream {name} {{\n        {server}")),
+                "no upstream for {line}"
+            );
+        }
+        assert!(nginx.contains("fastcgi_pass php_8_5;"));
+        assert!(nginx.contains(&format!("listen 127.0.0.1:{};", ports::WEB)));
+        let mysql = by_path("mysql.cnf");
+        assert!(mysql.contains(&format!("port = {}", ports::MYSQL)));
+        let phpmyadmin = by_path("config.inc.php");
+        assert!(phpmyadmin.contains(&format!("port'] = '{}'", ports::MYSQL)));
+        for (_, contents) in &rendered {
+            assert!(!contents.contains("0.0.0.0"), "{}", contents);
+            assert!(!contents.contains("listen [::"), "{}", contents);
+        }
+    }
+
+    #[test]
+    fn a_profile_without_php_serves_static_files_only() {
+        let paths = fixture_paths();
+        let php = php_lines(&paths, &installed("node", &["22.11.0"])).unwrap();
+        assert!(php.is_empty());
+        let rendered = render(&paths, &php, &test_secret()).unwrap();
+        let (_, nginx) = rendered
+            .iter()
+            .find(|(path, _)| path.ends_with("nginx.conf"))
+            .unwrap();
+        assert!(nginx.contains("listen 127.0.0.1:8900;"));
+        assert!(!nginx.contains("upstream php_"));
+        assert!(!nginx.contains("fastcgi_pass"));
+        assert!(nginx.contains("# No PHP line is installed yet, so there is no upstream."));
+        // Every file is still generated, so a later PHP install only adds.
+        assert_eq!(rendered.len(), 3);
+    }
+
+    #[test]
+    fn generation_is_idempotent() {
+        let (_root, paths) = profile("config-idempotent");
+        let installed = installed("php", &["8.5.13-ck1"]);
+        generate(&paths, &installed).unwrap();
+        let before = tree(&paths.config_dir());
+
+        generate(&paths, &installed).unwrap();
+        let after = tree(&paths.config_dir());
+        assert_eq!(before, after);
+        // phpMyAdmin's scratch folder exists and stays private.
+        layout::check_private_dir(&phpmyadmin_tmp_dir(&paths)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn generated_files_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_root, paths) = profile("config-private");
+        generate(&paths, &installed("php", &["8.5.13-ck1"])).unwrap();
+        for file in [
+            paths.config_dir().join("php-8.5.ini"),
+            paths.config_dir().join("nginx.conf"),
+            paths.config_dir().join("phpmyadmin").join("config.inc.php"),
+            paths.phpmyadmin_secret_file(),
+        ] {
+            let mode = fs::symlink_metadata(&file).unwrap().permissions().mode() & 0o7777;
+            assert_eq!(mode, 0o600, "{}", file.display());
+        }
+    }
+
+    #[test]
+    fn a_planted_phpmyadmin_secret_is_reused() {
+        let (_root, paths) = profile("config-secret");
+        // A stored key is never replaced: regeneration must not log the
+        // user out, and the bytes must stay deterministic.
+        let planted = test_secret();
+        layout::write_atomic(&paths.phpmyadmin_secret_file(), &planted).unwrap();
+
+        generate(&paths, &installed("php", &["8.5.13-ck1"])).unwrap();
+        let config =
+            fs::read_to_string(paths.config_dir().join("phpmyadmin").join("config.inc.php"))
+                .unwrap();
+        assert!(config.contains(&format!("$cfg['blowfish_secret'] = '{}';", hex(&planted))));
+        assert_eq!(fs::read(paths.phpmyadmin_secret_file()).unwrap(), planted);
+    }
+
+    #[test]
+    fn a_fresh_profile_gets_a_random_phpmyadmin_secret() {
+        let (_root, paths) = profile("config-secret-fresh");
+        generate(&paths, &installed("php", &["8.5.13-ck1"])).unwrap();
+        let secret = fs::read(paths.phpmyadmin_secret_file()).unwrap();
+        assert_eq!(secret.len(), 32);
+        let config =
+            fs::read_to_string(paths.config_dir().join("phpmyadmin").join("config.inc.php"))
+                .unwrap();
+        assert!(config.contains(&format!("$cfg['blowfish_secret'] = '{}';", hex(&secret))));
+
+        // A second fresh profile draws its own key.
+        let (_root2, other_paths) = profile("config-secret-fresh-2");
+        generate(&other_paths, &installed("php", &["8.5.13-ck1"])).unwrap();
+        let other = fs::read(other_paths.phpmyadmin_secret_file()).unwrap();
+        assert_ne!(secret, other);
+    }
+
+    #[test]
+    fn a_corrupt_phpmyadmin_secret_is_refused() {
+        let (_root, paths) = profile("config-secret-bad");
+        layout::write_atomic(&paths.phpmyadmin_secret_file(), b"too short").unwrap();
+        let result = generate(&paths, &installed("php", &["8.5.13-ck1"]));
+        assert!(
+            matches!(result, Err(Error::Internal(ref message)) if message.contains("phpmyadmin-secret")),
+            "{result:?}"
+        );
+        // Nothing was generated and the stored bytes are untouched.
+        assert!(!paths.config_dir().join("nginx.conf").exists());
+        assert_eq!(
+            fs::read(paths.phpmyadmin_secret_file()).unwrap(),
+            b"too short"
+        );
+    }
+
+    #[test]
+    fn a_failed_config_write_leaves_no_partial_file() {
+        let (_root, paths) = profile("config-write-fail");
+        // A folder where nginx.conf would land: the atomic write refuses to
+        // rename over it, after php's files were written whole.
+        fs::create_dir(paths.config_dir().join("nginx.conf")).unwrap();
+
+        let result = generate(&paths, &installed("php", &["8.5.13-ck1"]));
+        assert!(result.is_err(), "{result:?}");
+        // No temporary file is left beside the refused target.
+        for (path, _) in tree(&paths.config_dir()) {
+            assert!(
+                !path
+                    .file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .starts_with(".nginx.conf"),
+                "{path:?}"
+            );
+        }
+        // The files written before it are whole, not partial.
+        assert!(
+            fs::read_to_string(paths.config_dir().join("php-8.5.ini"))
+                .unwrap()
+                .ends_with("date.timezone = UTC\n")
+        );
+        assert!(
+            paths
+                .config_dir()
+                .join("php-fpm.d")
+                .join("8.5.conf")
+                .exists()
+        );
+    }
+
+    #[test]
+    fn an_installed_php_line_without_a_fixed_port_is_refused() {
+        let (_root, paths) = profile("config-no-port");
+        let result = generate(&paths, &installed("php", &["8.6.1"]));
+        assert!(
+            matches!(result, Err(Error::Internal(ref message)) if message.contains("PHP 8.6")),
+            "{result:?}"
+        );
+        assert!(!paths.config_dir().join("php-8.6.ini").exists());
+    }
+}

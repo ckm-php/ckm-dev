@@ -598,6 +598,36 @@ fn an_unexpected_leader_exit_kills_its_worker() {
     assert!(!profile.paths().record_file(&started.id).exists());
 }
 
+/// A stop-command service, the stop shape Nginx and MySQL use: it starts,
+/// reports ready, and stops through its own helper command. The Windows
+/// branch of every other test already runs this path; this one covers Unix,
+/// where the other services stop by signal.
+#[cfg(unix)]
+#[test]
+fn a_stop_command_service_starts_ready_and_stops() {
+    use ck_core::supervisor::registry::{DevStop, DevStopCommand};
+
+    let [port] = free_ports();
+    let mut service = dummy("commanded", port);
+    service.stop = DevStop::Command(DevStopCommand {
+        program: service.program.clone(),
+        args: vec!["--stop".to_owned(), "--port".to_owned(), port.to_string()],
+    });
+    let profile = TestProfile::new(vec![service]);
+    let started = profile.start("commanded");
+    assert_eq!(started.state, ServiceState::Running, "{started:?}");
+    let process = profile.process(
+        started.pid.expect("a running service has a pid"),
+        Program::TestService,
+    );
+
+    let stopped = profile.stop("commanded");
+    assert_eq!(stopped.state, ServiceState::Stopped, "{stopped:?}");
+    wait_until(EXIT_WAIT, "the stopped service to exit", || {
+        !process.is_alive()
+    });
+}
+
 #[test]
 fn a_service_that_exits_while_starting_fails_the_start() {
     let [port] = free_ports();

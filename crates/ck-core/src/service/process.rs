@@ -179,8 +179,12 @@ pub(super) async fn spawn(
         reason,
     };
     #[cfg(windows)]
-    let job = Job::kill_on_close()
-        .map_err(|error| failed(format!("cannot create its Job Object: {error}")))?;
+    let job = if spec.protected {
+        Job::protected()
+    } else {
+        Job::kill_on_close()
+    }
+    .map_err(|error| failed(format!("cannot create its Job Object: {error}")))?;
     let mut command = Command::new(&spec.program);
     command.args(&spec.args);
     prepare(&mut command, spec, paths)?;
@@ -281,8 +285,9 @@ impl Spawned {
         self.pid
     }
 
-    /// Nothing to do on Windows: [`spawn`] put the child in its kill-on-close
-    /// Job before resuming it.
+    /// Nothing to do on Windows: [`spawn`] put the child in its Job before
+    /// resuming it. An unprotected service's Job is kill-on-close; a protected
+    /// service's is not.
     #[cfg(windows)]
     pub(super) async fn confine(&mut self) -> std::result::Result<(), String> {
         Ok(())
@@ -491,8 +496,9 @@ pub(super) struct ChildLink {
 ///
 /// After group cleanup (Unix) and reaping, the task calls `on_exit` with a
 /// description, then publishes it to every [`ChildLink`]. On shutdown the
-/// Unix child can outlive the watcher and be adopted later; on Windows its
-/// Job ends it.
+/// Unix child can outlive the watcher and be adopted later; on Windows an
+/// unprotected service's kill-on-close Job ends it, while a protected one
+/// survives.
 pub(super) fn start_watcher(
     spawned: Spawned,
     on_exit: impl FnOnce(&str) + Send + 'static,
@@ -552,7 +558,8 @@ async fn run_watcher(
         Ok(status) => status.to_string(),
         Err(error) => format!("its exit status could not be read: {error}"),
     };
-    // On Windows this closes the Job, which ends anything left inside it.
+    // On Windows this closes the Job. An unprotected service's kill-on-close
+    // Job ends anything left inside it; a protected service's survives.
     drop(spawned);
     on_exit(&description);
     exit.send_replace(Some(description));

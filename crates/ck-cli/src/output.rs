@@ -203,7 +203,7 @@ pub const fn state_name(state: ServiceState) -> &'static str {
 }
 
 /// One service after `ck start` or `ck stop`, such as
-/// `web: running (pid 4242, port 8900)` or `web: stopped (port 8900)`.
+/// `mysql: running (pid 4242, port 13306)` or `php-8-5: stopped (port 19085)`.
 pub fn service_line(service: &ServiceStatus) -> String {
     let state = state_name(service.state);
     match service.pid {
@@ -324,5 +324,112 @@ mod tests {
         let value: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(value["runtimes"].as_array().map(Vec::len), Some(1));
         assert_eq!(installed_lines(&installed), "php 8.5.13-ck1");
+    }
+}
+
+/// The text `ck status`, `ck start` and `ck stop` print for the real
+/// services (M3a). These tests need no `net` feature, so they also run in
+/// the cross-target clippy configurations.
+#[cfg(test)]
+mod status_tests {
+    use ck_core::ports;
+    use ck_core::service::ServiceId;
+
+    use super::*;
+
+    /// One service as the supervisor reports it, with the fields the text
+    /// output reads; the rest never reaches a line or a cell.
+    fn service(
+        id: &str,
+        state: ServiceState,
+        pid: Option<u32>,
+        port: u16,
+        since: Option<&str>,
+    ) -> ServiceStatus {
+        ServiceStatus {
+            id: ServiceId::new(id).unwrap(),
+            state,
+            pid,
+            port,
+            since: since.map(str::to_owned),
+            adopted: false,
+            protected: false,
+            last_error: None,
+        }
+    }
+
+    #[test]
+    fn service_line_names_the_real_service_ids() {
+        // The registry registers `nginx`, `mysql` and one `php-<line>` per
+        // installed PHP line, each on the fixed port its adapter binds (D15).
+        let php_port = ports::php_fpm("8.5").unwrap();
+
+        // A live service names its pid.
+        let mysql = service(
+            "mysql",
+            ServiceState::Running,
+            Some(4242),
+            ports::MYSQL,
+            None,
+        );
+        assert_eq!(
+            service_line(&mysql),
+            format!("mysql: running (pid 4242, port {})", ports::MYSQL)
+        );
+
+        // A stopped service has no pid, so the line drops it.
+        let php = service("php-8-5", ServiceState::Stopped, None, php_port, None);
+        assert_eq!(
+            service_line(&php),
+            format!("php-8-5: stopped (port {php_port})")
+        );
+
+        // Every state renders by name; Nginx is the web front door.
+        for (state, name) in [
+            (ServiceState::Stopped, "stopped"),
+            (ServiceState::Starting, "starting"),
+            (ServiceState::Running, "running"),
+            (ServiceState::Stopping, "stopping"),
+            (ServiceState::Failed, "failed"),
+        ] {
+            let nginx = service("nginx", state, Some(99), ports::WEB, None);
+            assert_eq!(
+                service_line(&nginx),
+                format!("nginx: {name} (pid 99, port {})", ports::WEB)
+            );
+        }
+    }
+
+    #[test]
+    fn status_table_rows_show_the_real_services() {
+        // The port numbers are D15's own, so the exact spacing is pinned
+        // with them: columns are left-aligned, two spaces apart, and no
+        // line ends in spaces.
+        let php_port = ports::php_fpm("8.5").unwrap();
+        let services = [
+            service(
+                "mysql",
+                ServiceState::Running,
+                Some(4242),
+                ports::MYSQL,
+                Some("2026-11-29T01:02:03Z"),
+            ),
+            service("php-8-5", ServiceState::Stopped, None, php_port, None),
+            service(
+                "nginx",
+                ServiceState::Failed,
+                None,
+                ports::WEB,
+                Some("2026-11-29T01:02:04Z"),
+            ),
+        ];
+        let expected = [
+            "SERVICE  STATE    PID   PORT   SINCE",
+            "mysql    running  4242  13306  2026-11-29T01:02:03Z",
+            "php-8-5  stopped  -     19085  -",
+            "nginx    failed   -     8900   2026-11-29T01:02:04Z",
+        ]
+        .join("\n");
+        assert_eq!(status_table(&services), expected);
     }
 }

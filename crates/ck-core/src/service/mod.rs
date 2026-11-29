@@ -3,6 +3,7 @@
 //! The manager runs inside the supervisor and owns every service process. It
 //! does not log; it returns errors and outcomes for the supervisor to log.
 
+pub mod adapters;
 pub mod identity;
 pub mod manager;
 mod process;

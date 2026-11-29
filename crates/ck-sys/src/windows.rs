@@ -438,10 +438,12 @@ pub fn is_owned_by_current_user(path: &Path) -> io::Result<bool> {
     Ok(security.owner_is(&ProcessUser::current()?))
 }
 
-/// A Job Object that ends every process in it when its last handle closes.
+/// A Job Object that confines a service process.
 ///
-/// Dropping the `Job` closes the handle, so the services in it die with the
-/// supervisor. A service never runs outside a Job.
+/// [`Job::kill_on_close`] makes every process in it die when its last handle
+/// closes, so an unprotected service dies with the supervisor. [`Job::protected`]
+/// sets no such limit, so a protected service survives the supervisor's crash
+/// or logoff. A service never runs outside a Job.
 #[derive(Debug)]
 pub struct Job {
     handle: OwnedHandle,
@@ -450,12 +452,38 @@ pub struct Job {
 impl Job {
     /// Creates an anonymous Job with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
     ///
-    /// Safety contract: `CreateJobObjectW` with null attributes and name; the
-    /// returned handle is checked and moved into an `OwnedHandle` at once. The
-    /// limit struct passed to `SetInformationJobObject` is owned by this
-    /// function and passed with its exact size.
+    /// Dropping the `Job` closes its handle and ends every process in it. Use
+    /// this for an unprotected service.
+    ///
+    /// Safety contract: creates the anonymous Job, then sets the kill-on-close
+    /// limit with a struct this function owns.
     #[allow(unsafe_code, reason = "Job Objects have no safe wrapper in std")]
     pub fn kill_on_close() -> io::Result<Self> {
+        let job = Self::create_anonymous()?;
+        job.set_kill_on_close()?;
+        Ok(job)
+    }
+
+    /// Creates an anonymous Job with no limits, for a protected service.
+    ///
+    /// The Job has no `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, so its processes
+    /// survive the Job handle closing: a supervisor crash or logoff leaves them
+    /// running. [`Job::terminate`] still ends them, but a protected service is
+    /// never force-killed.
+    ///
+    /// Safety contract: creates the anonymous Job only; no limit struct is
+    /// passed.
+    #[allow(unsafe_code, reason = "Job Objects have no safe wrapper in std")]
+    pub fn protected() -> io::Result<Self> {
+        Self::create_anonymous()
+    }
+
+    /// Creates an anonymous Job with no limits yet.
+    ///
+    /// Safety contract: `CreateJobObjectW` with null attributes and name; the
+    /// returned handle is checked and moved into an `OwnedHandle` at once.
+    #[allow(unsafe_code, reason = "Job Objects have no safe wrapper in std")]
+    fn create_anonymous() -> io::Result<Self> {
         // SAFETY: null attributes and a null name are allowed; a null result is
         // checked below.
         let raw = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
@@ -464,7 +492,16 @@ impl Job {
         }
         // SAFETY: `raw` is a new Job handle that nothing else owns.
         let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+        Ok(Self { handle })
+    }
 
+    /// Sets `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` so the Job ends its processes
+    /// when its last handle closes.
+    ///
+    /// Safety contract: the limit struct passed to `SetInformationJobObject` is
+    /// owned by this function and passed with its exact size.
+    #[allow(unsafe_code, reason = "Job Objects have no safe wrapper in std")]
+    fn set_kill_on_close(&self) -> io::Result<()> {
         let limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
             BasicLimitInformation: JOBOBJECT_BASIC_LIMIT_INFORMATION {
                 LimitFlags: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
@@ -474,11 +511,11 @@ impl Job {
         };
         let length = size_u32::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>()?;
         let limits_ptr = (&raw const limits).cast::<c_void>();
-        // SAFETY: the Job handle is owned by `handle`; `limits_ptr` points at
+        // SAFETY: the Job handle is owned by `self`; `limits_ptr` points at
         // `limits`, which this function owns and which is `length` bytes long.
         let set = unsafe {
             SetInformationJobObject(
-                handle.as_raw_handle(),
+                self.handle.as_raw_handle(),
                 JobObjectExtendedLimitInformation,
                 limits_ptr,
                 length,
@@ -487,7 +524,7 @@ impl Job {
         if set == FALSE {
             return Err(io::Error::last_os_error());
         }
-        Ok(Self { handle })
+        Ok(())
     }
 
     /// Puts the `child` into this Job. A service must still be suspended.
@@ -992,6 +1029,72 @@ mod tests {
             .expect("the resumed child should exit")
             .unwrap();
         assert!(status.success(), "{status}");
+    }
+
+    /// A suspended `cmd` that stays alive for about a minute once resumed:
+    /// `ping` to loopback, one echo a second. It needs no console or network.
+    fn sleeping_command() -> Command {
+        let cmd = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\cmd.exe");
+        let mut command = Command::new(cmd);
+        command
+            .args(["/d", "/c", "ping -n 60 127.0.0.1 > nul"])
+            .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
+            .kill_on_drop(true);
+        command
+    }
+
+    #[tokio::test]
+    async fn a_protected_child_survives_its_job_handle_closing() {
+        let job = Job::protected().unwrap();
+        let mut child = sleeping_command().spawn().unwrap();
+        let pid = child.id().unwrap();
+        job.assign(&child).unwrap();
+        resume_initial_thread(pid).unwrap();
+
+        // Give it a moment to start running, then close the Job's last handle.
+        time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "the child exited before its Job closed"
+        );
+        drop(job);
+
+        time::sleep(Duration::from_secs(1)).await;
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "a protected child died when its Job handle closed"
+        );
+
+        child.start_kill().unwrap();
+        time::timeout(Duration::from_secs(10), child.wait())
+            .await
+            .expect("the child did not exit after being killed")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_unprotected_child_dies_when_its_job_handle_closes() {
+        let job = Job::kill_on_close().unwrap();
+        let mut child = sleeping_command().spawn().unwrap();
+        let pid = child.id().unwrap();
+        job.assign(&child).unwrap();
+        resume_initial_thread(pid).unwrap();
+
+        time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "the child exited before its Job closed"
+        );
+        drop(job);
+
+        let status = time::timeout(Duration::from_secs(10), child.wait())
+            .await
+            .expect("an unprotected child should die with its Job handle")
+            .unwrap();
+        assert!(
+            !status.success(),
+            "an unprotected child survived its Job handle"
+        );
     }
 
     #[test]

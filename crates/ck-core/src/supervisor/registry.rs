@@ -1,15 +1,26 @@
 //! Which services the supervisor manages.
 //!
-//! Release builds register none yet. Debug builds read
-//! `state/dev-services.json`, and only in an isolated profile, so tests can run
-//! the dummy service. The IPC never carries a program or arguments.
+//! A standard profile registers the real web stack: the installed
+//! `nginx`, the installed `mysql` and one `php-<line>` service per
+//! installed PHP line — on Unix only, because PHP-FPM is not built on
+//! Windows. The specs come from the service adapters and the installed
+//! layout alone: no catalog, no network, and the IPC still carries
+//! service ids only.
+//!
+//! A debug build's isolated test profile keeps `state/dev-services.json`
+//! instead, so tests can run the dummy service. A release binary cannot
+//! read programs from the data folder at all, so its isolated branch
+//! registers nothing.
 
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::config;
 use crate::error::Result;
-use crate::paths::Paths;
+use crate::install::{self, InstalledRuntime};
+use crate::paths::{Paths, Profile};
+use crate::service::adapters;
 use crate::service::spec::{ServiceId, ServiceSpec, StopSignal};
 
 /// `state/dev-services.json`.
@@ -63,12 +74,95 @@ pub struct DevStopCommand {
 
 /// The services to register.
 ///
-/// Empty in a release build, and in a debug build outside an isolated profile.
-/// In a debug build with an isolated profile it reads `dev-services.json`
-/// (a missing file means none) and validates each spec. A file that is not
-/// valid JSON for [`DevServicesFile`] is an error.
+/// A standard profile derives the real web-stack services from the
+/// installed runtimes ([`real`]). A debug build's isolated profile reads
+/// `dev-services.json` (a missing file means none) and validates each
+/// spec; a file that is not valid JSON for [`DevServicesFile`] is an
+/// error. A release build's isolated branch registers nothing, so a
+/// release binary never reads programs from the data folder.
 pub fn load(paths: &Paths) -> Result<Vec<ServiceSpec>> {
-    dev::load(paths)
+    match paths.profile {
+        Profile::Standard => real(paths),
+        Profile::Isolated => dev::load(paths),
+    }
+}
+
+/// The real web-stack services of a standard profile.
+///
+/// 1. [`install::installed`] lists `runtimes/` directly: no catalog and no
+///    network, so an expired or missing catalog never stops an installed
+///    runtime from running, and nothing is fetched here.
+/// 2. [`config::generate`] writes the configs those services run with.
+/// 3. One adapter builds each spec: the newest installed `nginx` and
+///    `mysql` ([`newest`]), and one `php-<line>` per installed PHP line on
+///    Unix — PHP-FPM is not built on Windows, so no PHP service is
+///    registered there.
+///
+/// The specs are registered in reverse stop order: the manager's
+/// `stop_all` walks them backwards, so the front door (nginx) stops first
+/// and the database goes down last. A runtime that is not installed
+/// produces no service, and every spec is validated before it is
+/// returned.
+fn real(paths: &Paths) -> Result<Vec<ServiceSpec>> {
+    let installed = install::installed(paths)?;
+    config::generate(paths, &installed)?;
+    let mut specs = Vec::new();
+    if let Some(mysql) = newest(&installed, "mysql") {
+        specs.push(adapters::mysql(
+            paths,
+            &paths.runtime_dir(&mysql.name, &mysql.version),
+        )?);
+    }
+    #[cfg(unix)]
+    for line in config::php_lines(paths, &installed)? {
+        specs.push(adapters::php_fpm(paths, &line.line, &line.root)?);
+    }
+    if let Some(nginx) = newest(&installed, "nginx") {
+        specs.push(adapters::nginx(
+            paths,
+            &paths.runtime_dir(&nginx.name, &nginx.version),
+        )?);
+    }
+    for spec in &specs {
+        spec.validate()?;
+    }
+    Ok(specs)
+}
+
+/// The installed version of `name` to run, when any is installed: the
+/// newest, because a service runs one version at a time (D11 is a site's
+/// choice, not a service's).
+///
+/// Versions compare numerically, never as strings: `1.25.10` is newer than
+/// `1.25.9` ([`version_rank`]). Ties break by the folder name, so the
+/// choice never depends on the order of the list.
+fn newest<'a>(installed: &'a [InstalledRuntime], name: &str) -> Option<&'a InstalledRuntime> {
+    installed
+        .iter()
+        .filter(|runtime| runtime.name.as_str() == name)
+        .max_by_key(|runtime| {
+            (
+                version_rank(runtime.version.as_str()),
+                runtime.version.as_str(),
+            )
+        })
+}
+
+/// The rank of one version folder name among its siblings: its dotted
+/// numbers and `-ck<N>` build revision when it has the shape the builds
+/// ship (D24), and nothing when it does not, so any other folder name
+/// sorts below every shaped one. Ties break by the name itself in
+/// [`newest`].
+fn version_rank(version: &str) -> Option<(Vec<u64>, u64)> {
+    let (numbers, revision) = match version.split_once('-') {
+        Some((numbers, suffix)) => (numbers, suffix.strip_prefix("ck")?.parse().ok()?),
+        None => (version, 0),
+    };
+    let mut rank = Vec::new();
+    for number in numbers.split('.') {
+        rank.push(number.parse().ok()?);
+    }
+    Some((rank, revision))
 }
 
 /// The loader exists only in debug builds, so a release binary cannot read
@@ -133,7 +227,8 @@ mod dev {
     }
 }
 
-/// Release builds register nothing yet.
+/// A release binary never reads programs from the data folder, so its
+/// isolated branch registers nothing.
 #[cfg(not(debug_assertions))]
 mod dev {
     use crate::error::Result;
@@ -147,15 +242,55 @@ mod dev {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::fs;
 
     use super::*;
+    use crate::catalog::schema::{RuntimeName, RuntimeVersion};
+    use crate::layout;
     use crate::paths::Profile;
+    use crate::ports;
     use crate::test_support::TempDir;
+
+    /// A standard profile with its layout ensured, as the supervisor has it
+    /// before the registry runs.
+    fn standard(tag: &str) -> (TempDir, Paths) {
+        let root = TempDir::new(tag);
+        let paths = Paths {
+            home: root.path().to_path_buf(),
+            data: root.path().join("data"),
+            profile: Profile::Standard,
+        };
+        layout::ensure(&paths).unwrap();
+        (root, paths)
+    }
+
+    /// Plants one installed runtime version folder, as an install leaves it:
+    /// a private `runtimes/<name>/` first, then the version folder in it.
+    /// Real private folders are all [`install::installed`] needs: it lists
+    /// the layout, never a catalog.
+    fn plant(paths: &Paths, name: &str, version: &str) {
+        let name = RuntimeName::new(name).unwrap();
+        let version = RuntimeVersion::new(version).unwrap();
+        layout::create_private_dir(&paths.runtime_versions_dir(&name)).unwrap();
+        layout::create_private_dir(&paths.runtime_dir(&name, &version)).unwrap();
+    }
+
+    /// The ids of `specs`, in registration order.
+    fn ids(specs: &[ServiceSpec]) -> Vec<String> {
+        specs.iter().map(|spec| spec.id.to_string()).collect()
+    }
+
+    /// `paths`'s program path of one planted runtime.
+    fn program(paths: &Paths, name: &str, version: &str, bin: &str) -> PathBuf {
+        let name = RuntimeName::new(name).unwrap();
+        let version = RuntimeVersion::new(version).unwrap();
+        paths.runtime_dir(&name, &version).join("bin").join(bin)
+    }
 
     #[test]
     fn only_an_isolated_profile_reads_dev_services() {
-        let root = TempDir::new("registry");
+        let root = TempDir::new("registry-dev");
         let data = root.path().join("data");
         // Absolute on every OS, and a stop command passes `validate` on
         // Windows too, so only the profile check can make the list empty.
@@ -181,13 +316,17 @@ mod tests {
             data,
             profile: Profile::Standard,
         };
-        fs::create_dir_all(standard.state_dir()).unwrap();
+        // The standard profile runs the real registry, which needs the
+        // layout the supervisor ensures before it.
+        layout::ensure(&standard).unwrap();
         fs::write(
             standard.dev_services_file(),
             serde_json::to_vec(&file).unwrap(),
         )
         .unwrap();
 
+        // The dummy stays a test-profile service: nothing is installed, and
+        // the standard profile never reads the file that names it.
         assert!(load(&standard).unwrap().is_empty());
 
         let isolated = Paths {
@@ -200,6 +339,165 @@ mod tests {
             assert_eq!(loaded[0].id.as_str(), "dummy");
         } else {
             assert!(loaded.is_empty());
+        }
+    }
+
+    #[test]
+    fn an_installed_layout_maps_to_valid_deterministic_unique_specs() {
+        let (_root, paths) = standard("registry-layout");
+        plant(&paths, "nginx", "1.27.3");
+        plant(&paths, "mysql", "8.4.3");
+        plant(&paths, "php", "8.5.13-ck1");
+        plant(&paths, "php", "8.4.8");
+        // A runtime no adapter serves is installed but never registered.
+        plant(&paths, "node", "22.11.0");
+
+        let specs = load(&paths).unwrap();
+        if cfg!(unix) {
+            assert_eq!(ids(&specs), ["mysql", "php-8-4", "php-8-5", "nginx"]);
+        } else {
+            assert_eq!(ids(&specs), ["mysql", "nginx"]);
+        }
+        for spec in &specs {
+            spec.validate().unwrap();
+        }
+        let unique: BTreeSet<_> = specs.iter().map(|spec| spec.id.clone()).collect();
+        assert_eq!(unique.len(), specs.len(), "ids repeat: {:?}", ids(&specs));
+
+        // Every program sits in its runtime's own bin/, never on a PATH.
+        let nginx = specs
+            .iter()
+            .find(|spec| spec.id.as_str() == "nginx")
+            .unwrap();
+        let mysql = specs
+            .iter()
+            .find(|spec| spec.id.as_str() == "mysql")
+            .unwrap();
+        assert_eq!(nginx.program, program(&paths, "nginx", "1.27.3", "nginx"));
+        assert_eq!(mysql.program, program(&paths, "mysql", "8.4.3", "mysqld"));
+        assert_eq!(nginx.port, ports::WEB);
+        assert_eq!(mysql.port, ports::MYSQL);
+        assert!(mysql.protected, "the manager must never kill a database");
+        assert!(!nginx.protected);
+        if cfg!(unix) {
+            let php = specs
+                .iter()
+                .find(|spec| spec.id.as_str() == "php-8-5")
+                .unwrap();
+            assert_eq!(php.program, program(&paths, "php", "8.5.13-ck1", "php-fpm"));
+            assert_eq!(php.port, ports::php_fpm("8.5").unwrap());
+        }
+
+        // The same layout gives the same specs on a second load, and the
+        // configs they run with were generated beside them.
+        assert_eq!(load(&paths).unwrap(), specs);
+        assert!(config::nginx_conf_path(&paths).exists());
+        assert!(config::mysql_cnf_path(&paths).exists());
+    }
+
+    #[test]
+    fn the_newest_installed_version_of_a_service_runtime_wins() {
+        let (_root, paths) = standard("registry-newest");
+        // Lexically "1.25.10" sorts below "1.25.9"; numerically it is newer.
+        for version in ["1.9.0", "1.25.9", "1.25.10"] {
+            plant(&paths, "nginx", version);
+        }
+        for version in ["8.4.3", "8.4.10"] {
+            plant(&paths, "mysql", version);
+        }
+        // The newest patch of a PHP line is the one its service runs, with
+        // a `-ck<N>` rebuild of one patch ranking above the plain patch.
+        for version in ["8.5.12", "8.5.13", "8.5.13-ck1"] {
+            plant(&paths, "php", version);
+        }
+
+        let specs = load(&paths).unwrap();
+        let spec = |id: &str| {
+            specs
+                .iter()
+                .find(|spec| spec.id.as_str() == id)
+                .unwrap_or_else(|| panic!("no {id} service: {:?}", ids(&specs)))
+        };
+        assert_eq!(
+            spec("nginx").program,
+            program(&paths, "nginx", "1.25.10", "nginx")
+        );
+        assert_eq!(
+            spec("mysql").program,
+            program(&paths, "mysql", "8.4.10", "mysqld")
+        );
+        if cfg!(unix) {
+            assert_eq!(
+                spec("php-8-5").program,
+                program(&paths, "php", "8.5.13-ck1", "php-fpm")
+            );
+        }
+    }
+
+    #[test]
+    fn version_ranks_are_numeric_not_lexical() {
+        // The case a folder-name sort gets wrong: "1.25.10" < "1.25.9" as
+        // strings, newer as versions.
+        assert!(version_rank("1.25.9") < version_rank("1.25.10"));
+        // Components compare left to right, however many there are.
+        assert!(version_rank("8.4") < version_rank("8.10"));
+        assert!(version_rank("1.27") < version_rank("1.27.1"));
+        // A `-ck<N>` rebuild ranks above the plain patch, below the next.
+        assert!(version_rank("8.5.13") < version_rank("8.5.13-ck1"));
+        assert!(version_rank("8.5.13-ck1") < version_rank("8.5.13-ck2"));
+        assert!(version_rank("8.5.13-ck2") < version_rank("8.5.14"));
+        // A name outside the shape sorts below every shaped one; equal
+        // ranks break by name in `newest`.
+        assert!(version_rank("snapshot") < version_rank("0.0"));
+        assert_eq!(version_rank("1.0"), version_rank("1.00"));
+        for other in ["snapshot", "8.5.13-x1", "8.5.13-ck", "8..5", ""] {
+            assert_eq!(version_rank(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn a_runtime_without_an_adapter_or_an_install_produces_no_service() {
+        let (_root, paths) = standard("registry-none");
+        // Nothing at all is installed.
+        assert!(load(&paths).unwrap().is_empty());
+        // Installed runtimes no adapter serves stay unregistered too.
+        plant(&paths, "node", "22.11.0");
+        plant(&paths, "redis", "7.4.1");
+        assert!(load(&paths).unwrap().is_empty());
+        // The configs were still generated, so a later install only adds.
+        assert!(config::nginx_conf_path(&paths).exists());
+    }
+
+    #[test]
+    fn the_registry_never_reads_the_catalog() {
+        let (_root, paths) = standard("registry-no-catalog");
+        // A catalog no reader could accept: were the registry to read it,
+        // loading would fail. Only the installed layout decides.
+        fs::write(paths.catalog_file(), b"not a catalog").unwrap();
+        plant(&paths, "php", "8.4.8");
+
+        let loaded = ids(&load(&paths).unwrap());
+        if cfg!(unix) {
+            assert_eq!(loaded, ["php-8-4"]);
+        } else {
+            assert!(loaded.is_empty());
+        }
+        assert_eq!(fs::read(paths.catalog_file()).unwrap(), b"not a catalog");
+    }
+
+    #[test]
+    fn php_services_follow_the_os() {
+        let (_root, paths) = standard("registry-os");
+        plant(&paths, "php", "8.5.13-ck1");
+        let php: Vec<_> = ids(&load(&paths).unwrap())
+            .into_iter()
+            .filter(|id| id.starts_with("php-"))
+            .collect();
+        // PHP-FPM is not built on Windows, so only Unix registers a line.
+        if cfg!(windows) {
+            assert!(php.is_empty());
+        } else {
+            assert_eq!(php, ["php-8-5"]);
         }
     }
 }

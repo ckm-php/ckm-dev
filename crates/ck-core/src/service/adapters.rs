@@ -1,0 +1,281 @@
+//! How an installed web-stack runtime becomes a service (M3a).
+//!
+//! One function per runtime name, each building the [`ServiceSpec`] the
+//! supervisor registers: the program under `runtimes/<name>/<version>/bin`,
+//! the generated config under `<data>/config/` (the config module owns
+//! every file name), the fixed port (D15), the stop method and the
+//! timeouts. Nothing here reads the catalog or the network, and no IPC
+//! message ever carries what these functions build: a request names a
+//! registered service id only.
+//!
+//! - **Nginx** stops through `nginx -s quit` and is unprotected: a master
+//!   that will not quit is killed like any other service's process.
+//! - **MySQL** stops through `mysqladmin shutdown` and is the one
+//!   protected service (D20): a stop that times out returns `stop_failed`
+//!   and leaves the database running, so the manager never kills it.
+//! - **PHP-FPM** stops with `SIGQUIT` and is Unix only: PHP-FPM is not
+//!   built on Windows, so there is no Windows stop command to invent.
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use crate::config;
+#[cfg(unix)]
+use crate::error::Error;
+use crate::error::Result;
+use crate::paths::Paths;
+use crate::ports;
+#[cfg(unix)]
+use crate::service::spec::StopSignal;
+use crate::service::spec::{ServiceId, ServiceSpec, StopMethod};
+
+/// How long Nginx may take to accept connections, and to stop after
+/// `nginx -s quit`. The master answers and quits at once.
+const NGINX_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long MySQL may take to accept connections, and to stop after
+/// `mysqladmin shutdown`. A first start builds its datadir and a shutdown
+/// flushes it, so both ends of its life are the slow ones.
+const MYSQL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long PHP-FPM may take to accept connections: the master forks its
+/// first pool before it listens.
+#[cfg(unix)]
+const PHP_FPM_READY_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// How long PHP-FPM may take to stop after `SIGQUIT`. Unprotected, so the
+/// manager kills a pool that ignores the signal after this.
+#[cfg(unix)]
+const PHP_FPM_STOP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The Nginx service of the runtime at `root` (`runtimes/nginx/<version>`):
+/// the master reads the generated `nginx.conf` and listens on the web port
+/// (D15). `-p <data>` is its prefix; every path the config names is
+/// absolute, so the prefix changes nothing it says.
+pub fn nginx(paths: &Paths, root: &Path) -> Result<ServiceSpec> {
+    let program = bin(root, "nginx");
+    let args = nginx_args(paths);
+    let mut stop_args = args.clone();
+    stop_args.extend(["-s".into(), "quit".into()]);
+    Ok(ServiceSpec {
+        id: ServiceId::new("nginx")?,
+        program: program.clone(),
+        args,
+        env: Vec::new(),
+        port: ports::WEB,
+        stop: StopMethod::Command {
+            program,
+            args: stop_args,
+        },
+        protected: false,
+        ready_timeout: NGINX_TIMEOUT,
+        stop_timeout: NGINX_TIMEOUT,
+    })
+}
+
+/// The MySQL service of the runtime at `root` (`runtimes/mysql/<version>`):
+/// `mysqld` starts with the generated `mysql.cnf` as its defaults file and
+/// listens on the fixed MySQL port (D15). Its datadir sits outside
+/// `runtimes/`, so upgrades and uninstalls never touch the databases (see
+/// the generated file).
+///
+/// `mysqladmin shutdown`, the stop helper, connects through the same
+/// defaults file, so it targets this instance and never a port or pidfile
+/// alone. Protected (D20): the manager never kills it.
+pub fn mysql(paths: &Paths, root: &Path) -> Result<ServiceSpec> {
+    let mut defaults = OsString::from("--defaults-file=");
+    defaults.push(config::mysql_cnf_path(paths));
+    Ok(ServiceSpec {
+        id: ServiceId::new("mysql")?,
+        program: bin(root, "mysqld"),
+        args: vec![defaults.clone()],
+        env: Vec::new(),
+        port: ports::MYSQL,
+        stop: StopMethod::Command {
+            program: bin(root, "mysqladmin"),
+            args: vec![defaults, "shutdown".into()],
+        },
+        protected: true,
+        ready_timeout: MYSQL_TIMEOUT,
+        stop_timeout: MYSQL_TIMEOUT,
+    })
+}
+
+/// The PHP-FPM service of one installed PHP line (Unix only: PHP-FPM is
+/// not built on Windows). `line` is the minor line ("8.5") and `root` the
+/// folder of the line's newest installed patch, exactly what the config
+/// module rendered for that line.
+///
+/// FPM runs in the foreground (D24) with the line's pool and ini, on the
+/// line's fixed port. `SIGQUIT` is FPM's own graceful stop: the master
+/// drains its workers before it exits.
+#[cfg(unix)]
+pub fn php_fpm(paths: &Paths, line: &str, root: &Path) -> Result<ServiceSpec> {
+    let port = ports::php_fpm(line).ok_or_else(|| {
+        Error::Internal(format!(
+            "PHP {line} has no fixed PHP-FPM port; ports are never assigned silently (D15)"
+        ))
+    })?;
+    Ok(ServiceSpec {
+        id: config::fpm_service_id(line),
+        program: bin(root, "php-fpm"),
+        args: vec![
+            "-p".into(),
+            paths.data.as_os_str().to_owned(),
+            "-y".into(),
+            config::php_fpm_conf_path(paths, line).into_os_string(),
+            "-c".into(),
+            config::php_ini_path(paths, line).into_os_string(),
+            "-F".into(),
+        ],
+        env: Vec::new(),
+        port,
+        stop: StopMethod::Signal(StopSignal::Quit),
+        protected: false,
+        ready_timeout: PHP_FPM_READY_TIMEOUT,
+        stop_timeout: PHP_FPM_STOP_TIMEOUT,
+    })
+}
+
+/// `nginx -p <data> -c <data>/config/nginx.conf`: the run arguments of the
+/// Nginx master, which its stop command repeats with `-s quit`.
+fn nginx_args(paths: &Paths) -> Vec<OsString> {
+    vec![
+        "-p".into(),
+        paths.data.as_os_str().to_owned(),
+        "-c".into(),
+        config::nginx_conf_path(paths).into_os_string(),
+    ]
+}
+
+/// `<root>/bin/<name>`: a service program always sits in its own runtime's
+/// `bin/`, never on `PATH` (a spec's environment carries none).
+fn bin(root: &Path, name: &str) -> PathBuf {
+    root.join("bin").join(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::paths::Profile;
+    #[cfg(unix)]
+    use crate::service::spec::StopSignal;
+    /// A standard profile whose paths are absolute on every OS.
+    fn fixture() -> Paths {
+        let base = std::env::temp_dir().join("ck-adapters");
+        Paths {
+            home: base.join("home"),
+            data: base.join("data"),
+            profile: Profile::Standard,
+        }
+    }
+
+    /// `spec.args[i]` as text, for assertions.
+    fn arg(spec: &ServiceSpec, index: usize) -> String {
+        spec.args[index].to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn nginx_runs_the_generated_conf_and_quits_through_it() {
+        let paths = fixture();
+        let root = paths.data.join("runtimes").join("nginx").join("1.27.3");
+        let spec = nginx(&paths, &root).unwrap();
+
+        assert_eq!(spec.id.as_str(), "nginx");
+        assert_eq!(spec.program, root.join("bin").join("nginx"));
+        assert_eq!(spec.port, ports::WEB);
+        assert!(!spec.protected);
+        assert_eq!(spec.ready_timeout, NGINX_TIMEOUT);
+        assert_eq!(spec.stop_timeout, NGINX_TIMEOUT);
+        let conf = config::nginx_conf_path(&paths)
+            .to_string_lossy()
+            .into_owned();
+        let data = paths.data.to_string_lossy().into_owned();
+        for (index, want) in ["-p", &data, "-c", &conf].into_iter().enumerate() {
+            assert_eq!(arg(&spec, index), want);
+        }
+        // The stop command is the same run, asking for a quit.
+        let StopMethod::Command { program, args } = &spec.stop else {
+            panic!("nginx stops through a command: {:?}", spec.stop);
+        };
+        assert_eq!(*program, spec.program);
+        assert_eq!(args.len(), spec.args.len() + 2);
+        for (index, want) in ["-p", &data, "-c", &conf, "-s", "quit"]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(args[index].to_string_lossy(), want);
+        }
+        spec.validate().unwrap();
+    }
+
+    #[test]
+    fn mysql_starts_and_stops_through_one_defaults_file() {
+        let paths = fixture();
+        let root = paths.data.join("runtimes").join("mysql").join("8.4.3");
+        let spec = mysql(&paths, &root).unwrap();
+
+        assert_eq!(spec.id.as_str(), "mysql");
+        assert_eq!(spec.program, root.join("bin").join("mysqld"));
+        assert_eq!(spec.port, ports::MYSQL);
+        assert!(spec.protected, "the manager must never kill a database");
+        assert_eq!(spec.ready_timeout, MYSQL_TIMEOUT);
+        assert_eq!(spec.stop_timeout, MYSQL_TIMEOUT);
+        let defaults = format!(
+            "--defaults-file={}",
+            config::mysql_cnf_path(&paths).display()
+        );
+        assert_eq!(arg(&spec, 0), defaults);
+        let StopMethod::Command { program, args } = &spec.stop else {
+            panic!("mysql stops through a command: {:?}", spec.stop);
+        };
+        assert_eq!(*program, root.join("bin").join("mysqladmin"));
+        assert_eq!(args.len(), 2);
+        assert_eq!(args[0].to_string_lossy(), defaults);
+        assert_eq!(args[1].to_string_lossy(), "shutdown");
+        spec.validate().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn php_fpm_runs_the_lines_pool_in_the_foreground_on_its_fixed_port() {
+        let paths = fixture();
+        let root = paths.data.join("runtimes").join("php").join("8.5.13-ck1");
+        let spec = php_fpm(&paths, "8.5", &root).unwrap();
+
+        assert_eq!(spec.id.as_str(), "php-8-5");
+        assert_eq!(spec.program, root.join("bin").join("php-fpm"));
+        assert_eq!(spec.port, ports::php_fpm("8.5").unwrap());
+        assert!(!spec.protected);
+        assert_eq!(spec.ready_timeout, PHP_FPM_READY_TIMEOUT);
+        assert_eq!(spec.stop_timeout, PHP_FPM_STOP_TIMEOUT);
+        let data = paths.data.to_string_lossy().into_owned();
+        let pool = config::php_fpm_conf_path(&paths, "8.5")
+            .to_string_lossy()
+            .into_owned();
+        let ini = config::php_ini_path(&paths, "8.5")
+            .to_string_lossy()
+            .into_owned();
+        for (index, want) in ["-p", &data, "-y", &pool, "-c", &ini, "-F"]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(arg(&spec, index), want);
+        }
+        assert_eq!(spec.stop, StopMethod::Signal(StopSignal::Quit));
+        spec.validate().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn php_fpm_refuses_a_line_without_a_fixed_port() {
+        let paths = fixture();
+        let root = paths.data.join("runtimes").join("php");
+        let result = php_fpm(&paths, "8.6", &root);
+        assert!(
+            matches!(result, Err(Error::Internal(ref message)) if message.contains("PHP 8.6")),
+            "{result:?}"
+        );
+    }
+}

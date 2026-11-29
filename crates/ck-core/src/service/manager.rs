@@ -4,9 +4,10 @@
 //! 1. Port check: bind `127.0.0.1:port` and drop it; on macOS and Windows also
 //!    try a connect. Busy gives `port_in_use`; the port is never changed.
 //! 2. Spawn with an argument list and a cleared environment plus a short
-//!    allow-list, in its own process group (Unix) or a kill-on-close Job
-//!    (Windows). If Job setup fails, no restart is allowed until the child
-//!    is confirmed gone. Output goes to the service's log.
+//!    allow-list, in its own process group (Unix) or a Job (Windows). An
+//!    unprotected service gets a kill-on-close Job; a protected one a Job
+//!    with no such limit. If Job setup fails, no restart is allowed until
+//!    the child is confirmed gone. Output goes to the service's log.
 //! 3. Write the identity record.
 //! 4. Readiness: a TCP connect every [`READY_POLL_INTERVAL`] while the child is
 //!    alive, up to the spec's `ready_timeout`.
