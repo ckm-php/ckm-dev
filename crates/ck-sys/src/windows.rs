@@ -1012,15 +1012,19 @@ mod tests {
         format!("{prefix}-{}-{nanos}", std::process::id())
     }
 
-    #[tokio::test]
-    async fn a_suspended_child_exits_only_after_resume() {
+    fn suspended_exit_child() -> Child {
         let cmd = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\cmd.exe");
-        let mut child = Command::new(cmd)
+        Command::new(cmd)
             .args(["/d", "/c", "exit", "0"])
             .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
             .kill_on_drop(true)
             .spawn()
-            .unwrap();
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_suspended_child_exits_only_after_resume() {
+        let mut child = suspended_exit_child();
         assert!(child.try_wait().unwrap().is_none());
 
         resume_initial_thread(child.id().unwrap()).unwrap();
@@ -1031,70 +1035,45 @@ mod tests {
         assert!(status.success(), "{status}");
     }
 
-    /// A suspended `cmd` that stays alive for about a minute once resumed:
-    /// `ping` to loopback, one echo a second. It needs no console or network.
-    fn sleeping_command() -> Command {
-        let cmd = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\cmd.exe");
-        let mut command = Command::new(cmd);
-        command
-            .args(["/d", "/c", "ping -n 60 127.0.0.1 > nul"])
-            .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
-            .kill_on_drop(true);
-        command
-    }
-
     #[tokio::test]
     async fn a_protected_child_survives_its_job_handle_closing() {
         let job = Job::protected().unwrap();
-        let mut child = sleeping_command().spawn().unwrap();
+        let mut child = suspended_exit_child();
         let pid = child.id().unwrap();
         job.assign(&child).unwrap();
-        resume_initial_thread(pid).unwrap();
-
-        // Give it a moment to start running, then close the Job's last handle.
-        time::sleep(Duration::from_millis(300)).await;
-        assert!(
-            child.try_wait().unwrap().is_none(),
-            "the child exited before its Job closed"
-        );
         drop(job);
 
-        time::sleep(Duration::from_secs(1)).await;
         assert!(
-            child.try_wait().unwrap().is_none(),
+            time::timeout(Duration::from_secs(1), child.wait())
+                .await
+                .is_err(),
             "a protected child died when its Job handle closed"
         );
 
-        child.start_kill().unwrap();
-        time::timeout(Duration::from_secs(10), child.wait())
+        resume_initial_thread(pid).unwrap();
+        let status = time::timeout(Duration::from_secs(10), child.wait())
             .await
-            .expect("the child did not exit after being killed")
+            .expect("the resumed child should exit")
             .unwrap();
+        assert!(status.success(), "{status}");
     }
 
     #[tokio::test]
     async fn an_unprotected_child_dies_when_its_job_handle_closes() {
         let job = Job::kill_on_close().unwrap();
-        let mut child = sleeping_command().spawn().unwrap();
-        let pid = child.id().unwrap();
+        let mut child = suspended_exit_child();
         job.assign(&child).unwrap();
-        resume_initial_thread(pid).unwrap();
-
-        time::sleep(Duration::from_millis(300)).await;
         assert!(
             child.try_wait().unwrap().is_none(),
             "the child exited before its Job closed"
         );
+        // The suspended child cannot exit on its own, regardless of exit code.
         drop(job);
 
-        let status = time::timeout(Duration::from_secs(10), child.wait())
+        time::timeout(Duration::from_secs(10), child.wait())
             .await
             .expect("an unprotected child should die with its Job handle")
             .unwrap();
-        assert!(
-            !status.success(),
-            "an unprotected child survived its Job handle"
-        );
     }
 
     #[test]
