@@ -52,7 +52,7 @@ enum Command {
         #[command(flatten)]
         flag: JsonFlag,
     },
-    /// Install and select a newer patch of an installed PHP line (Linux and macOS).
+    /// Install and select a newer PHP patch or Nginx version (Linux and macOS).
     #[cfg(feature = "net")]
     Update {
         name: String,
@@ -60,7 +60,7 @@ enum Command {
         #[command(flatten)]
         flag: JsonFlag,
     },
-    /// Select an installed PHP patch, including a rollback (Linux and macOS).
+    /// Select an installed PHP or Nginx version, including a rollback (Linux and macOS).
     #[cfg(feature = "net")]
     Use {
         name: String,
@@ -68,7 +68,7 @@ enum Command {
         #[command(flatten)]
         flag: JsonFlag,
     },
-    /// Remove an installed PHP patch (Linux and macOS).
+    /// Remove an installed PHP or Nginx version (Linux and macOS).
     #[cfg(feature = "net")]
     Uninstall {
         name: String,
@@ -189,7 +189,7 @@ async fn dispatch(command: Command, paths: Paths) -> Result<()> {
             version,
             flag,
         } => {
-            ck_core::runtime::select_php(&paths, &name, &version)?;
+            ck_core::runtime::select(&paths, &name, &version)?;
             commands::print_runtime_change(&name, &version, "selected", flag.json)
         }
         #[cfg(feature = "net")]
@@ -198,7 +198,7 @@ async fn dispatch(command: Command, paths: Paths) -> Result<()> {
             version,
             flag,
         } => {
-            ck_core::runtime::uninstall_php(&paths, &name, &version)?;
+            ck_core::runtime::uninstall(&paths, &name, &version)?;
             commands::print_runtime_change(&name, &version, "uninstalled", flag.json)
         }
         #[cfg(feature = "net")]

@@ -460,6 +460,9 @@ mod windows {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    mod nginx;
+
     use std::sync::Barrier;
     use std::thread;
     use std::time::{Duration, UNIX_EPOCH};
@@ -496,8 +499,8 @@ mod tests {
     }
 
     /// On the first-hop host, so the policy lets the fake answer it.
-    fn url(version: &str) -> String {
-        format!("https://github.com/example/runtimes/releases/download/v1/php-{version}.tar.gz")
+    fn artifact_url(name: &str, version: &str) -> String {
+        format!("https://github.com/example/runtimes/releases/download/v1/{name}-{version}.tar.gz")
     }
 
     /// A tar.gz holding `bin/tool`, whose contents are `text`.
@@ -526,10 +529,14 @@ mod tests {
 
     impl Setup {
         fn new(versions: &[(&str, Vec<u8>)]) -> Self {
+            Self::for_runtime("php", versions)
+        }
+
+        fn for_runtime(name: &str, versions: &[(&str, Vec<u8>)]) -> Self {
             let root = TempDir::new("install");
             let paths = Paths {
                 home: root.path().to_path_buf(),
-                data: root.path().join("data"),
+                data: root.path().join("data with spaces"),
                 profile: Profile::Isolated,
             };
             layout::ensure(&paths).unwrap();
@@ -539,14 +546,15 @@ mod tests {
             let runtimes = versions
                 .iter()
                 .map(|(version, bytes)| {
-                    transport.reply(&url(version), FakeReply::ok(bytes.clone()));
+                    let url = artifact_url(name, version);
+                    transport.reply(&url, FakeReply::ok(bytes.clone()));
                     test_signing::runtime(
-                        "php",
+                        name,
                         version,
                         json!([test_signing::artifact(
                             platform.os.as_str(),
                             platform.arch.as_str(),
-                            &url(version),
+                            &url,
                             "tar.gz",
                             bytes,
                         )]),
@@ -607,7 +615,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn php_lifecycle_preserves_selection_across_staging_failure_and_rollback() {
-        use crate::runtime::{installed_with_selection, select_php, uninstall_php};
+        use crate::runtime::{
+            installed_with_selection, select as select_php, uninstall as uninstall_php,
+        };
         use crate::supervisor::registry;
 
         let _spawns = test_support::spawn_guard();
@@ -654,14 +664,15 @@ mod tests {
         assert!(service.update("php", old, || at(NOW)).is_err());
         assert_eq!(setup.requests(), requests);
 
+        let latest_url = artifact_url("php", latest);
         setup
             .transport
-            .reply(&url(latest), FakeReply::ok(Vec::new()));
+            .reply(&latest_url, FakeReply::ok(Vec::new()));
         assert!(service.update("php", latest, || at(NOW)).is_err());
         assert_selected(staged);
         setup
             .transport
-            .reply(&url(latest), FakeReply::ok(archive(latest)));
+            .reply(&latest_url, FakeReply::ok(archive(latest)));
         service.update("php", latest, || at(NOW)).unwrap();
         assert_selected(latest);
 
@@ -679,7 +690,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn php_maintenance_refuses_a_busy_supervisor_or_a_leftover_service_record() {
-        use crate::runtime::{select_php, uninstall_php};
+        use crate::runtime::{select as select_php, uninstall as uninstall_php};
         use crate::service::ServiceId;
         use crate::supervisor::lock::InstanceLock;
 

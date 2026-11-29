@@ -15,8 +15,20 @@ ck_require_cmd gh jq
   ck_die "release drafts: not on main at the checked commit"
 [[ ${GITHUB_RUN_ID:-} =~ ^[1-9][0-9]*$ && ${GITHUB_RUN_ATTEMPT:-} =~ ^[1-9][0-9]*$ ]] ||
   ck_die "release drafts: invalid workflow run"
-[[ ${TAGS:-} =~ ^php-[0-9]+\.[0-9]+\.[0-9]+-ck[1-9][0-9]*(\ php-[0-9]+\.[0-9]+\.[0-9]+-ck[1-9][0-9]*)*$ ]] ||
-  ck_die "release drafts: invalid release tag set"
+rd_runtime=${RELEASE_RUNTIME:-php}
+rd_version_re='[0-9]+\.[0-9]+\.[0-9]+-ck[1-9][0-9]*'
+case "$rd_runtime" in
+  php)
+    rd_title=PHP
+    rd_tags_re="^php-$rd_version_re( php-$rd_version_re)*$"
+    ;;
+  nginx)
+    rd_title=Nginx
+    rd_tags_re="^nginx-$rd_version_re$"
+    ;;
+  *) ck_die "release drafts: unsupported runtime" ;;
+esac
+[[ ${TAGS:-} =~ $rd_tags_re ]] || ck_die "release drafts: invalid release tag set"
 
 rd_repo="repos/$GITHUB_REPOSITORY"
 rd_state="${RUNNER_TEMP:?}/release-ids"
@@ -58,7 +70,7 @@ rd_preflight() {
   for tag in $TAGS; do
     # A leftover immutable-release draft may list its temporary tag, not
     # its intended one. Its release title is still the one we gave it.
-    if awk -F '\t' -v tag="$tag" -v title="PHP ${tag#php-}" \
+    if awk -F '\t' -v tag="$tag" -v title="$rd_title ${tag#"$rd_runtime"-}" \
       '$1 == tag || $2 == title { found=1 } END { exit !found }' <<<"$releases"; then
       ck_die "release drafts: a release or draft for $tag already exists"
     fi
@@ -70,21 +82,21 @@ rd_create() {
   local tag version notes reply id
   mkdir -m 700 "$rd_state"
   for tag in $TAGS; do
-    version=${tag#php-}
+    version=${tag#"$rd_runtime"-}
     notes="$RUNNER_TEMP/notes-$tag.md"
     {
-      echo "PHP $version for Linux x86_64 and macOS on Apple Silicon, built by CK Dev's CI."
+      echo "$rd_title $version for Linux x86_64 and macOS on Apple Silicon, built by CK Dev's CI."
       echo
       echo "- Build run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$RUN_ID"
       echo "- Commit: $COMMIT"
       echo "- Attestation: $ATTESTATION_URL"
       echo
-      echo "Check an archive with \`gh attestation verify <file> --repo $GITHUB_REPOSITORY --signer-workflow $GITHUB_REPOSITORY/.github/workflows/php-publish.yml\` and against \`SHA256SUMS\`."
+      echo "Check an archive with \`gh attestation verify <file> --repo $GITHUB_REPOSITORY --signer-workflow $GITHUB_REPOSITORY/.github/workflows/$rd_runtime-publish.yml\` and against \`SHA256SUMS\`."
       echo
       rd_marker "$tag"
     } >"$notes"
     reply=$(gh api "$rd_repo/releases" --method POST -F draft=true -f make_latest=false \
-      -f "tag_name=$tag" -f "target_commitish=$COMMIT" -f "name=PHP $version" -F "body=@$notes")
+      -f "tag_name=$tag" -f "target_commitish=$COMMIT" -f "name=$rd_title $version" -F "body=@$notes")
     id=$(jq -er '.id | select(type == "number")' <<<"$reply")
     [[ $id =~ $rd_digits ]] || ck_die "release drafts: invalid creation response ID for $tag"
     printf '%s\n' "$id" >"$rd_state/$tag"

@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::config;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::install::{self, InstalledRuntime};
 use crate::paths::{Paths, Profile};
 use crate::service::adapters;
@@ -117,7 +117,7 @@ fn real(paths: &Paths) -> Result<Vec<ServiceSpec>> {
     for line in config::php_lines(paths, &installed)? {
         specs.push(adapters::php_fpm(paths, &line.line, &line.root)?);
     }
-    if let Some(nginx) = newest(&installed, "nginx") {
+    if let Some(nginx) = selected_nginx(paths, &installed)? {
         specs.push(adapters::nginx(
             paths,
             &paths.runtime_dir(&nginx.name, &nginx.version),
@@ -127,6 +127,34 @@ fn real(paths: &Paths) -> Result<Vec<ServiceSpec>> {
         spec.validate()?;
     }
     Ok(specs)
+}
+
+pub(crate) fn nginx_selection_path(paths: &Paths) -> PathBuf {
+    paths.state_dir().join("nginx.active")
+}
+
+pub(crate) fn selected_nginx<'a>(
+    paths: &Paths,
+    installed: &'a [InstalledRuntime],
+) -> Result<Option<&'a InstalledRuntime>> {
+    let newest = newest(installed, "nginx");
+    if newest.is_none() || !cfg!(unix) {
+        return Ok(newest);
+    }
+    let path = nginx_selection_path(paths);
+    let Some(selected) = config::read_selection(&path)? else {
+        return Ok(newest);
+    };
+    let selected = installed
+        .iter()
+        .find(|runtime| runtime.name.as_str() == "nginx" && runtime.version == selected)
+        .ok_or_else(|| {
+            Error::Internal(format!(
+                "{} does not select an installed Nginx version",
+                path.display()
+            ))
+        })?;
+    Ok(Some(selected))
 }
 
 /// The installed version of `name` to run, when any is installed: the

@@ -7,19 +7,20 @@
 //! any catalog request, so installed runtimes keep working when the catalog is
 //! expired or no longer lists them.
 
+use std::path::PathBuf;
 use std::time::SystemTime;
 use std::{fs, io};
 
 use crate::catalog;
 use crate::catalog::schema::{RuntimeName, RuntimeVersion};
 use crate::catalog::trust::Trust;
-use crate::config::{self, PhpVersion};
+use crate::config::{self, PatchVersion};
 use crate::download::transport::Transport;
 use crate::install::{self, InstallOutcome, InstalledRuntime};
 use crate::layout;
 use crate::paths::Paths;
 use crate::service::spec::ServiceId;
-use crate::supervisor::lock::InstanceLock;
+use crate::supervisor::{lock::InstanceLock, registry};
 use crate::{Error, Result};
 
 /// One runtime install path over an isolated profile.
@@ -64,50 +65,51 @@ impl<'a> RuntimeService<'a> {
         if let Some(path) = install::installed_path(self.paths, &name, &version)? {
             return Ok(InstallOutcome::AlreadyPresent(path));
         }
-        if cfg!(unix) && name.as_str() == "php" {
-            let line = php_version(&name, &version)?.line();
-            let _lock = php_maintenance(self.paths, &line)?;
+        if cfg!(unix) && matches!(name.as_str(), "php" | "nginx") {
+            let (slot, _) = VersionSlot::new(&name, &version)?;
+            let _lock = maintenance_lock(self.paths, &slot)?;
             if let Some(path) = install::installed_path(self.paths, &name, &version)? {
                 return Ok(InstallOutcome::AlreadyPresent(path));
             }
-            if let Some(current) = selected_in_line(self.paths, &line)? {
-                // Pin the existing default before another patch can appear.
-                write_selection(self.paths, &line, &current)?;
+            let installed = install::installed(self.paths)?;
+            if let Some(current) = slot.selected(self.paths, &installed)? {
+                // Pin the existing default before another version can appear.
+                write_selection(self.paths, &slot, &current)?;
             }
             return self.install_version(&name, &version, clock);
         }
         self.install_version(&name, &version, clock)
     }
 
-    /// Stages and selects a newer patch of an already installed PHP line.
+    /// Stages and selects a newer Nginx version or a patch of an installed PHP line.
     pub fn update<F>(&self, name: &str, version: &str, clock: F) -> Result<()>
     where
         F: Fn() -> SystemTime,
     {
         let name = RuntimeName::new(name)?;
         let version = RuntimeVersion::new(version)?;
-        let target = php_version(&name, &version)?;
-        let line = target.line();
-        let _lock = php_maintenance(self.paths, &line)?;
-        let current = selected_in_line(self.paths, &line)?.ok_or_else(|| {
+        let (slot, target) = VersionSlot::new(&name, &version)?;
+        let _lock = maintenance_lock(self.paths, &slot)?;
+        let installed = install::installed(self.paths)?;
+        let current = slot.selected(self.paths, &installed)?.ok_or_else(|| {
             Error::Internal(format!(
-                "PHP {line} is not installed; use `ck install php {version}` first"
+                "{name} is not installed for this version; use `ck install {name} {version}` first"
             ))
         })?;
         if current == version {
             return Ok(());
         }
-        if target <= php_version(&name, &current)? {
+        if target <= version_number(&name, &current)? {
             return Err(Error::Internal(format!(
-                "PHP {version} is not newer than {current}; use `ck use php {version}` to roll back"
+                "{name} {version} is not newer than {current}; use `ck use {name} {version}` to roll back"
             )));
         }
 
         // Persist the old selection first so even an interrupted update
         // inherits it when the supervisor next starts.
-        write_selection(self.paths, &line, &current)?;
+        write_selection(self.paths, &slot, &current)?;
         self.install_version(&name, &version, clock)?;
-        write_selection(self.paths, &line, &version)
+        write_selection(self.paths, &slot, &version)
     }
 
     fn install_version<F>(
@@ -138,12 +140,12 @@ impl<'a> RuntimeService<'a> {
     }
 }
 
-/// Selects an installed PHP patch without using the catalog.
-pub fn select_php(paths: &Paths, name: &str, version: &str) -> Result<()> {
+/// Selects an installed PHP patch or Nginx version without using the catalog.
+pub fn select(paths: &Paths, name: &str, version: &str) -> Result<()> {
     let name = RuntimeName::new(name)?;
     let version = RuntimeVersion::new(version)?;
-    let line = php_version(&name, &version)?.line();
-    let _lock = php_maintenance(paths, &line)?;
+    let (slot, _) = VersionSlot::new(&name, &version)?;
+    let _lock = maintenance_lock(paths, &slot)?;
     let installed = install::installed(paths)?;
     if !installed
         .iter()
@@ -154,40 +156,33 @@ pub fn select_php(paths: &Paths, name: &str, version: &str) -> Result<()> {
             version: version.to_string(),
         });
     }
-    write_selection(paths, &line, &version)
+    write_selection(paths, &slot, &version)
 }
 
-/// Removes a PHP patch without using the catalog. Removing a selected patch
+/// Removes a PHP patch or Nginx version offline. Removing a selected version
 /// with siblings requires an explicit switch first.
-pub fn uninstall_php(paths: &Paths, name: &str, version: &str) -> Result<()> {
+pub fn uninstall(paths: &Paths, name: &str, version: &str) -> Result<()> {
     let name = RuntimeName::new(name)?;
     let version = RuntimeVersion::new(version)?;
-    let target = php_version(&name, &version)?;
-    let line = target.line();
-    let _lock = php_maintenance(paths, &line)?;
+    let (slot, _) = VersionSlot::new(&name, &version)?;
+    let _lock = maintenance_lock(paths, &slot)?;
     let installed = install::installed(paths)?;
-    let mut patches = installed.iter().filter(|runtime| {
-        runtime.name == name
-            && PhpVersion::parse(runtime.version.as_str()).is_some_and(|patch| patch.line() == line)
-    });
-    if !patches.clone().any(|runtime| runtime.version == version) {
+    let mut versions = installed.iter().filter(|runtime| slot.includes(runtime));
+    if !versions.clone().any(|runtime| runtime.version == version) {
         return Err(Error::NotInstalled {
             name: name.to_string(),
             version: version.to_string(),
         });
     }
-    if config::php_lines(paths, &installed)?
-        .iter()
-        .any(|selected| selected.version == version)
-    {
-        if patches.nth(1).is_some() {
+    if slot.selected(paths, &installed)?.as_ref() == Some(&version) {
+        if versions.nth(1).is_some() {
             return Err(Error::Internal(format!(
-                "PHP {version} is selected; use `ck use php <version>` to select another patch first"
+                "{name} {version} is selected; use `ck use {name} <version>` to select another version first"
             )));
         }
         // Clear before removal: if removal fails, the only installed patch
         // remains selected by default. A later fresh install has no stale pin.
-        let path = config::php_selection_path(paths, &line);
+        let path = slot.selection_path(paths);
         match fs::remove_file(&path) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -197,68 +192,141 @@ pub fn uninstall_php(paths: &Paths, name: &str, version: &str) -> Result<()> {
     install::uninstall(paths, &name, &version)
 }
 
-/// Lists installed versions, marking the patch selected for each PHP line.
+/// Lists installed versions, marking the selected PHP patches and Nginx version.
 pub fn installed_with_selection(paths: &Paths) -> Result<Vec<(InstalledRuntime, bool)>> {
-    let installed = install::installed(paths)?;
-    let selected = if cfg!(unix) {
-        config::php_lines(paths, &installed)?
-    } else {
-        Vec::new()
+    let mut installed = install::installed(paths)?;
+    let (php, nginx) = match selected_versions(paths, &installed) {
+        Ok(selected) => selected,
+        Err(error) => {
+            // An update can publish its new selection just after the first
+            // directory scan. Retry only if the installed versions changed.
+            let refreshed = install::installed(paths)?;
+            if refreshed == installed {
+                return Err(error);
+            }
+            installed = refreshed;
+            selected_versions(paths, &installed)?
+        }
     };
     Ok(installed
         .into_iter()
         .map(|runtime| {
-            let active = runtime.name.as_str() == "php"
-                && selected.iter().any(|line| line.version == runtime.version);
+            let active = match runtime.name.as_str() {
+                "php" => php.iter().any(|line| line.version == runtime.version),
+                "nginx" => nginx.as_ref() == Some(&runtime.version),
+                _ => false,
+            };
             (runtime, active)
         })
         .collect())
 }
 
-fn php_version(name: &RuntimeName, version: &RuntimeVersion) -> Result<PhpVersion> {
-    if !cfg!(unix) || name.as_str() != "php" {
-        return Err(Error::Internal(
-            "this operation is available only for PHP on Linux and macOS".to_owned(),
-        ));
+fn selected_versions(
+    paths: &Paths,
+    installed: &[InstalledRuntime],
+) -> Result<(Vec<config::PhpLine>, Option<RuntimeVersion>)> {
+    if !cfg!(unix) {
+        return Ok((Vec::new(), None));
     }
-    let parsed = PhpVersion::parse(version.as_str())
-        .ok_or_else(|| Error::Internal(format!("PHP {version} must be an exact patch version")))?;
-    config::check_php_port(&parsed.line())?;
-    Ok(parsed)
+    Ok((
+        config::php_lines(paths, installed)?,
+        registry::selected_nginx(paths, installed)?.map(|runtime| runtime.version.clone()),
+    ))
 }
 
-fn php_maintenance(paths: &Paths, line: &str) -> Result<InstanceLock> {
+enum VersionSlot {
+    Php(String),
+    Nginx,
+}
+
+impl VersionSlot {
+    fn new(name: &RuntimeName, version: &RuntimeVersion) -> Result<(Self, PatchVersion)> {
+        if !cfg!(unix) || !matches!(name.as_str(), "php" | "nginx") {
+            return Err(Error::Internal(
+                "this operation is available only for PHP and Nginx on Linux and macOS".to_owned(),
+            ));
+        }
+        let parsed = version_number(name, version)?;
+        let slot = if name.as_str() == "php" {
+            let line = parsed.line();
+            config::check_php_port(&line)?;
+            Self::Php(line)
+        } else {
+            Self::Nginx
+        };
+        Ok((slot, parsed))
+    }
+
+    fn includes(&self, runtime: &InstalledRuntime) -> bool {
+        match self {
+            Self::Php(line) => {
+                runtime.name.as_str() == "php"
+                    && PatchVersion::parse(runtime.version.as_str())
+                        .is_some_and(|version| version.line() == *line)
+            }
+            Self::Nginx => runtime.name.as_str() == "nginx",
+        }
+    }
+
+    fn selected(
+        &self,
+        paths: &Paths,
+        installed: &[InstalledRuntime],
+    ) -> Result<Option<RuntimeVersion>> {
+        match self {
+            Self::Php(line) => Ok(config::php_lines(paths, installed)?
+                .into_iter()
+                .find(|selected| selected.line == *line)
+                .map(|selected| selected.version)),
+            Self::Nginx => Ok(registry::selected_nginx(paths, installed)?
+                .map(|selected| selected.version.clone())),
+        }
+    }
+
+    fn selection_path(&self, paths: &Paths) -> PathBuf {
+        match self {
+            Self::Php(line) => config::php_selection_path(paths, line),
+            Self::Nginx => registry::nginx_selection_path(paths),
+        }
+    }
+
+    fn service_id(&self) -> Result<ServiceId> {
+        match self {
+            Self::Php(line) => ServiceId::new(format!("php-{}", line.replace('.', "-"))),
+            Self::Nginx => ServiceId::new("nginx"),
+        }
+    }
+}
+
+fn version_number(name: &RuntimeName, version: &RuntimeVersion) -> Result<PatchVersion> {
+    PatchVersion::parse(version.as_str())
+        .ok_or_else(|| Error::Internal(format!("{name} {version} must be an exact patch version")))
+}
+
+fn maintenance_lock(paths: &Paths, slot: &VersionSlot) -> Result<InstanceLock> {
     layout::ensure(paths)?;
     let lock = InstanceLock::try_acquire(paths)?.ok_or_else(|| {
         Error::Internal(
-            "PHP maintenance requires a stopped supervisor; run `ck supervisor stop` and try again"
+            "runtime maintenance requires a stopped supervisor; run `ck supervisor stop` and try again"
                 .to_owned(),
         )
     })?;
-    let id = ServiceId::new(format!("php-{}", line.replace('.', "-")))?;
+    let id = slot.service_id()?;
     let record = paths.record_file(&id);
     match fs::symlink_metadata(&record) {
         // A prior supervisor crash can leave a service alive after the lock
         // is released. Let the normal adoption path reconcile its record.
         Ok(_) => Err(Error::Internal(format!(
-            "{id} still has a service record; run `ck start {id}` and `ck supervisor stop` before PHP maintenance"
+            "{id} still has a service record; run `ck start {id}` and `ck supervisor stop` before runtime maintenance"
         ))),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(lock),
         Err(e) => Err(Error::io("inspect", record, e)),
     }
 }
 
-fn selected_in_line(paths: &Paths, line: &str) -> Result<Option<RuntimeVersion>> {
-    let installed = install::installed(paths)?;
-    Ok(config::php_lines(paths, &installed)?
-        .into_iter()
-        .find(|selected| selected.line == line)
-        .map(|selected| selected.version))
-}
-
-fn write_selection(paths: &Paths, line: &str, version: &RuntimeVersion) -> Result<()> {
+fn write_selection(paths: &Paths, slot: &VersionSlot, version: &RuntimeVersion) -> Result<()> {
     layout::write_atomic(
-        &config::php_selection_path(paths, line),
+        &slot.selection_path(paths),
         format!("{version}\n").as_bytes(),
     )
 }

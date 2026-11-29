@@ -1,0 +1,108 @@
+name: Nginx build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nginx-build-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: Build and smoke-test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: linux, arch: x86_64, runner: ubuntu-24.04 }
+          - { os: macos, arch: aarch64, runner: macos-15 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    steps:
+      - name: Require main
+        run: test "$GITHUB_REF" = refs/heads/main
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build the release tool
+        run: |
+          rustup toolchain install
+          cargo build -p ck-release --release --locked
+
+      - name: Build and audit Nginx
+        env:
+          CK_RELEASE_BIN: ${{ github.workspace }}/target/release/ck-release
+        run: bash build/nginx/build.sh "$RUNNER_TEMP/nginx"
+
+      - name: Install and run the packed Nginx
+        id: smoke
+        env:
+          TARGET: ${{ matrix.os }}-${{ matrix.arch }}
+        run: |
+          version=$(cat build/nginx/version)
+          stem="$RUNNER_TEMP/nginx/nginx-$version-$TARGET"
+          CK_NGINX_ARCHIVE="$stem.tar.gz" CK_NGINX_DESCRIPTOR="$stem.json" \
+            cargo test -p ck-core --locked nginx_candidate_runs_through_the_service_manager -- --ignored --nocapture
+          echo "archive=$stem.tar.gz" >>"$GITHUB_OUTPUT"
+          echo "descriptor=$stem.json" >>"$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nginx-${{ matrix.os }}-${{ github.run_attempt }}
+          path: |
+            ${{ steps.smoke.outputs.archive }}
+            ${{ steps.smoke.outputs.descriptor }}
+          if-no-files-found: error
+          compression-level: 0
+
+  release-set:
+    name: Check the complete candidate
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: nginx-*-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/parts
+
+      - name: Check and pack the release set
+        run: |
+          rustup toolchain install
+          cargo build -p ck-release --release --locked
+          tag="nginx-$(cat build/nginx/version)"
+          dir="$RUNNER_TEMP/release-set/$tag"
+          mkdir -p "$dir"
+          for platform in linux-x86_64 macos-aarch64; do
+            source="$RUNNER_TEMP/parts/nginx-${platform%-*}-$GITHUB_RUN_ATTEMPT"
+            stem="$tag-$platform"
+            actual=$(find "$source" -mindepth 1 -maxdepth 1 -printf '%f\n' | LC_ALL=C sort)
+            expected=$(printf '%s\n' "$stem.json" "$stem.tar.gz")
+            [[ "$actual" == "$expected" ]]
+            for file in "$stem.json" "$stem.tar.gz"; do
+              [[ -f "$source/$file" && ! -L "$source/$file" && ! -e "$dir/$file" ]]
+              cp -- "$source/$file" "$dir/$file"
+            done
+          done
+          (cd "$dir" && LC_ALL=C sha256sum "$tag-linux-x86_64.tar.gz" "$tag-macos-aarch64.tar.gz" >SHA256SUMS)
+          CK_RELEASE_BIN="$PWD/target/release/ck-release" bash build/nginx/check-release.sh "$RUNNER_TEMP/release-set"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nginx-release-set-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release-set/
+          if-no-files-found: error
+          compression-level: 0

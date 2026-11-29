@@ -118,7 +118,7 @@ pub(crate) fn php_lines(paths: &Paths, installed: &[InstalledRuntime]) -> Result
         if runtime.name.as_str() != "php" {
             continue;
         }
-        let Some(parsed) = PhpVersion::parse(runtime.version.as_str()) else {
+        let Some(parsed) = PatchVersion::parse(runtime.version.as_str()) else {
             continue;
         };
         let key = (parsed.major, parsed.minor);
@@ -161,29 +161,15 @@ fn apply_php_selection(
     line: &mut PhpLine,
 ) -> Result<()> {
     let path = php_selection_path(paths, &line.line);
-    match fs::symlink_metadata(&path) {
-        Ok(metadata) if !metadata.is_file() || metadata.len() > 128 => {
-            return Err(Error::Internal(format!(
-                "{} is not a PHP selection file",
-                path.display()
-            )));
-        }
-        Ok(_) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(Error::io("inspect", path, e)),
-    }
-    let selected = match fs::read_to_string(&path) {
-        Ok(selected) => selected,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(Error::io("read", path, e)),
+    let Some(selected) = read_selection(&path)? else {
+        return Ok(());
     };
-    let selected = selected.strip_suffix('\n').unwrap_or(&selected);
     let runtime = installed
         .iter()
-        .find(|runtime| runtime.name.as_str() == "php" && runtime.version.as_str() == selected);
-    let Some(runtime) = runtime
-        .filter(|_| PhpVersion::parse(selected).is_some_and(|version| version.line() == line.line))
-    else {
+        .find(|runtime| runtime.name.as_str() == "php" && runtime.version == selected);
+    let Some(runtime) = runtime.filter(|_| {
+        PatchVersion::parse(selected.as_str()).is_some_and(|version| version.line() == line.line)
+    }) else {
         return Err(Error::Internal(format!(
             "{} does not select an installed patch of PHP {}",
             path.display(),
@@ -193,6 +179,28 @@ fn apply_php_selection(
     line.version = runtime.version.clone();
     line.root = paths.runtime_dir(&runtime.name, &runtime.version);
     Ok(())
+}
+
+pub(crate) fn read_selection(path: &Path) -> Result<Option<RuntimeVersion>> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if !metadata.is_file() || metadata.len() > 128 => {
+            return Err(Error::Internal(format!(
+                "{} is not a runtime selection file",
+                path.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(Error::io("inspect", path, e)),
+    }
+    let selected = match fs::read_to_string(path) {
+        Ok(selected) => selected,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(Error::io("read", path, e)),
+    };
+    RuntimeVersion::new(selected.strip_suffix('\n').unwrap_or(&selected))
+        .map(Some)
+        .map_err(|_| Error::Internal(format!("{} has no valid runtime version", path.display())))
 }
 
 pub(crate) fn php_selection_path(paths: &Paths, line: &str) -> PathBuf {
@@ -208,17 +216,17 @@ pub(crate) fn check_php_port(line: &str) -> Result<()> {
     Ok(())
 }
 
-/// One installed PHP version in the shape the builds ship (D24): `X.Y.Z`
+/// One runtime version in the shape our builds ship: `X.Y.Z`
 /// with an optional `-ck<N>` build revision, such as `8.5.13-ck1`.
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct PhpVersion {
+pub(crate) struct PatchVersion {
     major: u32,
     minor: u32,
     patch: u32,
     revision: u32,
 }
 
-impl PhpVersion {
+impl PatchVersion {
     /// `None` when the version is not `X.Y.Z` or `X.Y.Z-ck<N>`: a line id
     /// such as `8.5`, or any other folder name, gets no config.
     pub(crate) fn parse(text: &str) -> Option<Self> {
@@ -284,8 +292,7 @@ pub(crate) fn php_fpm_conf_path(paths: &Paths, line: &str) -> PathBuf {
         .join(format!("{line}.conf"))
 }
 
-/// `<data>/config/nginx.conf`: the config the Nginx adapter starts the
-/// service with (`-c`) and stops it through (`-s quit`).
+/// `<data>/config/nginx.conf`: the config the Nginx adapter starts with (`-c`).
 pub(crate) fn nginx_conf_path(paths: &Paths) -> PathBuf {
     paths.config_dir().join("nginx.conf")
 }
@@ -381,7 +388,7 @@ fn render_nginx(paths: &Paths, php: &[PhpLine]) -> Result<String> {
     let php_location = match php.last() {
         Some(newest) => format!(
             r#"        # phpMyAdmin runs on the newest installed PHP line.
-        location ~ \.php$ {{
+        location ~* \.php(?:/|$) {{
             try_files $uri =404;
             fastcgi_pass {upstream};
             fastcgi_param SCRIPT_FILENAME $request_filename;
@@ -408,7 +415,12 @@ fn render_nginx(paths: &Paths, php: &[PhpLine]) -> Result<String> {
 "#,
             upstream = upstream_name(&newest.line)
         ),
-        None => "        # No PHP line is installed yet: static files only.\n".to_owned(),
+        None => r#"        # Never serve PHP source as a static file.
+        location ~* \.php(?:/|$) {
+            return 404;
+        }
+"#
+        .to_owned(),
     };
     let id = ServiceId::new("nginx").expect("\"nginx\" is a valid service id");
     let pid = ConfigPath::new(&paths.run_dir().join(format!("{id}.pid")))?.nginx();
@@ -459,14 +471,14 @@ http {{
         index index.php index.html;
 
         # phpMyAdmin's own files must never be served.
-        location = /config.inc.php {{
+        location ~* ^/config\.inc\.php$ {{
             deny all;
         }}
         # The scratch folder the generated config.inc.php names.
-        location ^~ /tmp/ {{
+        location ~* ^/tmp(?:/|$) {{
             deny all;
         }}
-        location ~ ^/(libraries|templates|vendor|setup)/ {{
+        location ~* ^/(libraries|templates|vendor|setup)(?:/|$) {{
             deny all;
         }}
         location ~ /\. {{
@@ -474,10 +486,19 @@ http {{
         }}
 
         location / {{
-            try_files $uri $uri/ =404;
+            try_files $uri/ =404;
         }}
 
-{php_location}    }}
+{php_location}
+        # Deny alternate source extensions and script backups even if their
+        # final extension would otherwise be served as a public asset.
+        location ~* \.(?:php[0-9]*[st]?|phtml|phtm?|phar|inc)(?:[.~]|$) {{
+            return 404;
+        }}
+        location ~* \.(?:css|gif|html?|ico|jpe?g|js|png|svgz?|webp|woff2?)$ {{
+            try_files $uri =404;
+        }}
+    }}
 }}
 "#,
         pid = pid,
@@ -776,8 +797,8 @@ mod tests {
         ];
         for (text, (major, minor, patch, revision)) in cases {
             assert_eq!(
-                PhpVersion::parse(text),
-                Some(PhpVersion {
+                PatchVersion::parse(text),
+                Some(PatchVersion {
                     major,
                     minor,
                     patch,
@@ -795,7 +816,7 @@ mod tests {
             "x.y.z",
             "",
         ] {
-            assert_eq!(PhpVersion::parse(other), None, "{other}");
+            assert_eq!(PatchVersion::parse(other), None, "{other}");
         }
     }
 
@@ -1012,14 +1033,14 @@ http {
         index index.php index.html;
 
         # phpMyAdmin's own files must never be served.
-        location = /config.inc.php {
+        location ~* ^/config\.inc\.php$ {
             deny all;
         }
         # The scratch folder the generated config.inc.php names.
-        location ^~ /tmp/ {
+        location ~* ^/tmp(?:/|$) {
             deny all;
         }
-        location ~ ^/(libraries|templates|vendor|setup)/ {
+        location ~* ^/(libraries|templates|vendor|setup)(?:/|$) {
             deny all;
         }
         location ~ /\. {
@@ -1027,11 +1048,11 @@ http {
         }
 
         location / {
-            try_files $uri $uri/ =404;
+            try_files $uri/ =404;
         }
 
         # phpMyAdmin runs on the newest installed PHP line.
-        location ~ \.php$ {
+        location ~* \.php(?:/|$) {
             try_files $uri =404;
             fastcgi_pass php_8_5;
             fastcgi_param SCRIPT_FILENAME $request_filename;
@@ -1054,6 +1075,15 @@ http {
             fastcgi_param SERVER_PORT $server_port;
             fastcgi_param SERVER_NAME $server_name;
             fastcgi_param REDIRECT_STATUS 200;
+        }
+
+        # Deny alternate source extensions and script backups even if their
+        # final extension would otherwise be served as a public asset.
+        location ~* \.(?:php[0-9]*[st]?|phtml|phtm?|phar|inc)(?:[.~]|$) {
+            return 404;
+        }
+        location ~* \.(?:css|gif|html?|ico|jpe?g|js|png|svgz?|webp|woff2?)$ {
+            try_files $uri =404;
         }
     }
 }
@@ -1221,6 +1251,7 @@ $cfg['VersionCheck'] = false;
         assert!(nginx.contains("listen 127.0.0.1:8900;"));
         assert!(!nginx.contains("upstream php_"));
         assert!(!nginx.contains("fastcgi_pass"));
+        assert!(nginx.contains(r"location ~* \.php(?:/|$) {"));
         assert!(nginx.contains("# No PHP line is installed yet, so there is no upstream."));
         // Every file is still generated, so a later PHP install only adds.
         assert_eq!(rendered.len(), 3);

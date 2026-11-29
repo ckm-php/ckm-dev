@@ -8,8 +8,8 @@
 //! message ever carries what these functions build: a request names a
 //! registered service id only.
 //!
-//! - **Nginx** stops through `nginx -s quit` and is unprotected: a master
-//!   that will not quit is killed like any other service's process.
+//! - **Nginx** stops with `SIGQUIT` on Unix, sent to the verified master.
+//!   Windows retains the `nginx -s quit` adapter for its future runtime.
 //! - **MySQL** stops through `mysqladmin shutdown` and is the one
 //!   protected service (D20): a stop that times out returns `stop_failed`
 //!   and leaves the database running, so the manager never kills it.
@@ -54,20 +54,39 @@ const PHP_FPM_STOP_TIMEOUT: Duration = Duration::from_secs(10);
 /// (D15). `-p <data>` is its prefix; every path the config names is
 /// absolute, so the prefix changes nothing it says.
 pub fn nginx(paths: &Paths, root: &Path) -> Result<ServiceSpec> {
+    // Nginx compiles variables in `root` after parsing the quoted token.
+    if paths.data.to_string_lossy().contains('$') {
+        return Err(crate::error::Error::Internal(
+            "the Nginx web root cannot contain '$' because Nginx treats it as variable syntax"
+                .to_owned(),
+        ));
+    }
     let program = bin(root, "nginx");
     let args = nginx_args(paths);
-    let mut stop_args = args.clone();
-    stop_args.extend(["-s".into(), "quit".into()]);
+    #[cfg(unix)]
+    let stop = StopMethod::Signal(StopSignal::Quit);
+    #[cfg(unix)]
+    let args = {
+        let mut args = args;
+        args.extend(["-g".into(), "daemon off;".into()]);
+        args
+    };
+    #[cfg(windows)]
+    let stop = {
+        let mut stop_args = args.clone();
+        stop_args.extend(["-s".into(), "quit".into()]);
+        StopMethod::Command {
+            program: program.clone(),
+            args: stop_args,
+        }
+    };
     Ok(ServiceSpec {
         id: ServiceId::new("nginx")?,
-        program: program.clone(),
+        program,
         args,
         env: Vec::new(),
         port: ports::WEB,
-        stop: StopMethod::Command {
-            program,
-            args: stop_args,
-        },
+        stop,
         protected: false,
         ready_timeout: NGINX_TIMEOUT,
         stop_timeout: NGINX_TIMEOUT,
@@ -138,8 +157,7 @@ pub fn php_fpm(paths: &Paths, line: &str, root: &Path) -> Result<ServiceSpec> {
     })
 }
 
-/// `nginx -p <data> -c <data>/config/nginx.conf`: the run arguments of the
-/// Nginx master, which its stop command repeats with `-s quit`.
+/// The shared prefix and config arguments for Nginx.
 fn nginx_args(paths: &Paths) -> Vec<OsString> {
     vec![
         "-p".into(),
@@ -177,7 +195,7 @@ mod tests {
     }
 
     #[test]
-    fn nginx_runs_the_generated_conf_and_quits_through_it() {
+    fn nginx_runs_the_generated_conf_and_stops_by_platform() {
         let paths = fixture();
         let root = paths.data.join("runtimes").join("nginx").join("1.27.3");
         let spec = nginx(&paths, &root).unwrap();
@@ -195,17 +213,25 @@ mod tests {
         for (index, want) in ["-p", &data, "-c", &conf].into_iter().enumerate() {
             assert_eq!(arg(&spec, index), want);
         }
-        // The stop command is the same run, asking for a quit.
-        let StopMethod::Command { program, args } = &spec.stop else {
-            panic!("nginx stops through a command: {:?}", spec.stop);
-        };
-        assert_eq!(*program, spec.program);
-        assert_eq!(args.len(), spec.args.len() + 2);
-        for (index, want) in ["-p", &data, "-c", &conf, "-s", "quit"]
-            .into_iter()
-            .enumerate()
+        #[cfg(unix)]
         {
-            assert_eq!(args[index].to_string_lossy(), want);
+            assert_eq!(arg(&spec, 4), "-g");
+            assert_eq!(arg(&spec, 5), "daemon off;");
+            assert_eq!(spec.stop, StopMethod::Signal(StopSignal::Quit));
+        }
+        #[cfg(windows)]
+        {
+            let StopMethod::Command { program, args } = &spec.stop else {
+                panic!("nginx stops through a command: {:?}", spec.stop);
+            };
+            assert_eq!(*program, spec.program);
+            assert_eq!(args.len(), spec.args.len() + 2);
+            for (index, want) in ["-p", &data, "-c", &conf, "-s", "quit"]
+                .into_iter()
+                .enumerate()
+            {
+                assert_eq!(args[index].to_string_lossy(), want);
+            }
         }
         spec.validate().unwrap();
     }

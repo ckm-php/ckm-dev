@@ -4,7 +4,7 @@ The runtime catalog lists every file ckm-dev downloads: the exact URL, SHA256, s
 
 Where everything lives:
 
-- **Runtime releases.** Each runtime version is one release, tagged `<name>-<version>`, for example `php-8.5.12-ck1`. It holds one archive per OS, each archive's descriptor (`.json`) and `SHA256SUMS`. The "PHP publish" workflow (`.github/workflows/php-publish.yml`) publishes it from a clean CI build and attests each archive. After that, the release is never changed.
+- **Runtime releases.** Each runtime version is one release, tagged `<name>-<version>`, for example `php-8.5.12-ck1`. It holds one archive per OS, each archive's descriptor (`.json`) and `SHA256SUMS`. The component's publish workflow attests the archives from a clean CI candidate and publishes the immutable release. See the PHP runbook below or the [Nginx release sequence](../build/nginx/README.md).
 - **The catalog.** `catalog-v1.json` lives on the fixed release `catalog-v1` and is replaced in place at each re-signing. Its URL is compiled into the app (`CATALOG_URL` in `crates/ck-core/src/catalog/trust.rs`): `https://github.com/ckm-php/ckm-dev/releases/download/catalog-v1/catalog-v1.json`.
 - **The keys.** Two Ed25519 release keys (A, the primary, and B, the backup) have their public halves compiled into the app. Their private halves stay with the owner, always encrypted.
 
@@ -19,7 +19,7 @@ Catalog sequence 1 is published. The owner's two public keys are compiled into `
 | `payload-v1.json`   | The unsigned payload of the published catalog: the exact bytes that were signed. It arrives with the first data-only commit (runbook step 9).                                                                                  | Only `ck-release payload build`, run by the owner. Prettier ignores it.                                                                                         |
 | `catalog-v1.json`   | The signed envelope that is uploaded to the `catalog-v1` release. The next signing reads it as `--previous`. It arrives with the first data-only commit.                                                                       | Only `ck-release sign`, run by the owner. Prettier ignores it.                                                                                                  |
 
-- The rules for the first two files are in `build/php/README.md` ("Frozen interfaces"). `ck-release` refuses a lock that is not in its canonical form, an unknown field, a URL outside the build hosts (`www.php.net`, `github.com`, `download.gnome.org`, `www.sqlite.org`, `curl.se`) and duplicates.
+- The rules for the first two files are in `build/php/README.md` ("Frozen interfaces"). `ck-release` refuses a lock that is not in its canonical form, an unknown field, a URL outside `APPROVED_HOSTS` in `crates/ck-release/src/lock.rs`, and duplicates.
 - Check both: `cargo run -p ck-release -- lock check`.
 - A PHP patch refresh replaces the previous source pin for the same minor line.
 - The build hosts are for the build and the pin refresh only. The app's downloader still allows only `github.com` and GitHub's asset hosts.

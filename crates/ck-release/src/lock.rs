@@ -48,6 +48,7 @@ pub const APPROVED_HOSTS: &[&str] = &[
     "repo.almalinux.org",
     "security.ubuntu.com",
     "archive.ubuntu.com",
+    "nginx.org",
 ];
 
 /// The lock entry name of the PHP source itself.
