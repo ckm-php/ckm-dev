@@ -7,7 +7,9 @@ nginx_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 # shellcheck source=../php/lib/fetch.sh
 . "$nginx_dir/../php/lib/fetch.sh"
 
-[ "$#" -eq 1 ] && [[ "$1" = /* ]] || ck_die "usage: build.sh <absolute empty output directory>"
+if [[ $# -ne 1 || ${1:-} != /* ]]; then
+  ck_die "usage: build.sh <absolute empty output directory>"
+fi
 out=$1
 mkdir -p "$out"
 [ -z "$(ls -A "$out")" ] || ck_die "output directory must be empty: $out"
