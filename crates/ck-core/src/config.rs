@@ -762,16 +762,17 @@ mod tests {
 
     #[test]
     fn quoting_escapes_quotes_backslashes_and_dollars_per_format() {
-        let path = ConfigPath::new(Path::new(r#"/data/a"b\c$d"#)).unwrap();
+        // Exercise the quoting helpers with an already-normalized Unix path.
+        let path = ConfigPath(r#"/data/a"b\c$d'e"#.into());
         // Nginx and PHP-FPM/ini expand `$`, so it is escaped, as are `\` and `"`.
-        assert_eq!(path.nginx(), r#""/data/a\"b\\c\$d""#);
-        assert_eq!(path.php(), r#""/data/a\"b\\c\$d""#);
+        assert_eq!(path.nginx(), r#""/data/a\"b\\c\$d'e""#);
+        assert_eq!(path.php(), r#""/data/a\"b\\c\$d'e""#);
         // A MySQL option file does not expand variables and `\$` is not a
         // valid escape there, so `$` is left alone.
-        assert_eq!(path.mysql(), r#""/data/a\"b\\c$d""#);
+        assert_eq!(path.mysql(), r#""/data/a\"b\\c$d'e""#);
         // phpMyAdmin's config is PHP: single quotes, `\` and `'` escaped, `$`
         // literal inside them.
-        assert_eq!(path.php_code(), r#"'/data/a"b\\c$d'"#);
+        assert_eq!(path.php_code(), r#"'/data/a"b\\c$d\'e'"#);
     }
 
     #[test]
