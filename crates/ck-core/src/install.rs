@@ -479,6 +479,9 @@ mod tests {
 
     const NOW: u64 = 1_800_000_000;
     const EXPIRES: u64 = NOW + 90 * 24 * 60 * 60;
+    #[cfg(unix)]
+    const CATALOG_URL: &str =
+        "https://github.com/example/runtimes/releases/download/v1/catalog-v1.json";
 
     fn at(unix_seconds: u64) -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(unix_seconds)
@@ -555,6 +558,8 @@ mod tests {
             let payload = test_signing::payload(1, EXPIRES, Value::Array(runtimes));
             let envelope = key.sign(SIGNING_CONTEXT, &payload).to_bytes();
             let catalog = accept(&paths, &trust, &envelope, at(NOW)).unwrap();
+            #[cfg(unix)]
+            transport.reply(CATALOG_URL, FakeReply::ok(envelope));
             Self {
                 paths,
                 trust,
@@ -586,6 +591,130 @@ mod tests {
         fn lock_name(&self, version: &str) -> String {
             name_of(&self.paths.runtime_lock_file(&php(), &ver(version)))
         }
+
+        #[cfg(unix)]
+        fn runtime_service(&self) -> crate::runtime::RuntimeService<'_> {
+            crate::runtime::RuntimeService::new(
+                &self.paths,
+                &self.trust,
+                &self.transport,
+                CATALOG_URL,
+            )
+            .unwrap()
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn php_lifecycle_preserves_selection_across_staging_failure_and_rollback() {
+        use crate::runtime::{installed_with_selection, select_php, uninstall_php};
+        use crate::supervisor::registry;
+
+        let _spawns = test_support::spawn_guard();
+        let old = "8.5.12-ck1";
+        let staged = "8.5.13-ck1";
+        let latest = "8.5.13-ck2";
+        let setup = Setup::new(&[
+            (old, archive(old)),
+            (staged, archive(staged)),
+            (latest, archive(latest)),
+        ]);
+        let service = setup.runtime_service();
+        let standard = Paths {
+            profile: Profile::Standard,
+            ..setup.paths.clone()
+        };
+        let assert_selected = |version: &str| {
+            let root = setup.paths.runtime_dir(&php(), &ver(version));
+            let specs = registry::load(&standard).unwrap();
+            assert_eq!(specs.len(), 1);
+            assert_eq!(specs[0].program, root.join("bin/php-fpm"));
+            let ini = fs::read_to_string(setup.paths.config_dir().join("php-8.5.ini")).unwrap();
+            assert!(ini.contains(&format!("php/{version}/ext")), "{ini}");
+            let selected: Vec<_> = installed_with_selection(&setup.paths)
+                .unwrap()
+                .into_iter()
+                .filter_map(|(runtime, selected)| selected.then_some(runtime.version))
+                .collect();
+            assert_eq!(selected, [ver(version)]);
+        };
+
+        // Simulate a profile created by M3a, with no saved selection.
+        setup.install(old).unwrap();
+        assert_selected(old);
+        service.install("php", staged, || at(NOW)).unwrap();
+        assert_selected(old);
+        assert!(uninstall_php(&setup.paths, "php", old).is_err());
+
+        let requests = setup.requests();
+        assert!(service.update("php", "8.4.2-ck1", || at(NOW)).is_err());
+        assert_eq!(setup.requests(), requests);
+        service.update("php", staged, || at(EXPIRES)).unwrap();
+        assert_selected(staged);
+        assert!(service.update("php", old, || at(NOW)).is_err());
+        assert_eq!(setup.requests(), requests);
+
+        setup
+            .transport
+            .reply(&url(latest), FakeReply::ok(Vec::new()));
+        assert!(service.update("php", latest, || at(NOW)).is_err());
+        assert_selected(staged);
+        setup
+            .transport
+            .reply(&url(latest), FakeReply::ok(archive(latest)));
+        service.update("php", latest, || at(NOW)).unwrap();
+        assert_selected(latest);
+
+        let requests = setup.requests();
+        select_php(&setup.paths, "php", old).unwrap();
+        assert_selected(old);
+        uninstall_php(&setup.paths, "php", latest).unwrap();
+        uninstall_php(&setup.paths, "php", staged).unwrap();
+        uninstall_php(&setup.paths, "php", old).unwrap();
+        assert!(installed_with_selection(&setup.paths).unwrap().is_empty());
+        assert!(!crate::config::php_selection_path(&setup.paths, "8.5").exists());
+        assert_eq!(setup.requests(), requests);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn php_maintenance_refuses_a_busy_supervisor_or_a_leftover_service_record() {
+        use crate::runtime::{select_php, uninstall_php};
+        use crate::service::ServiceId;
+        use crate::supervisor::lock::InstanceLock;
+
+        let _spawns = test_support::spawn_guard();
+        let setup = Setup::new(&[("8.5.12-ck1", archive("old"))]);
+        let service = setup.runtime_service();
+        let lock = InstanceLock::try_acquire(&setup.paths).unwrap().unwrap();
+        let result = service.install("php", "8.5.12-ck1", || at(NOW));
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("ck supervisor stop")
+        );
+        assert_eq!(setup.requests(), 0);
+        drop(lock);
+
+        service.install("php", "8.5.12-ck1", || at(NOW)).unwrap();
+        fs::write(
+            setup.paths.record_file(&ServiceId::new("php-8-5").unwrap()),
+            b"unreconciled record",
+        )
+        .unwrap();
+        for result in [
+            select_php(&setup.paths, "php", "8.5.12-ck1"),
+            uninstall_php(&setup.paths, "php", "8.5.12-ck1"),
+        ] {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("still has a service record")
+            );
+        }
+        assert_eq!(service.installed().unwrap(), installed_php(&["8.5.12-ck1"]));
     }
 
     fn installed_php(versions: &[&str]) -> Vec<InstalledRuntime> {

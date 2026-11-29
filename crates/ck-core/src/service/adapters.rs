@@ -104,7 +104,7 @@ pub fn mysql(paths: &Paths, root: &Path) -> Result<ServiceSpec> {
 
 /// The PHP-FPM service of one installed PHP line (Unix only: PHP-FPM is
 /// not built on Windows). `line` is the minor line ("8.5") and `root` the
-/// folder of the line's newest installed patch, exactly what the config
+/// folder of the line's selected installed patch, exactly what the config
 /// module rendered for that line.
 ///
 /// FPM runs in the foreground (D24) with the line's pool and ini, on the

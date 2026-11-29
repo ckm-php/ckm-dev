@@ -27,7 +27,7 @@ use ck_core::download::transport::Transport;
 #[cfg(feature = "net")]
 use ck_core::layout;
 #[cfg(feature = "net")]
-use ck_core::runtime::RuntimeService;
+use ck_core::runtime::{self, RuntimeService};
 
 /// `ck status [--json]`
 pub async fn status(paths: &Paths, json: bool) -> Result<()> {
@@ -132,8 +132,7 @@ pub fn paths(paths: Paths, json: bool) -> Result<()> {
     output::print_line(&lines.join("\n"))
 }
 
-/// `ck install <name> <version> [--json]`. Uses only the compiled trust and
-/// catalog URL; no key, path or URL can be supplied by the caller.
+/// `ck install` and `ck update` use only the compiled trust and catalog URL.
 #[cfg(feature = "net")]
 pub fn install(
     paths: &Paths,
@@ -141,19 +140,36 @@ pub fn install(
     name: &str,
     version: &str,
     json: bool,
+    update: bool,
 ) -> Result<()> {
     let trust = Trust::release()?;
     let url = CATALOG_URL.ok_or_else(|| {
         ck_core::Error::Internal("no catalog URL is compiled into this build".to_owned())
     })?;
     let service = RuntimeService::new(paths, &trust, transport, url)?;
-    let outcome = service.install(name, version, SystemTime::now)?;
-    if json {
-        return output::print_ok(InstallBody::new(name, version, &outcome));
+    if update {
+        service.update(name, version, SystemTime::now)?;
+        return print_runtime_change(name, version, "selected", json);
     }
-    output::print_line(&output::install_line(&InstallBody::new(
-        name, version, &outcome,
-    )))
+    let outcome = service.install(name, version, SystemTime::now)?;
+    let body = InstallBody::new(name, version, &outcome);
+    if json {
+        return output::print_ok(body);
+    }
+    output::print_line(&output::install_line(&body))
+}
+
+/// Reports a completed selection or removal.
+#[cfg(feature = "net")]
+pub fn print_runtime_change(name: &str, version: &str, outcome: &str, json: bool) -> Result<()> {
+    if json {
+        return output::print_ok(output::RuntimeChangeBody {
+            name,
+            version,
+            outcome,
+        });
+    }
+    output::print_line(&format!("{name} {version}: {outcome}"))
 }
 
 /// `ck installed [--json]`. Reads the install layout only: no catalog, no
@@ -161,9 +177,12 @@ pub fn install(
 #[cfg(feature = "net")]
 pub fn installed(paths: &Paths, json: bool) -> Result<()> {
     layout::ensure(paths)?;
-    let found = ck_core::install::installed(paths)?;
+    let found = runtime::installed_with_selection(paths)?;
     let body = InstalledBody {
-        runtimes: found.iter().map(RuntimeBody::from).collect(),
+        runtimes: found
+            .into_iter()
+            .map(|(runtime, selected)| RuntimeBody::new(&runtime, selected))
+            .collect(),
     };
     if json {
         return output::print_ok(body);

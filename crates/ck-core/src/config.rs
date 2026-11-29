@@ -89,7 +89,7 @@ pub fn generate(paths: &Paths, installed: &[InstalledRuntime]) -> Result<()> {
     Ok(())
 }
 
-/// One installed PHP line to serve: its newest installed patch and the
+/// One installed PHP line to serve: its selected installed patch and the
 /// folder that patch is installed in.
 ///
 /// The service registry reads the same list, so the generated configs and
@@ -103,8 +103,8 @@ pub(crate) struct PhpLine {
     pub(crate) root: PathBuf,
 }
 
-/// The installed PHP lines, sorted by line, each with its newest installed
-/// patch: a side-by-side patch upgrade regenerates to the newest (D8).
+/// The installed PHP lines, sorted by line. Profiles without an explicit
+/// selection for a line retain the newest-patch default.
 ///
 /// Only versions in the shape the builds ship (D24) can be ordered or
 /// mapped to a line; anything else installed under `php` is skipped, the
@@ -138,7 +138,7 @@ pub(crate) fn php_lines(paths: &Paths, installed: &[InstalledRuntime]) -> Result
             );
         }
     }
-    let php: Vec<PhpLine> = newest
+    let mut php: Vec<PhpLine> = newest
         .into_iter()
         .map(|((major, minor), (_, _, version, root))| PhpLine {
             line: format!("{major}.{minor}"),
@@ -146,19 +146,72 @@ pub(crate) fn php_lines(paths: &Paths, installed: &[InstalledRuntime]) -> Result
             root,
         })
         .collect();
-    if let Some(line) = php.iter().find(|line| ports::php_fpm(&line.line).is_none()) {
-        return Err(Error::Internal(format!(
-            "PHP {} has no fixed PHP-FPM port; ports are never assigned silently (D15)",
-            line.line
-        )));
+    for line in &mut php {
+        check_php_port(&line.line)?;
+        if cfg!(unix) {
+            apply_php_selection(paths, installed, line)?;
+        }
     }
     Ok(php)
 }
 
+fn apply_php_selection(
+    paths: &Paths,
+    installed: &[InstalledRuntime],
+    line: &mut PhpLine,
+) -> Result<()> {
+    let path = php_selection_path(paths, &line.line);
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if !metadata.is_file() || metadata.len() > 128 => {
+            return Err(Error::Internal(format!(
+                "{} is not a PHP selection file",
+                path.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(Error::io("inspect", path, e)),
+    }
+    let selected = match fs::read_to_string(&path) {
+        Ok(selected) => selected,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(Error::io("read", path, e)),
+    };
+    let selected = selected.strip_suffix('\n').unwrap_or(&selected);
+    let runtime = installed
+        .iter()
+        .find(|runtime| runtime.name.as_str() == "php" && runtime.version.as_str() == selected);
+    let Some(runtime) = runtime
+        .filter(|_| PhpVersion::parse(selected).is_some_and(|version| version.line() == line.line))
+    else {
+        return Err(Error::Internal(format!(
+            "{} does not select an installed patch of PHP {}",
+            path.display(),
+            line.line
+        )));
+    };
+    line.version = runtime.version.clone();
+    line.root = paths.runtime_dir(&runtime.name, &runtime.version);
+    Ok(())
+}
+
+pub(crate) fn php_selection_path(paths: &Paths, line: &str) -> PathBuf {
+    paths.state_dir().join(format!("php-{line}.active"))
+}
+
+pub(crate) fn check_php_port(line: &str) -> Result<()> {
+    if ports::php_fpm(line).is_none() {
+        return Err(Error::Internal(format!(
+            "PHP {line} has no fixed PHP-FPM port; ports are never assigned silently (D15)"
+        )));
+    }
+    Ok(())
+}
+
 /// One installed PHP version in the shape the builds ship (D24): `X.Y.Z`
 /// with an optional `-ck<N>` build revision, such as `8.5.13-ck1`.
-#[derive(Debug, PartialEq, Eq)]
-struct PhpVersion {
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct PhpVersion {
     major: u32,
     minor: u32,
     patch: u32,
@@ -168,7 +221,7 @@ struct PhpVersion {
 impl PhpVersion {
     /// `None` when the version is not `X.Y.Z` or `X.Y.Z-ck<N>`: a line id
     /// such as `8.5`, or any other folder name, gets no config.
-    fn parse(text: &str) -> Option<Self> {
+    pub(crate) fn parse(text: &str) -> Option<Self> {
         let (triple, revision) = match text.split_once('-') {
             Some((triple, suffix)) => (triple, suffix.strip_prefix("ck")?.parse().ok()?),
             None => (text, 0),
@@ -184,6 +237,10 @@ impl PhpVersion {
             patch,
             revision,
         })
+    }
+
+    pub(crate) fn line(&self) -> String {
+        format!("{}.{}", self.major, self.minor)
     }
 }
 

@@ -108,20 +108,31 @@ impl InstallBody {
     }
 }
 
+/// Body of `ck update`, `ck use` or `ck uninstall` with `--json`.
+#[cfg(feature = "net")]
+#[derive(Serialize)]
+pub struct RuntimeChangeBody<'a> {
+    pub name: &'a str,
+    pub version: &'a str,
+    pub outcome: &'a str,
+}
+
 /// One installed runtime in `ck installed --json`.
 #[cfg(feature = "net")]
 #[derive(Serialize)]
 pub struct RuntimeBody {
     pub name: String,
     pub version: String,
+    pub selected: bool,
 }
 
 #[cfg(feature = "net")]
-impl From<&InstalledRuntime> for RuntimeBody {
-    fn from(runtime: &InstalledRuntime) -> Self {
+impl RuntimeBody {
+    pub fn new(runtime: &InstalledRuntime, selected: bool) -> Self {
         Self {
             name: runtime.name.to_string(),
             version: runtime.version.to_string(),
+            selected,
         }
     }
 }
@@ -230,7 +241,10 @@ pub fn installed_lines(body: &InstalledBody) -> String {
     }
     body.runtimes
         .iter()
-        .map(|runtime| format!("{} {}", runtime.name, runtime.version))
+        .map(|runtime| {
+            let selected = if runtime.selected { " (selected)" } else { "" };
+            format!("{} {}{selected}", runtime.name, runtime.version)
+        })
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -313,6 +327,7 @@ mod tests {
             runtimes: vec![RuntimeBody {
                 name: "php".to_owned(),
                 version: "8.5.13-ck1".to_owned(),
+                selected: true,
             }],
         };
         let document = Document {
@@ -323,7 +338,8 @@ mod tests {
         let text = serde_json::to_string(&document).unwrap();
         let value: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(value["runtimes"].as_array().map(Vec::len), Some(1));
-        assert_eq!(installed_lines(&installed), "php 8.5.13-ck1");
+        assert_eq!(value["runtimes"][0]["selected"], true);
+        assert_eq!(installed_lines(&installed), "php 8.5.13-ck1 (selected)");
     }
 }
 

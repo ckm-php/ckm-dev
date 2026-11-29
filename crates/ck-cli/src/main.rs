@@ -52,6 +52,30 @@ enum Command {
         #[command(flatten)]
         flag: JsonFlag,
     },
+    /// Install and select a newer patch of an installed PHP line (Linux and macOS).
+    #[cfg(feature = "net")]
+    Update {
+        name: String,
+        version: String,
+        #[command(flatten)]
+        flag: JsonFlag,
+    },
+    /// Select an installed PHP patch, including a rollback (Linux and macOS).
+    #[cfg(feature = "net")]
+    Use {
+        name: String,
+        version: String,
+        #[command(flatten)]
+        flag: JsonFlag,
+    },
+    /// Remove an installed PHP patch (Linux and macOS).
+    #[cfg(feature = "net")]
+    Uninstall {
+        name: String,
+        version: String,
+        #[command(flatten)]
+        flag: JsonFlag,
+    },
     /// List installed runtime versions.
     #[cfg(feature = "net")]
     Installed(JsonFlag),
@@ -88,7 +112,11 @@ impl Command {
                 SupervisorCommand::Run { .. } => false,
             },
             #[cfg(feature = "net")]
-            Self::Install { flag, .. } | Self::Installed(flag) => flag.json,
+            Self::Install { flag, .. }
+            | Self::Update { flag, .. }
+            | Self::Use { flag, .. }
+            | Self::Uninstall { flag, .. }
+            | Self::Installed(flag) => flag.json,
         }
     }
 }
@@ -129,6 +157,8 @@ fn run(command: Command) -> Result<()> {
 }
 
 async fn dispatch(command: Command, paths: Paths) -> Result<()> {
+    #[cfg(feature = "net")]
+    let update = matches!(&command, Command::Update { .. });
     match command {
         Command::Status(flag) => commands::status(&paths, flag.json).await,
         Command::Start { service, flag } => commands::start(&paths, &service, flag.json).await,
@@ -143,10 +173,33 @@ async fn dispatch(command: Command, paths: Paths) -> Result<()> {
             name,
             version,
             flag,
+        }
+        | Command::Update {
+            name,
+            version,
+            flag,
         } => {
             let policy = ck_core::download::policy::TransportPolicy::current(paths.profile);
             let transport = ck_net::HttpTransport::new(&policy);
-            commands::install(&paths, &transport, &name, &version, flag.json)
+            commands::install(&paths, &transport, &name, &version, flag.json, update)
+        }
+        #[cfg(feature = "net")]
+        Command::Use {
+            name,
+            version,
+            flag,
+        } => {
+            ck_core::runtime::select_php(&paths, &name, &version)?;
+            commands::print_runtime_change(&name, &version, "selected", flag.json)
+        }
+        #[cfg(feature = "net")]
+        Command::Uninstall {
+            name,
+            version,
+            flag,
+        } => {
+            ck_core::runtime::uninstall_php(&paths, &name, &version)?;
+            commands::print_runtime_change(&name, &version, "uninstalled", flag.json)
         }
         #[cfg(feature = "net")]
         Command::Installed(flag) => commands::installed(&paths, flag.json),
@@ -173,5 +226,11 @@ mod tests {
         let cli = Cli::try_parse_from(["ck", "installed", "--json"]).expect("parse installed");
         assert!(cli.command.json());
         assert!(matches!(cli.command, Command::Installed(_)));
+
+        for verb in ["update", "use", "uninstall"] {
+            let cli = Cli::try_parse_from(["ck", verb, "php", "8.5.13-ck1", "--json"])
+                .expect("parse PHP maintenance command");
+            assert!(cli.command.json());
+        }
     }
 }
