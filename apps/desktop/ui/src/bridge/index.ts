@@ -7,8 +7,70 @@ export interface AppInfo {
   version: string;
 }
 
+export interface PathsInfo {
+  build: string;
+  profile: string;
+  home: string;
+  data: string;
+  endpoint: string | null;
+}
+
+export interface SupervisorInfo {
+  pid: number;
+  version: string;
+}
+
+export interface ServiceInfo {
+  id: string;
+  state: string;
+  pid: number | null;
+  port: number;
+  since: string | null;
+  protected: boolean;
+}
+
+export interface StatusInfo {
+  supervisor: SupervisorInfo | null;
+  services: ServiceInfo[];
+}
+
+export interface InstalledInfo {
+  name: string;
+  version: string;
+  selected: boolean;
+}
+
+export interface InstallResult {
+  name: string;
+  version: string;
+  outcome: string;
+  path: string;
+}
+
+export interface RuntimeChange {
+  name: string;
+  version: string;
+  outcome: string;
+}
+
+/**
+ * Everything the UI can ask the app core to do. Every method forwards to
+ * the same supervisor and runtime layer the `ck` CLI uses; the mock exists
+ * only for tests and browser development without Tauri.
+ */
 export interface Bridge {
   appInfo(): Promise<AppInfo>;
+  paths(): Promise<PathsInfo>;
+  status(): Promise<StatusInfo>;
+  startSupervisor(): Promise<StatusInfo>;
+  startService(id: string): Promise<ServiceInfo>;
+  stopService(id: string): Promise<ServiceInfo>;
+  stopSupervisor(): Promise<boolean>;
+  installed(): Promise<InstalledInfo[]>;
+  installRuntime(name: string, version: string): Promise<InstallResult>;
+  updateRuntime(name: string, version: string): Promise<RuntimeChange>;
+  useRuntime(name: string, version: string): Promise<RuntimeChange>;
+  uninstallRuntime(name: string, version: string): Promise<RuntimeChange>;
 }
 
 export interface SelectedBridge {

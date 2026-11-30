@@ -22,8 +22,10 @@ tauri-build = { workspace = true }
 
 [dependencies]
 ck-core = { workspace = true }
+ck-net = { workspace = true }
 serde = { workspace = true }
 tauri = { workspace = true }
+tokio = { workspace = true }
 
 [lints]
 workspace = true

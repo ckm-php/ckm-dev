@@ -1,7 +1,12 @@
 import { useEffect, useState } from 'react';
-import type { AppInfo, Bridge } from './bridge';
+import { ServicesPanel } from './ServicesPanel';
+import { RuntimesPanel } from './RuntimesPanel';
+import type { AppInfo, Bridge, PathsInfo } from './bridge';
 
-type InfoState = { kind: 'loading' } | { kind: 'ready'; info: AppInfo } | { kind: 'error' };
+type InfoState =
+  | { kind: 'loading' }
+  | { kind: 'ready'; info: AppInfo; paths: PathsInfo | null }
+  | { kind: 'error' };
 
 interface AppProps {
   bridge: Bridge;
@@ -13,11 +18,11 @@ export function App({ bridge, isMock }: AppProps) {
 
   useEffect(() => {
     let active = true;
-    bridge.appInfo().then(
-      (info) => {
+    Promise.all([bridge.appInfo(), bridge.paths().catch(() => null)]).then(
+      ([info, paths]) => {
         if (!active) return;
         document.title = info.name;
-        setState({ kind: 'ready', info });
+        setState({ kind: 'ready', info, paths });
       },
       (reason: unknown) => {
         console.error('app_info failed', reason);
@@ -45,7 +50,12 @@ export function App({ bridge, isMock }: AppProps) {
       {state.kind === 'ready' && (
         <>
           <h1>{state.info.name}</h1>
-          <p className="muted">Version {state.info.version}</p>
+          <p className="muted">
+            Version {state.info.version}
+            {state.paths && <> · Data {state.paths.data}</>}
+          </p>
+          <ServicesPanel bridge={bridge} />
+          <RuntimesPanel bridge={bridge} />
         </>
       )}
     </main>

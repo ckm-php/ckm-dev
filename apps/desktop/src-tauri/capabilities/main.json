@@ -3,5 +3,18 @@
   "identifier": "main",
   "description": "The main window may call only the app's own commands.",
   "windows": ["main"],
-  "permissions": ["allow-app-info"]
+  "permissions": [
+    "allow-app-info",
+    "allow-paths-info",
+    "allow-status",
+    "allow-supervisor-start",
+    "allow-service-start",
+    "allow-service-stop",
+    "allow-supervisor-stop",
+    "allow-runtime-installed",
+    "allow-runtime-install",
+    "allow-runtime-update",
+    "allow-runtime-use",
+    "allow-runtime-uninstall"
+  ]
 }
