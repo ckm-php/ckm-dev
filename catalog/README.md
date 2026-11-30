@@ -84,19 +84,23 @@ The decoded payload (schema 1):
 
 ## Release conductor (short path)
 
-From a clean checkout of `main`, the normal release command is:
+From a clean checkout of `main`, a release or a re-sign is one command:
 
 ```bash
-catalog/release.sh auto
+catalog/release.sh auto php      # a PHP release (optional: a line, e.g. `auto php 8.5`)
+catalog/release.sh auto nginx    # a Nginx release
+catalog/release.sh re-sign      # the 60-day expiry refresh, no new runtime
 ```
 
-It checks CI, runs the transport probe only before the first catalog exists, then runs the clean build, verifies the candidate, dispatches `PHP publish`, and stops at each human gate. Once `catalog-v1.json` is on the release, the probe is skipped because its asset was deleted; the final `Catalog check · mode=run` is the transport and install proof. Run the **same command** again after you approve `release` in GitHub, after offline sign/upload, and after the final catalog check. `catalog/release.sh next` prints the current phase and exact next action.
+The command checks CI, dispatches the clean build, verifies the candidate's release set, dispatches the component's publish workflow, and stops at each human gate: approve `release` in GitHub, sign and upload offline (the conductor prints the exact block, including `--previous` and `--clobber`), then run the **same command** again. It then dispatches the final `Catalog check · mode=run`, and after that prints the data-only commit line for the two catalog files. `catalog/release.sh next` prints the current phase and the exact next action at any time.
 
-The conductor does **not** approve the release environment, touch a private key, sign, upload, commit, push or test from the app. Those stay owner-only. It keeps run ids, scope and hashes outside the repo in `~/ck-release-work/release-state.json`, and refuses a changed `main` head or a stale candidate.
+The catalog payload is always built over the **whole** published set: every runtime the current catalog lists plus the newly published one, at one sequence higher, each archive attested against its own publish workflow. A re-sign rebuilds the same set at the next sequence.
 
-Escape hatches are `catalog/release.sh prepare [commit]`, `publish`, `catalog-prepare` and `catalog-run`. The detailed runbook below remains the source of truth and the fallback when a phase needs manual recovery.
+The conductor does **not** approve the release environment, touch a private key, sign, upload, commit, push or test from the app. Those stay owner-only. It keeps run ids, tags and hashes outside the repo in `~/ck-release-work/release-state.json`, and refuses a changed `main` head, a stale candidate, or a state file from an older conductor (it prints the one-time removal command). The phase machine is covered by `catalog/tests/release-selftest.sh` (60 checks, stubbed `gh`), which CI runs on every push.
 
-> The conductor is committed. For the next release, start from a clean `main` checkout. Do not run it during an in-flight manual release: it would start a new probe/build.
+Escape hatches are `catalog/release.sh prepare <php|nginx> [lines] [commit]`, `publish`, `catalog-prepare` and `catalog-run`. The detailed runbook below remains the source of truth and the fallback when a phase needs manual recovery.
+
+> The conductor is committed. For the next release, start from a clean `main` checkout. Do not run it during an in-flight manual release: it would start a new build.
 
 ## Publishing and signing: the owner's runbook
 

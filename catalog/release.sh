@@ -1,21 +1,23 @@
 #!/usr/bin/env bash
-# Local release conductor for the first signed catalog.
+# Local release conductor for the signed catalog.
 #
 # One repeatable command advances the safe phases and stops at each human
-# gate. It never approves the release environment, signs, uploads, writes Git
-# history, or runs the app.
+# gate. It drives a PHP or Nginx release, or a re-sign, from a clean CI run
+# to a checked catalog. It never approves the release environment, signs,
+# uploads, writes Git history, or runs the app.
 set -euo pipefail
 IFS=$'\n\t'
 
 REPO='ckm-php/ckm-dev'
 CI_WORKFLOW='ci.yml'
-BUILD_WORKFLOW='php-build.yml'
-PUBLISH_WORKFLOW='php-publish.yml'
 CATALOG_WORKFLOW='catalog-check.yml'
 CATALOG_TAG='catalog-v1'
-EXPECTED_LINES='8.5'
-EXPECTED_OSES='linux macos'
-EXPECTED_SEQUENCE='1'
+PHP_BUILD_WORKFLOW='php-build.yml'
+PHP_PUBLISH_WORKFLOW='php-publish.yml'
+NGINX_BUILD_WORKFLOW='nginx-build.yml'
+NGINX_PUBLISH_WORKFLOW='nginx-publish.yml'
+PHP_LINES_DEFAULT='8.5'
+PHP_OSES='linux macos'
 MAX_CANDIDATE_AGE_DAYS=7
 
 STATE_DIR="${CK_RELEASE_STATE_DIR:-$HOME/ck-release-work}"
@@ -68,42 +70,50 @@ current_head() {
 state_init() {
   mkdir -p "$STATE_DIR"
   chmod 700 "$STATE_DIR" 2>/dev/null || true
-  if [[ ! -f $STATE_FILE ]]; then
-    local head
-    head=$(current_head)
-    jq -n \
-      --arg head "$head" \
-      --arg candidate "$CANDIDATE_DIR" \
-      --arg now "$(now)" \
-      '{
-        version: 1,
-        head: $head,
-        phase: "new",
-        created_at: $now,
-        updated_at: $now,
-        probe_run_id: "",
-        clean_run_id: "",
-        clean_commit: "",
-        clean_created_at: "",
-        scope_lines: "",
-        scope_oses: "",
-        candidate_dir: $candidate,
-        tag: "",
-        hashes: "",
-        publish_run_id: "",
-        published: "false",
-        catalog_prepared: "false",
-        catalog_run_id: "",
-        expiry: ""
-      }' >"$STATE_FILE"
-    chmod 600 "$STATE_FILE" 2>/dev/null || true
+  if [[ -f $STATE_FILE ]]; then
+    local version
+    version=$(jq -r '.version // 0' "$STATE_FILE" 2>/dev/null || printf '0')
+    [[ $version == 2 ]] || die "the state file is from an older conductor; remove it once and start fresh:
+  rm -f $STATE_FILE"
+    return 0
   fi
+  local head
+  head=$(current_head)
+  jq -n \
+    --arg head "$head" \
+    --arg candidate "$CANDIDATE_DIR" \
+    --arg now "$(now)" \
+    '{
+      version: 2,
+      head: $head,
+      component: "",
+      phase: "new",
+      created_at: $now,
+      updated_at: $now,
+      probe_run_id: "",
+      clean_run_id: "",
+      clean_commit: "",
+      clean_created_at: "",
+      scope_lines: "",
+      scope_oses: "",
+      candidate_dir: $candidate,
+      tag: "",
+      hashes: "",
+      publish_run_id: "",
+      published: "false",
+      catalog_prepared: "false",
+      catalog_run_id: "",
+      expiry: "",
+      base_sequence: "",
+      target_sequence: "",
+      summary: ""
+    }' >"$STATE_FILE"
+  chmod 600 "$STATE_FILE" 2>/dev/null || true
 }
 
 require_state() {
   need jq
   state_init
-  [[ $(jq -r '.version // ""' "$STATE_FILE") == 1 ]] || die "unsupported state file version"
 }
 
 field() {
@@ -127,16 +137,37 @@ require_head_unchanged() {
   printf '%s\n' "$head"
 }
 
+# A completed release whose data-only commit has moved main forward: the
+# owner starts the next release from a fresh state file.
+completed_guidance() {
+  printf 'release: error: the previous release is complete and its commit is pushed. Start the next one with:
+
+  rm -f %s
+  catalog/release.sh auto php|nginx
+' "$STATE_FILE" >&2
+  exit 1
+}
+
+# The recorded candidate must exist, be the state's own head, match its
+# component's scope and be fresh. `clean-ready` is reached only after the
+# build finished and its release set was verified, so a tag and hashes exist.
 require_clean() {
-  local phase age created
+  local phase age created component
   phase=$(field phase)
   case "$phase" in
     clean-ready|publish-dispatched|published|catalog-prepared|catalog-checked) ;;
     *) die "no clean candidate recorded (phase: ${phase:-none})" ;;
   esac
-  [[ $(field clean_commit) == "$(field head)" ]] || die "clean candidate is not at the state's main head"
-  [[ $(field scope_lines) == "$EXPECTED_LINES" ]] || die "candidate lines are not $EXPECTED_LINES"
-  [[ $(field scope_oses) == "$EXPECTED_OSES" ]] || die "candidate OSes are not $EXPECTED_OSES"
+  component=$(field component)
+  [[ $(field clean_commit) == $(field head) ]] || die "clean candidate is not at the state's main head"
+  case "$component" in
+    php)
+      [[ $(field scope_lines) =~ ^[0-9]+\.[0-9]+$ ]] || die "candidate has no PHP line scope"
+      [[ $(field scope_oses) == "$PHP_OSES" ]] || die "candidate OSes are not $PHP_OSES"
+      ;;
+    nginx) ;;
+    *) die "unknown component: ${component:-none}" ;;
+  esac
   created=$(field clean_created_at)
   [[ -n $created ]] || die "candidate has no creation time"
   age=$(( $(date +%s) - $(parse_date "$created") ))
@@ -148,18 +179,23 @@ run_status() {
     --jq '[.status, (.conclusion // "-"), .headSha] | @tsv'
 }
 
+# Waits for a run at the recorded commit. The head-sha check keeps a
+# competing dispatch of the same workflow from being mistaken for ours.
 wait_run() {
-  local id=$1 label=$2 polls=0 status conclusion _sha line
+  local id=$1 label=$2 expect=${3:-} polls=0 status conclusion sha line
   while :; do
     line=$(run_status "$id")
-    IFS=$'\t' read -r status conclusion _sha <<<"$line"
+    IFS=$'\t' read -r status conclusion sha <<<"$line"
+    if [[ -n $expect && $sha != "$expect" ]]; then
+      die "$label run $id is at $sha, not the recorded commit $expect"
+    fi
     note "$label run $id: $status ${conclusion}"
     if [[ $status == completed ]]; then
       [[ $conclusion == success ]] || die "$label run $id ended with $conclusion"
       return 0
     fi
     polls=$((polls + 1))
-    (( polls < MAX_POLLS )) || die "timed out waiting for $label run $id"
+    (( polls < MAX_POLLS )) || die "timed out waiting for $label run $id; run auto again later"
     sleep "$POLL_SECONDS"
   done
 }
@@ -176,6 +212,8 @@ catalog_exists() {
   [[ " $assets " == *" catalog-v1.json "* ]]
 }
 
+# Dispatches a workflow and returns the new run's id: the fake-free way to
+# tell a fresh dispatch from an older run of the same workflow.
 dispatch() {
   local workflow=$1 previous id='' tries=0
   shift
@@ -199,21 +237,34 @@ check_ci() {
     --json databaseId,headSha,status,conclusion |
     jq -r --arg commit "$commit" 'map(select(.headSha == $commit)) | first | .databaseId // ""')
   [[ -n $id ]] || die "no CI run found for $commit"
-  wait_run "$id" 'CI'
+  wait_run "$id" 'CI' "$commit"
 }
 
+# Downloads the candidate's release set, checks its SHA256SUMS and records
+# the tag and hashes. The artifact name is per component; the Nginx build
+# names its release set by run attempt.
 verify_artifact() {
-  local run_id=$1 tag='' hashes
+  local run_id=$1 component=$2 artifact tag='' hashes dir attempt
+  case "$component" in
+    php) artifact='release-set' ;;
+    nginx)
+      attempt=$(gh api "repos/$REPO/actions/runs/$run_id" --jq '.run_attempt')
+      [[ $attempt =~ ^[1-9][0-9]*$ ]] || die "no run attempt for run $run_id"
+      artifact="nginx-release-set-$attempt"
+      ;;
+    *) die "unknown component: $component" ;;
+  esac
   case "$CANDIDATE_DIR" in
     "$STATE_DIR"/*) ;;
     *) die "unsafe candidate directory: $CANDIDATE_DIR" ;;
   esac
   rm -rf -- "$CANDIDATE_DIR"
   mkdir -p "$CANDIDATE_DIR"
-  gh run download "$run_id" -R "$REPO" -n release-set -D "$CANDIDATE_DIR"
-  local dir
+  gh run download "$run_id" -R "$REPO" -n "$artifact" -D "$CANDIDATE_DIR"
   for dir in "$CANDIDATE_DIR"/*; do
-    [[ -d $dir ]] && tag=$(basename "$dir")
+    if [[ -d $dir ]]; then
+      tag=$(basename "$dir")
+    fi
   done
   [[ -n $tag ]] || die "release set is empty"
   (cd "$CANDIDATE_DIR/$tag" && sha256sum -c SHA256SUMS >/dev/null)
@@ -223,21 +274,24 @@ verify_artifact() {
   set_field hashes "$hashes"
 }
 
+# CI at the head, then a clean build dispatch. This stops at the build gate:
+# the candidate is verified only once the run has finished.
 do_prepare() {
-  local commit=${1:-} head phase probe clean
+  local commit=${1:-} head phase probe clean component lines
   need gh jq sha256sum
   require_state
-  head=$(current_head)
+  head=$(require_head_unchanged)
+  component=$(field component)
+  [[ -n $component ]] || die 'no component recorded; start with: catalog/release.sh auto php|nginx'
   if [[ -n $commit ]]; then
     [[ $commit =~ ^[0-9a-f]{40}$ ]] || die "commit is not 40 lower-case hex characters"
     [[ $commit == "$head" ]] || die "commit is not main's head: $head"
   fi
-  [[ $(field head) == "$head" ]] || die "state is for another head; reset or restart"
   phase=$(field phase)
   case "$phase" in
     new) ;;
-    clean-ready|publish-dispatched|published|catalog-prepared|catalog-checked)
-      note "clean candidate already recorded: run $(field clean_run_id)"
+    build-dispatched|clean-ready|publish-dispatched|published|catalog-prepared|catalog-checked)
+      note "a release is already in flight at phase $phase; run: catalog/release.sh auto"
       return 0
       ;;
     *) die "unknown phase: $phase" ;;
@@ -252,27 +306,53 @@ do_prepare() {
       probe=$(dispatch "$CATALOG_WORKFLOW" -f mode=probe)
       set_field probe_run_id "$probe"
     fi
-    wait_run "$probe" 'Catalog check probe'
+    wait_run "$probe" 'Catalog check probe' "$head"
   fi
 
-  clean=$(dispatch "$BUILD_WORKFLOW" \
-    --ref main -f clean=true -f lines="$EXPECTED_LINES" -f oses="$EXPECTED_OSES")
-  set_field phase 'clean-ready'
+  case "$component" in
+    php)
+      lines=$(field scope_lines)
+      clean=$(dispatch "$PHP_BUILD_WORKFLOW" \
+        --ref main -f clean=true -f lines="$lines" -f oses="$PHP_OSES")
+      ;;
+    nginx)
+      clean=$(dispatch "$NGINX_BUILD_WORKFLOW" --ref main)
+      ;;
+    *) die "unknown component: $component" ;;
+  esac
+  set_field phase 'build-dispatched'
   set_field clean_run_id "$clean"
   set_field clean_commit "$head"
+  note "build gate: $component build run $clean dispatched at $head"
+  note "wait for it to finish green, then run: catalog/release.sh auto"
+}
+
+# Waits for the dispatched build, then verifies the candidate's release set.
+# The candidate is ready — tag and hashes recorded — only after this.
+do_verify_candidate() {
+  local component
+  require_state
+  require_head_unchanged >/dev/null
+  component=$(field component)
+  [[ $(field phase) == build-dispatched ]] || die 'no dispatched build to verify'
+  wait_run "$(field clean_run_id)" "$component build" "$(field clean_commit)"
+  verify_artifact "$(field clean_run_id)" "$component"
+  set_field phase 'clean-ready'
   set_field clean_created_at "$(now)"
-  set_field scope_lines "$EXPECTED_LINES"
-  set_field scope_oses "$EXPECTED_OSES"
-  verify_artifact "$clean"
-  note "clean candidate ready: run $clean at $head"
+  note "clean $component candidate ready: run $(field clean_run_id) (tag $(field tag))"
 }
 
 publish_preflight() {
-  local enabled gate
+  local enabled gate reviewers
   enabled=$(gh api "repos/$REPO/immutable-releases" --jq '.enabled')
   [[ $enabled == true ]] || die 'release immutability is not enabled'
   gate=$(gh variable get RELEASE_GATE -e release -R "$REPO" 2>/dev/null || true)
   [[ $gate == armed ]] || die 'release environment does not hold RELEASE_GATE=armed'
+  if ! reviewers=$(gh api "repos/$REPO/environments/release" \
+    --jq '(.reviewers // []) | length' 2>/dev/null); then
+    die 'cannot read the release environment: publishing must not continue without it (catalog/README.md, step B)'
+  fi
+  [[ $reviewers =~ ^[1-9][0-9]*$ ]] || die 'the release environment has no required reviewers, so publishing would not pause for approval. Add one in GitHub Settings > Environments > release.'
 }
 
 verify_published() {
@@ -286,21 +366,29 @@ verify_published() {
 }
 
 do_publish() {
-  local head phase id
+  local head phase id component publish_workflow
   need gh jq
   require_state
   head=$(require_head_unchanged)
+  component=$(field component)
   require_clean
   phase=$(field phase)
-  [[ $phase != new ]] || die 'run prepare first'
+  case "$phase" in
+    clean-ready|publish-dispatched) ;;
+    *) die 'run prepare and the build gate first' ;;
+  esac
+  case "$component" in
+    php) publish_workflow=$PHP_PUBLISH_WORKFLOW ;;
+    nginx) publish_workflow=$NGINX_PUBLISH_WORKFLOW ;;
+    *) die "unknown component: ${component:-none}" ;;
+  esac
 
   if [[ -z $(field publish_run_id) ]]; then
     publish_preflight
     note "publishing clean run $(field clean_run_id) at $(field clean_commit)"
     note "candidate hashes:"
     note "$(field hashes)"
-    id=$(dispatch "$PUBLISH_WORKFLOW" \
-      -f run_id="$(field clean_run_id)" -f commit="$head")
+    id=$(dispatch "$publish_workflow" -f run_id="$(field clean_run_id)" -f commit="$head")
     set_field publish_run_id "$id"
     set_field phase 'publish-dispatched'
     note "publish run $id dispatched"
@@ -308,7 +396,7 @@ do_publish() {
     return 0
   fi
 
-  wait_run "$(field publish_run_id)" 'PHP publish'
+  wait_run "$(field publish_run_id)" "$component publish" "$head"
   verify_published
   set_field published 'true'
   set_field phase 'published'
@@ -317,14 +405,13 @@ do_publish() {
 print_sign_block() {
   cat <<'EOF'
 SIGN GATE: catalog payload is ready. No key was touched.
-Sign and upload offline in your own terminal, then run: catalog/release.sh auto
+Sign, verify and upload offline in your own terminal, then run: catalog/release.sh auto
 
   openssl pkey -in ~/.ck-dev-keys/ck-catalog-key-a.pem | \
-    ./target/debug/ck-release sign --payload catalog/payload-v1.json --key - --first --out catalog/catalog-v1.json
-  ./target/debug/ck-release verify catalog/catalog-v1.json --payload catalog/payload-v1.json
-  gh release upload catalog-v1 catalog/catalog-v1.json -R ckm-php/ckm-dev
-  gh release download catalog-v1 -R ckm-php/ckm-dev -p catalog-v1.json -O - | cmp - catalog/catalog-v1.json
-  gh release delete-asset catalog-v1 transport-probe.txt -R ckm-php/ckm-dev -y
+    ./target/debug/ck-release sign --payload catalog/payload-v1.json --key - \
+      --previous catalog/catalog-v1.json --out catalog/catalog-v1.json && \
+  ./target/debug/ck-release verify catalog/catalog-v1.json --payload catalog/payload-v1.json && \
+  gh release upload catalog-v1 catalog/catalog-v1.json -R ckm-php/ckm-dev --clobber
 EOF
 }
 
@@ -337,21 +424,29 @@ require_clean_checkout() {
   [[ $local_head == "$expected" ]] || die "checkout is at $local_head, not $expected"
 }
 
+# The published catalog is a signed envelope. The local committed
+# catalog/catalog-v1.json is the signing baseline: it must equal the
+# published bytes, and its embedded payload names the runtimes the new
+# catalog must carry. The payload is always built over that whole set plus
+# the newly published tag, at one sequence higher.
 do_catalog_prepare() {
-  local head tag ck expiry n=0 f
+  local head component tag ck expiry base target t dir signer f n=0
+  local -a current=() tags=()
   need gh jq cargo cmp
   require_state
   head=$(require_head_unchanged)
   require_clean_checkout "$head"
-  [[ $(field published) == true ]] || die 'publish is not complete'
+  component=$(field component)
+  case "$component" in
+    php|nginx) [[ $(field published) == true ]] || die 'publish is not complete' ;;
+    resign) ;;
+    *) die "unknown component: ${component:-none}" ;;
+  esac
   if [[ $(field catalog_prepared) == true ]]; then
     note 'catalog payload already prepared'
     print_sign_block
     return 0
   fi
-  [[ ! -e catalog/payload-v1.json ]] || die 'catalog/payload-v1.json already exists; move it aside first'
-  tag=$(field tag)
-  [[ -n $tag ]] || die 'no release tag recorded'
 
   export PATH="$HOME/.cargo/bin:$PATH"
   cargo build -q --locked -p ck-release
@@ -361,44 +456,108 @@ do_catalog_prepare() {
     "$STATE_DIR"/*) ;;
     *) die "unsafe releases directory: $RELEASES_DIR" ;;
   esac
+
+  if ! gh release download "$CATALOG_TAG" -R "$REPO" -p catalog-v1.json -O - \
+    | cmp -s - catalog/catalog-v1.json; then
+    die 'the published catalog differs from the local catalog/catalog-v1.json;
+  fetch main and re-check: the conductor signs on top of that baseline'
+  fi
+  local payload_json
+  payload_json=$(mktemp "$STATE_DIR/.payload.XXXXXX")
+  if ! jq -j '.payload | @base64d' catalog/catalog-v1.json >"$payload_json"; then
+    rm -f "$payload_json"
+    die 'cannot read the payload inside catalog/catalog-v1.json'
+  fi
+  base=$(jq -r '.sequence // 0' "$payload_json")
+  [[ $base =~ ^[1-9][0-9]*$ ]] || die 'the published catalog has no sequence'
+  target=$((base + 1))
+  while IFS= read -r tag; do
+    [[ -n $tag ]] && current+=("$tag")
+  done < <(jq -r '.runtimes[] | "\(.name)-\(.version)"' "$payload_json")
+  rm -f "$payload_json"
+  [[ ${#current[@]} -gt 0 ]] || die 'the published catalog lists no runtimes'
+
+  tags=("${current[@]}")
+  if [[ $component != resign ]]; then
+    tag=$(field tag)
+    [[ -n $tag ]] || die 'no release tag recorded'
+    for t in "${current[@]}"; do
+      [[ $t != "$tag" ]] || die "$tag is already in the published catalog"
+    done
+    tags+=("$tag")
+  fi
+
   rm -rf -- "$RELEASES_DIR"
   mkdir -p "$RELEASES_DIR"
-  gh release download "$tag" -R "$REPO" -D "$RELEASES_DIR/$tag"
-
-  for f in "$RELEASES_DIR/$tag"/*.tar.gz; do
-    [[ -e $f ]] || continue
-    gh attestation verify "$f" --repo "$REPO" \
-      --signer-workflow "$REPO/.github/workflows/php-publish.yml"
-    n=$((n + 1))
+  for t in "${tags[@]}"; do
+    gh release download "$t" -R "$REPO" -D "$RELEASES_DIR/$t"
   done
-  [[ $n -eq 2 ]] || die "expected 2 verified archives, got $n"
+  for dir in "$RELEASES_DIR"/*/; do
+    [[ -d $dir ]] || die "not a folder in the releases set: $dir"
+    t=$(basename "$dir")
+    case "$t" in
+      php-*) signer="$PHP_PUBLISH_WORKFLOW" ;;
+      nginx-*) signer="$NGINX_PUBLISH_WORKFLOW" ;;
+      *) die "unknown runtime in the releases set: $t" ;;
+    esac
+    for f in "$dir"/*.tar.gz; do
+      [[ -e $f ]] || continue
+      gh attestation verify "$f" --repo "$REPO" \
+        --signer-workflow "$REPO/.github/workflows/$signer"
+      n=$((n + 1))
+    done
+  done
+  local expected_count
+  expected_count=$(( 2 * ${#tags[@]} ))
+  [[ $n -eq $expected_count ]] || die "expected $expected_count verified archives, got $n"
 
   expiry=$(expiry_90_days)
   "$ck" payload build --releases "$RELEASES_DIR" \
-    --sequence "$EXPECTED_SEQUENCE" --expires "$expiry" \
+    --sequence "$target" --expires "$expiry" \
     --out catalog/payload-v1.json
-  jq -e --arg version "${tag#php-}" '
-    .sequence == 1 and
-    (.runtimes | length == 1) and
-    (.runtimes[0] | .name == "php" and .version == $version and
-      ([.artifacts[] | "\(.os)/\(.arch)"] | sort == ["linux/x86_64", "macos/aarch64"]))
+  local expected_set sorted
+  sorted=$(printf '%s\n' "${tags[@]}" | LC_ALL=C sort)
+  expected_set=${sorted//$'\n'/,}
+  jq -e --argjson target "$target" --arg expected "$expected_set" '
+    .sequence == $target and
+    (([.runtimes[] | "\(.name)-\(.version)"] | sort | join(",")) == $expected) and
+    all(.runtimes[];
+      ([.artifacts[] | "\(.os)/\(.arch)"] | sort) == ["linux/x86_64", "macos/aarch64"]) and
+    all(.runtimes[].artifacts[];
+      (.url | startswith("https://github.com/ckm-php/ckm-dev/releases/download/")))
   ' catalog/payload-v1.json >/dev/null
   "$ck" assets verify --payload catalog/payload-v1.json --releases "$RELEASES_DIR"
 
+  local summary
+  if [[ $component == resign ]]; then
+    summary='re-sign'
+  else
+    summary="$component ${tag#"$component"-}"
+  fi
   set_field catalog_prepared 'true'
   set_field phase 'catalog-prepared'
+  set_field base_sequence "$base"
+  set_field target_sequence "$target"
   set_field expiry "$expiry"
-  note "catalog payload ready: sequence $EXPECTED_SEQUENCE, expires $expiry"
+  set_field summary "$summary"
+  note "catalog payload ready: sequence $target, expires $expiry ($summary)"
   print_sign_block
 }
 
+# The sign gate holds until the local envelope carries exactly the prepared
+# payload bytes; only then is the catalog check dispatched, and the phase
+# completes only after that run is green.
 do_catalog_run() {
-  local prev id
+  local prev id head target summary
   need gh jq cmp
   require_state
-  require_head_unchanged >/dev/null
+  head=$(require_head_unchanged)
   [[ $(field catalog_prepared) == true ]] || die 'run catalog-prepare first'
   [[ -f catalog/catalog-v1.json ]] || die 'catalog/catalog-v1.json is missing; sign first'
+  if ! jq -j '.payload | @base64d' catalog/catalog-v1.json \
+    | cmp -s - catalog/payload-v1.json; then
+    die 'catalog/catalog-v1.json does not carry the prepared payload; run the printed sign block first'
+  fi
   gh release download catalog-v1 -R "$REPO" -p catalog-v1.json -O - \
     | cmp -s - catalog/catalog-v1.json || die 'uploaded catalog differs from the local signed file'
 
@@ -406,31 +565,66 @@ do_catalog_run() {
   if [[ -z $prev ]]; then
     id=$(dispatch "$CATALOG_WORKFLOW" -f mode=run)
     set_field catalog_run_id "$id"
-    set_field phase 'catalog-checked'
   else
     id=$prev
   fi
-  wait_run "$id" 'Catalog check run'
-  cat <<'EOF'
+  wait_run "$id" 'Catalog check run' "$head"
+  set_field phase 'catalog-checked'
+  target=$(field target_sequence)
+  summary=$(field summary)
+  cat <<EOF
 CATALOG CHECK GREEN.
 Commit and push only these two files yourself:
 
-  git add catalog/payload-v1.json catalog/catalog-v1.json
-  git commit -m "chore(catalog): catalog sequence 1 (php 8.5.13-ck1)"
+  git add catalog/payload-v1.json catalog/catalog-v1.json && \\
+  git commit -m "chore(catalog): catalog sequence $target ($summary)" -- catalog/payload-v1.json catalog/catalog-v1.json && \\
   git push
-
-Then test from the app step by step.
 EOF
 }
 
 cmd_auto() {
-  local head phase
+  local head phase component=${1:-} lines=${2:-} recorded
   require_state
-  head=$(require_head_unchanged)
+  head=$(current_head)
   phase=$(field phase)
+  if [[ $phase == catalog-checked && $head != $(field head) ]]; then
+    completed_guidance
+  fi
+  if [[ -n $component ]]; then
+    case "$component" in
+      php|nginx) ;;
+      *) die "unknown component: $component (php or nginx)" ;;
+    esac
+    recorded=$(field component)
+    if [[ -z $recorded ]]; then
+      [[ $phase == new ]] || die 'an in-flight release is recorded; finish it first'
+      set_field component "$component"
+    elif [[ $recorded != "$component" ]]; then
+      die "an in-flight $recorded release is recorded; finish it first"
+    fi
+  fi
+  component=$(field component)
+  if [[ $component == php && $phase == new && -z $(field scope_lines) ]]; then
+    [[ -n $lines ]] || lines=$PHP_LINES_DEFAULT
+    set_field scope_lines "$lines"
+    set_field scope_oses "$PHP_OSES"
+  fi
+
   case "$phase" in
     new)
-      do_prepare "$head"
+      case "$component" in
+        php|nginx)
+          do_prepare
+          ;;
+        resign) do_catalog_prepare ;;
+        '')
+          die 'start with: catalog/release.sh auto php|nginx, or catalog/release.sh re-sign'
+          ;;
+        *) die "unknown component: $component" ;;
+      esac
+      ;;
+    build-dispatched)
+      do_verify_candidate
       do_publish
       ;;
     clean-ready)
@@ -446,7 +640,10 @@ cmd_auto() {
     published)
       do_catalog_prepare
       ;;
-    catalog-prepared|catalog-checked)
+    catalog-prepared)
+      do_catalog_run
+      ;;
+    catalog-checked)
       do_catalog_run
       ;;
     *)
@@ -455,28 +652,91 @@ cmd_auto() {
   esac
 }
 
+cmd_resign() {
+  local phase head
+  require_state
+  head=$(current_head)
+  phase=$(field phase)
+  if [[ $phase == catalog-checked && $head != $(field head) ]]; then
+    completed_guidance
+  fi
+  if [[ -z $(field component) ]]; then
+    [[ $phase == new ]] || die 'an in-flight release is recorded; finish it first'
+    set_field component 'resign'
+  fi
+  [[ $(field component) == resign ]] || die "an in-flight $(field component) release is recorded; finish it first"
+  phase=$(field phase)
+  case "$phase" in
+    new) do_catalog_prepare ;;
+    catalog-prepared|catalog-checked) do_catalog_run ;;
+    *) die "unexpected phase for a re-sign: $phase" ;;
+  esac
+}
+
 cmd_next() {
-  local phase
+  local phase component head
   if [[ ! -f $STATE_FILE ]]; then
-    note 'No state yet. Run: catalog/release.sh auto'
+    note 'No state yet. Run: catalog/release.sh auto php|nginx (or re-sign)'
     return 0
   fi
   require_state
   phase=$(field phase)
+  component=$(field component)
+  head=$(current_head)
+  if [[ $phase == catalog-checked && $head != $(field head) ]]; then
+    note 'The previous release is complete and pushed. Start the next one with:'
+    note "  rm -f $STATE_FILE"
+    note '  catalog/release.sh auto php|nginx'
+    return 0
+  fi
   case "$phase" in
-    new) note 'Next: catalog/release.sh auto' ;;
+    new)
+      if [[ -z $component ]]; then
+        note 'Next: catalog/release.sh auto php|nginx (or catalog/release.sh re-sign)'
+      else
+        note "Next: catalog/release.sh auto (starts the $component release)"
+      fi
+      ;;
+    build-dispatched)
+      note "Wait for $(field component) build run $(field clean_run_id) to finish green, then run: catalog/release.sh auto"
+      ;;
     clean-ready) note 'Next: catalog/release.sh auto (will dispatch publish)' ;;
     publish-dispatched) note 'Approve "release" in GitHub UI, then run: catalog/release.sh auto' ;;
     published) note 'Next: catalog/release.sh auto (prepares the catalog payload)' ;;
-    catalog-prepared) note 'Sign and upload offline, then run: catalog/release.sh auto' ;;
-    catalog-checked) note 'Commit/push the two catalog JSON files, then test from the app' ;;
+    catalog-prepared) note 'Sign, verify and upload offline, then run: catalog/release.sh auto' ;;
+    catalog-checked) note 'Commit/push the two catalog JSON files; the release is done' ;;
     *) die "unknown phase: $phase" ;;
   esac
 }
 
 cmd_prepare() {
-  do_prepare "${1:-}"
-  note 'Next: catalog/release.sh publish'
+  local component=${1:-}
+  case "$component" in
+    php|nginx) ;;
+    *) die 'usage: catalog/release.sh prepare <php|nginx> [lines] [commit]' ;;
+  esac
+  shift
+  local lines=${1:-} commit='' recorded
+  if [[ $lines =~ ^[0-9a-f]{40}$ ]]; then
+    commit=$lines
+    lines=''
+  elif [[ -n ${2:-} ]]; then
+    commit=$2
+  fi
+  require_state
+  recorded=$(field component)
+  if [[ -z $recorded ]]; then
+    set_field component "$component"
+    if [[ $component == php ]]; then
+      [[ -n $lines ]] || lines=$PHP_LINES_DEFAULT
+      set_field scope_lines "$lines"
+      set_field scope_oses "$PHP_OSES"
+    fi
+  elif [[ $recorded != "$component" ]]; then
+    die "an in-flight $recorded release is recorded; finish it first"
+  fi
+  do_prepare "$commit"
+  note 'Next: catalog/release.sh auto (after the build finishes)'
 }
 
 cmd_publish() {
@@ -488,14 +748,16 @@ cmd_publish() {
 
 usage() {
   cat <<'EOF'
-usage: catalog/release.sh <auto|next|prepare|publish|catalog-prepare|catalog-run> [commit]
+usage: catalog/release.sh <auto|re-sign|next|prepare|publish|catalog-prepare|catalog-run> [component] [lines|commit]
 
-  auto             run the next safe phase; repeat after each human gate
-  next             show the current phase and exact next action
-  prepare [commit] CI, probe, clean build and artifact checks
-  publish          dispatch or resume the protected publish
-  catalog-prepare  download, attest, build and verify the catalog payload
-  catalog-run      check the uploaded catalog and print the commit hint
+  auto [php|nginx] [lines]  run the next safe phase; repeat after each gate
+                             (build finished, approval, sign)
+  re-sign                   refresh the catalog expiry at the next sequence
+  next                      show the current phase and exact next action
+  prepare <php|nginx> [lines] [commit]  CI check and clean build dispatch
+  publish                   dispatch or resume the protected publish
+  catalog-prepare           download, attest, build and verify the catalog payload
+  catalog-run               check the uploaded catalog and print the commit hint
 EOF
 }
 
@@ -503,14 +765,17 @@ main() {
   local command=${1:-next}
   shift || true
   case "$command" in
-    auto) cmd_auto ;;
+    auto) cmd_auto "$@" ;;
+    re-sign) cmd_resign ;;
     next) cmd_next ;;
     prepare) cmd_prepare "$@" ;;
     publish) cmd_publish ;;
     catalog-prepare) do_catalog_prepare ;;
     catalog-run) do_catalog_run ;;
     -h|--help|help) usage ;;
-    *) usage >&2; die "unknown command: $command" ;;
+    *) usage >&2
+      die "unknown command: $command"
+      ;;
   esac
 }
 

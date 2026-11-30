@@ -19,7 +19,7 @@ defaults:
 
 jobs:
   php-lint:
-    name: PHP build scripts
+    name: Build and release scripts
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -39,7 +39,7 @@ jobs:
 
       - name: shellcheck and bash -n
         run: |
-          mapfile -d '' files < <(find build/php build/nginx -type f -name '*.sh' -print0 | sort -z)
+          mapfile -d '' files < <(find build/php build/nginx catalog -type f -name '*.sh' -print0 | sort -z)
           if [ "${#files[@]}" -eq 0 ]; then
             echo "::error::no build scripts found"
             exit 1
@@ -63,6 +63,9 @@ jobs:
 
       - name: Matrix planner self-test
         run: bash build/php/tests/plan-matrix-selftest.sh
+
+      - name: Release conductor self-test
+        run: bash catalog/tests/release-selftest.sh
 
   gate:
     name: Gate (${{ matrix.os }})
