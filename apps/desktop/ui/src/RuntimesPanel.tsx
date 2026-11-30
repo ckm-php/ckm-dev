@@ -1,8 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Bridge, InstalledInfo } from './bridge';
 import { errorMessage } from './bridge/errors';
+import { formatElapsed, operationLabel, type OperationVerb } from './operation';
 
 const KNOWN_RUNTIMES = ['php', 'nginx'];
+
+interface ActiveOperation {
+  label: string;
+  startedAt: number;
+}
 
 export function RuntimesPanel({ bridge }: { bridge: Bridge }) {
   const [installed, setInstalled] = useState<InstalledInfo[]>([]);
@@ -11,6 +17,8 @@ export function RuntimesPanel({ bridge }: { bridge: Bridge }) {
   const [name, setName] = useState('');
   const [version, setVersion] = useState('');
   const [busy, setBusy] = useState(false);
+  const [active, setActive] = useState<ActiveOperation | null>(null);
+  const [now, setNow] = useState(0);
   const busyRef = useRef(false);
   const requestRef = useRef(0);
 
@@ -35,13 +43,33 @@ export function RuntimesPanel({ bridge }: { bridge: Bridge }) {
   useEffect(() => {
     void refresh();
   }, [refresh]);
+
+  // A tick a second while an action runs, so the elapsed time on the
+  // active-operation line counts up. A slow download is visible instead of
+  // five silent minutes. The clock lives in state: the render stays pure,
+  // and the first second shows as 0 s until the first tick.
+  useEffect(() => {
+    if (!active) {
+      return;
+    }
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [active]);
+
   const run = useCallback(
-    async (action: () => Promise<string>) => {
+    async (
+      verb: OperationVerb,
+      targetName: string,
+      targetVersion: string,
+      action: () => Promise<string>,
+    ) => {
       if (busyRef.current) {
         return;
       }
       busyRef.current = true;
       setBusy(true);
+      const startedAt = Date.now();
+      setActive({ label: operationLabel(verb, targetName, targetVersion), startedAt });
       try {
         setNotice(await action());
         setError(null);
@@ -52,6 +80,7 @@ export function RuntimesPanel({ bridge }: { bridge: Bridge }) {
         // The busy flag is released only after the refresh reply lands, so
         // no button re-enables against a stale list.
         await refresh();
+        setActive(null);
         busyRef.current = false;
         setBusy(false);
       }
@@ -63,15 +92,23 @@ export function RuntimesPanel({ bridge }: { bridge: Bridge }) {
     <section className="panel" aria-labelledby="runtimes-heading">
       <h2 id="runtimes-heading">Runtimes</h2>
       <p className="muted">
-        Installed versions; the selected one runs. Switching, updating or removing needs the
-        supervisor stopped.
+        Installed versions; the selected one runs. Installing, switching, updating and removing need
+        the supervisor stopped.
       </p>
+      {active && (
+        <>
+          <p className="notice" role="status">
+            {active.label}
+          </p>
+          <p className="muted">{formatElapsed((now - active.startedAt) / 1000)} and counting</p>
+        </>
+      )}
       {error && (
         <p className="error" role="alert">
           {error}
         </p>
       )}
-      {notice && (
+      {notice && !active && (
         <p className="notice" role="status">
           {notice}
         </p>
@@ -98,7 +135,7 @@ export function RuntimesPanel({ bridge }: { bridge: Bridge }) {
                     type="button"
                     disabled={busy || entry.selected}
                     onClick={() =>
-                      run(async () => {
+                      void run('Selecting', entry.name, entry.version, async () => {
                         await bridge.useRuntime(entry.name, entry.version);
                         return `${entry.name} ${entry.version} selected.`;
                       })
@@ -110,7 +147,7 @@ export function RuntimesPanel({ bridge }: { bridge: Bridge }) {
                     type="button"
                     disabled={busy}
                     onClick={() =>
-                      run(async () => {
+                      void run('Removing', entry.name, entry.version, async () => {
                         await bridge.uninstallRuntime(entry.name, entry.version);
                         return `${entry.name} ${entry.version} removed.`;
                       })
@@ -130,7 +167,7 @@ export function RuntimesPanel({ bridge }: { bridge: Bridge }) {
         className="install-form"
         onSubmit={(event) => {
           event.preventDefault();
-          void run(async () => {
+          void run('Installing', name.trim(), version.trim(), async () => {
             const result = await bridge.installRuntime(name.trim(), version.trim());
             return `${result.name} ${result.version}: ${result.outcome}.`;
           });
@@ -168,7 +205,7 @@ export function RuntimesPanel({ bridge }: { bridge: Bridge }) {
           type="button"
           disabled={busy || name.trim() === '' || version.trim() === ''}
           onClick={() =>
-            void run(async () => {
+            void run('Updating', name.trim(), version.trim(), async () => {
               await bridge.updateRuntime(name.trim(), version.trim());
               return `${name.trim()} ${version.trim()} installed and selected.`;
             })

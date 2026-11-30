@@ -315,6 +315,38 @@ fn is_supervisor_launch() -> bool {
     matched && args.next().is_none()
 }
 
+/// Restarts this executable with a clean child environment, then exits with
+/// the child's status. Called once, from the main thread, before any GTK
+/// code runs. The arguments pass through unchanged, so a supervisor launch
+/// restarted this way still becomes the supervisor. Only keys whose values
+/// hold a snap mount path are dropped; everything else, including a clean
+/// `XDG_DATA_DIRS`, survives; `GDK_BACKEND` is pinned to `x11` (D26).
+#[cfg(target_os = "linux")]
+fn restart_sanitized() -> ! {
+    let program = match std::env::current_exe() {
+        Ok(program) => program,
+        Err(error) => {
+            eprintln!("ck-desktop: cannot find this executable to restart: {error}");
+            std::process::exit(1);
+        }
+    };
+    let mut command = std::process::Command::new(program);
+    command.args(std::env::args_os().skip(1));
+    for key in ck_sys::linux_env::TAINTED_ENV_KEYS {
+        if ck_sys::linux_env::key_needs_removal(key) {
+            command.env_remove(key);
+        }
+    }
+    command.env("GDK_BACKEND", "x11");
+    match command.status() {
+        Ok(status) => std::process::exit(status.code().unwrap_or(1)),
+        Err(error) => {
+            eprintln!("ck-desktop: cannot restart with a clean environment: {error}");
+            std::process::exit(1);
+        }
+    }
+}
+
 /// Runs the detached supervisor this app was spawned as. No window: the
 /// caller already pointed this process's output at the supervisor log.
 fn run_supervisor() -> Result<(), Error> {
@@ -330,6 +362,16 @@ fn run_supervisor() -> Result<(), Error> {
 /// Starts the desktop app and blocks until it exits. A supervisor launch
 /// never opens a window.
 pub fn run() -> tauri::Result<()> {
+    // Before any GTK code: on Linux, a terminal may have injected the
+    // snap-tainted environment that crashes GTK apps, and the X11 backend
+    // must be pinned (D26). Detect, then restart through a Command with a
+    // clean child environment — safe Rust, no process-global mutation, and
+    // a clean session's own values survive. The supervisor a window later
+    // spawns inherits the clean set too.
+    #[cfg(target_os = "linux")]
+    if ck_sys::linux_env::needs_sanitized_restart() {
+        restart_sanitized();
+    }
     if is_supervisor_launch() {
         if let Err(error) = run_supervisor() {
             eprintln!("ck supervisor: {error}");

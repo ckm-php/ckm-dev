@@ -442,6 +442,7 @@ version = "0.1.0"
 dependencies = [
  "ck-core",
  "ck-net",
+ "ck-sys",
  "serde",
  "tauri",
  "tauri-build",

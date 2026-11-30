@@ -7,6 +7,9 @@
 #[cfg(unix)]
 pub mod unix;
 
+#[cfg(target_os = "linux")]
+pub mod linux_env;
+
 #[cfg(target_os = "macos")]
 pub mod macos;
 
