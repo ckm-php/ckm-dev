@@ -1,8 +1,31 @@
 {
   "schema": 1,
-  "sequence": 1,
-  "expires": 1803600000,
+  "sequence": 2,
+  "expires": 1803686400,
   "runtimes": [
+    {
+      "name": "nginx",
+      "version": "1.30.8-ck1",
+      "license": "BSD-2-Clause AND (BSD-3-Clause WITH PCRE2-exception)",
+      "artifacts": [
+        {
+          "os": "linux",
+          "arch": "x86_64",
+          "url": "https://github.com/ckm-php/ckm-dev/releases/download/nginx-1.30.8-ck1/nginx-1.30.8-ck1-linux-x86_64.tar.gz",
+          "sha256": "9a93dce7c34232cafeb94e0bc238ee46017e78d9f8e9c9ffadb9437e39568fbb",
+          "size": 1920810,
+          "format": "tar.gz"
+        },
+        {
+          "os": "macos",
+          "arch": "aarch64",
+          "url": "https://github.com/ckm-php/ckm-dev/releases/download/nginx-1.30.8-ck1/nginx-1.30.8-ck1-macos-aarch64.tar.gz",
+          "sha256": "2c875f69c480f10dd8966f5aac15e594db780afdb4a0d57213bd2723f1bbc03a",
+          "size": 445404,
+          "format": "tar.gz"
+        }
+      ]
+    },
     {
       "name": "php",
       "version": "8.5.13-ck1",
