@@ -93,11 +93,11 @@ catalog/release.sh auto mysql    # a MySQL release (Linux only, D26)
 catalog/release.sh re-sign      # the 60-day expiry refresh, no new runtime
 ```
 
-The command checks CI, dispatches the clean build, verifies the candidate's release set, dispatches the component's publish workflow, and stops at each human gate: approve `release` in GitHub, sign and upload offline (the conductor prints the exact block, including `--previous` and `--clobber`), then run the **same command** again. It then dispatches the final `Catalog check · mode=run`, and after that prints the data-only commit line for the two catalog files. `catalog/release.sh next` prints the current phase and the exact next action at any time.
+The command checks CI, dispatches the clean build, waits for it, verifies the candidate's release set, dispatches the component's publish workflow and waits for that too (D27: the `release` environment has no required reviewers, so nothing pauses in the GitHub UI; `RELEASE_GATE=armed` is the standing switch), prepares the catalog payload, and stops at the one human gate: sign and upload offline (the conductor prints the exact block, including `--previous` and `--clobber`), then run the **same command** again. It then dispatches the final `Catalog check · mode=run`, and after that prints the data-only commit line for the two catalog files. `catalog/release.sh next` prints the current phase and the exact next action at any time.
 
 The catalog payload is always built over the **whole** published set: every runtime the current catalog lists plus the newly published one, at one sequence higher, each archive attested against its own publish workflow. A re-sign rebuilds the same set at the next sequence.
 
-The conductor does **not** approve the release environment, touch a private key, sign, upload, commit, push or test from the app. Those stay owner-only. It keeps run ids, tags and hashes outside the repo in `~/ck-release-work/release-state.json`, and refuses a changed `main` head, a stale candidate, or a state file from an older conductor (it prints the one-time removal command). The phase machine is covered by `catalog/tests/release-selftest.sh` (94 checks, stubbed `gh`), which CI runs on every push.
+The conductor does **not** touch a private key, sign, upload, commit, push or test from the app. Those stay owner-only. It keeps run ids, tags and hashes outside the repo in `~/ck-release-work/release-state.json`, and refuses a changed `main` head, a stale candidate, or an in-flight release started under another component. A state file from an older conductor — or one left by a completed release — archives itself beside the new one instead of asking for a manual removal (D27). The phase machine is covered by `catalog/tests/release-selftest.sh` (87 checks, stubbed `gh`), which CI runs on every push.
 
 Escape hatches are `catalog/release.sh prepare <php|nginx|mysql> [lines] [commit]`, `publish`, `catalog-prepare` and `catalog-run`. The detailed runbook below remains the source of truth and the fallback when a phase needs manual recovery.
 
@@ -139,16 +139,15 @@ Steps A to D can be done at any time, in any order. Then E (commit locally, no p
    - Rules: "Restrict deletions" and "Block force pushes".
 3. Optional: under Settings → Actions → General, require actions to be pinned to a full-length commit SHA. Every workflow here already pins by SHA.
 
-**B. The `release` environment.** It **must exist before the first publish run**: a job that names a missing environment creates it with no protection, and would then publish without your approval. Under Settings → Environments, add `release` with:
+**B. The `release` environment.** It **must exist before the first publish run**: a job that names a missing environment creates it with no protection, and would then publish with no `RELEASE_GATE` check. Under Settings → Environments, add `release` with:
 
-- **Required reviewers:** you.
-  - Leave "Prevent self-review" off. You start the publish run and approve it yourself, and that setting forbids exactly that.
+- **Required reviewers:** none (D27, 2026-12-01: publishing runs with no UI approval; a lingering reviewer would stall the publish job for its whole timeout, so the conductor refuses to start with one present).
 - **Deployment branches and tags:** selected branches only, `main`.
 - **"Allow administrators to bypass configured protection rules":** off.
 - **Secrets:** none.
 - **Environment variables:** exactly one, `RELEASE_GATE` with the value `armed`. Add it under this environment's own "Environment variables", never as a repository or organization variable.
 
-Why the variable: the `publish` job refuses to run unless `RELEASE_GATE` is exactly `armed`. A job that names a missing environment creates it with no protection, so without the variable a deleted or never-created `release` environment would publish with no approval. The variable exists only inside the protected environment, so the job fails closed instead. A job also sees repository and organization variables of the same name, which is why it must never be set at those levels.
+Why the variable: the `publish` job refuses to run unless `RELEASE_GATE` is exactly `armed`. A job that names a missing environment creates it with no protection, so without the variable a deleted or never-created `release` environment would publish with no gate at all. The variable exists only inside the protected environment, so the job fails closed instead. A job also sees repository and organization variables of the same name, which is why it must never be set at those levels. To stop publishing, set the variable to anything but `armed`.
 
 Check the environment right before every publish:
 
@@ -161,7 +160,7 @@ gh variable list -o ckm-php                      # organizations only: must not 
 ```
 
 - An error (404) means the environment does not exist: stop and create it.
-- The output must show a rule whose `reviewers` lists you, with `prevent_self_review` false, and a branch policy that is not `null`.
+- The output must show no `required_reviewers` rule (D27), and a branch policy that is not `null`.
 - The API does not show the administrator bypass. Confirm it is off under Settings → Environments → `release`.
 
 **C. The catalog release, then immutability.** First check under Settings → General → Releases that release immutability is still **off**. Then:
@@ -318,7 +317,7 @@ gh workflow run "PHP publish" -R ckm-php/ckm-dev -f run_id=<run id> -f commit=<h
 **6. If publishing fails.**
 
 - **"Check the release environment" refused:** the `release` environment is missing or lacks `RELEASE_GATE=armed`. Nothing was created. Fix the environment (step B), then dispatch "PHP publish" again.
-- **In `prepare`, or before you approve:** nothing was created. Fix the cause, then dispatch "PHP publish" again for the same candidate (still at `main`'s head and within 7 days).
+- **In `prepare`:** nothing was created. Fix the cause, then dispatch "PHP publish" again for the same candidate (still at `main`'s head and within 7 days).
 - **In `publish`, before "Publish the drafts":** no tag exists yet. The job reports the releases it can identify, but never deletes them.
   - Check Releases for leftovers even if the report is empty. GitHub can create a draft without returning its ID, and it may have an `untagged-…` URL. Delete only an affected release that is still marked **Draft**.
   - Then dispatch "PHP publish" again. Use a new dispatch rather than "Re-run jobs", so `prepare`'s checks run again.

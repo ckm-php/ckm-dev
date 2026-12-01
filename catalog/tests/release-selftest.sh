@@ -139,7 +139,26 @@ case $1 in
     case $2 in
       repos/ckm-php/ckm-dev/commits/main) printf '%s\n' "$FAKE_HEAD" ;;
       repos/ckm-php/ckm-dev/immutable-releases) printf 'true\n' ;;
-      repos/ckm-php/ckm-dev/environments/release) printf '1\n' ;;
+      repos/ckm-php/ckm-dev/environments/release)
+        # The real shape after D27: no required reviewers, so publishing
+        # runs without a UI pause. The caller's --jq runs against it, so
+        # the conductor's own query is what gets exercised.
+        env_json=${GH_ENV_JSON:-'{"name":"release","protection_rules":[{"type":"branch_policy"}]}'}
+        filter=''
+        i=3
+        while [ "$i" -le $# ]; do
+          if [ "${!i}" = --jq ]; then
+            j=$((i + 1))
+            filter=${!j}
+          fi
+          i=$((i + 1))
+        done
+        if [ -n "$filter" ]; then
+          jq -r "$filter" <<<"$env_json"
+        else
+          printf '%s\n' "$env_json"
+        fi
+        ;;
       repos/ckm-php/ckm-dev/actions/runs/*) printf '1\n' ;;
       repos/ckm-php/ckm-dev/git/ref/tags/*) log "api $2"; printf '{}\n' ;;
       *) printf 'stub gh: unhandled api: %s\n' "$2" >&2; exit 1 ;;
@@ -447,10 +466,9 @@ sign_payload() {
   export GH_CATALOG="$repo/catalog/catalog-v1.json"
 }
 
-# Drives one component from a fresh state to the sign gate.
+# Drives one component from a fresh state to the sign gate: with no UI
+# approval (D27), one command covers every phase.
 drive_to_sign_gate() { # <component>
-  run_conductor auto "$1"
-  run_conductor auto "$1"
   run_conductor auto "$1"
 }
 
@@ -462,10 +480,18 @@ export HOME="$work/home"
 export CK_RELEASE_STATE_DIR="$state"
 export CK_RELEASE_POLL_SECONDS=0
 
-# The old one-shot state file must be refused with its removal command.
+# An old-conductor state file archives itself and the release starts fresh
+# (D27: no manual removal).
 reset
 jq -n '{version: 1, head: "old"}' >"$state/release-state.json"
-must_refuse "the sequence-1 state file is refused" "rm -f $state/release-state.json" next
+run_conductor next
+assert_contains "the old state archives with a note" "$OUT" 'archived the old state to'
+if ls "$state"/release-state.json.bak-* >/dev/null 2>&1; then
+  ok "the old state file was archived, not deleted"
+else
+  bad "the old state file was not archived"
+fi
+assert_state "a fresh v2 state took its place" '.version' '2'
 
 # A fresh state needs a component.
 reset
@@ -473,36 +499,29 @@ run_conductor next
 assert_contains "fresh next hint" "$OUT" 'No state yet. Run: catalog/release.sh auto php|nginx|mysql'
 must_refuse "a fresh auto names the component" 'start with: catalog/release.sh auto php|nginx|mysql' auto
 
-# A PHP release: dispatch, then stop at the build gate.
+# D27 flipped the reviewer check: publishing runs with no UI approval, and a
+# lingering required reviewer would stall the publish job for its whole
+# timeout, so one is refused with the way out.
 reset
-must_pass "auto php dispatches the clean build" auto php
+GH_ENV_JSON='{"name":"release","protection_rules":[{"type":"required_reviewers","reviewers":[{"type":"User","reviewer":{"login":"owner"}}]}]}' export GH_ENV_JSON
+must_refuse "a lingering required reviewer refuses to publish" 'still requires approval' auto mysql
+unset GH_ENV_JSON
+
+# A PHP release: one command from the clean build dispatch to the sign gate
+# (D27: no UI approval in between).
+reset
+must_pass "auto php runs the release to the sign gate" auto php
 assert_contains "build gate message" "$OUT" "build gate: php build run 101 dispatched"
-assert_state "phase at the build gate" '.phase' 'build-dispatched'
 assert_state "build run recorded" '.clean_run_id' '101'
 assert_log "php build dispatched with the clean scope" \
   "workflow run php-build.yml -R ckm-php/ckm-dev --ref main -f clean=true -f lines=8.5 -f oses=linux macos"
-assert_log_absent "no artifact is downloaded before the build" "run download"
-assert_log_absent "no publish before the build" "publish.yml"
-run_conductor next
-assert_contains "next names the build gate" "$OUT" 'Wait for php build run 101 to finish green'
-
-# The finished build is verified, then publish stops at the approval gate.
-must_pass "auto php verifies the candidate and dispatches publish" auto php
 assert_contains "candidate verified" "$OUT" "clean php candidate ready: run 101 (tag $PHP_TAG)"
 assert_log "candidate artifact downloaded after the build" "run download 101 -n release-set"
 assert_log "publish dispatched with the candidate" \
   "workflow run php-publish.yml -R ckm-php/ckm-dev -f run_id=101 -f commit=$FAKE_HEAD"
-assert_contains "approval gate" "$OUT" "APPROVAL GATE"
+assert_contains "release verified" "$OUT" "published release and tag: $PHP_TAG"
 assert_state "component recorded" '.component' 'php'
 assert_state "tag recorded" '.tag' "$PHP_TAG"
-assert_state "phase at the gate" '.phase' 'publish-dispatched'
-assert_log_absent "nothing is attested before the approval" "attest "
-run_conductor next
-assert_contains "next names the approval" "$OUT" 'Approve "release" in GitHub UI'
-
-# After approval: the whole-catalog payload at sequence 3.
-must_pass "auto php publishes and prepares the payload" auto php
-assert_contains "release verified" "$OUT" "published release and tag: $PHP_TAG"
 assert_log "existing php release fetched" "release download php-8.5.13-ck1"
 assert_log "existing nginx release fetched" "release download nginx-1.30.8-ck1"
 assert_log "new release fetched" "release download $PHP_TAG"
@@ -561,27 +580,31 @@ export GH_FAILING_RUNS
 must_pass "the gate opens once the check is green" auto
 assert_contains "green banner after the retry" "$OUT" "CATALOG CHECK GREEN."
 
-# After the data-only push, the next release starts from a fresh state.
+# After the data-only push, the next release archives the completed state
+# itself and starts fresh (D27: no manual removal).
 FAKE_HEAD=$OTHER_HEAD
 export FAKE_HEAD
 run_conductor next
 assert_contains "next points at the next release" "$OUT" 'The previous release is complete and pushed'
-must_refuse "auto after the push refuses the finished state" 'rm -f' auto
+assert_contains "next names the automatic archive" "$OUT" 'archives its state automatically'
+must_pass "auto after the finished release archives and starts the next" auto nginx
+assert_contains "the archive is noted" "$OUT" 'archived the old state to'
+assert_state "the new release is recorded" '.component' 'nginx'
+assert_state "the new release reached the sign gate" '.phase' 'catalog-prepared'
 FAKE_HEAD=1111111111111111111111111111111111111111
 export FAKE_HEAD
 
-# A Nginx release: no PHP scope, its own artifact name and signer.
+# A Nginx release: no PHP scope, its own artifact name and signer, one
+# command to the sign gate.
 reset
-must_pass "auto nginx dispatches the clean build" auto nginx
+must_pass "auto nginx runs the release to the sign gate" auto nginx
 nginx_line=$(grep '^workflow run nginx-build' "$log" || true)
 assert_equals "nginx build dispatched without a php scope" "$nginx_line" \
   "workflow run nginx-build.yml -R ckm-php/ckm-dev --ref main"
-must_pass "auto nginx verifies the candidate and dispatches publish" auto nginx
 assert_log "nginx candidate by run attempt" "run download 301 -n nginx-release-set-1"
 assert_state "nginx tag recorded" '.tag' "$NGINX_TAG"
 assert_log "nginx publish dispatched" \
   "workflow run nginx-publish.yml -R ckm-php/ckm-dev -f run_id=301 -f commit=$FAKE_HEAD"
-must_pass "auto nginx prepares the payload" auto nginx
 assert_contains "nginx payload at the next sequence" "$OUT" "catalog payload ready: sequence 3"
 assert_log "the new nginx release is fetched" "release download $NGINX_TAG"
 assert_log "the new nginx archive attests against nginx-publish" \
@@ -594,18 +617,17 @@ must_pass "auto nginx finishes with the catalog check" auto nginx
 assert_contains "nginx commit hint" "$OUT" \
   "git commit -m \"chore(catalog): catalog sequence 3 (nginx 1.31.0-ck1)\""
 
-# A MySQL release: Linux only (D26), one archive, its own signer.
+# A MySQL release: Linux only (D26), one archive, its own signer, one
+# command to the sign gate.
 reset
-must_pass "auto mysql dispatches the clean build" auto mysql
+must_pass "auto mysql runs the release to the sign gate" auto mysql
 mysql_line=$(grep '^workflow run mysql-build' "$log" || true)
 assert_equals "mysql build dispatched without a php scope" "$mysql_line" \
   "workflow run mysql-build.yml -R ckm-php/ckm-dev --ref main"
-must_pass "auto mysql verifies the candidate and dispatches publish" auto mysql
 assert_log "mysql candidate by run attempt" "run download 601 -n mysql-release-set-1"
 assert_state "mysql tag recorded" '.tag' "$MYSQL_TAG"
 assert_log "mysql publish dispatched" \
   "workflow run mysql-publish.yml -R ckm-php/ckm-dev -f run_id=601 -f commit=$FAKE_HEAD"
-must_pass "auto mysql prepares the payload" auto mysql
 assert_contains "mysql payload at the next sequence" "$OUT" "catalog payload ready: sequence 3"
 assert_log "the new mysql release is fetched" "release download $MYSQL_TAG"
 assert_log "the new mysql archive attests against mysql-publish" \

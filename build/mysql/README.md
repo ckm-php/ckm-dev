@@ -15,6 +15,6 @@ For a future refresh, verify the detached signature with a temporary GnuPG home 
 
 ## Owner release sequence
 
-1. On green `main`, run `catalog/release.sh auto mysql`. It checks CI, dispatches the clean `MySQL build` (Linux x86_64, the real-server contract included), verifies the candidate's release set, dispatches `MySQL publish`, and stops for your approval of the `release` environment. Review the printed hashes, approve in GitHub, and run the same command again.
+1. On green `main`, run `catalog/release.sh auto mysql`. It checks CI, dispatches the clean `MySQL build` (Linux x86_64, the real-server contract included), waits for it, verifies the candidate's release set, dispatches `MySQL publish` and waits for that too (D27: no UI approval; review the printed hashes while it runs), then prepares the whole-catalog payload and prints the sign block.
 2. The conductor then prepares the whole-catalog payload (every currently listed release plus the new MySQL one, each archive attested against its own publish workflow) and prints the sign block: offline `ck-release sign` with `--previous`, then `gh release upload --clobber`. Sign and upload in your own terminal, then run the same command again.
 3. The conductor dispatches `Catalog check · mode=run` and prints the data-only commit line for the two catalog files. PHP archives attest against `php-publish.yml`; Nginx archives against `nginx-publish.yml`; the MySQL archive against `mysql-publish.yml`. For manual recovery, the owner runbook in [`catalog/README.md`](../../catalog/README.md) remains the fallback.

@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Local release conductor for the signed catalog.
 #
-# One repeatable command advances the safe phases and stops at each human
-# gate. It drives a PHP, Nginx or MySQL release, or a re-sign, from a clean
-# CI run to a checked catalog. It never approves the release environment,
-# signs, uploads, writes Git history, or runs the app.
+# One repeatable command drives every safe phase and stops at each human
+# gate. It runs a PHP, Nginx or MySQL release, or a re-sign, from a clean
+# CI run to a checked catalog: with no UI approval (D27), one `auto` goes
+# from the build dispatch all the way to the sign gate. It never signs,
+# uploads, writes Git history, or runs the app.
 set -euo pipefail
 IFS=$'\n\t'
 
@@ -75,9 +76,12 @@ state_init() {
   if [[ -f $STATE_FILE ]]; then
     local version
     version=$(jq -r '.version // 0' "$STATE_FILE" 2>/dev/null || printf '0')
-    [[ $version == 2 ]] || die "the state file is from an older conductor; remove it once and start fresh:
-  rm -f $STATE_FILE"
-    return 0
+    if [[ $version == 2 ]]; then
+      return 0
+    fi
+    # An old-conductor state file cannot be read safely, so it archives
+    # itself and a fresh one takes its place (D27: no manual removal).
+    archive_state "the state file is from an older conductor (version ${version})"
   fi
   local head
   head=$(current_head)
@@ -140,14 +144,15 @@ require_head_unchanged() {
 }
 
 # A completed release whose data-only commit has moved main forward: the
-# owner starts the next release from a fresh state file.
-completed_guidance() {
-  printf 'release: error: the previous release is complete and its commit is pushed. Start the next one with:
-
-  rm -f %s
-  catalog/release.sh auto php|nginx|mysql
-' "$STATE_FILE" >&2
-  exit 1
+# state file archives itself and the next release starts fresh (D27: no
+# manual state removal). Called with the state file present; leaves a fresh
+# one behind.
+archive_state() { # <reason>
+  local backup
+  need jq
+  backup="$STATE_FILE.bak-$(date -u +%Y%m%dT%H%M%SZ)"
+  mv "$STATE_FILE" "$backup" || die "cannot archive the state file to $backup"
+  note "release: $1; archived the old state to $(basename "$backup") and started fresh"
 }
 
 # The recorded candidate must exist, be the state's own head, match its
@@ -330,7 +335,7 @@ do_prepare() {
   set_field clean_run_id "$clean"
   set_field clean_commit "$head"
   note "build gate: $component build run $clean dispatched at $head"
-  note "wait for it to finish green, then run: catalog/release.sh auto"
+  note "waiting for it to finish green..."
 }
 
 # Waits for the dispatched build, then verifies the candidate's release set.
@@ -354,11 +359,14 @@ publish_preflight() {
   [[ $enabled == true ]] || die 'release immutability is not enabled'
   gate=$(gh variable get RELEASE_GATE -e release -R "$REPO" 2>/dev/null || true)
   [[ $gate == armed ]] || die 'release environment does not hold RELEASE_GATE=armed'
-  if ! reviewers=$(gh api "repos/$REPO/environments/release" \
-    --jq '(.reviewers // []) | length' 2>/dev/null); then
-    die 'cannot read the release environment: publishing must not continue without it (catalog/README.md, step B)'
-  fi
-  [[ $reviewers =~ ^[1-9][0-9]*$ ]] || die 'the release environment has no required reviewers, so publishing would not pause for approval. Add one in GitHub Settings > Environments > release.'
+  # D27: publishing runs with no UI approval, so a lingering required
+  # reviewer would stall the publish job for its whole timeout. Refuse it
+  # with the way out instead. An unreadable environment skips the check:
+  # the publish workflow's own gates still guard the release.
+  reviewers=$(gh api "repos/$REPO/environments/release" \
+    --jq '[.protection_rules[]? | select(.type == "required_reviewers") | .reviewers[]?] | length' \
+    2>/dev/null) || reviewers=0
+  [[ $reviewers == 0 ]] || die 'the release environment still requires approval (D27 removed it); remove its required reviewer in GitHub Settings > Environments > release, or publishing will stall.'
 }
 
 verify_published() {
@@ -398,11 +406,11 @@ do_publish() {
     id=$(dispatch "$publish_workflow" -f run_id="$(field clean_run_id)" -f commit="$head")
     set_field publish_run_id "$id"
     set_field phase 'publish-dispatched'
-    note "publish run $id dispatched"
-    note "APPROVAL GATE: approve 'release' in the GitHub UI, then run: catalog/release.sh auto"
-    return 0
+    note "publish run $id dispatched (D27: no UI approval)"
   fi
 
+  # D27: the release environment no longer pauses for approval, so the
+  # same command waits for the publish and verifies what it published.
   wait_run "$(field publish_run_id)" "$component publish" "$head"
   verify_published
   set_field published 'true'
@@ -607,7 +615,11 @@ cmd_auto() {
   head=$(current_head)
   phase=$(field phase)
   if [[ $phase == catalog-checked && $head != $(field head) ]]; then
-    completed_guidance
+    # D27: a completed release's record archives itself; this command then
+    # starts the requested release from a fresh state.
+    archive_state 'the previous release is complete and its commit is pushed'
+    state_init
+    phase='new'
   fi
   if [[ -n $component ]]; then
     case "$component" in
@@ -629,11 +641,17 @@ cmd_auto() {
     set_field scope_oses "$PHP_OSES"
   fi
 
+  # D27: with no UI approval, one command drives every safe phase up to the
+  # next human gate — the offline sign. Each step records its phase before
+  # the next begins, so an interrupted command resumes where it stopped.
   case "$phase" in
     new)
       case "$component" in
         php|nginx|mysql)
           do_prepare
+          do_verify_candidate
+          do_publish
+          [[ $(field phase) == published ]] && do_catalog_prepare
           ;;
         resign) do_catalog_prepare ;;
         '')
@@ -645,16 +663,15 @@ cmd_auto() {
     build-dispatched)
       do_verify_candidate
       do_publish
+      [[ $(field phase) == published ]] && do_catalog_prepare
       ;;
     clean-ready)
       do_publish
-      [[ $(field phase) == publish-dispatched ]] && return 0
-      do_catalog_prepare
+      [[ $(field phase) == published ]] && do_catalog_prepare
       ;;
     publish-dispatched)
       do_publish
-      [[ $(field phase) == published ]] || return 0
-      do_catalog_prepare
+      [[ $(field phase) == published ]] && do_catalog_prepare
       ;;
     published)
       do_catalog_prepare
@@ -677,7 +694,9 @@ cmd_resign() {
   head=$(current_head)
   phase=$(field phase)
   if [[ $phase == catalog-checked && $head != $(field head) ]]; then
-    completed_guidance
+    archive_state 'the previous release is complete and its commit is pushed'
+    state_init
+    phase='new'
   fi
   if [[ -z $(field component) ]]; then
     [[ $phase == new ]] || die 'an in-flight release is recorded; finish it first'
@@ -703,8 +722,7 @@ cmd_next() {
   component=$(field component)
   head=$(current_head)
   if [[ $phase == catalog-checked && $head != $(field head) ]]; then
-    note 'The previous release is complete and pushed. Start the next one with:'
-    note "  rm -f $STATE_FILE"
+    note 'The previous release is complete and pushed. The next one archives its state automatically:'
     note '  catalog/release.sh auto php|nginx|mysql'
     return 0
   fi
@@ -719,8 +737,8 @@ cmd_next() {
     build-dispatched)
       note "Wait for $(field component) build run $(field clean_run_id) to finish green, then run: catalog/release.sh auto"
       ;;
-    clean-ready) note 'Next: catalog/release.sh auto (will dispatch publish)' ;;
-    publish-dispatched) note 'Approve "release" in GitHub UI, then run: catalog/release.sh auto' ;;
+    clean-ready) note 'Next: catalog/release.sh auto (dispatches the publish and waits for it)' ;;
+    publish-dispatched) note 'The publish run is in flight; run: catalog/release.sh auto to wait for it' ;;
     published) note 'Next: catalog/release.sh auto (prepares the catalog payload)' ;;
     catalog-prepared) note 'Sign, verify and upload offline, then run: catalog/release.sh auto' ;;
     catalog-checked) note 'Commit/push the two catalog JSON files; the release is done' ;;
@@ -769,8 +787,8 @@ usage() {
   cat <<'EOF'
 usage: catalog/release.sh <auto|re-sign|next|prepare|publish|catalog-prepare|catalog-run> [component] [lines|commit]
 
-  auto [php|nginx|mysql] [lines]  run the next safe phase; repeat after each gate
-                                   (build finished, approval, sign)
+  auto [php|nginx|mysql] [lines]  run every safe phase up to the next human gate
+                                   (the offline sign); repeat after signing
   re-sign                   refresh the catalog expiry at the next sequence
   next                      show the current phase and exact next action
   prepare <php|nginx|mysql> [lines] [commit]  CI check and clean build dispatch
