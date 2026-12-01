@@ -89,6 +89,7 @@ From a clean checkout of `main`, a release or a re-sign is one command:
 ```bash
 catalog/release.sh auto php      # a PHP release (optional: a line, e.g. `auto php 8.5`)
 catalog/release.sh auto nginx    # a Nginx release
+catalog/release.sh auto mysql    # a MySQL release (Linux only, D26)
 catalog/release.sh re-sign      # the 60-day expiry refresh, no new runtime
 ```
 
@@ -96,9 +97,9 @@ The command checks CI, dispatches the clean build, verifies the candidate's rele
 
 The catalog payload is always built over the **whole** published set: every runtime the current catalog lists plus the newly published one, at one sequence higher, each archive attested against its own publish workflow. A re-sign rebuilds the same set at the next sequence.
 
-The conductor does **not** approve the release environment, touch a private key, sign, upload, commit, push or test from the app. Those stay owner-only. It keeps run ids, tags and hashes outside the repo in `~/ck-release-work/release-state.json`, and refuses a changed `main` head, a stale candidate, or a state file from an older conductor (it prints the one-time removal command). The phase machine is covered by `catalog/tests/release-selftest.sh` (60 checks, stubbed `gh`), which CI runs on every push.
+The conductor does **not** approve the release environment, touch a private key, sign, upload, commit, push or test from the app. Those stay owner-only. It keeps run ids, tags and hashes outside the repo in `~/ck-release-work/release-state.json`, and refuses a changed `main` head, a stale candidate, or a state file from an older conductor (it prints the one-time removal command). The phase machine is covered by `catalog/tests/release-selftest.sh` (94 checks, stubbed `gh`), which CI runs on every push.
 
-Escape hatches are `catalog/release.sh prepare <php|nginx> [lines] [commit]`, `publish`, `catalog-prepare` and `catalog-run`. The detailed runbook below remains the source of truth and the fallback when a phase needs manual recovery.
+Escape hatches are `catalog/release.sh prepare <php|nginx|mysql> [lines] [commit]`, `publish`, `catalog-prepare` and `catalog-run`. The detailed runbook below remains the source of truth and the fallback when a phase needs manual recovery.
 
 > The conductor is committed. For the next release, start from a clean `main` checkout. Do not run it during an in-flight manual release: it would start a new build.
 

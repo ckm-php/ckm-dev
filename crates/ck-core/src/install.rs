@@ -106,6 +106,7 @@ pub fn install(
     // `unpack` removes `staging` itself when it fails, and drops the archive,
     // which removes its file, either way.
     extract::unpack(archive, &staging)?;
+    flatten_official_wrapper(&staging, name)?;
     if let Err(error) = move_into_place(paths, name, &staging, &dest) {
         // Best effort: the move error is the one worth reporting, and the
         // next install of this version removes a staging folder left behind.
@@ -113,6 +114,53 @@ pub fn install(
         return Err(error);
     }
     Ok(InstallOutcome::Installed(dest))
+}
+
+/// The official-archive layout: upstream tarballs wrap their whole tree in
+/// one folder named for the runtime (`mysql-8.4.13.1-linux-…-x86_64/`),
+/// while our own archives keep `bin/` and its siblings at the root. After
+/// every entry passed the extraction rules, a single real folder named
+/// `<name>-…` unpacks as the root; anything else — more entries, a root
+/// file, a link, or a folder the runtime is not named after — is kept
+/// exactly as it unpacked. The move is plain renames inside the staging
+/// folder, so a failure cleans up like any other unpack failure.
+fn flatten_official_wrapper(staging: &Path, name: &RuntimeName) -> Result<()> {
+    let wrapper_prefix = format!("{}-", name.as_str());
+    let entries: Vec<_> = fs::read_dir(staging)
+        .map_err(|e| Error::io("read", staging, e))?
+        .collect::<std::result::Result<_, _>>()
+        .map_err(|e| Error::io("read", staging, e))?;
+    let [only] = entries.as_slice() else {
+        return Ok(());
+    };
+    let wrapper = only.path();
+    let is_named = only
+        .file_name()
+        .to_str()
+        .is_some_and(|folder| folder.starts_with(&wrapper_prefix));
+    let meta = fs::symlink_metadata(&wrapper).map_err(|e| Error::io("inspect", &wrapper, e))?;
+    if !is_named || !meta.is_dir() || meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    // Read the wrapper's children before moving any, so the listing is not
+    // disturbed mid-move.
+    let children: Vec<_> = fs::read_dir(&wrapper)
+        .map_err(|e| Error::io("read", &wrapper, e))?
+        .collect::<std::result::Result<_, _>>()
+        .map_err(|e| Error::io("read", &wrapper, e))?;
+    for child in &children {
+        let from = child.path();
+        let to = staging.join(child.file_name());
+        fs::rename(&from, &to).map_err(|e| Error::io("move up", &from, e))?;
+    }
+    fs::remove_dir(&wrapper).map_err(|e| Error::io("remove", &wrapper, e))?;
+    #[cfg(unix)]
+    {
+        fs::File::open(staging)
+            .and_then(|folder| folder.sync_data())
+            .map_err(|e| Error::io("sync", staging, e))?;
+    }
+    Ok(())
 }
 
 /// Removes `name` `version` under its lock: removes what an earlier failed
@@ -463,6 +511,9 @@ mod tests {
     #[cfg(unix)]
     mod nginx;
 
+    #[cfg(unix)]
+    mod mysql;
+
     use std::sync::Barrier;
     use std::thread;
     use std::time::{Duration, UNIX_EPOCH};
@@ -505,13 +556,18 @@ mod tests {
 
     /// A tar.gz holding `bin/tool`, whose contents are `text`.
     fn archive(text: &str) -> Vec<u8> {
+        wrapped_archive("bin/tool", text)
+    }
+
+    /// A tar.gz holding one entry at `name`, whose contents are `text`.
+    fn wrapped_archive(name: &str, text: &str) -> Vec<u8> {
         let mut header = Header::new_ustar();
         header.set_entry_type(EntryType::Regular);
         header.set_mode(0o755);
         header.set_size(text.len() as u64);
         let mut builder = Builder::new(GzEncoder::new(Vec::new(), Compression::default()));
         builder
-            .append_data(&mut header, "bin/tool", text.as_bytes())
+            .append_data(&mut header, name, text.as_bytes())
             .unwrap();
         builder.into_inner().unwrap().finish().unwrap()
     }
@@ -533,7 +589,18 @@ mod tests {
         }
 
         fn for_runtime(name: &str, versions: &[(&str, Vec<u8>)]) -> Self {
-            let root = TempDir::new("install");
+            Self::for_runtime_at(TempDir::new("install"), name, versions)
+        }
+
+        /// The same profile under the shortest unique temp path: the real
+        /// MySQL refuses a socket path over 107 bytes, which the default
+        /// unique name can exceed when the temp folder is deep.
+        #[cfg(unix)]
+        fn for_runtime_short(name: &str, versions: &[(&str, Vec<u8>)]) -> Self {
+            Self::for_runtime_at(TempDir::new_short(), name, versions)
+        }
+
+        fn for_runtime_at(root: TempDir, name: &str, versions: &[(&str, Vec<u8>)]) -> Self {
             let paths = Paths {
                 home: root.path().to_path_buf(),
                 data: root.path().join("data with spaces"),
@@ -578,11 +645,15 @@ mod tests {
         }
 
         fn install(&self, version: &str) -> Result<InstallOutcome> {
+            self.install_as("php", version)
+        }
+
+        fn install_as(&self, name: &str, version: &str) -> Result<InstallOutcome> {
             install(
                 &self.paths,
                 &self.catalog,
                 &self.transport,
-                &php(),
+                &RuntimeName::new(name).unwrap(),
                 &ver(version),
                 at(NOW),
             )
@@ -684,6 +755,85 @@ mod tests {
         uninstall_php(&setup.paths, "php", old).unwrap();
         assert!(installed_with_selection(&setup.paths).unwrap().is_empty());
         assert!(!crate::config::php_selection_path(&setup.paths, "8.5").exists());
+        assert_eq!(setup.requests(), requests);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mysql_lifecycle_selects_and_removes_versions_independently() {
+        use crate::runtime::{
+            installed_with_selection, select as select_runtime, uninstall as uninstall_runtime,
+        };
+        use crate::supervisor::registry;
+
+        let _spawns = test_support::spawn_guard();
+        let old = "8.4.13-ck1";
+        let new = "8.4.13.1-ck1";
+        let setup = Setup::for_runtime("mysql", &[(old, archive(old)), (new, archive(new))]);
+        let service = setup.runtime_service();
+        let standard = Paths {
+            profile: Profile::Standard,
+            ..setup.paths.clone()
+        };
+        // The registry runs the one-time initialization when its completion
+        // marker is missing and the datadir is empty; a fixture runtime has
+        // no real mysqld, so the profile stands as fully initialized.
+        fs::write(
+            crate::config::mysql_initialized_path(&standard),
+            b"initialized\n",
+        )
+        .unwrap();
+        fs::write(standard.mysql_data_dir().join("mysql"), b"system schema").unwrap();
+        let verify_selected = |version: &str| {
+            let mysql = RuntimeName::new("mysql").unwrap();
+            let specs = registry::load(&standard).unwrap();
+            assert_eq!(
+                specs
+                    .iter()
+                    .find(|spec| spec.id.as_str() == "mysql")
+                    .map(|spec| spec.program.clone()),
+                Some(
+                    standard
+                        .runtime_dir(&mysql, &ver(version))
+                        .join("bin/mysqld")
+                ),
+                "the selected mysql version runs"
+            );
+            let selected: Vec<_> = installed_with_selection(&setup.paths)
+                .unwrap()
+                .into_iter()
+                .filter_map(|(runtime, selected)| selected.then_some(runtime.version))
+                .collect();
+            assert_eq!(selected, [ver(version)]);
+        };
+
+        // An old profile with no selection runs its newest mysql (8.4.13.1).
+        service.install("mysql", old, || at(NOW)).unwrap();
+        // A second install pins the running version first, like Nginx: the
+        // newer binary never silently takes over the same databases.
+        service.install("mysql", new, || at(NOW)).unwrap();
+        verify_selected(old);
+        // Update installs the newer four-part version and selects it.
+        service.update("mysql", new, || at(NOW)).unwrap();
+        verify_selected(new);
+        // The selected version refuses to go while a sibling stays.
+        assert!(uninstall_runtime(&setup.paths, "mysql", new).is_err());
+        verify_selected(new);
+
+        let requests = setup.requests();
+        // Update refuses to move to an older version; `use` rolls back.
+        assert!(service.update("mysql", old, || at(NOW)).is_err());
+        assert_eq!(setup.requests(), requests);
+        select_runtime(&setup.paths, "mysql", old).unwrap();
+        verify_selected(old);
+        select_runtime(&setup.paths, "mysql", new).unwrap();
+        verify_selected(new);
+        // A non-selected sibling uninstalls freely.
+        uninstall_runtime(&setup.paths, "mysql", old).unwrap();
+        verify_selected(new);
+        // The last remaining version goes even though it is selected.
+        uninstall_runtime(&setup.paths, "mysql", new).unwrap();
+        assert!(registry::load(&standard).unwrap().is_empty());
         assert_eq!(setup.requests(), requests);
     }
 
@@ -835,6 +985,46 @@ mod tests {
             assert_eq!(setup.requests(), 1, "{outcomes:?}");
             assert_eq!(installed(&setup.paths).unwrap(), installed_php(&["8.4.3"]));
         }
+    }
+
+    #[test]
+    fn an_official_wrapper_folder_unpacks_as_the_root() {
+        // The upstream MySQL shape: every entry under one folder named for
+        // the runtime, which the installer flattens into the version folder.
+        let mysql = RuntimeName::new("mysql").unwrap();
+        let setup = Setup::for_runtime(
+            "mysql",
+            &[(
+                "8.4.13.1-ck1",
+                wrapped_archive("mysql-8.4.13.1-linux-glibc2.28-x86_64/bin/mysqld", "server"),
+            )],
+        );
+        let dir = setup.paths.runtime_dir(&mysql, &ver("8.4.13.1-ck1"));
+        assert_eq!(
+            setup.install_as("mysql", "8.4.13.1-ck1").unwrap(),
+            InstallOutcome::Installed(dir.clone())
+        );
+        assert_eq!(fs::read(dir.join("bin").join("mysqld")).unwrap(), b"server");
+        assert!(
+            fs::symlink_metadata(dir.join("mysql-8.4.13.1-linux-glibc2.28-x86_64")).is_err(),
+            "the wrapper folder must be gone"
+        );
+    }
+
+    #[test]
+    fn a_single_folder_the_runtime_is_not_named_after_stays() {
+        // Our own archive shape: `bin/` is a content folder, not a wrapper,
+        // even when it is the only root entry.
+        let setup = Setup::new(&[("8.4.3", archive("php 8.4.3"))]);
+        let dir = setup.paths.runtime_dir(&php(), &ver("8.4.3"));
+        assert_eq!(
+            setup.install("8.4.3").unwrap(),
+            InstallOutcome::Installed(dir.clone())
+        );
+        assert_eq!(
+            fs::read(dir.join("bin").join("tool")).unwrap(),
+            b"php 8.4.3"
+        );
     }
 
     #[test]

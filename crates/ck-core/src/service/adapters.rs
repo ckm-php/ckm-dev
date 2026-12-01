@@ -100,8 +100,10 @@ pub fn nginx(paths: &Paths, root: &Path) -> Result<ServiceSpec> {
 /// the generated file).
 ///
 /// `mysqladmin shutdown`, the stop helper, connects through the same
-/// defaults file, so it targets this instance and never a port or pidfile
-/// alone. Protected (D20): the manager never kills it.
+/// defaults file — the `[client]` socket, no host — as `root@localhost`,
+/// the account the one-time initialization creates with no password, so
+/// no credentials travel on the command line. Protected (D20): the
+/// manager never kills it.
 pub fn mysql(paths: &Paths, root: &Path) -> Result<ServiceSpec> {
     let mut defaults = OsString::from("--defaults-file=");
     defaults.push(config::mysql_cnf_path(paths));
@@ -113,7 +115,7 @@ pub fn mysql(paths: &Paths, root: &Path) -> Result<ServiceSpec> {
         port: ports::MYSQL,
         stop: StopMethod::Command {
             program: bin(root, "mysqladmin"),
-            args: vec![defaults, "shutdown".into()],
+            args: vec![defaults, "-u".into(), "root".into(), "shutdown".into()],
         },
         protected: true,
         ready_timeout: MYSQL_TIMEOUT,
@@ -257,9 +259,14 @@ mod tests {
             panic!("mysql stops through a command: {:?}", spec.stop);
         };
         assert_eq!(*program, root.join("bin").join("mysqladmin"));
-        assert_eq!(args.len(), 2);
+        // `-u root`: the [client] socket carries the instance, and the
+        // one-time initialization creates root@localhost with no password —
+        // without the flag mysqladmin would try the OS username.
+        assert_eq!(args.len(), 4);
         assert_eq!(args[0].to_string_lossy(), defaults);
-        assert_eq!(args[1].to_string_lossy(), "shutdown");
+        assert_eq!(args[1].to_string_lossy(), "-u");
+        assert_eq!(args[2].to_string_lossy(), "root");
+        assert_eq!(args[3].to_string_lossy(), "shutdown");
         spec.validate().unwrap();
     }
 

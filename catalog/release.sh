@@ -2,9 +2,9 @@
 # Local release conductor for the signed catalog.
 #
 # One repeatable command advances the safe phases and stops at each human
-# gate. It drives a PHP or Nginx release, or a re-sign, from a clean CI run
-# to a checked catalog. It never approves the release environment, signs,
-# uploads, writes Git history, or runs the app.
+# gate. It drives a PHP, Nginx or MySQL release, or a re-sign, from a clean
+# CI run to a checked catalog. It never approves the release environment,
+# signs, uploads, writes Git history, or runs the app.
 set -euo pipefail
 IFS=$'\n\t'
 
@@ -16,6 +16,8 @@ PHP_BUILD_WORKFLOW='php-build.yml'
 PHP_PUBLISH_WORKFLOW='php-publish.yml'
 NGINX_BUILD_WORKFLOW='nginx-build.yml'
 NGINX_PUBLISH_WORKFLOW='nginx-publish.yml'
+MYSQL_BUILD_WORKFLOW='mysql-build.yml'
+MYSQL_PUBLISH_WORKFLOW='mysql-publish.yml'
 PHP_LINES_DEFAULT='8.5'
 PHP_OSES='linux macos'
 MAX_CANDIDATE_AGE_DAYS=7
@@ -143,7 +145,7 @@ completed_guidance() {
   printf 'release: error: the previous release is complete and its commit is pushed. Start the next one with:
 
   rm -f %s
-  catalog/release.sh auto php|nginx
+  catalog/release.sh auto php|nginx|mysql
 ' "$STATE_FILE" >&2
   exit 1
 }
@@ -166,6 +168,7 @@ require_clean() {
       [[ $(field scope_oses) == "$PHP_OSES" ]] || die "candidate OSes are not $PHP_OSES"
       ;;
     nginx) ;;
+    mysql) ;;
     *) die "unknown component: ${component:-none}" ;;
   esac
   created=$(field clean_created_at)
@@ -247,10 +250,10 @@ verify_artifact() {
   local run_id=$1 component=$2 artifact tag='' hashes dir attempt
   case "$component" in
     php) artifact='release-set' ;;
-    nginx)
+    nginx|mysql)
       attempt=$(gh api "repos/$REPO/actions/runs/$run_id" --jq '.run_attempt')
       [[ $attempt =~ ^[1-9][0-9]*$ ]] || die "no run attempt for run $run_id"
-      artifact="nginx-release-set-$attempt"
+      artifact="$component-release-set-$attempt"
       ;;
     *) die "unknown component: $component" ;;
   esac
@@ -282,7 +285,7 @@ do_prepare() {
   require_state
   head=$(require_head_unchanged)
   component=$(field component)
-  [[ -n $component ]] || die 'no component recorded; start with: catalog/release.sh auto php|nginx'
+  [[ -n $component ]] || die 'no component recorded; start with: catalog/release.sh auto php|nginx|mysql'
   if [[ -n $commit ]]; then
     [[ $commit =~ ^[0-9a-f]{40}$ ]] || die "commit is not 40 lower-case hex characters"
     [[ $commit == "$head" ]] || die "commit is not main's head: $head"
@@ -317,6 +320,9 @@ do_prepare() {
       ;;
     nginx)
       clean=$(dispatch "$NGINX_BUILD_WORKFLOW" --ref main)
+      ;;
+    mysql)
+      clean=$(dispatch "$MYSQL_BUILD_WORKFLOW" --ref main)
       ;;
     *) die "unknown component: $component" ;;
   esac
@@ -380,6 +386,7 @@ do_publish() {
   case "$component" in
     php) publish_workflow=$PHP_PUBLISH_WORKFLOW ;;
     nginx) publish_workflow=$NGINX_PUBLISH_WORKFLOW ;;
+    mysql) publish_workflow=$MYSQL_PUBLISH_WORKFLOW ;;
     *) die "unknown component: ${component:-none}" ;;
   esac
 
@@ -430,7 +437,7 @@ require_clean_checkout() {
 # catalog must carry. The payload is always built over that whole set plus
 # the newly published tag, at one sequence higher.
 do_catalog_prepare() {
-  local head component tag ck expiry base target t dir signer f n=0
+  local head component tag ck expiry base target t dir signer f n=0 total=0 expected counted
   local -a current=() tags=()
   need gh jq cargo cmp
   require_state
@@ -438,7 +445,7 @@ do_catalog_prepare() {
   require_clean_checkout "$head"
   component=$(field component)
   case "$component" in
-    php|nginx) [[ $(field published) == true ]] || die 'publish is not complete' ;;
+    php|nginx|mysql) [[ $(field published) == true ]] || die 'publish is not complete' ;;
     resign) ;;
     *) die "unknown component: ${component:-none}" ;;
   esac
@@ -495,20 +502,29 @@ do_catalog_prepare() {
   for dir in "$RELEASES_DIR"/*/; do
     [[ -d $dir ]] || die "not a folder in the releases set: $dir"
     t=$(basename "$dir")
+    # Each release attests against the workflow that published it, and
+    # carries the archive count of its platform set: two for PHP and Nginx
+    # (D26 keeps them on Linux and macOS), one for MySQL (Linux only).
     case "$t" in
-      php-*) signer="$PHP_PUBLISH_WORKFLOW" ;;
-      nginx-*) signer="$NGINX_PUBLISH_WORKFLOW" ;;
+      php-*) signer="$PHP_PUBLISH_WORKFLOW"; expected=2 ;;
+      nginx-*) signer="$NGINX_PUBLISH_WORKFLOW"; expected=2 ;;
+      mysql-*) signer="$MYSQL_PUBLISH_WORKFLOW"; expected=1 ;;
       *) die "unknown runtime in the releases set: $t" ;;
     esac
+    counted=0
     for f in "$dir"/*.tar.gz; do
       [[ -e $f ]] || continue
       gh attestation verify "$f" --repo "$REPO" \
         --signer-workflow "$REPO/.github/workflows/$signer"
-      n=$((n + 1))
+      counted=$((counted + 1))
     done
+    [[ $counted -eq $expected ]] ||
+      die "expected $expected verified archives for $t, got $counted"
+    n=$((n + counted))
+    total=$((total + expected))
   done
   local expected_count
-  expected_count=$(( 2 * ${#tags[@]} ))
+  expected_count=$total
   [[ $n -eq $expected_count ]] || die "expected $expected_count verified archives, got $n"
 
   expiry=$(expiry_90_days)
@@ -522,7 +538,10 @@ do_catalog_prepare() {
     .sequence == $target and
     (([.runtimes[] | "\(.name)-\(.version)"] | sort | join(",")) == $expected) and
     all(.runtimes[];
-      ([.artifacts[] | "\(.os)/\(.arch)"] | sort) == ["linux/x86_64", "macos/aarch64"]) and
+      (if .name == "mysql"
+       then ([.artifacts[] | "\(.os)/\(.arch)"] | sort) == ["linux/x86_64"]
+       else ([.artifacts[] | "\(.os)/\(.arch)"] | sort) == ["linux/x86_64", "macos/aarch64"]
+       end)) and
     all(.runtimes[].artifacts[];
       (.url | startswith("https://github.com/ckm-php/ckm-dev/releases/download/")))
   ' catalog/payload-v1.json >/dev/null
@@ -592,8 +611,8 @@ cmd_auto() {
   fi
   if [[ -n $component ]]; then
     case "$component" in
-      php|nginx) ;;
-      *) die "unknown component: $component (php or nginx)" ;;
+      php|nginx|mysql) ;;
+      *) die "unknown component: $component (php, nginx or mysql)" ;;
     esac
     recorded=$(field component)
     if [[ -z $recorded ]]; then
@@ -613,12 +632,12 @@ cmd_auto() {
   case "$phase" in
     new)
       case "$component" in
-        php|nginx)
+        php|nginx|mysql)
           do_prepare
           ;;
         resign) do_catalog_prepare ;;
         '')
-          die 'start with: catalog/release.sh auto php|nginx, or catalog/release.sh re-sign'
+          die 'start with: catalog/release.sh auto php|nginx|mysql, or catalog/release.sh re-sign'
           ;;
         *) die "unknown component: $component" ;;
       esac
@@ -676,7 +695,7 @@ cmd_resign() {
 cmd_next() {
   local phase component head
   if [[ ! -f $STATE_FILE ]]; then
-    note 'No state yet. Run: catalog/release.sh auto php|nginx (or re-sign)'
+    note 'No state yet. Run: catalog/release.sh auto php|nginx|mysql (or re-sign)'
     return 0
   fi
   require_state
@@ -686,13 +705,13 @@ cmd_next() {
   if [[ $phase == catalog-checked && $head != $(field head) ]]; then
     note 'The previous release is complete and pushed. Start the next one with:'
     note "  rm -f $STATE_FILE"
-    note '  catalog/release.sh auto php|nginx'
+    note '  catalog/release.sh auto php|nginx|mysql'
     return 0
   fi
   case "$phase" in
     new)
       if [[ -z $component ]]; then
-        note 'Next: catalog/release.sh auto php|nginx (or catalog/release.sh re-sign)'
+        note 'Next: catalog/release.sh auto php|nginx|mysql (or catalog/release.sh re-sign)'
       else
         note "Next: catalog/release.sh auto (starts the $component release)"
       fi
@@ -712,8 +731,8 @@ cmd_next() {
 cmd_prepare() {
   local component=${1:-}
   case "$component" in
-    php|nginx) ;;
-    *) die 'usage: catalog/release.sh prepare <php|nginx> [lines] [commit]' ;;
+    php|nginx|mysql) ;;
+    *) die 'usage: catalog/release.sh prepare <php|nginx|mysql> [lines] [commit]' ;;
   esac
   shift
   local lines=${1:-} commit='' recorded
@@ -750,11 +769,11 @@ usage() {
   cat <<'EOF'
 usage: catalog/release.sh <auto|re-sign|next|prepare|publish|catalog-prepare|catalog-run> [component] [lines|commit]
 
-  auto [php|nginx] [lines]  run the next safe phase; repeat after each gate
-                             (build finished, approval, sign)
+  auto [php|nginx|mysql] [lines]  run the next safe phase; repeat after each gate
+                                   (build finished, approval, sign)
   re-sign                   refresh the catalog expiry at the next sequence
   next                      show the current phase and exact next action
-  prepare <php|nginx> [lines] [commit]  CI check and clean build dispatch
+  prepare <php|nginx|mysql> [lines] [commit]  CI check and clean build dispatch
   publish                   dispatch or resume the protected publish
   catalog-prepare           download, attest, build and verify the catalog payload
   catalog-run               check the uploaded catalog and print the commit hint

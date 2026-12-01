@@ -47,6 +47,15 @@
       "signature": "gpg"
     },
     {
+      "name": "libaio",
+      "version": "0.3.113",
+      "url": "https://deb.debian.org/debian/pool/main/liba/libaio/libaio1_0.3.113-4_amd64.deb",
+      "sha256": "d1476e4beab3d85f8a7d31de94c27472711ed3ef399ce70708e24b259426125b",
+      "size": 13360,
+      "license": "LGPL-2.1-or-later",
+      "signature": "none"
+    },
+    {
       "name": "libsodium",
       "version": "1.0.22",
       "url": "https://github.com/jedisct1/libsodium/releases/download/1.0.22-RELEASE/libsodium-1.0.22.tar.gz",
@@ -72,6 +81,15 @@
       "size": 3177444,
       "license": "MIT",
       "signature": "sha256-file"
+    },
+    {
+      "name": "mysql",
+      "version": "8.4.13.1",
+      "url": "https://cdn.mysql.com/Downloads/MySQL-8.4/mysql-8.4.13.1-linux-glibc2.28-x86_64-minimal.tar.xz",
+      "sha256": "88a70ec3dd9b55a79c0767b352022de95ff9b6ba7db439b6a7577544b4dce160",
+      "size": 79749324,
+      "license": "GPL-2.0-only",
+      "signature": "gpg"
     },
     {
       "name": "nginx",

@@ -881,3 +881,26 @@ fn windows_refuses_an_archive_with_a_link() {
     ]);
     assert_entry_refused(&zipped, Zip, "alias", "refused on Windows");
 }
+
+// The shared link rules, used by `ck-release pack` and the unpack alike.
+
+#[test]
+fn the_shared_link_rules_agree_with_the_unpack() {
+    use super::link_target;
+
+    // A target the unpack accepts.
+    assert_eq!(
+        link_target(b"lib/private/libaio.so.1", b"libaio.so.1.0.2").unwrap(),
+        (
+            "libaio.so.1.0.2".to_owned(),
+            "lib/private/libaio.so.1.0.2".to_owned()
+        )
+    );
+    // A target that climbs above the archive root, refused with the
+    // link's own name in the error, exactly as the unpack would.
+    let error = link_target(b"lib/up", b"../../evil").unwrap_err();
+    assert!(
+        matches!(error, Error::ArchiveEntryRefused { ref entry, .. } if entry == "lib/up"),
+        "{error:?}"
+    );
+}

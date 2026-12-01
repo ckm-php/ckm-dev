@@ -106,8 +106,21 @@ pub fn load(paths: &Paths) -> Result<Vec<ServiceSpec>> {
 fn real(paths: &Paths) -> Result<Vec<ServiceSpec>> {
     let installed = install::installed(paths)?;
     config::generate(paths, &installed)?;
+    let mysql = selected(paths, &installed, "mysql")?;
+    if mysql.is_some() && config::mysql_init_pending(paths) {
+        // The block below is the only slow part of a first start; say so,
+        // because the client's not-started error carries this log's tail.
+        super::log::info(
+            "the one-time MySQL initialization is running; \
+             the supervisor answers once it completes",
+        );
+    }
+    // A fresh MySQL datadir is initialized once, before any service starts;
+    // a failure refuses the supervisor start. The binary that builds it is
+    // the one about to run, so the schema and the server always match.
+    config::ensure_mysql_initialized(paths, mysql)?;
     let mut specs = Vec::new();
-    if let Some(mysql) = newest(&installed, "mysql") {
+    if let Some(mysql) = mysql {
         specs.push(adapters::mysql(
             paths,
             &paths.runtime_dir(&mysql.name, &mysql.version),
@@ -117,7 +130,7 @@ fn real(paths: &Paths) -> Result<Vec<ServiceSpec>> {
     for line in config::php_lines(paths, &installed)? {
         specs.push(adapters::php_fpm(paths, &line.line, &line.root)?);
     }
-    if let Some(nginx) = selected_nginx(paths, &installed)? {
+    if let Some(nginx) = selected(paths, &installed, "nginx")? {
         specs.push(adapters::nginx(
             paths,
             &paths.runtime_dir(&nginx.name, &nginx.version),
@@ -129,28 +142,33 @@ fn real(paths: &Paths) -> Result<Vec<ServiceSpec>> {
     Ok(specs)
 }
 
-pub(crate) fn nginx_selection_path(paths: &Paths) -> PathBuf {
-    paths.state_dir().join("nginx.active")
+pub(crate) fn selection_path(paths: &Paths, name: &str) -> PathBuf {
+    paths.state_dir().join(format!("{name}.active"))
 }
 
-pub(crate) fn selected_nginx<'a>(
+/// The installed version of `name` (`nginx` or `mysql`) to register: the
+/// recorded selection when one exists, else the newest. The selection file
+/// is a Linux/macOS convention (D26 keeps Windows as it stands), so on
+/// Windows this is just the newest.
+pub(crate) fn selected<'a>(
     paths: &Paths,
     installed: &'a [InstalledRuntime],
+    name: &str,
 ) -> Result<Option<&'a InstalledRuntime>> {
-    let newest = newest(installed, "nginx");
+    let newest = newest(installed, name);
     if newest.is_none() || !cfg!(unix) {
         return Ok(newest);
     }
-    let path = nginx_selection_path(paths);
-    let Some(selected) = config::read_selection(&path)? else {
+    let path = selection_path(paths, name);
+    let Some(selected_version) = config::read_selection(&path)? else {
         return Ok(newest);
     };
     let selected = installed
         .iter()
-        .find(|runtime| runtime.name.as_str() == "nginx" && runtime.version == selected)
+        .find(|runtime| runtime.name.as_str() == name && runtime.version == selected_version)
         .ok_or_else(|| {
             Error::Internal(format!(
-                "{} does not select an installed Nginx version",
+                "{} does not select an installed {name} version",
                 path.display()
             ))
         })?;
@@ -302,6 +320,18 @@ mod tests {
         let version = RuntimeVersion::new(version).unwrap();
         layout::create_private_dir(&paths.runtime_versions_dir(&name)).unwrap();
         layout::create_private_dir(&paths.runtime_dir(&name, &version)).unwrap();
+        if name.as_str() == "mysql" {
+            // The registry runs the one-time initialization when its
+            // completion marker is missing and the datadir is empty; a
+            // planted test runtime has no real mysqld, so it stands as
+            // fully initialized: the marker, and data in the datadir.
+            fs::write(
+                crate::config::mysql_initialized_path(paths),
+                b"initialized\n",
+            )
+            .unwrap();
+            fs::write(paths.mysql_data_dir().join("mysql"), b"system schema").unwrap();
+        }
     }
 
     /// The ids of `specs`, in registration order.

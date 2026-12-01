@@ -32,21 +32,49 @@ impl TempDir {
             .as_nanos();
         let path =
             std::env::temp_dir().join(format!("ck-sup-{tag}-{}-{nanos}-{n}", std::process::id()));
-        #[cfg(unix)]
-        let builder = {
-            let mut builder = std::fs::DirBuilder::new();
-            std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-            builder
-        };
-        #[cfg(not(unix))]
-        let builder = std::fs::DirBuilder::new();
-        builder.create(&path).unwrap();
+        create_private(&path).unwrap();
         Self(path)
+    }
+
+    /// Creates a fresh private folder under the shortest unique name the
+    /// system temp folder allows: `ck<pid>-<n>`. The real MySQL refuses a
+    /// Unix socket path over 107 bytes, which the default name can exceed
+    /// when the temp folder sits deep under a home, so the contract test
+    /// plants its profile here. Folders that already exist are skipped,
+    /// never reused.
+    #[cfg(unix)]
+    pub(crate) fn new_short() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let start = NEXT.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        for n in start..start + 1000 {
+            let path = std::env::temp_dir().join(format!("ck{pid}-{n}"));
+            if create_private(&path).is_ok() {
+                return Self(path);
+            }
+        }
+        panic!(
+            "no free short temp folder under {}",
+            std::env::temp_dir().display()
+        );
     }
 
     pub(crate) fn path(&self) -> &Path {
         &self.0
     }
+}
+
+/// Creates `path` as a fresh private folder; an error means it exists or
+/// cannot be made, and the caller decides what that means.
+fn create_private(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let mut builder = std::fs::DirBuilder::new();
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(path)
+    }
+    #[cfg(not(unix))]
+    std::fs::DirBuilder::new().create(path)
 }
 
 impl Drop for TempDir {

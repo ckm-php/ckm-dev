@@ -1,0 +1,165 @@
+name: MySQL publish
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Successful MySQL build run on main
+        required: true
+        type: string
+      commit:
+        description: Full commit of the candidate and this workflow on main
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: mysql-publish
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  RUN_ID: ${{ inputs.run_id }}
+  COMMIT: ${{ inputs.commit }}
+  RELEASE_RUNTIME: mysql
+
+jobs:
+  prepare:
+    name: Check the candidate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
+      artifact: ${{ steps.store.outputs.artifact-id }}
+    steps:
+      - name: Check the candidate run
+        id: candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$GITHUB_REF" == refs/heads/main && "$COMMIT" == "$GITHUB_SHA" ]]
+          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ && "$RUN_ID" =~ ^[1-9][0-9]{0,19}$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" >"$RUNNER_TEMP/mysql-run.json"
+          attempt=$(jq -er --arg run "$RUN_ID" --arg commit "$COMMIT" --arg repo "$GITHUB_REPOSITORY" '
+            select((.id | tostring) == $run and .head_sha == $commit and
+              .repository.full_name == $repo and .head_repository.full_name == $repo and
+              .path == ".github/workflows/mysql-build.yml" and .head_branch == "main" and
+              .event == "workflow_dispatch" and .status == "completed" and .conclusion == "success")
+            | .run_attempt | select(type == "number")
+          ' "$RUNNER_TEMP/mysql-run.json")
+          [[ "$attempt" =~ ^[1-9][0-9]*$ ]]
+          echo "attempt=$attempt" >>"$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: mysql-release-set-${{ steps.candidate.outputs.attempt }}
+          path: ${{ runner.temp }}/release-set
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Verify release files
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          rustup toolchain install
+          cargo build -p ck-release --release --locked
+          CK_RELEASE_BIN="$PWD/target/release/ck-release" bash build/mysql/check-release.sh "$RUNNER_TEMP/release-set"
+          tag="mysql-$(cat build/mysql/version)"
+          TAGS="$tag" bash build/php/release-drafts.sh preflight
+          echo "tag=$tag" >>"$GITHUB_OUTPUT"
+          {
+            echo "Candidate: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$RUN_ID"
+            echo "Commit: $COMMIT"
+            echo '```'
+            cat "$RUNNER_TEMP/release-set/$tag/SHA256SUMS"
+            echo '```'
+          } >>"$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: store
+        with:
+          name: verified-mysql-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release-set/
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+  publish:
+    name: Publish the release
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: release
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      TAGS: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - name: Check the owner release gate
+        env:
+          RELEASE_GATE: ${{ vars.RELEASE_GATE }}
+          VERIFIED_ARTIFACT: ${{ needs.prepare.outputs.artifact }}
+        run: |
+          [[ "$RELEASE_GATE" == armed ]]
+          [[ "$GITHUB_REF" == refs/heads/main && "$COMMIT" == "$GITHUB_SHA" ]]
+          [[ "$VERIFIED_ARTIFACT" =~ ^[1-9][0-9]*$ ]]
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.prepare.outputs.artifact }}
+          path: ${{ runner.temp }}/release-set
+
+      - name: Recheck the verified files and tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$TAGS" == "mysql-$(cat build/mysql/version)" ]]
+          rustup toolchain install
+          cargo build -p ck-release --release --locked
+          CK_RELEASE_BIN="$PWD/target/release/ck-release" bash build/mysql/check-release.sh "$RUNNER_TEMP/release-set"
+          bash build/php/release-drafts.sh preflight
+
+      - name: Attest the archives
+        id: attest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/release-set/*/*.tar.gz
+
+      - name: Create the draft
+        id: draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ATTESTATION_URL: ${{ steps.attest.outputs.attestation-url }}
+        run: bash build/php/release-drafts.sh create
+
+      - name: Upload, verify, and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          bash build/php/release-drafts.sh upload
+          bash build/php/release-drafts.sh verify-assets
+          bash build/php/release-drafts.sh publish
+
+      - name: Report drafts after a failure
+        if: ${{ (failure() || cancelled()) && steps.draft.outcome != 'skipped' && steps.draft.outcome != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash build/php/release-drafts.sh report | tee -a "$GITHUB_STEP_SUMMARY"

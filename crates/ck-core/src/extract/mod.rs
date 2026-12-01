@@ -216,6 +216,25 @@ struct Tree<'a> {
     buffer: Vec<u8>,
 }
 
+/// The link rules as one function, so a packer outside this crate produces
+/// exactly what the unpack accepts: validates `target` for the archive entry
+/// `name` and returns the target as it is written to disk, plus the path it
+/// resolves to under the archive root. Rules 1 and 2 of the module doc; rule
+/// 3 (no link on the way) is the caller's to check over its full entry set.
+pub fn link_target(name: &[u8], target: &[u8]) -> Result<(String, String)> {
+    let path = match names::EntryPath::parse(name) {
+        Ok(Some(path)) => path,
+        Ok(None) => return Err(Error::Internal("a link entry has an empty name".to_owned())),
+        Err(error) => {
+            return Err(Error::Internal(format!(
+                "a link entry name is not valid: {error}"
+            )));
+        }
+    };
+    let link = Link::new(path, target)?;
+    Ok((link.target, link.resolved))
+}
+
 impl<'a> Tree<'a> {
     fn new(root: &'a Path, limits: Limits) -> Self {
         Self {

@@ -16,19 +16,31 @@ ck_require_cmd gh jq
 [[ ${GITHUB_RUN_ID:-} =~ ^[1-9][0-9]*$ && ${GITHUB_RUN_ATTEMPT:-} =~ ^[1-9][0-9]*$ ]] ||
   ck_die "release drafts: invalid workflow run"
 rd_runtime=${RELEASE_RUNTIME:-php}
-rd_version_re='[0-9]+\.[0-9]+\.[0-9]+-ck[1-9][0-9]*'
 case "$rd_runtime" in
   php)
     rd_title=PHP
+    rd_version_re='[0-9]+\.[0-9]+\.[0-9]+-ck[1-9][0-9]*'
     rd_tags_re="^php-$rd_version_re( php-$rd_version_re)*$"
     ;;
   nginx)
     rd_title=Nginx
+    rd_version_re='[0-9]+\.[0-9]+\.[0-9]+-ck[1-9][0-9]*'
     rd_tags_re="^nginx-$rd_version_re$"
+    ;;
+  mysql)
+    rd_title=MySQL
+    # MySQL's refresh shape: four dotted numbers (8.4.13.1-ck1).
+    rd_version_re='[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+-ck[1-9][0-9]*'
+    rd_tags_re="^mysql-$rd_version_re$"
     ;;
   *) ck_die "release drafts: unsupported runtime" ;;
 esac
 [[ ${TAGS:-} =~ $rd_tags_re ]] || ck_die "release drafts: invalid release tag set"
+# The platform line of the release notes: what this runtime actually ships.
+case "$rd_runtime" in
+  mysql) rd_platforms='Linux x86_64 (D26: Linux only)' ;;
+  *) rd_platforms='Linux x86_64 and macOS on Apple Silicon' ;;
+esac
 
 rd_repo="repos/$GITHUB_REPOSITORY"
 rd_state="${RUNNER_TEMP:?}/release-ids"
@@ -85,7 +97,7 @@ rd_create() {
     version=${tag#"$rd_runtime"-}
     notes="$RUNNER_TEMP/notes-$tag.md"
     {
-      echo "$rd_title $version for Linux x86_64 and macOS on Apple Silicon, built by CK Dev's CI."
+      echo "$rd_title $version for $rd_platforms, built by CK Dev's CI."
       echo
       echo "- Build run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$RUN_ID"
       echo "- Commit: $COMMIT"

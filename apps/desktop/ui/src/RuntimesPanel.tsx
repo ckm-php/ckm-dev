@@ -3,7 +3,7 @@ import type { Bridge, InstalledInfo } from './bridge';
 import { errorMessage } from './bridge/errors';
 import { formatElapsed, operationLabel, type OperationVerb } from './operation';
 
-const KNOWN_RUNTIMES = ['php', 'nginx'];
+const KNOWN_RUNTIMES = ['php', 'nginx', 'mysql'];
 
 interface ActiveOperation {
   label: string;

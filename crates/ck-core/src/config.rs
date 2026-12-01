@@ -56,9 +56,10 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use crate::catalog::schema::RuntimeVersion;
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, escape_untrusted};
 use crate::install::InstalledRuntime;
 use crate::layout;
 use crate::paths::Paths;
@@ -111,9 +112,9 @@ pub(crate) struct PhpLine {
 /// same way an unparseable folder name is skipped when the install layout
 /// is listed. A line with no fixed FPM port is an error.
 pub(crate) fn php_lines(paths: &Paths, installed: &[InstalledRuntime]) -> Result<Vec<PhpLine>> {
-    // (major, minor) -> (patch, revision, version, root), so each line keeps
-    // its highest patch and build revision.
-    let mut newest: BTreeMap<(u32, u32), (u32, u32, RuntimeVersion, PathBuf)> = BTreeMap::new();
+    // (major, minor) -> (rank, version, root), so each line keeps
+    // its highest version and build revision.
+    let mut newest: BTreeMap<(u32, u32), (PatchVersion, RuntimeVersion, PathBuf)> = BTreeMap::new();
     for runtime in installed {
         if runtime.name.as_str() != "php" {
             continue;
@@ -121,17 +122,13 @@ pub(crate) fn php_lines(paths: &Paths, installed: &[InstalledRuntime]) -> Result
         let Some(parsed) = PatchVersion::parse(runtime.version.as_str()) else {
             continue;
         };
-        let key = (parsed.major, parsed.minor);
-        let rank = (parsed.patch, parsed.revision);
-        let kept = newest
-            .get(&key)
-            .map(|(patch, revision, ..)| (*patch, *revision));
-        if kept.is_none_or(|kept| rank > kept) {
+        let key = (parsed.numbers[0], parsed.numbers[1]);
+        let kept = newest.get(&key).map(|(rank, ..)| rank);
+        if kept.is_none_or(|kept| &parsed > kept) {
             newest.insert(
                 key,
                 (
-                    parsed.patch,
-                    parsed.revision,
+                    parsed,
                     runtime.version.clone(),
                     paths.runtime_dir(&runtime.name, &runtime.version),
                 ),
@@ -140,7 +137,7 @@ pub(crate) fn php_lines(paths: &Paths, installed: &[InstalledRuntime]) -> Result
     }
     let mut php: Vec<PhpLine> = newest
         .into_iter()
-        .map(|((major, minor), (_, _, version, root))| PhpLine {
+        .map(|((major, minor), (_, version, root))| PhpLine {
             line: format!("{major}.{minor}"),
             version,
             root,
@@ -216,39 +213,41 @@ pub(crate) fn check_php_port(line: &str) -> Result<()> {
     Ok(())
 }
 
-/// One runtime version in the shape our builds ship: `X.Y.Z`
-/// with an optional `-ck<N>` build revision, such as `8.5.13-ck1`.
+/// One runtime version in the shape our builds and official archives ship:
+/// dotted numbers with an optional `-ck<N>` build revision, such as
+/// `8.5.13-ck1` or MySQL's four-part `8.4.13.1-ck1`.
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct PatchVersion {
-    major: u32,
-    minor: u32,
-    patch: u32,
+    /// The dotted numbers, compared lexicographically; 3 to 4 of them.
+    numbers: Vec<u32>,
     revision: u32,
 }
 
 impl PatchVersion {
-    /// `None` when the version is not `X.Y.Z` or `X.Y.Z-ck<N>`: a line id
-    /// such as `8.5`, or any other folder name, gets no config.
+    /// `None` when the version is not 3 to 4 dotted numbers with an
+    /// optional `-ck<N>`: a line id such as `8.5`, or any other folder
+    /// name, gets no config.
     pub(crate) fn parse(text: &str) -> Option<Self> {
-        let (triple, revision) = match text.split_once('-') {
-            Some((triple, suffix)) => (triple, suffix.strip_prefix("ck")?.parse().ok()?),
+        let (dotted, revision) = match text.split_once('-') {
+            Some((dotted, suffix)) => (dotted, suffix.strip_prefix("ck")?.parse().ok()?),
             None => (text, 0),
         };
-        let mut numbers = triple.split('.');
-        let mut number = || numbers.next()?.parse::<u32>().ok();
-        let major = number()?;
-        let minor = number()?;
-        let patch = number()?;
-        numbers.next().is_none().then_some(Self {
-            major,
-            minor,
-            patch,
-            revision,
-        })
+        let numbers: Vec<u32> = dotted
+            .split('.')
+            .map(str::parse)
+            .collect::<Result<_, _>>()
+            .ok()?;
+        // A line id such as `8.5` is not a runtime version; MySQL's four
+        // parts are.
+        if !(3..=4).contains(&numbers.len()) {
+            return None;
+        }
+        Some(Self { numbers, revision })
     }
 
+    /// The line the version belongs to: its first two numbers ("8.5").
     pub(crate) fn line(&self) -> String {
-        format!("{}.{}", self.major, self.minor)
+        format!("{}.{}", self.numbers[0], self.numbers[1])
     }
 }
 
@@ -301,6 +300,357 @@ pub(crate) fn nginx_conf_path(paths: &Paths) -> PathBuf {
 /// `mysqladmin`, its stop helper, shuts it down through.
 pub(crate) fn mysql_cnf_path(paths: &Paths) -> PathBuf {
     paths.config_dir().join("mysql.cnf")
+}
+
+/// The state marker that the one-time MySQL initialization completed: the
+/// datadir is fully built, `root@localhost` exists, and the loopback root
+/// `root@127.0.0.1` the fixed port serves (D15) is granted. Written once,
+/// after the bootstrap cycle's clean shutdown; an uninstall never removes
+/// it, because an uninstall never removes the databases.
+pub(crate) fn mysql_initialized_path(paths: &Paths) -> PathBuf {
+    paths.state_dir().join("mysql.initialized")
+}
+
+/// One-time MySQL initialization: when a MySQL runtime will run and the
+/// datadir is ours to build, two steps build it, each a few seconds and
+/// once per profile; a failure rolls the datadir back and refuses the
+/// supervisor start with the log's tail.
+///
+/// 1. `mysqld --defaults-file=<the generated config> --initialize-insecure`
+///    builds the system schema, creating `root@localhost` with no password.
+/// 2. A one-time bootstrap cycle — the server started on the same config,
+///    one grant through the `[client]` socket, a clean shutdown — creates
+///    `root@127.0.0.1` with no password too. The fixed loopback port (D15)
+///    is how a dev machine's apps reach the server, and with
+///    `skip-name-resolve` a TCP connection's host is `127.0.0.1`, so
+///    without that account the port answers nothing but refusal 1130. An
+///    empty-password root on a loopback-only, same-user server is the
+///    XAMPP convention v1 ships; generated-password hardening is recorded
+///    for a later round.
+///
+/// The datadir alone cannot say whether step 2 ran — it is non-empty the
+/// moment step 1 finishes — so the gate is [`mysql_initialized_path`],
+/// written only after the whole cycle succeeds. A datadir that holds data
+/// without the marker is never built over and never run: the registry
+/// refuses such a start outright, because a half-initialized server would
+/// come up healthy and leave every app facing refusal 1130 with nothing
+/// in any log. A failure of step 2 rolls back the datadir this call just
+/// built, so a later start rebuilds it whole rather than resuming a half.
+///
+/// The stop contract keeps using the socket: `[client]` carries no host,
+/// so `mysqladmin --defaults-file=<config> -u root shutdown` speaks to
+/// `root@localhost` with no credentials.
+///
+/// `mysql` is the runtime the registry is about to run — the selected
+/// version when a selection exists, else the newest — so the binary that
+/// builds the schema is the same one that will open it.
+pub(crate) fn ensure_mysql_initialized(
+    paths: &Paths,
+    mysql: Option<&InstalledRuntime>,
+) -> Result<()> {
+    use std::process::Stdio;
+
+    let Some(mysql) = mysql else {
+        return Ok(());
+    };
+    let datadir = paths.mysql_data_dir();
+    match mysql_init(paths)? {
+        MysqlInit::Done => return Ok(()),
+        MysqlInit::Build { stale_marker } => {
+            // A marker whose databases were removed: the owner removed them
+            // for a reason, and an empty datadir is ours to build.
+            if stale_marker {
+                let marker = mysql_initialized_path(paths);
+                fs::remove_file(&marker).map_err(|e| Error::io("remove", &marker, e))?;
+            }
+            if !datadir.exists() {
+                layout::create_private_dir(&datadir)?;
+            }
+        }
+        // Data CK Dev never finished initializing: foreign, corrupt, or
+        // the relic of a cycle whose rollback failed. Not ours to touch,
+        // and never something to run: refuse, with the way out named.
+        MysqlInit::Foreign => {
+            return Err(Error::Internal(format!(
+                "the MySQL datadir {} holds data that CK Dev never finished initializing; \
+                 inspect it, or remove the folder to rebuild it",
+                datadir.display()
+            )));
+        }
+    }
+    let root = paths.runtime_dir(&mysql.name, &mysql.version);
+    let server = |arg: &str| {
+        let mut command = Command::new(root.join("bin").join("mysqld"));
+        command.arg(format!(
+            "--defaults-file={}",
+            mysql_cnf_path(paths).display()
+        ));
+        if !arg.is_empty() {
+            command.arg(arg);
+        }
+        command
+    };
+    let output = run_bounded(
+        server("--initialize-insecure"),
+        "run the MySQL initialization",
+        &root,
+    )?;
+    if !output.status.success() {
+        return Err(mysql_init_error(&output.stderr));
+    }
+
+    // The bootstrap cycle: the same config, so the same datadir, socket and
+    // log. The server is this function's own child, never the manager's, so
+    // a failed step ends it rather than leaving it running.
+    let socket = paths.run_dir().join("mysql.sock");
+    // A socket file left by a crashed run would fool the wait below: the
+    // bootstrap's readiness is "this child created the socket", so the
+    // stale file goes first. mysqld replaces the file at bind anyway.
+    let _ = fs::remove_file(&socket);
+    let mut child = server("")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| Error::io("start the MySQL bootstrap server", &root, e))?;
+    let result = bootstrap_loopback_root(paths, &root, &socket, &mut child);
+    if let Err(error) = result {
+        let _ = child.kill();
+        let _ = child.wait();
+        // Roll back the datadir this call just built, so a later start
+        // rebuilds it whole instead of resuming a half-built one.
+        if let Err(rollback) = rollback_datadir(&datadir) {
+            return Err(Error::Internal(format!(
+                "{error}; and rolling the datadir back failed: {rollback}"
+            )));
+        }
+        return Err(error);
+    }
+    let marker = mysql_initialized_path(paths);
+    fs::write(&marker, b"initialized\n").map_err(|e| Error::io("write", &marker, e))?;
+    Ok(())
+}
+
+/// What the one-time initialization owes this profile, from the state
+/// marker and the datadir alone. The marker is the only completion record;
+/// the datadir's emptiness is the only "ours to build" signal.
+enum MysqlInit {
+    /// Fully built: the marker exists and the datadir holds the databases.
+    Done,
+    /// Ours to build: no marker (or one whose databases were removed) and
+    /// a datadir that is missing or empty.
+    Build { stale_marker: bool },
+    /// Data without a completed initialization: never built over, never run.
+    Foreign,
+}
+
+fn mysql_init(paths: &Paths) -> Result<MysqlInit> {
+    let datadir = paths.mysql_data_dir();
+    let non_empty = match fs::read_dir(&datadir) {
+        Ok(mut entries) => entries.next().is_some(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => return Err(Error::io("read", &datadir, e)),
+    };
+    if mysql_initialized_path(paths).exists() {
+        if non_empty {
+            return Ok(MysqlInit::Done);
+        }
+        return Ok(MysqlInit::Build { stale_marker: true });
+    }
+    Ok(if non_empty {
+        MysqlInit::Foreign
+    } else {
+        MysqlInit::Build {
+            stale_marker: false,
+        }
+    })
+}
+
+/// True when a supervisor start in this profile may first run the one-time
+/// MySQL initialization (see [`ensure_mysql_initialized`]): no completion
+/// marker, and a datadir that is missing or empty. The client grants such a
+/// start a longer wait. Deliberately one-sided: with no MySQL runtime
+/// installed the wait is simply unused, and data in the datadir keeps the
+/// standard wait — such a start refuses at the registry before any server
+/// is spawned.
+pub(crate) fn mysql_init_pending(paths: &Paths) -> bool {
+    matches!(mysql_init(paths), Ok(MysqlInit::Build { .. }))
+}
+
+/// Removes the half-built datadir of a failed cycle and leaves the empty
+/// folder the layout owns, so the next start initializes from scratch.
+fn rollback_datadir(datadir: &Path) -> Result<()> {
+    fs::remove_dir_all(datadir).map_err(|e| Error::io("remove", datadir, e))?;
+    layout::create_private_dir(datadir)
+}
+
+/// Waits for the bootstrap server's socket, grants the loopback root, and
+/// shuts the server down cleanly. `server` is running when this is called
+/// and must be gone when it returns.
+fn bootstrap_loopback_root(
+    paths: &Paths,
+    root: &Path,
+    socket: &Path,
+    server: &mut std::process::Child,
+) -> Result<()> {
+    use std::time::Instant;
+
+    let deadline = Instant::now() + BOOTSTRAP_TIMEOUT;
+    loop {
+        // The child exiting before the socket appears is the error itself:
+        // a port conflict, a bad datadir, anything the log already says.
+        if server
+            .try_wait()
+            .map_err(|e| Error::io("inspect", root, e))?
+            .is_some()
+        {
+            return Err(Error::Internal(format!(
+                "the MySQL bootstrap server exited early: {}",
+                mysql_log_tail(paths)
+            )));
+        }
+        if socket.exists() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err(Error::Internal(format!(
+                "the MySQL bootstrap server never created {}: {}",
+                socket.display(),
+                mysql_log_tail(paths)
+            )));
+        }
+        std::thread::sleep(BOOTSTRAP_POLL);
+    }
+
+    // The loopback root: everything an app on this machine needs, granted
+    // to the one host a TCP connection can come from (D20: loopback only).
+    // A socket that exists can still refuse for a moment, so a first failed
+    // attempt is retried, not fatal.
+    let grant = "CREATE USER IF NOT EXISTS 'root'@'127.0.0.1' IDENTIFIED BY ''; \
+                 GRANT ALL PRIVILEGES ON *.* TO 'root'@'127.0.0.1' WITH GRANT OPTION;";
+    let mut last_error = None;
+    for attempt in 0..5 {
+        let mut client = Command::new(root.join("bin").join("mysql"));
+        client
+            .arg(format!(
+                "--defaults-file={}",
+                mysql_cnf_path(paths).display()
+            ))
+            .arg("-u")
+            .arg("root")
+            .arg("-e")
+            .arg(grant);
+        let output = run_bounded(client, "run the MySQL grant", root)?;
+        if output.status.success() {
+            last_error = None;
+            break;
+        }
+        last_error = Some(mysql_init_error(&output.stderr));
+        if attempt == 4 {
+            break;
+        }
+        std::thread::sleep(BOOTSTRAP_POLL);
+    }
+    if let Some(error) = last_error {
+        return Err(error);
+    }
+
+    // The same stop contract the manager uses: the [client] socket, root,
+    // no credentials.
+    let mut shutdown = Command::new(root.join("bin").join("mysqladmin"));
+    shutdown
+        .arg(format!(
+            "--defaults-file={}",
+            mysql_cnf_path(paths).display()
+        ))
+        .arg("-u")
+        .arg("root")
+        .arg("shutdown");
+    let output = run_bounded(shutdown, "run the MySQL bootstrap shutdown", root)?;
+    if !output.status.success() {
+        return Err(mysql_init_error(&output.stderr));
+    }
+    let deadline = Instant::now() + BOOTSTRAP_TIMEOUT;
+    loop {
+        match server.try_wait() {
+            Ok(Some(_)) => return Ok(()),
+            Ok(None) if Instant::now() >= deadline => {
+                return Err(Error::Internal(format!(
+                    "the MySQL bootstrap server never stopped: {}",
+                    mysql_log_tail(paths)
+                )));
+            }
+            Ok(None) => std::thread::sleep(BOOTSTRAP_POLL),
+            Err(e) => return Err(Error::io("inspect", root, e)),
+        }
+    }
+}
+
+/// Runs `command` to completion within [`BOOTSTRAP_TIMEOUT`], killing it on
+/// the deadline: the bootstrap's own children obey the same bound the
+/// manager imposes on the service itself.
+fn run_bounded(
+    mut command: Command,
+    what: &'static str,
+    root: &Path,
+) -> Result<std::process::Output> {
+    use std::process::Stdio;
+
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(|e| Error::io(what, root, e))?;
+    let deadline = std::time::Instant::now() + BOOTSTRAP_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {}
+            Err(e) => return Err(Error::io(what, root, e)),
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(Error::Internal(format!(
+                "{what} did not finish within {} s",
+                BOOTSTRAP_TIMEOUT.as_secs()
+            )));
+        }
+        std::thread::sleep(BOOTSTRAP_POLL);
+    }
+    child
+        .wait_with_output()
+        .map_err(|e| Error::io(what, root, e))
+}
+
+/// How long any one bootstrap step may take: the initialize run, the
+/// server's socket, a client call, the shutdown. The service itself gets
+/// the same patience from its adapter.
+const BOOTSTRAP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// How often the bootstrap polls a child or a socket while it waits.
+const BOOTSTRAP_POLL: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// The initialization error a mysqld or client run reports: the last line
+/// of what it printed, untrusted text escaped.
+fn mysql_init_error(stderr: &[u8]) -> Error {
+    let tail = String::from_utf8_lossy(stderr);
+    let last = tail.lines().last().unwrap_or("(no output)");
+    Error::Internal(format!(
+        "MySQL initialization failed: {}",
+        escape_untrusted(last)
+    ))
+}
+
+/// The last lines of the generated mysql service log, for a bootstrap
+/// failure that only the server's own log explains.
+fn mysql_log_tail(paths: &Paths) -> String {
+    let id = ServiceId::new("mysql").expect("\"mysql\" is a valid service id");
+    let path = paths.service_log(&id);
+    match fs::read_to_string(&path) {
+        // The newest lines last, as a log reads.
+        Ok(log) => {
+            let mut lines: Vec<&str> = log.lines().rev().take(4).collect();
+            lines.reverse();
+            escape_untrusted(&lines.join("; "))
+        }
+        Err(_) => "(no log)".to_owned(),
+    }
 }
 
 /// `<data>/config/php-<line>.ini`: the line's ini, carrying the D24
@@ -512,8 +862,13 @@ http {{
 
 /// `<data>/config/mysql.cnf`: MySQL on its fixed loopback port, with its
 /// datadir outside `runtimes/`, so upgrades and uninstalls never touch the
-/// databases. `[client]` makes `mysqladmin shutdown` (the stop command)
-/// connect to this instance with no arguments.
+/// databases. `[client]` carries the socket but no host, so MySQL's own
+/// tools connect through the local socket as `root@localhost` — the empty
+/// root the one-time initialization creates — and `mysqladmin shutdown`
+/// (the stop command) needs no credentials. The initialization also
+/// creates an empty-password `root@127.0.0.1` (the XAMPP convention), so a
+/// dev machine's apps reach the server at `-h 127.0.0.1` (D20: loopback
+/// only).
 fn render_mysql(paths: &Paths) -> Result<String> {
     let id = ServiceId::new("mysql").expect("\"mysql\" is a valid service id");
     let datadir = ConfigPath::new(&paths.mysql_data_dir())?.mysql();
@@ -526,9 +881,12 @@ fn render_mysql(paths: &Paths) -> Result<String> {
 # --defaults-file=<this file>.
 
 [client]
-# mysqladmin, the stop command, connects over loopback TCP (D20).
-host = 127.0.0.1
+# No host: MySQL's tools take the local socket as root@localhost, which the
+# one-time initialization creates with no password, so mysqladmin shutdown
+# needs no credentials. Apps connect with -h 127.0.0.1, where the same
+# initialization's empty root@127.0.0.1 answers (D20: loopback only).
 port = {port}
+socket = {socket}
 
 [mysqld]
 bind-address = 127.0.0.1
@@ -542,6 +900,7 @@ datadir = {datadir}
 socket = {socket}
 pid-file = {pid}
 log-error = {log}
+skip-name-resolve
 "#,
         port = ports::MYSQL,
         datadir = datadir,
@@ -791,33 +1150,119 @@ mod tests {
     #[test]
     fn php_versions_parse_the_d24_shape() {
         let cases = [
-            ("8.5.13", (8, 5, 13, 0)),
-            ("8.5.13-ck1", (8, 5, 13, 1)),
-            ("7.4.33-ck12", (7, 4, 33, 12)),
+            ("8.5.13", vec![8, 5, 13], 0),
+            ("8.5.13-ck1", vec![8, 5, 13], 1),
+            ("7.4.33-ck12", vec![7, 4, 33], 12),
+            // MySQL's four-part refresh shape, the same parse.
+            ("8.4.13.1-ck1", vec![8, 4, 13, 1], 1),
         ];
-        for (text, (major, minor, patch, revision)) in cases {
+        for (text, numbers, revision) in cases {
             assert_eq!(
                 PatchVersion::parse(text),
-                Some(PatchVersion {
-                    major,
-                    minor,
-                    patch,
-                    revision
-                }),
+                Some(PatchVersion { numbers, revision }),
                 "{text}"
             );
         }
         for other in [
             "8.5",
             "8",
-            "8.5.13.1",
+            "8.5.13.1.2.1",
             "8.5.13-x1",
             "8.5.13-ck",
             "x.y.z",
             "",
         ] {
             assert_eq!(PatchVersion::parse(other), None, "{other}");
-        }
+        } // The line is the first two numbers, whatever the length.
+        assert_eq!(PatchVersion::parse("8.4.13.1-ck1").unwrap().line(), "8.4");
+        // Lexicographic ordering: a four-part refresh outranks its
+        // three-part base, and the prefix order keeps ranks sane.
+        let base = PatchVersion::parse("8.4.13").unwrap();
+        let refresh = PatchVersion::parse("8.4.13.1").unwrap();
+        assert!(refresh > base);
+        assert!(PatchVersion::parse("8.4.14").unwrap() > refresh);
+    }
+
+    #[test]
+    fn the_mysql_gate_reads_the_marker_not_the_datadir() {
+        // Done: the marker plus a datadir with data — nothing to build.
+        let (_root, paths) = profile("mysql-gate-done");
+        fs::write(mysql_initialized_path(&paths), b"initialized\n").unwrap();
+        fs::write(paths.mysql_data_dir().join("mysql"), b"schema").unwrap();
+        assert!(matches!(mysql_init(&paths).unwrap(), MysqlInit::Done));
+        assert!(!mysql_init_pending(&paths));
+
+        // Build: the fresh profile, no marker, datadir empty.
+        let (_root, paths) = profile("mysql-gate-build");
+        assert!(matches!(
+            mysql_init(&paths).unwrap(),
+            MysqlInit::Build {
+                stale_marker: false
+            }
+        ));
+        assert!(mysql_init_pending(&paths));
+
+        // Build: a marker whose databases were removed — the emptiness is
+        // the owner's answer, so the stale marker goes.
+        fs::write(mysql_initialized_path(&paths), b"initialized\n").unwrap();
+        assert!(matches!(
+            mysql_init(&paths).unwrap(),
+            MysqlInit::Build { stale_marker: true }
+        ));
+        assert!(mysql_init_pending(&paths));
+
+        // Foreign: data with no marker — never built over, never run, and
+        // no init wait for a start that refuses at the registry. The
+        // marker is gone first, exactly as `ensure_mysql_initialized`
+        // removes a stale one before it rebuilds.
+        fs::remove_file(mysql_initialized_path(&paths)).unwrap();
+        fs::write(paths.mysql_data_dir().join("junk"), b"someone's data").unwrap();
+        assert!(matches!(mysql_init(&paths).unwrap(), MysqlInit::Foreign));
+        assert!(!mysql_init_pending(&paths));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_bootstrap_rolls_the_datadir_back() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _spawns = crate::test_support::spawn_guard();
+        let (_root, paths) = profile("mysql-bootstrap-fail");
+        let runtimes = installed("mysql", &["8.4.13.1-ck1"]);
+        generate(&paths, &runtimes).unwrap();
+        let runtime = &runtimes[0];
+        let bin = paths
+            .runtime_dir(&runtime.name, &runtime.version)
+            .join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        // A fake mysqld: the initialize step succeeds and builds the
+        // datadir, then the bootstrap server dies before its socket, as it
+        // would under a port conflict.
+        let script = r#"#!/bin/sh
+cnf=${1#--defaults-file=}
+datadir=$(sed -n 's/^datadir = "\(.*\)"$/\1/p' "$cnf")
+case "$*" in
+  *--initialize-insecure*) mkdir -p "$datadir/mysql"; exit 0;;
+  *) exit 3;;
+esac
+"#;
+        fs::write(bin.join("mysqld"), script).unwrap();
+        fs::set_permissions(bin.join("mysqld"), fs::Permissions::from_mode(0o755)).unwrap();
+
+        let error = ensure_mysql_initialized(&paths, Some(runtime)).unwrap_err();
+        assert!(error.to_string().contains("exited early"), "{error}");
+        // The datadir this cycle built is gone, and no marker was written:
+        // a later start rebuilds it whole instead of resuming a half.
+        assert_eq!(
+            fs::read_dir(paths.mysql_data_dir()).unwrap().count(),
+            0,
+            "the half-built datadir was rolled back"
+        );
+        assert!(!mysql_initialized_path(&paths).exists());
+        assert!(
+            mysql_init_pending(&paths),
+            "the next start retries the whole cycle"
+        );
     }
 
     #[test]
@@ -1096,9 +1541,12 @@ http {
 # --defaults-file=<this file>.
 
 [client]
-# mysqladmin, the stop command, connects over loopback TCP (D20).
-host = 127.0.0.1
+# No host: MySQL's tools take the local socket as root@localhost, which the
+# one-time initialization creates with no password, so mysqladmin shutdown
+# needs no credentials. Apps connect with -h 127.0.0.1, where the same
+# initialization's empty root@127.0.0.1 answers (D20: loopback only).
 port = 13306
+socket = \"/ck-fixture/Application Support/run/mysql.sock\"
 
 [mysqld]
 bind-address = 127.0.0.1
@@ -1112,6 +1560,7 @@ datadir = \"/ck-fixture/Application Support/db/mysql\"
 socket = \"/ck-fixture/Application Support/run/mysql.sock\"
 pid-file = \"/ck-fixture/Application Support/run/mysql.pid\"
 log-error = \"/ck-fixture/Application Support/logs/services/mysql.log\"
+skip-name-resolve
 ",
             ),
             (

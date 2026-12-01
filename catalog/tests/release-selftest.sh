@@ -27,7 +27,8 @@ FAKE_HEAD=1111111111111111111111111111111111111111
 OTHER_HEAD=2222222222222222222222222222222222222222
 PHP_TAG='php-8.5.14-ck1'
 NGINX_TAG='nginx-1.31.0-ck1'
-export FAKE_HEAD PHP_TAG NGINX_TAG
+MYSQL_TAG='mysql-8.4.13.1-ck1'
+export FAKE_HEAD PHP_TAG NGINX_TAG MYSQL_TAG
 export GH_LOG="$log" GH_COUNT_DIR="$counts"
 
 ok_count=0
@@ -118,11 +119,14 @@ set -u
 
 log() { printf '%s\n' "$*" >>"$GH_LOG"; }
 
-# materialize <dest> <tag>: one fake release folder with two archives.
+# materialize <dest> <tag>: one fake release folder, with the platform set
+# the runtime ships: two archives, or MySQL's one (D26: Linux only).
 materialize() {
   local dest=$1 tag=$2 platform stem
+  local platforms='linux-x86_64 macos-aarch64'
+  case $tag in mysql-*) platforms='linux-x86_64' ;; esac
   mkdir -p "$dest"
-  for platform in linux-x86_64 macos-aarch64; do
+  for platform in $platforms; do
     stem="$tag-$platform"
     printf 'fake archive %s %s\n' "$tag" "$platform" >"$dest/$stem.tar.gz"
     printf '{"file":"%s.tar.gz"}\n' "$stem" >"$dest/$stem.json"
@@ -173,6 +177,8 @@ case $1 in
             php-publish.yml) base=200 ;;
             nginx-build.yml) base=300 ;;
             nginx-publish.yml) base=400 ;;
+            mysql-build.yml) base=600 ;;
+            mysql-publish.yml) base=700 ;;
             catalog-check.yml) base=500 ;;
           esac
           # The real gh applies the caller's --jq; this call resolves to the
@@ -212,6 +218,7 @@ case $1 in
         case $id in
           101) tag=$PHP_TAG ;;
           301) tag=$NGINX_TAG ;;
+          601) tag=$MYSQL_TAG ;;
           *) printf 'stub gh: no candidate for run %s\n' "$id" >&2; exit 1 ;;
         esac
         log "run download $id -n $artifact"
@@ -324,21 +331,24 @@ case $command in
       tag=$(basename "$dir")
       name=${tag%%-*}
       version=${tag#*-}
-      lh=$(sha256sum <"$dir/$tag-linux-x86_64.tar.gz" | cut -d' ' -f1)
-      ls=$(wc -c <"$dir/$tag-linux-x86_64.tar.gz" | tr -d ' ')
-      mh=$(sha256sum <"$dir/$tag-macos-aarch64.tar.gz" | cut -d' ' -f1)
-      ms=$(wc -c <"$dir/$tag-macos-aarch64.tar.gz" | tr -d ' ')
-      runtime=$(jq -n --arg name "$name" --arg version "$version" --arg tag "$tag" \
-        --arg lh "$lh" --argjson ls "$ls" --arg mh "$mh" --argjson ms "$ms" \
-        '{name: $name, version: $version, license: "Test-only",
-          artifacts: [
-            {os: "linux", arch: "x86_64",
-             url: "https://github.com/ckm-php/ckm-dev/releases/download/\($tag)/\($tag)-linux-x86_64.tar.gz",
-             sha256: $lh, size: $ls, format: "tar.gz"},
-            {os: "macos", arch: "aarch64",
-             url: "https://github.com/ckm-php/ckm-dev/releases/download/\($tag)/\($tag)-macos-aarch64.tar.gz",
-             sha256: $mh, size: $ms, format: "tar.gz"}
-          ]}')
+      # One artifact per archive actually present: two for PHP and Nginx,
+      # one for MySQL (D26: Linux only).
+      artifacts='[]'
+      for f in "$dir/$tag"-*-*.tar.gz; do
+        platform=$(basename "$f")
+        platform=${platform#"$tag"-}
+        platform=${platform%.tar.gz}
+        h=$(sha256sum <"$f" | cut -d' ' -f1)
+        s=$(wc -c <"$f" | tr -d ' ')
+        artifact=$(jq -n --arg os "${platform%-*}" --arg arch "${platform##*-}" \
+          --arg tag "$tag" --arg h "$h" --argjson s "$s" \
+          '{os: $os, arch: $arch,
+            url: "https://github.com/ckm-php/ckm-dev/releases/download/\($tag)/\($tag)-\($os)-\($arch).tar.gz",
+            sha256: $h, size: $s, format: "tar.gz"}')
+        artifacts=$(jq -n --argjson a "$artifacts" --argjson add "$artifact" '$a + [$add]')
+      done
+      runtime=$(jq -n --arg name "$name" --arg version "$version" --argjson artifacts "$artifacts" \
+        '{name: $name, version: $version, license: "Test-only", artifacts: $artifacts}')
       runtimes=$(jq -n --argjson runs "$runtimes" --argjson add "$runtime" '$runs + [$add]')
     done
     epoch=$(date -u -d "$expires" +%s)
@@ -460,8 +470,8 @@ must_refuse "the sequence-1 state file is refused" "rm -f $state/release-state.j
 # A fresh state needs a component.
 reset
 run_conductor next
-assert_contains "fresh next hint" "$OUT" 'No state yet. Run: catalog/release.sh auto php|nginx'
-must_refuse "a fresh auto names the component" 'start with: catalog/release.sh auto php|nginx' auto
+assert_contains "fresh next hint" "$OUT" 'No state yet. Run: catalog/release.sh auto php|nginx|mysql'
+must_refuse "a fresh auto names the component" 'start with: catalog/release.sh auto php|nginx|mysql' auto
 
 # A PHP release: dispatch, then stop at the build gate.
 reset
@@ -583,6 +593,31 @@ sign_payload
 must_pass "auto nginx finishes with the catalog check" auto nginx
 assert_contains "nginx commit hint" "$OUT" \
   "git commit -m \"chore(catalog): catalog sequence 3 (nginx 1.31.0-ck1)\""
+
+# A MySQL release: Linux only (D26), one archive, its own signer.
+reset
+must_pass "auto mysql dispatches the clean build" auto mysql
+mysql_line=$(grep '^workflow run mysql-build' "$log" || true)
+assert_equals "mysql build dispatched without a php scope" "$mysql_line" \
+  "workflow run mysql-build.yml -R ckm-php/ckm-dev --ref main"
+must_pass "auto mysql verifies the candidate and dispatches publish" auto mysql
+assert_log "mysql candidate by run attempt" "run download 601 -n mysql-release-set-1"
+assert_state "mysql tag recorded" '.tag' "$MYSQL_TAG"
+assert_log "mysql publish dispatched" \
+  "workflow run mysql-publish.yml -R ckm-php/ckm-dev -f run_id=601 -f commit=$FAKE_HEAD"
+must_pass "auto mysql prepares the payload" auto mysql
+assert_contains "mysql payload at the next sequence" "$OUT" "catalog payload ready: sequence 3"
+assert_log "the new mysql release is fetched" "release download $MYSQL_TAG"
+assert_log "the new mysql archive attests against mysql-publish" \
+  "attest $MYSQL_TAG-linux-x86_64.tar.gz ckm-php/ckm-dev/.github/workflows/mysql-publish.yml"
+assert_equals "mysql payload holds the whole set" "$(payload_runtimes)" \
+  "$MYSQL_TAG,nginx-1.30.8-ck1,php-8.5.13-ck1"
+assert_equals "five archives attest in the mysql set" "$(grep -c '^attest ' "$log")" '5'
+must_refuse "an unsigned mysql catalog cannot pass" 'does not carry the prepared payload' auto mysql
+sign_payload
+must_pass "auto mysql finishes with the catalog check" auto mysql
+assert_contains "mysql commit hint" "$OUT" \
+  "git commit -m \"chore(catalog): catalog sequence 3 (mysql 8.4.13.1-ck1)\""
 
 # A re-sign: no build, no publish, the same runtime set at the next sequence.
 reset

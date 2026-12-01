@@ -26,6 +26,13 @@ pub const SUPERVISOR_RUN_ARGS: [&str; 3] = ["supervisor", "run", "--detached"];
 /// How long `ensure` waits for a new supervisor to answer.
 pub const SPAWN_WAIT: Duration = Duration::from_secs(10);
 
+/// How long `ensure` waits instead when the profile's one-time MySQL
+/// initialization may run first (see
+/// [`crate::config::mysql_init_pending`]): the initialize and bootstrap
+/// cycle takes seconds to half a minute, once per profile, and the
+/// supervisor binds its socket before it runs.
+const SPAWN_WAIT_INIT: Duration = Duration::from_secs(60);
+
 /// How long connecting and the `hello` exchange may take.
 const CONNECT_DEADLINE: Duration = Duration::from_secs(5);
 
@@ -90,8 +97,9 @@ async fn open_client(paths: &Paths) -> Result<Client> {
 /// `logs/supervisor.log`, detached (on Windows: no window, a new process group,
 /// breakaway from the caller's Job when allowed, and std handles made
 /// non-inheritable first). It then retries the connection for up to
-/// [`SPAWN_WAIT`]; if the child exits first, the error carries the end of
-/// the log.
+/// [`SPAWN_WAIT`] — or 60 s in total when the profile's one-time MySQL
+/// initialization may run first; if the child exits early, the error
+/// carries the end of the log.
 pub async fn ensure(paths: &Paths) -> Result<Client> {
     match connect(paths).await {
         Err(Error::SupervisorUnavailable { .. }) => {}
@@ -226,17 +234,27 @@ fn not_running() -> Error {
     }
 }
 
-/// Retries the connection every [`POLL_INTERVAL`] for up to [`SPAWN_WAIT`].
+/// Retries the connection every [`POLL_INTERVAL`] for up to [`SPAWN_WAIT`],
+/// or up to [`SPAWN_WAIT_INIT`] when a one-time MySQL initialization may
+/// run before the supervisor answers (its socket is bound by then, so the
+/// stalled handshake counts as "not yet", never as "broken").
 ///
 /// A child that exits 0 lost the lock to another supervisor (two `ensure`
 /// calls at once), so the wait goes on for that one. Any other exit ends it
 /// early.
 async fn wait_for_supervisor(paths: &Paths, mut child: Child) -> Result<Client> {
-    let deadline = Instant::now() + SPAWN_WAIT;
+    let wait = if crate::config::mysql_init_pending(paths) {
+        SPAWN_WAIT_INIT
+    } else {
+        SPAWN_WAIT
+    };
+    let deadline = Instant::now() + wait;
     let mut lost_the_lock = false;
     loop {
         match connect(paths).await {
-            Err(Error::SupervisorUnavailable { .. }) => {}
+            // Not answering yet: none is running, or the new one is still
+            // initializing before its accept loop starts.
+            Err(Error::SupervisorUnavailable { .. } | Error::Timeout(_)) => {}
             connected => return connected,
         }
         if !lost_the_lock {
@@ -250,7 +268,7 @@ async fn wait_for_supervisor(paths: &Paths, mut child: Child) -> Result<Client> 
             }
         }
         if Instant::now() >= deadline {
-            let reason = format!("it did not answer within {} s", SPAWN_WAIT.as_secs());
+            let reason = format!("it did not answer within {} s", wait.as_secs());
             return Err(not_started(paths, &reason));
         }
         sleep(POLL_INTERVAL).await;

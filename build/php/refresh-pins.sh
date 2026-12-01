@@ -70,6 +70,13 @@ ck_refresh_url() {
     libsodium) echo "$gh/jedisct1/libsodium/releases/download/$v-RELEASE/libsodium-$v.tar.gz" ;;
     cacert) echo "https://curl.se/ca/cacert-$v.pem" ;;
     patchelf) echo "$gh/NixOS/patchelf/releases/download/$v/patchelf-$v.tar.gz" ;;
+    nginx) echo "https://nginx.org/download/nginx-$v.tar.gz" ;;
+    mysql)
+      # The minimal generic build: the dev tool ships the server, the
+      # client and mysqladmin, not the test and debug trees.
+      echo "https://cdn.mysql.com/Downloads/MySQL-${v%.*.*}/mysql-$v-linux-glibc2.28-x86_64-minimal.tar.xz"
+      ;;
+    libaio) echo "https://deb.debian.org/debian/pool/main/liba/libaio/libaio1_$v-4_amd64.deb" ;;
     sqlite | pkgconf) ck_die "$name has no known URL; pass --url" ;;
     *) ck_die "unknown component: $name" ;;
   esac
@@ -96,6 +103,9 @@ ck_refresh_license() {
     cacert) echo MPL-2.0 ;;
     pkgconf) echo ISC ;;
     patchelf) echo GPL-3.0-or-later ;;
+    nginx) echo BSD-2-Clause ;;
+    mysql) echo GPL-2.0-only ;;
+    libaio) echo LGPL-2.1-or-later ;;
     *) ck_die "unknown component: $1" ;;
   esac
 }
@@ -112,7 +122,8 @@ ck_refresh_check_host() {
   case "$host" in
     www.php.net | github.com | download.gnome.org | www.sqlite.org | curl.se | \
       downloads.php.net | git.almalinux.org | repo.almalinux.org | \
-      security.ubuntu.com | archive.ubuntu.com) ;;
+      security.ubuntu.com | archive.ubuntu.com | nginx.org | cdn.mysql.com | \
+      dev.mysql.com | repo.mysql.com | deb.debian.org) ;;
     *) ck_die "host not approved for pins: $host ($url)" ;;
   esac
   [ "$rest" != "$host" ] || ck_die "the URL has no path: $url"

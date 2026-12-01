@@ -65,7 +65,7 @@ impl<'a> RuntimeService<'a> {
         if let Some(path) = install::installed_path(self.paths, &name, &version)? {
             return Ok(InstallOutcome::AlreadyPresent(path));
         }
-        if cfg!(unix) && matches!(name.as_str(), "php" | "nginx") {
+        if cfg!(unix) && matches!(name.as_str(), "php" | "nginx" | "mysql") {
             let (slot, _) = VersionSlot::new(&name, &version)?;
             let _lock = maintenance_lock(self.paths, &slot)?;
             if let Some(path) = install::installed_path(self.paths, &name, &version)? {
@@ -192,10 +192,11 @@ pub fn uninstall(paths: &Paths, name: &str, version: &str) -> Result<()> {
     install::uninstall(paths, &name, &version)
 }
 
-/// Lists installed versions, marking the selected PHP patches and Nginx version.
+/// Lists installed versions, marking the selected PHP patches and the
+/// selected Nginx and MySQL versions.
 pub fn installed_with_selection(paths: &Paths) -> Result<Vec<(InstalledRuntime, bool)>> {
     let mut installed = install::installed(paths)?;
-    let (php, nginx) = match selected_versions(paths, &installed) {
+    let (php, nginx, mysql) = match selected_versions(paths, &installed) {
         Ok(selected) => selected,
         Err(error) => {
             // An update can publish its new selection just after the first
@@ -214,6 +215,7 @@ pub fn installed_with_selection(paths: &Paths) -> Result<Vec<(InstalledRuntime, 
             let active = match runtime.name.as_str() {
                 "php" => php.iter().any(|line| line.version == runtime.version),
                 "nginx" => nginx.as_ref() == Some(&runtime.version),
+                "mysql" => mysql.as_ref() == Some(&runtime.version),
                 _ => false,
             };
             (runtime, active)
@@ -224,26 +226,33 @@ pub fn installed_with_selection(paths: &Paths) -> Result<Vec<(InstalledRuntime, 
 fn selected_versions(
     paths: &Paths,
     installed: &[InstalledRuntime],
-) -> Result<(Vec<config::PhpLine>, Option<RuntimeVersion>)> {
+) -> Result<(
+    Vec<config::PhpLine>,
+    Option<RuntimeVersion>,
+    Option<RuntimeVersion>,
+)> {
     if !cfg!(unix) {
-        return Ok((Vec::new(), None));
+        return Ok((Vec::new(), None, None));
     }
     Ok((
         config::php_lines(paths, installed)?,
-        registry::selected_nginx(paths, installed)?.map(|runtime| runtime.version.clone()),
+        registry::selected(paths, installed, "nginx")?.map(|r| r.version.clone()),
+        registry::selected(paths, installed, "mysql")?.map(|r| r.version.clone()),
     ))
 }
 
 enum VersionSlot {
     Php(String),
     Nginx,
+    Mysql,
 }
 
 impl VersionSlot {
     fn new(name: &RuntimeName, version: &RuntimeVersion) -> Result<(Self, PatchVersion)> {
-        if !cfg!(unix) || !matches!(name.as_str(), "php" | "nginx") {
+        if !cfg!(unix) || !matches!(name.as_str(), "php" | "nginx" | "mysql") {
             return Err(Error::Internal(
-                "this operation is available only for PHP and Nginx on Linux and macOS".to_owned(),
+                "this operation is available only for PHP, Nginx and MySQL on Linux and macOS"
+                    .to_owned(),
             ));
         }
         let parsed = version_number(name, version)?;
@@ -251,6 +260,8 @@ impl VersionSlot {
             let line = parsed.line();
             config::check_php_port(&line)?;
             Self::Php(line)
+        } else if name.as_str() == "mysql" {
+            Self::Mysql
         } else {
             Self::Nginx
         };
@@ -265,6 +276,7 @@ impl VersionSlot {
                         .is_some_and(|version| version.line() == *line)
             }
             Self::Nginx => runtime.name.as_str() == "nginx",
+            Self::Mysql => runtime.name.as_str() == "mysql",
         }
     }
 
@@ -278,7 +290,9 @@ impl VersionSlot {
                 .into_iter()
                 .find(|selected| selected.line == *line)
                 .map(|selected| selected.version)),
-            Self::Nginx => Ok(registry::selected_nginx(paths, installed)?
+            Self::Nginx => Ok(registry::selected(paths, installed, "nginx")?
+                .map(|selected| selected.version.clone())),
+            Self::Mysql => Ok(registry::selected(paths, installed, "mysql")?
                 .map(|selected| selected.version.clone())),
         }
     }
@@ -286,7 +300,8 @@ impl VersionSlot {
     fn selection_path(&self, paths: &Paths) -> PathBuf {
         match self {
             Self::Php(line) => config::php_selection_path(paths, line),
-            Self::Nginx => registry::nginx_selection_path(paths),
+            Self::Nginx => registry::selection_path(paths, "nginx"),
+            Self::Mysql => registry::selection_path(paths, "mysql"),
         }
     }
 
@@ -294,6 +309,7 @@ impl VersionSlot {
         match self {
             Self::Php(line) => ServiceId::new(format!("php-{}", line.replace('.', "-"))),
             Self::Nginx => ServiceId::new("nginx"),
+            Self::Mysql => ServiceId::new("mysql"),
         }
     }
 }

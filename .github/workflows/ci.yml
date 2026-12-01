@@ -39,7 +39,7 @@ jobs:
 
       - name: shellcheck and bash -n
         run: |
-          mapfile -d '' files < <(find build/php build/nginx catalog -type f -name '*.sh' -print0 | sort -z)
+          mapfile -d '' files < <(find build/php build/nginx build/mysql catalog -type f -name '*.sh' -print0 | sort -z)
           if [ "${#files[@]}" -eq 0 ]; then
             echo "::error::no build scripts found"
             exit 1

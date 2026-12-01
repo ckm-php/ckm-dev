@@ -1,0 +1,99 @@
+name: MySQL build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mysql-build-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: Build and smoke-test (linux x86_64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - name: Require main
+        run: test "$GITHUB_REF" = refs/heads/main
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build the release tool
+        run: |
+          rustup toolchain install
+          cargo build -p ck-release --release --locked
+
+      - name: Build and audit MySQL
+        env:
+          CK_RELEASE_BIN: ${{ github.workspace }}/target/release/ck-release
+        run: bash build/mysql/build.sh "$RUNNER_TEMP/mysql"
+
+      - name: Install and run the packed MySQL
+        id: smoke
+        env:
+          TARGET: linux-x86_64
+        run: |
+          version=$(cat build/mysql/version)
+          stem="$RUNNER_TEMP/mysql/mysql-$version-$TARGET"
+          CK_MYSQL_ARCHIVE="$stem.tar.gz" CK_MYSQL_DESCRIPTOR="$stem.json" \
+            cargo test -p ck-core --locked mysql_candidate_runs_through_the_service_manager -- --ignored --nocapture
+          echo "archive=$stem.tar.gz" >>"$GITHUB_OUTPUT"
+          echo "descriptor=$stem.json" >>"$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mysql-linux-x86_64-${{ github.run_attempt }}
+          path: |
+            ${{ steps.smoke.outputs.archive }}
+            ${{ steps.smoke.outputs.descriptor }}
+          if-no-files-found: error
+          compression-level: 0
+
+  release-set:
+    name: Check the complete candidate
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: mysql-linux-x86_64-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/parts
+
+      - name: Check and pack the release set
+        run: |
+          rustup toolchain install
+          cargo build -p ck-release --release --locked
+          tag="mysql-$(cat build/mysql/version)"
+          dir="$RUNNER_TEMP/release-set/$tag"
+          mkdir -p "$dir"
+          stem="$tag-linux-x86_64"
+          actual=$(find "$RUNNER_TEMP/parts" -mindepth 1 -maxdepth 1 -printf '%f\n' | LC_ALL=C sort)
+          expected=$(printf '%s\n' "$stem.json" "$stem.tar.gz")
+          [[ "$actual" == "$expected" ]]
+          for file in "$stem.json" "$stem.tar.gz"; do
+            [[ -f "$RUNNER_TEMP/parts/$file" && ! -L "$RUNNER_TEMP/parts/$file" && ! -e "$dir/$file" ]]
+            cp -- "$RUNNER_TEMP/parts/$file" "$dir/$file"
+          done
+          (cd "$dir" && LC_ALL=C sha256sum "$tag-linux-x86_64.tar.gz" >SHA256SUMS)
+          CK_RELEASE_BIN="$PWD/target/release/ck-release" bash build/mysql/check-release.sh "$RUNNER_TEMP/release-set"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mysql-release-set-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release-set/
+          if-no-files-found: error
+          compression-level: 0

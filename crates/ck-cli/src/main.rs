@@ -52,7 +52,7 @@ enum Command {
         #[command(flatten)]
         flag: JsonFlag,
     },
-    /// Install and select a newer PHP patch or Nginx version (Linux and macOS).
+    /// Install and select a newer PHP patch, or a newer Nginx or MySQL version (Linux and macOS).
     #[cfg(feature = "net")]
     Update {
         name: String,
@@ -60,7 +60,7 @@ enum Command {
         #[command(flatten)]
         flag: JsonFlag,
     },
-    /// Select an installed PHP or Nginx version, including a rollback (Linux and macOS).
+    /// Select an installed PHP, Nginx or MySQL version, including a rollback (Linux and macOS).
     #[cfg(feature = "net")]
     Use {
         name: String,
@@ -68,7 +68,7 @@ enum Command {
         #[command(flatten)]
         flag: JsonFlag,
     },
-    /// Remove an installed PHP or Nginx version (Linux and macOS).
+    /// Remove an installed PHP, Nginx or MySQL version (Linux and macOS).
     #[cfg(feature = "net")]
     Uninstall {
         name: String,

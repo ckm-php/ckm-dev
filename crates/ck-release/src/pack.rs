@@ -5,13 +5,20 @@
 //!
 //! - holds the folder's contents at the top level, with no wrapping folder
 //!   and no `./` prefix;
-//! - lists every folder and regular file, sorted by path bytes, so each
-//!   folder comes before its contents;
+//! - lists every folder, regular file and safe symbolic link, sorted by
+//!   path bytes, so each folder comes before its contents;
 //! - gives each entry mtime [`PACK_MTIME`], uid and gid 0 and empty owner
-//!   names, mode 0755 for folders and for files with any execute bit, and
-//!   0644 for other files, in GNU headers with no PAX records;
-//! - holds no links, devices or other special files, and no name that
-//!   `ck_core::extract` refuses: `pack` fails instead of leaving them out.
+//!   names, mode 0755 for folders and for files with any execute bit, 0644
+//!   for other files and 0777 for links, in GNU headers with no PAX
+//!   records;
+//! - carries only links `ck_core::extract` accepts (validated by the shared
+//!   `ck_core::extract::link_target`): official runtime trees ship soname
+//!   chains (`libmysqlclient.so` → `.so.24` → the real file), so a link may
+//!   point at another link as long as the chain resolves to a file or folder
+//!   inside the tree within [`LINK_CHAIN_MAX`] hops, and no link sits on the
+//!   way to any link or its target. `pack` fails on any other link, on a
+//!   dangling or cyclic chain, on devices and other special files, and on
+//!   any name that `ck_core::extract` refuses;
 //!
 //! The same tree always packs to the same bytes. Packing runs on Linux and
 //! macOS only and only produces Unix release assets, never Windows ZIPs.
@@ -75,13 +82,25 @@ mod unix {
     const DIR_MODE: u32 = 0o755;
     const EXECUTABLE_MODE: u32 = 0o755;
     const FILE_MODE: u32 = 0o644;
+    const LINK_MODE: u32 = 0o777;
+    /// The most links one chain may follow to reach a real entry; beyond
+    /// this the chain is cyclic or too deep to be honest about.
+    const LINK_CHAIN_MAX: usize = 10;
 
-    /// One folder or regular file of the tree.
+    /// One folder, regular file or safe link of the tree. A link carries
+    /// its target as it is written to disk, and the path that target
+    /// resolves to under the root, for the checks after the walk.
     struct Entry {
         /// The `/`-separated path under the root, as the archive names it.
         name: String,
         path: PathBuf,
-        folder: bool,
+        kind: Kind,
+    }
+
+    enum Kind {
+        Folder,
+        File,
+        Link { target: String, resolved: String },
     }
 
     pub(super) fn pack(root: &Path, out: &Path, spec: &PackSpec) -> Result<Descriptor> {
@@ -178,18 +197,28 @@ mod unix {
                 let metadata =
                     fs::symlink_metadata(&path).map_err(|e| Error::io("read", &path, e))?;
                 let kind = metadata.file_type();
-                let folder = if kind.is_dir() {
+                let kind = if kind.is_dir() {
                     pending.push((path.clone(), name.clone()));
-                    true
+                    Kind::Folder
                 } else if kind.is_file() {
                     bytes = bytes.saturating_add(metadata.len());
-                    false
+                    Kind::File
                 } else if kind.is_symlink() {
-                    return Err(refused(&path, "is a link"));
+                    let raw = fs::read_link(&path).map_err(|e| Error::io("read", &path, e))?;
+                    let raw = raw
+                        .into_string()
+                        .map_err(|_| refused(&path, "has a link target that is not UTF-8"))?;
+                    let (target, resolved) =
+                        ck_core::extract::link_target(name.as_bytes(), raw.as_bytes()).map_err(
+                            |error| {
+                                Error::Invalid(format!("cannot pack {}: {error}", path.display()))
+                            },
+                        )?;
+                    Kind::Link { target, resolved }
                 } else {
-                    return Err(refused(&path, "is not a regular file or a folder"));
+                    return Err(refused(&path, "is not a regular file, a folder or a link"));
                 };
-                entries.push(Entry { name, path, folder });
+                entries.push(Entry { name, path, kind });
                 if entries.len() as u64 > MAX_ENTRIES {
                     return Err(refused(
                         root,
@@ -208,7 +237,60 @@ mod unix {
             return Err(refused(root, "is empty"));
         }
         entries.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        check_links(&entries)?;
         Ok(entries)
+    }
+
+    /// Every link over the full entry set: no link on the way to the link
+    /// or to its target, and the target chain resolves inside the tree to a
+    /// file or a folder within [`LINK_CHAIN_MAX`] hops — official runtime
+    /// trees ship soname chains (`libmysqlclient.so` → `.so.24` → the real
+    /// file), so a link may point at another link as long as the chain
+    /// ends. A chain that ends dangling, or walks in a circle, is refused.
+    /// These are the extractor's rules plus termination, checked once
+    /// instead of per entry.
+    fn check_links(entries: &[Entry]) -> Result<()> {
+        let kind_of = |name: &str| {
+            entries
+                .iter()
+                .find(|entry| entry.name == name)
+                .map(|entry| &entry.kind)
+        };
+        for entry in entries {
+            let Kind::Link { resolved, .. } = &entry.kind else {
+                continue;
+            };
+            let is_link_on_the_way = |path: &str| {
+                path.match_indices('/')
+                    .map(|(end, _)| &path[..end])
+                    .any(|folder| matches!(kind_of(folder), Some(Kind::Link { .. })))
+            };
+            if is_link_on_the_way(&entry.name) || is_link_on_the_way(resolved) {
+                return Err(refused(
+                    &entry.path,
+                    "is a link whose path passes through another link",
+                ));
+            }
+            let mut current = resolved.clone();
+            for hop in 0..=LINK_CHAIN_MAX {
+                match kind_of(&current) {
+                    Some(Kind::File | Kind::Folder) => break,
+                    Some(Kind::Link { resolved: next, .. }) => {
+                        if hop == LINK_CHAIN_MAX {
+                            return Err(refused(
+                                &entry.path,
+                                &format!(
+                                    "is a link whose chain is deeper than {LINK_CHAIN_MAX} links"
+                                ),
+                            ));
+                        }
+                        current = next.clone();
+                    }
+                    None => return Err(refused(&entry.path, "is a link to nothing in the tree")),
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The name rules of `ck_core::extract::names`, which must keep the name
@@ -264,21 +346,33 @@ mod unix {
         header.set_mtime(PACK_MTIME);
         header.set_uid(0);
         header.set_gid(0);
-        let result = if entry.folder {
-            header.set_entry_type(EntryType::Directory);
-            header.set_mode(DIR_MODE);
-            header.set_size(0);
-            builder.append_data(&mut header, format!("{}/", entry.name), io::empty())
-        } else {
-            let (data, executable) = read_file(&entry.path)?;
-            header.set_entry_type(EntryType::Regular);
-            header.set_mode(if executable {
-                EXECUTABLE_MODE
-            } else {
-                FILE_MODE
-            });
-            header.set_size(data.len() as u64);
-            builder.append_data(&mut header, &entry.name, data.as_slice())
+        let result = match &entry.kind {
+            Kind::Folder => {
+                header.set_entry_type(EntryType::Directory);
+                header.set_mode(DIR_MODE);
+                header.set_size(0);
+                builder.append_data(&mut header, format!("{}/", entry.name), io::empty())
+            }
+            Kind::File => {
+                let (data, executable) = read_file(&entry.path)?;
+                header.set_entry_type(EntryType::Regular);
+                header.set_mode(if executable {
+                    EXECUTABLE_MODE
+                } else {
+                    FILE_MODE
+                });
+                header.set_size(data.len() as u64);
+                builder.append_data(&mut header, &entry.name, data.as_slice())
+            }
+            Kind::Link { target, .. } => {
+                header.set_entry_type(EntryType::Symlink);
+                header.set_mode(LINK_MODE);
+                header.set_size(0);
+                header
+                    .set_link_name_literal(target.as_bytes())
+                    .map_err(|e| Error::io("set the link target", &entry.path, e))?;
+                builder.append_data(&mut header, &entry.name, io::empty())
+            }
         };
         result.map_err(|e| Error::io("pack", &entry.path, e))
     }
@@ -485,8 +579,33 @@ mod tests {
     #[test]
     fn links_and_names_ck_core_refuses_are_refused() {
         let temp = TempDir::new();
-        refuses(&temp.0, "link", |tree| {
+        // A link to nothing in the tree.
+        refuses(&temp.0, "link to nothing", |tree| {
+            symlink("php-gone", tree.join("bin/php-link")).unwrap();
+        });
+        // A link whose target climbs out of the tree.
+        refuses(&temp.0, "link out", |tree| {
+            symlink("../../etc/passwd", tree.join("bin/php-link")).unwrap();
+        });
+        // A link through another link: bin/php-link is a link on the way to
+        // bin/outer's target.
+        refuses(&temp.0, "link through a link", |tree| {
             symlink("php", tree.join("bin/php-link")).unwrap();
+            symlink("php-link/inner", tree.join("bin/outer")).unwrap();
+        });
+        // A chain that ends dangling.
+        refuses(&temp.0, "chain to nothing", |tree| {
+            symlink("php-gone", tree.join("bin/one")).unwrap();
+            symlink("one", tree.join("bin/two")).unwrap();
+        });
+        // A chain that walks in a circle.
+        refuses(&temp.0, "chain in a circle", |tree| {
+            symlink("two", tree.join("bin/one")).unwrap();
+            symlink("one", tree.join("bin/two")).unwrap();
+        });
+        // An absolute target.
+        refuses(&temp.0, "link to an absolute path", |tree| {
+            symlink("/etc/passwd", tree.join("bin/php-link")).unwrap();
         });
         refuses(&temp.0, "device-name", |tree| {
             fs::write(tree.join("lib/nul.txt"), b"").unwrap();
@@ -521,5 +640,62 @@ mod tests {
         let result = pack(&tree, &out, &spec());
         assert!(result.is_err(), "{case}: {result:?}");
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "{case}");
+    }
+
+    #[test]
+    fn safe_links_pack_deterministically_with_fixed_targets() {
+        let temp = TempDir::new();
+        let make = |tree: &Path| {
+            fixture(tree);
+            fs::create_dir_all(tree.join("lib/private")).unwrap();
+            fs::write(tree.join("lib/private/libcrypto.so.3"), b"crypto\n").unwrap();
+            symlink("libcrypto.so.3", tree.join("lib/private/libcrypto.so")).unwrap();
+            symlink("../lib/libz.so.1", tree.join("ext/up")).unwrap();
+            // The MySQL soname chain: a link to a link that ends on a file.
+            fs::write(tree.join("lib/private/libaio.so.1.0.2"), b"aio\n").unwrap();
+            symlink("libaio.so.1.0.2", tree.join("lib/private/libaio.so.1")).unwrap();
+            symlink("libaio.so.1", tree.join("lib/private/libaio.so")).unwrap();
+        };
+        let tree = temp.0.join("tree");
+        make(&tree);
+        let first = pack_into(&temp.0.join("a"), &tree);
+        let again = pack_into(&temp.0.join("b"), &tree);
+        assert_eq!(first.0, again.0);
+        assert_eq!(first.1, again.1);
+
+        let bytes = first.1;
+        let mut archive = Archive::new(GzDecoder::new(bytes.as_slice()));
+        let mut links = Vec::new();
+        for entry in archive.entries().unwrap().raw(true) {
+            let entry = entry.unwrap();
+            let header = entry.header();
+            let name = String::from_utf8(header.path_bytes().into_owned()).unwrap();
+            if header.entry_type() == EntryType::Symlink {
+                let raw = header.link_name_bytes().unwrap_or_default();
+                let target = String::from_utf8(raw.into_owned()).unwrap();
+                links.push((name, target, header.mode().unwrap()));
+            }
+        }
+        assert_eq!(
+            links,
+            [
+                ("ext/up".to_owned(), "../lib/libz.so.1".to_owned(), 0o777),
+                (
+                    "lib/private/libaio.so".to_owned(),
+                    "libaio.so.1".to_owned(),
+                    0o777
+                ),
+                (
+                    "lib/private/libaio.so.1".to_owned(),
+                    "libaio.so.1.0.2".to_owned(),
+                    0o777
+                ),
+                (
+                    "lib/private/libcrypto.so".to_owned(),
+                    "libcrypto.so.3".to_owned(),
+                    0o777
+                ),
+            ]
+        );
     }
 }
