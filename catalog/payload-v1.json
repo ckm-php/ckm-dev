@@ -1,8 +1,23 @@
 {
   "schema": 1,
-  "sequence": 2,
-  "expires": 1803686400,
+  "sequence": 3,
+  "expires": 1803859200,
   "runtimes": [
+    {
+      "name": "mysql",
+      "version": "8.4.13.1-ck1",
+      "license": "GPL-2.0-only AND LGPL-2.1-or-later",
+      "artifacts": [
+        {
+          "os": "linux",
+          "arch": "x86_64",
+          "url": "https://github.com/ckm-php/ckm-dev/releases/download/mysql-8.4.13.1-ck1/mysql-8.4.13.1-ck1-linux-x86_64.tar.gz",
+          "sha256": "9ea8629644f0f40256552aee8005bd2168e20c927145574b67adfc15d03c3235",
+          "size": 142351435,
+          "format": "tar.gz"
+        }
+      ]
+    },
     {
       "name": "nginx",
       "version": "1.30.8-ck1",
