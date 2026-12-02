@@ -93,11 +93,11 @@ catalog/release.sh auto mysql    # a MySQL release (Linux only, D26)
 catalog/release.sh re-sign      # the 60-day expiry refresh, no new runtime
 ```
 
-The command checks CI, dispatches the clean build, waits for it, verifies the candidate's release set, dispatches the component's publish workflow and waits for that too (D27: the `release` environment has no required reviewers, so nothing pauses in the GitHub UI; `RELEASE_GATE=armed` is the standing switch), prepares the catalog payload, and stops at the one human gate: sign and upload offline (the conductor prints the exact block, including `--previous` and `--clobber`), then run the **same command** again. It then dispatches the final `Catalog check · mode=run`, and after that prints the data-only commit line for the two catalog files. `catalog/release.sh next` prints the current phase and the exact next action at any time.
+The command checks CI, dispatches the clean build, waits for it, verifies the candidate's release set, dispatches the component's publish workflow and waits for that too (D27: the `release` environment has no required reviewers, so nothing pauses in the GitHub UI; `RELEASE_GATE=armed` is the standing switch), prepares the catalog payload, **signs and uploads it with the default key A** (D28: `~/.ck-dev-keys/ck-catalog-key-a.pem`, passphrase-free), dispatches the final `Catalog check · mode=run`, waits for it, and prints the data-only commit line for the two catalog files — **one command end to end**. Without a passphrase-free default key it stops at the printed sign block instead and waits for your offline sign, continuing on its own the moment the signed envelope lands. `catalog/release.sh next` prints the current phase and the exact next action at any time.
 
 The catalog payload is always built over the **whole** published set: every runtime the current catalog lists plus the newly published one, at one sequence higher, each archive attested against its own publish workflow. A re-sign rebuilds the same set at the next sequence.
 
-The conductor does **not** touch a private key, sign, upload, commit, push or test from the app. Those stay owner-only. It keeps run ids, tags and hashes outside the repo in `~/ck-release-work/release-state.json`, and refuses a changed `main` head, a stale candidate, or an in-flight release started under another component. A state file from an older conductor — or one left by a completed release — archives itself beside the new one instead of asking for a manual removal (D27). The phase machine is covered by `catalog/tests/release-selftest.sh` (87 checks, stubbed `gh`), which CI runs on every push.
+The conductor does **not** commit, push or test from the app. Those stay owner-only. It keeps run ids, tags and hashes outside the repo in `~/ck-release-work/release-state.json`, and refuses a changed `main` head, a stale candidate, or an in-flight release started under another component. A state file from an older conductor — or one left by a completed release — archives itself beside the new one instead of asking for a manual removal (D27). The phase machine is covered by `catalog/tests/release-selftest.sh` (89 checks, stubbed `gh`), which CI runs on every push.
 
 Escape hatches are `catalog/release.sh prepare <php|nginx|mysql> [lines] [commit]`, `publish`, `catalog-prepare` and `catalog-run`. The detailed runbook below remains the source of truth and the fallback when a phase needs manual recovery.
 
@@ -110,7 +110,7 @@ Escape hatches are `catalog/release.sh prepare <php|nginx|mysql> [lines] [commit
 - **Tags cannot be reused.** Once immutable releases are on, a published runtime release can never be changed, and the tag of a deleted one can never be used again. So:
   - Publishing creates the tags last, after every check passed.
   - Never delete, edit or re-upload a published runtime release. A bad build gets a new build revision (`-ck2`) instead.
-- **The private keys never enter the repository, CI, logs or an AI session.** Steps D, F and every signing run happen in a terminal with **no** Claude Code or other agent session open. Never pass a passphrase on the command line (`-pass`), and never write a decrypted key to disk.
+- **The private keys never enter the repository, CI, or logs.** Key A lives passphrase-free at `~/.ck-dev-keys/ck-catalog-key-a.pem` (D28, amends D25's "always encrypted": the owner chose a passphrase-free local key so the conductor can sign unattended; the cloud copies stay passphrase-encrypted). It stays **outside every repository** — never move it into one, and never list it in any `.gitignore`-protected folder; agents never read or copy it. `sign` and `key check` still refuse to run when `CI` or `GITHUB_ACTIONS` is set.
 - **Where to run:** from the repository root, with `gh` signed in as the owner. `sign` and `key check` run on Linux and macOS only, and refuse when `CI` or `GITHUB_ACTIONS` is set.
 - **OpenSSL 3** (`openssl version`). On macOS the system `openssl` is LibreSSL, which may not make Ed25519 keys. Homebrew's `openssl@3` does.
 - **The tool that touches a key is built from `main` as published.** Before step 7 and every re-signing, before anything writes to `catalog/`:
@@ -326,7 +326,7 @@ gh workflow run "PHP publish" -R ckm-php/ckm-dev -f run_id=<run id> -f commit=<h
   - Check for leftover drafts and delete them by hand only if still marked **Draft**.
   - The same candidate cannot be published again, because `prepare` refuses a set when any of its tags exists. Build a new clean candidate with only the missing lines (for example `-f lines='8.5'`, still with `-f oses='linux macos'`), then repeat steps 4 and 5 for it. It is a new build, so check it again.
 
-**7. Payload, sign, upload.** No AI session open from here to the end of this step.
+**7. Payload, sign, upload.** The conductor's `auto` does all of this with the default key A (D28); this step is the manual fallback and the recovery path.
 
 - The releases folder must be new and empty, and must hold only the release folders the catalog lists.
 - Run the commands one at a time, and stop at the first one that fails. A failed check, `sign` or `verify` must never be followed by the upload or by deleting the probe.
@@ -365,8 +365,7 @@ Each hash must equal the one for the same file in the publish run's summary (the
 
 ```bash
 ./target/debug/ck-release assets verify --payload catalog/payload-v1.json --releases ~/ck-release-work/releases
-openssl pkey -in ~/.ck-dev-keys/ck-catalog-key-a.pem | \
-  ./target/debug/ck-release sign --payload catalog/payload-v1.json --key - --first --out catalog/catalog-v1.json
+./target/debug/ck-release sign --payload catalog/payload-v1.json --first --out catalog/catalog-v1.json
 ./target/debug/ck-release verify catalog/catalog-v1.json --payload catalog/payload-v1.json
 gh release upload catalog-v1 catalog/catalog-v1.json -R ckm-php/ckm-dev
 gh release download catalog-v1 -R ckm-php/ckm-dev -p catalog-v1.json -O - | cmp - catalog/catalog-v1.json
@@ -379,7 +378,7 @@ gh release delete-asset catalog-v1 transport-probe.txt -R ckm-php/ckm-dev -y
 - **`payload build`** measures every archive and checks it against its descriptor and `SHA256SUMS`. It refuses a stray file or folder.
 - **`assets verify`** prints `ok: 2 artifacts match the release files`. It is mandatory: never sign a payload it did not pass.
 - **Read `catalog/payload-v1.json` before signing.** It must contain only PHP `8.5.13-ck1` with two artifacts, Linux x86_64 and macOS arm64, both under `https://github.com/ckm-php/ckm-dev/releases/download/`.
-- **`sign`** writes nothing unless every rule passes:
+- **`sign`** (no `--key` reads the default key A, D28; `--key -` with an `openssl pkey` pipe remains for an encrypted key) writes nothing unless every rule passes:
   - the payload is in canonical form, and its URLs are exactly where `payload build` puts them;
   - the expiry is 7 to 100 days ahead;
   - the sequence is at least the compiled `MIN_SEQUENCE`;

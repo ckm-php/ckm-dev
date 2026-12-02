@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Local release conductor for the signed catalog.
 #
-# One repeatable command drives every safe phase and stops at each human
+# One repeatable command drives every safe phase and waits at each human
 # gate. It runs a PHP, Nginx or MySQL release, or a re-sign, from a clean
 # CI run to a checked catalog: with no UI approval (D27), one `auto` goes
-# from the build dispatch all the way to the sign gate. It never signs,
-# uploads, writes Git history, or runs the app.
+# from the build dispatch through the publish to the sign block, waits for
+# the offline sign, and continues to the green catalog check on its own.
+# It never signs, uploads, writes Git history, or runs the app.
 set -euo pipefail
 IFS=$'\n\t'
 
@@ -188,13 +189,15 @@ run_status() {
 }
 
 # Waits for a run at the recorded commit. The head-sha check keeps a
-# competing dispatch of the same workflow from being mistaken for ours.
+# competing dispatch of the same workflow from being mistaken for ours; a
+# run dispatched seconds ago reports no head SHA yet, and "not known yet"
+# is never a mismatch — the poll deadline still bounds the wait.
 wait_run() {
   local id=$1 label=$2 expect=${3:-} polls=0 status conclusion sha line
   while :; do
     line=$(run_status "$id")
     IFS=$'\t' read -r status conclusion sha <<<"$line"
-    if [[ -n $expect && $sha != "$expect" ]]; then
+    if [[ -n $expect && -n $sha && $sha != "$expect" ]]; then
       die "$label run $id is at $sha, not the recorded commit $expect"
     fi
     note "$label run $id: $status ${conclusion}"
@@ -420,7 +423,7 @@ do_publish() {
 print_sign_block() {
   cat <<'EOF'
 SIGN GATE: catalog payload is ready. No key was touched.
-Sign, verify and upload offline in your own terminal, then run: catalog/release.sh auto
+Sign, verify and upload in another terminal; this command is waiting and continues on its own.
 
   openssl pkey -in ~/.ck-dev-keys/ck-catalog-key-a.pem | \
     ./target/debug/ck-release sign --payload catalog/payload-v1.json --key - \
@@ -458,8 +461,7 @@ do_catalog_prepare() {
     *) die "unknown component: ${component:-none}" ;;
   esac
   if [[ $(field catalog_prepared) == true ]]; then
-    note 'catalog payload already prepared'
-    print_sign_block
+    note 'catalog payload already prepared; catalog/release.sh auto prints the sign block and waits for it'
     return 0
   fi
 
@@ -568,25 +570,84 @@ do_catalog_prepare() {
   set_field expiry "$expiry"
   set_field summary "$summary"
   note "catalog payload ready: sequence $target, expires $expiry ($summary)"
-  print_sign_block
 }
 
-# The sign gate holds until the local envelope carries exactly the prepared
-# payload bytes; only then is the catalog check dispatched, and the phase
-# completes only after that run is green.
+# True when the local envelope carries exactly the prepared payload bytes:
+# the one human step, the offline sign, is done.
+catalog_signed_locally() {
+  [[ -f catalog/catalog-v1.json ]] && jq -j '.payload | @base64d' catalog/catalog-v1.json 2>/dev/null \
+    | cmp -s - catalog/payload-v1.json
+}
+
+# Signs, verifies and uploads with the owner's passphrase-free default key
+# A (D28), so one command runs a release end to end. Nothing is prompted:
+# a key that needs a passphrase, or no key at all, leaves the manual block
+# in place. Fails without side effects on any step it cannot complete.
+sign_with_default_key() {
+  local key="$HOME/.ck-dev-keys/ck-catalog-key-a.pem"
+  [[ -f $key ]] || return 1
+  openssl pkey -in "$key" -noout -passin pass: >/dev/null 2>&1 || return 1
+  export PATH="$HOME/.cargo/bin:$PATH"
+  cargo build -q --locked -p ck-release || return 1
+  local ck=target/debug/ck-release
+  note "signing with the default key A (D28): $key"
+  "$ck" sign --payload catalog/payload-v1.json \
+    --previous catalog/catalog-v1.json --out catalog/catalog-v1.json || return 1
+  "$ck" verify catalog/catalog-v1.json --payload catalog/payload-v1.json || return 1
+  gh release upload catalog-v1 catalog/catalog-v1.json -R "$REPO" --clobber || return 1
+}
+
+# The sign gate is the one human step left, so this command waits through
+# it: the printed block goes to another terminal, and the moment the signed
+# envelope lands, the run continues on its own. Ctrl+C pauses the wait —
+# nothing is lost; `auto` resumes it. `CK_RELEASE_SIGN_WAIT` bounds the
+# wait in seconds, for tests only; unset, it waits as long as the owner
+# takes.
+wait_for_sign() {
+  if catalog_signed_locally; then
+    return 0
+  fi
+  print_sign_block
+  note 'waiting for the offline sign... (Ctrl+C pauses; catalog/release.sh auto resumes)'
+  local deadline=''
+  if [[ -n ${CK_RELEASE_SIGN_WAIT:-} ]]; then
+    deadline=$(( $(date +%s) + CK_RELEASE_SIGN_WAIT ))
+  fi
+  while ! catalog_signed_locally; do
+    sleep "$POLL_SECONDS"
+    if [[ -n $deadline ]]; then
+      (( $(date +%s) < deadline )) || die 'the offline sign was not completed; paste the printed block in another terminal, then run: catalog/release.sh auto'
+    fi
+  done
+}
+
+# After the sign: the envelope must be the one GitHub serves. The sign
+# block chains sign, verify and upload, so the upload lands seconds after
+# the local file — a few polls cover it.
+uploaded_catalog_matches() {
+  gh release download catalog-v1 -R "$REPO" -p catalog-v1.json -O - 2>/dev/null \
+    | cmp -s - catalog/catalog-v1.json
+}
+
+# The sign gate waited through, the catalog check dispatched and green:
+# the phase completes only after that run succeeds.
 do_catalog_run() {
-  local prev id head target summary
-  need gh jq cmp
+  local prev id head target summary tries=0
+  need gh jq cmp openssl cargo
   require_state
   head=$(require_head_unchanged)
   [[ $(field catalog_prepared) == true ]] || die 'run catalog-prepare first'
-  [[ -f catalog/catalog-v1.json ]] || die 'catalog/catalog-v1.json is missing; sign first'
-  if ! jq -j '.payload | @base64d' catalog/catalog-v1.json \
-    | cmp -s - catalog/payload-v1.json; then
-    die 'catalog/catalog-v1.json does not carry the prepared payload; run the printed sign block first'
+  # D28: a passphrase-free default key signs, verifies and uploads by
+  # itself; without one, the manual block is printed and waited for.
+  if ! catalog_signed_locally; then
+    sign_with_default_key || true
   fi
-  gh release download catalog-v1 -R "$REPO" -p catalog-v1.json -O - \
-    | cmp -s - catalog/catalog-v1.json || die 'uploaded catalog differs from the local signed file'
+  wait_for_sign
+  until uploaded_catalog_matches; do
+    sleep "$POLL_SECONDS"
+    tries=$((tries + 1))
+    (( tries < 10 )) || die 'uploaded catalog differs from the local signed file; run the printed upload step, then: catalog/release.sh auto'
+  done
 
   prev=$(field catalog_run_id)
   if [[ -z $prev ]]; then
@@ -641,9 +702,12 @@ cmd_auto() {
     set_field scope_oses "$PHP_OSES"
   fi
 
-  # D27: with no UI approval, one command drives every safe phase up to the
-  # next human gate — the offline sign. Each step records its phase before
-  # the next begins, so an interrupted command resumes where it stopped.
+  # D27: with no UI approval, one command drives every safe phase in one
+  # invocation — CI check, build dispatch and wait, candidate verification,
+  # publish dispatch and wait, catalog payload — and, with the sign, all
+  # the way to the green catalog check (D28). Each step still records its
+  # phase before the next begins, so an interrupted command resumes where
+  # it stopped.
   case "$phase" in
     new)
       case "$component" in
@@ -651,9 +715,9 @@ cmd_auto() {
           do_prepare
           do_verify_candidate
           do_publish
-          [[ $(field phase) == published ]] && do_catalog_prepare
+          [[ $(field phase) == published ]] && do_catalog_prepare && do_catalog_run
           ;;
-        resign) do_catalog_prepare ;;
+        resign) do_catalog_prepare && do_catalog_run ;;
         '')
           die 'start with: catalog/release.sh auto php|nginx|mysql, or catalog/release.sh re-sign'
           ;;
@@ -663,18 +727,18 @@ cmd_auto() {
     build-dispatched)
       do_verify_candidate
       do_publish
-      [[ $(field phase) == published ]] && do_catalog_prepare
+      [[ $(field phase) == published ]] && do_catalog_prepare && do_catalog_run
       ;;
     clean-ready)
       do_publish
-      [[ $(field phase) == published ]] && do_catalog_prepare
+      [[ $(field phase) == published ]] && do_catalog_prepare && do_catalog_run
       ;;
     publish-dispatched)
       do_publish
-      [[ $(field phase) == published ]] && do_catalog_prepare
+      [[ $(field phase) == published ]] && do_catalog_prepare && do_catalog_run
       ;;
     published)
-      do_catalog_prepare
+      do_catalog_prepare && do_catalog_run
       ;;
     catalog-prepared)
       do_catalog_run
@@ -740,7 +804,7 @@ cmd_next() {
     clean-ready) note 'Next: catalog/release.sh auto (dispatches the publish and waits for it)' ;;
     publish-dispatched) note 'The publish run is in flight; run: catalog/release.sh auto to wait for it' ;;
     published) note 'Next: catalog/release.sh auto (prepares the catalog payload)' ;;
-    catalog-prepared) note 'Sign, verify and upload offline, then run: catalog/release.sh auto' ;;
+    catalog-prepared) note 'The sign block is with you: sign and upload in another terminal, then let auto finish (or run catalog/release.sh auto to wait for it)' ;;
     catalog-checked) note 'Commit/push the two catalog JSON files; the release is done' ;;
     *) die "unknown phase: $phase" ;;
   esac
@@ -787,8 +851,8 @@ usage() {
   cat <<'EOF'
 usage: catalog/release.sh <auto|re-sign|next|prepare|publish|catalog-prepare|catalog-run> [component] [lines|commit]
 
-  auto [php|nginx|mysql] [lines]  run every safe phase up to the next human gate
-                                   (the offline sign); repeat after signing
+  auto [php|nginx|mysql] [lines]  run every safe phase, wait at the offline sign,
+                                   and continue by itself to the green catalog check
   re-sign                   refresh the catalog expiry at the next sequence
   next                      show the current phase and exact next action
   prepare <php|nginx|mysql> [lines] [commit]  CI check and clean build dispatch

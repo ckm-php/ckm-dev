@@ -81,8 +81,10 @@ enum Command {
         #[arg(long)]
         payload: PathBuf,
         /// The unencrypted key PEM: `-` for stdin, or a mode-0600 file.
+        /// Omitted, the owner's default key A is read from
+        /// `~/.ck-dev-keys/ck-catalog-key-a.pem` (D28: passphrase-free).
         #[arg(long, value_parser = KeySource::parse)]
-        key: KeySource,
+        key: Option<KeySource>,
         /// Where to write the envelope.
         #[arg(long)]
         out: PathBuf,
@@ -306,6 +308,8 @@ fn run(command: Command) -> Result<()> {
         } => {
             // Before the key is read: a CI run never gets that far.
             key::refuse_in_ci(|name| env::var_os(name))?;
+            // No `--key` means the owner's default key A (D28).
+            let key = key.unwrap_or_else(|| KeySource::File(key::default_path()));
             let secret = key::load(&key)?;
             let previous = previous
                 .as_deref()
@@ -392,10 +396,25 @@ mod tests {
                 previous,
                 first,
                 ..
-            } => assert_eq!((key, previous, first), (KeySource::Stdin, None, true)),
+            } => assert_eq!((key, previous, first), (Some(KeySource::Stdin), None, true)),
             _ => panic!("not sign"),
         }
         assert!(sign(&["--previous", "c.json"]).is_ok());
+        // Without `--key`, the owner's default key A is read (D28).
+        let default = Cli::try_parse_from([
+            "ck-release",
+            "sign",
+            "--payload",
+            "p.json",
+            "--out",
+            "c.json",
+            "--first",
+        ])
+        .unwrap();
+        match default.command {
+            Command::Sign { key, .. } => assert_eq!(key, None),
+            _ => panic!("not sign"),
+        }
         for (case, extra, kind) in [
             ("neither", &[][..], ErrorKind::MissingRequiredArgument),
             (

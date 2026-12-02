@@ -219,7 +219,16 @@ case $1 in
             *",$3,"*) printf 'completed\tfailure\t%s\n' "$FAKE_HEAD"; exit 0 ;;
           esac
         fi
-        printf 'completed\tsuccess\t%s\n' "$FAKE_HEAD"
+        # A run dispatched moments ago reports no head SHA yet: the first
+        # view of any run is empty, exactly as live once was. The conductor
+        # must read that as "not known yet" and poll again.
+        n=$(cat "$GH_COUNT_DIR/view-$3" 2>/dev/null || printf '0')
+        printf '%s\n' "$((n + 1))" >"$GH_COUNT_DIR/view-$3"
+        if [ "$n" -eq 0 ]; then
+          printf 'queued\t-\t\n'
+        else
+          printf 'completed\tsuccess\t%s\n' "$FAKE_HEAD"
+        fi
         ;;
       download)
         # run download <id> -R <repo> -n <artifact> -D <dir>
@@ -271,6 +280,15 @@ case $1 in
           log "release download $3"
           materialize "$dest" "$3"
         fi
+        ;;
+      upload)
+        # release upload <tag> <file> -R <repo> [--clobber]
+        if [ "$3" != catalog-v1 ]; then
+          printf 'stub gh: unhandled upload: %s\n' "$3" >&2
+          exit 1
+        fi
+        log "release upload $3"
+        cp -- "$4" "$GH_CATALOG"
         ;;
       *) printf 'stub gh: unhandled release call: %s\n' "$2" >&2; exit 1 ;;
     esac
@@ -329,10 +347,38 @@ write_ck_stub() {
 set -euo pipefail
 command=$1
 shift
-sub=$1
-shift
+# Only the payload and assets commands take a subcommand.
+case $command in
+  payload|assets)
+    sub=$1
+    shift
+    ;;
+esac
 
 case $command in
+  sign)
+    # sign --payload FILE --previous FILE --out FILE: the conductor's
+    # automatic sign with the default key A (D28). Writes the envelope the
+    # owner's manual sign would produce.
+    payload='' previous='' out=''
+    while [ $# -gt 0 ]; do
+      case $1 in
+        --payload) payload=$2; shift 2 ;;
+        --previous) previous=$2; shift 2 ;;
+        --out) out=$2; shift 2 ;;
+        *) printf 'stub ck-release: unhandled: %s\n' "$1" >&2; exit 1 ;;
+      esac
+    done
+    [ -f "$previous" ] || { printf 'stub ck-release: no previous envelope: %s\n' "$previous" >&2; exit 1; }
+    b64=$(jq -r -Rs @base64 <"$payload")
+    jq -n --arg payload "$b64" \
+      '{format: 1, key_id: "selftest", payload: $payload, signature: "selftest"}' >"$out"
+    ;;
+  verify)
+    # verify <envelope> --payload FILE: the signature is always right here;
+    # the conductor's own payload comparison is the real gate.
+    exit 0
+    ;;
   payload)
     # build --releases DIR --sequence N --expires DATE --out FILE
     releases='' sequence='' expires='' out=''
@@ -442,12 +488,15 @@ reset() {
   rm -rf "$state" "$repo"
   mkdir -p "$state" "$repo/catalog" "$repo/target/debug"
   rm -f "$counts"/*
+  rm -rf "$work/home/.ck-dev-keys"
   : >"$log"
   write_ck_stub
   write_published_catalog
-  # The committed baseline the conductor signs on top of.
+  # The committed baseline the conductor signs on top of, and the copy
+  # GitHub serves: the sign's upload step is what makes the two meet.
   cp "$published" "$repo/catalog/catalog-v1.json"
-  export GH_CATALOG="$published"
+  cp "$published" "$work/served-catalog.json"
+  export GH_CATALOG="$work/served-catalog.json"
   export GH_FAILING_RUNS=''
 }
 
@@ -455,21 +504,30 @@ payload_runtimes() { # sorted, comma-joined: name-version per runtime
   jq -r '[.runtimes[] | "\(.name)-\(.version)"] | sort | join(",")' "$repo/catalog/payload-v1.json"
 }
 
-# The owner's offline step: an envelope carrying exactly the prepared
-# payload bytes (the real one is produced by ck-release sign).
+# The owner's offline sign: an envelope carrying exactly the prepared
+# payload bytes, then the upload that makes GitHub serve them. Runs from a
+# background job in the one-command scenarios, like the owner's second
+# terminal.
 sign_payload() {
   local b64
   b64=$(jq -r -Rs @base64 <"$repo/catalog/payload-v1.json")
   jq -n --arg payload "$b64" \
     '{format: 1, key_id: "selftest", payload: $payload, signature: "selftest"}' \
     >"$repo/catalog/catalog-v1.json"
-  export GH_CATALOG="$repo/catalog/catalog-v1.json"
+  # The sign block's upload step makes GitHub serve exactly these bytes.
+  cp "$repo/catalog/catalog-v1.json" "$GH_CATALOG"
 }
 
-# Drives one component from a fresh state to the sign gate: with no UI
-# approval (D27), one command covers every phase.
-drive_to_sign_gate() { # <component>
+# Drives one component from a fresh state to the checked catalog: with no
+# UI approval (D27), and the sign arriving from a background job like the
+# owner's second terminal, one command covers every phase.
+drive_to_checked() { # <component>
+  ( sleep 2; sign_payload ) &
+  CK_RELEASE_SIGN_WAIT=30
+  export CK_RELEASE_SIGN_WAIT
   run_conductor auto "$1"
+  CK_RELEASE_SIGN_WAIT=2
+  export CK_RELEASE_SIGN_WAIT
 }
 
 # ------------------------------------------------------------- scenarios
@@ -479,6 +537,9 @@ export PATH="$bin:$PATH"
 export HOME="$work/home"
 export CK_RELEASE_STATE_DIR="$state"
 export CK_RELEASE_POLL_SECONDS=0
+# The unsigned waits die after two polls, so the self-test never hangs;
+# the one-command scenarios raise it while their background sign lands.
+export CK_RELEASE_SIGN_WAIT=2
 
 # An old-conductor state file archives itself and the release starts fresh
 # (D27: no manual removal).
@@ -507,10 +568,16 @@ GH_ENV_JSON='{"name":"release","protection_rules":[{"type":"required_reviewers",
 must_refuse "a lingering required reviewer refuses to publish" 'still requires approval' auto mysql
 unset GH_ENV_JSON
 
-# A PHP release: one command from the clean build dispatch to the sign gate
-# (D27: no UI approval in between).
+# A PHP release: one command end to end. No default key is present, so the
+# sign arrives from a background job — the owner's second terminal — while
+# the command waits at the printed block, then continues by itself.
 reset
-must_pass "auto php runs the release to the sign gate" auto php
+( sleep 2; sign_payload ) &
+CK_RELEASE_SIGN_WAIT=30
+export CK_RELEASE_SIGN_WAIT
+must_pass "auto php waits for the sign and finishes in one command" auto php
+CK_RELEASE_SIGN_WAIT=2
+export CK_RELEASE_SIGN_WAIT
 assert_contains "build gate message" "$OUT" "build gate: php build run 101 dispatched"
 assert_state "build run recorded" '.clean_run_id' '101'
 assert_log "php build dispatched with the clean scope" \
@@ -543,61 +610,90 @@ if [[ $OUT == *--first* ]]; then
 else
   ok "no first-catalog signing left"
 fi
-assert_state "phase at the sign gate" '.phase' 'catalog-prepared'
-assert_state "target sequence recorded" '.target_sequence' '3'
-assert_equals "payload sequence" "$(jq -r .sequence "$repo/catalog/payload-v1.json")" '3'
-assert_equals "payload holds the whole set" "$(payload_runtimes)" \
-  "nginx-1.30.8-ck1,php-8.5.13-ck1,$PHP_TAG"
-
-# The gate holds until the owner signs: the old envelope cannot pass.
-must_refuse "an unsigned catalog cannot pass" 'does not carry the prepared payload' auto
-assert_state "phase still at the sign gate" '.phase' 'catalog-prepared'
-run_conductor next
-assert_contains "next names the sign gate" "$OUT" 'Sign, verify and upload offline'
-
-# Signed and uploaded: the catalog check runs and the commit hint appears.
-sign_payload
-must_pass "auto php finishes with the catalog check" auto
 assert_log "catalog check dispatched in run mode" \
   "workflow run catalog-check.yml -R ckm-php/ckm-dev -f mode=run"
 assert_contains "green banner" "$OUT" "CATALOG CHECK GREEN."
 assert_contains "commit hint names the release and only the two files" "$OUT" \
   "git commit -m \"chore(catalog): catalog sequence 3 (php 8.5.14-ck1)\" -- catalog/payload-v1.json catalog/catalog-v1.json"
 assert_state "phase complete" '.phase' 'catalog-checked'
+assert_state "target sequence recorded" '.target_sequence' '3'
+assert_equals "payload sequence" "$(jq -r .sequence "$repo/catalog/payload-v1.json")" '3'
+assert_equals "payload holds the whole set" "$(payload_runtimes)" \
+  "nginx-1.30.8-ck1,php-8.5.13-ck1,$PHP_TAG"
 run_conductor next
 assert_contains "done hint" "$OUT" 'Commit/push the two catalog JSON files'
 
+# No sign within the test's wait: the command names the way out, and the
+# phase holds at the gate.
+reset
+must_refuse "an unsigned catalog waits, then points at the block" 'the offline sign was not completed' auto mysql
+assert_state "phase still at the sign gate" '.phase' 'catalog-prepared'
+run_conductor next
+assert_contains "next names the sign gate" "$OUT" 'The sign block is with you'
+
 # A failed catalog check keeps the gate closed, and a retry reuses the run.
 reset
-drive_to_sign_gate php
 GH_FAILING_RUNS=501
 export GH_FAILING_RUNS
-sign_payload
-must_refuse "a failed catalog check keeps the gate closed" 'ended with failure' auto
+( sleep 2; sign_payload ) &
+CK_RELEASE_SIGN_WAIT=30
+export CK_RELEASE_SIGN_WAIT
+must_refuse "a failed catalog check keeps the gate closed" 'ended with failure' auto php
 assert_state "phase held at the sign gate" '.phase' 'catalog-prepared'
 GH_FAILING_RUNS=''
 export GH_FAILING_RUNS
 must_pass "the gate opens once the check is green" auto
 assert_contains "green banner after the retry" "$OUT" "CATALOG CHECK GREEN."
+CK_RELEASE_SIGN_WAIT=2
+export CK_RELEASE_SIGN_WAIT
+
+# With a passphrase-free default key A (D28), the sign is not a step at
+# all: the same command signs, uploads and checks on its own, and the
+# manual block never appears.
+reset
+mkdir -p "$work/home/.ck-dev-keys"
+openssl genpkey -algorithm ed25519 -out "$work/home/.ck-dev-keys/ck-catalog-key-a.pem"
+chmod 600 "$work/home/.ck-dev-keys/ck-catalog-key-a.pem"
+must_pass "a default key signs the whole release by itself" auto mysql
+assert_contains "the automatic sign is announced" "$OUT" 'signing with the default key A (D28)'
+assert_log "the signed catalog is uploaded" "release upload catalog-v1"
+if [[ $OUT == *'SIGN GATE'* ]]; then
+  bad "no manual sign block while the default key signs"
+else
+  ok "no manual sign block while the default key signs"
+fi
+assert_contains "green banner for the automatic sign" "$OUT" "CATALOG CHECK GREEN."
+assert_state "the automatic sign completed the release" '.phase' 'catalog-checked'
 
 # After the data-only push, the next release archives the completed state
-# itself and starts fresh (D27: no manual removal).
+# itself and starts fresh (D27: no manual removal), running to the checked
+# catalog in the same command.
 FAKE_HEAD=$OTHER_HEAD
 export FAKE_HEAD
 run_conductor next
 assert_contains "next points at the next release" "$OUT" 'The previous release is complete and pushed'
 assert_contains "next names the automatic archive" "$OUT" 'archives its state automatically'
+( sleep 2; sign_payload ) &
+CK_RELEASE_SIGN_WAIT=30
+export CK_RELEASE_SIGN_WAIT
 must_pass "auto after the finished release archives and starts the next" auto nginx
+CK_RELEASE_SIGN_WAIT=2
+export CK_RELEASE_SIGN_WAIT
 assert_contains "the archive is noted" "$OUT" 'archived the old state to'
 assert_state "the new release is recorded" '.component' 'nginx'
-assert_state "the new release reached the sign gate" '.phase' 'catalog-prepared'
+assert_state "the new release ran to the checked catalog" '.phase' 'catalog-checked'
 FAKE_HEAD=1111111111111111111111111111111111111111
 export FAKE_HEAD
 
 # A Nginx release: no PHP scope, its own artifact name and signer, one
-# command to the sign gate.
+# command to the checked catalog.
 reset
-must_pass "auto nginx runs the release to the sign gate" auto nginx
+( sleep 2; sign_payload ) &
+CK_RELEASE_SIGN_WAIT=30
+export CK_RELEASE_SIGN_WAIT
+must_pass "auto nginx waits for the sign and finishes in one command" auto nginx
+CK_RELEASE_SIGN_WAIT=2
+export CK_RELEASE_SIGN_WAIT
 nginx_line=$(grep '^workflow run nginx-build' "$log" || true)
 assert_equals "nginx build dispatched without a php scope" "$nginx_line" \
   "workflow run nginx-build.yml -R ckm-php/ckm-dev --ref main"
@@ -611,16 +707,19 @@ assert_log "the new nginx archive attests against nginx-publish" \
   "attest $NGINX_TAG-macos-aarch64.tar.gz ckm-php/ckm-dev/.github/workflows/nginx-publish.yml"
 assert_equals "nginx payload holds the whole set" "$(payload_runtimes)" \
   "nginx-1.30.8-ck1,$NGINX_TAG,php-8.5.13-ck1"
-must_refuse "an unsigned nginx catalog cannot pass" 'does not carry the prepared payload' auto nginx
-sign_payload
-must_pass "auto nginx finishes with the catalog check" auto nginx
+assert_contains "green banner" "$OUT" "CATALOG CHECK GREEN."
 assert_contains "nginx commit hint" "$OUT" \
   "git commit -m \"chore(catalog): catalog sequence 3 (nginx 1.31.0-ck1)\""
 
 # A MySQL release: Linux only (D26), one archive, its own signer, one
-# command to the sign gate.
+# command to the checked catalog.
 reset
-must_pass "auto mysql runs the release to the sign gate" auto mysql
+( sleep 2; sign_payload ) &
+CK_RELEASE_SIGN_WAIT=30
+export CK_RELEASE_SIGN_WAIT
+must_pass "auto mysql waits for the sign and finishes in one command" auto mysql
+CK_RELEASE_SIGN_WAIT=2
+export CK_RELEASE_SIGN_WAIT
 mysql_line=$(grep '^workflow run mysql-build' "$log" || true)
 assert_equals "mysql build dispatched without a php scope" "$mysql_line" \
   "workflow run mysql-build.yml -R ckm-php/ckm-dev --ref main"
@@ -635,9 +734,7 @@ assert_log "the new mysql archive attests against mysql-publish" \
 assert_equals "mysql payload holds the whole set" "$(payload_runtimes)" \
   "$MYSQL_TAG,nginx-1.30.8-ck1,php-8.5.13-ck1"
 assert_equals "five archives attest in the mysql set" "$(grep -c '^attest ' "$log")" '5'
-must_refuse "an unsigned mysql catalog cannot pass" 'does not carry the prepared payload' auto mysql
-sign_payload
-must_pass "auto mysql finishes with the catalog check" auto mysql
+assert_contains "green banner" "$OUT" "CATALOG CHECK GREEN."
 assert_contains "mysql commit hint" "$OUT" \
   "git commit -m \"chore(catalog): catalog sequence 3 (mysql 8.4.13.1-ck1)\""
 
@@ -650,7 +747,7 @@ assert_log "the listed nginx release is fetched" "release download nginx-1.30.8-
 assert_contains "re-sign payload at the next sequence" "$OUT" "catalog payload ready: sequence 3"
 assert_equals "re-sign keeps the runtime set" "$(payload_runtimes)" \
   "nginx-1.30.8-ck1,php-8.5.13-ck1"
-must_refuse "an unsigned re-sign cannot pass" 'does not carry the prepared payload' auto
+must_refuse "an unsigned re-sign waits, then points at the block" 'the offline sign was not completed' auto
 sign_payload
 must_pass "re-sign finishes with the catalog check" auto
 assert_contains "re-sign commit hint" "$OUT" \

@@ -1,13 +1,16 @@
-//! The owner's catalog signing key (D25): where it is read from, and what it
-//! is.
+//! The owner's catalog signing key (D25, D28): where it is read from, and
+//! what it is.
 //!
 //! - `sign` and `key check` refuse to run in CI ([`refuse_in_ci`]), and run
 //!   on Linux and macOS only ([`load`] fails elsewhere).
-//! - The key arrives on stdin (`--key -`) as the unencrypted PEM that
-//!   `openssl pkey` prints after it decrypts the owner's key file, so this
-//!   tool never sees the passphrase and the decrypted key never touches the
-//!   disk. Stdin that is a terminal is refused, so a key is never typed or
-//!   pasted into one. A key file (`--key <file>`) is for throwaway test keys.
+//! - The owner's key A sits passphrase-free at [`default_path`]
+//!   (`~/.ck-dev-keys/ck-catalog-key-a.pem`, D28), outside every
+//!   repository; `sign` reads it when `--key` is omitted. The cloud backup
+//!   copy stays passphrase-encrypted (D25).
+//! - An encrypted key is decrypted by hand and piped in on stdin
+//!   (`--key -`), as `openssl pkey` prints it, so this tool never sees the
+//!   passphrase. Stdin that is a terminal is refused, so a key is never
+//!   typed or pasted into one.
 //! - Key material is never printed, and no error quotes it. Our own buffers
 //!   are wiped with `zeroize`.
 
@@ -72,6 +75,17 @@ impl KeySource {
             path => Ok(Self::File(PathBuf::from(path))),
         }
     }
+}
+
+/// The owner's default signing key A (D28): passphrase-free at
+/// `~/.ck-dev-keys/ck-catalog-key-a.pem`, outside every repository. `sign`
+/// reads it when `--key` is omitted; the cloud backup copy stays
+/// passphrase-encrypted (D25).
+pub fn default_path() -> PathBuf {
+    let home = std::env::var_os("HOME").unwrap_or_default();
+    PathBuf::from(home)
+        .join(".ck-dev-keys")
+        .join("ck-catalog-key-a.pem")
 }
 
 /// An Ed25519 signing key, held as its 32-byte seed and wiped on drop. It
