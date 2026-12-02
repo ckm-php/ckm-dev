@@ -10,7 +10,9 @@
 set -euo pipefail
 
 TESTS_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
-REPO_ROOT=$(cd "$TESTS_DIR/../.." && pwd -P)
+# Overridable, so a copy of this script can drive the same checkout (CI
+# cost simulation, debugging) without its own location mattering.
+REPO_ROOT="${CK_RELEASE_SELFTEST_REPO_ROOT:-$(cd "$TESTS_DIR/../.." && pwd -P)}"
 CONDUCTOR="$REPO_ROOT/catalog/release.sh"
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/ck-release-selftest.XXXXXXXX")
@@ -518,16 +520,40 @@ sign_payload() {
   cp "$repo/catalog/catalog-v1.json" "$GH_CATALOG"
 }
 
-# Drives one component from a fresh state to the checked catalog: with no
-# UI approval (D27), and the sign arriving from a background job like the
-# owner's second terminal, one command covers every phase.
-drive_to_checked() { # <component>
-  ( sleep 2; sign_payload ) &
-  CK_RELEASE_SIGN_WAIT=30
-  export CK_RELEASE_SIGN_WAIT
-  run_conductor auto "$1"
-  CK_RELEASE_SIGN_WAIT=2
-  export CK_RELEASE_SIGN_WAIT
+# Starts the owner's second terminal: the sign lands a couple of seconds
+# after this scenario's payload exists. The gate waits for the payload to
+# differ from whatever was there at start, because the no-reset scenarios
+# inherit the previous scenario's payload file. Bounded: a scenario whose
+# command died before its payload never blocks the suite on its signer.
+start_signer() {
+  (
+    # The payload may not exist yet: its absence is data, not an error,
+    # under the suite's `set -euo pipefail`.
+    before=$(sha256sum "$repo/catalog/payload-v1.json" 2>/dev/null | cut -d' ' -f1 || true)
+    gate=0
+    while :; do
+      sleep 0.2
+      now=$(sha256sum "$repo/catalog/payload-v1.json" 2>/dev/null | cut -d' ' -f1 || true)
+      if [ -n "$now" ] && [ "$now" != "$before" ]; then
+        break
+      fi
+      gate=$((gate + 1))
+      [ "$gate" -lt 300 ] || exit 1
+    done
+    sleep 2
+    sign_payload
+  ) &
+  SIGNER_PID=$!
+}
+
+# No signer ever outlives its scenario: the consuming wait met it, or the
+# command signed by itself, or the signer died — either way it is reaped
+# here, so a slow runner can never carry one into the next scenario.
+wait_signer() {
+  if [[ -n ${SIGNER_PID:-} ]]; then
+    wait "$SIGNER_PID" 2>/dev/null || true
+    SIGNER_PID=''
+  fi
 }
 
 # ------------------------------------------------------------- scenarios
@@ -572,7 +598,7 @@ unset GH_ENV_JSON
 # sign arrives from a background job — the owner's second terminal — while
 # the command waits at the printed block, then continues by itself.
 reset
-( sleep 2; sign_payload ) &
+start_signer
 CK_RELEASE_SIGN_WAIT=30
 export CK_RELEASE_SIGN_WAIT
 must_pass "auto php waits for the sign and finishes in one command" auto php
@@ -622,6 +648,7 @@ assert_equals "payload holds the whole set" "$(payload_runtimes)" \
   "nginx-1.30.8-ck1,php-8.5.13-ck1,$PHP_TAG"
 run_conductor next
 assert_contains "done hint" "$OUT" 'Commit/push the two catalog JSON files'
+wait_signer
 
 # No sign within the test's wait: the command names the way out, and the
 # phase holds at the gate.
@@ -635,7 +662,7 @@ assert_contains "next names the sign gate" "$OUT" 'The sign block is with you'
 reset
 GH_FAILING_RUNS=501
 export GH_FAILING_RUNS
-( sleep 2; sign_payload ) &
+start_signer
 CK_RELEASE_SIGN_WAIT=30
 export CK_RELEASE_SIGN_WAIT
 must_refuse "a failed catalog check keeps the gate closed" 'ended with failure' auto php
@@ -646,6 +673,7 @@ must_pass "the gate opens once the check is green" auto
 assert_contains "green banner after the retry" "$OUT" "CATALOG CHECK GREEN."
 CK_RELEASE_SIGN_WAIT=2
 export CK_RELEASE_SIGN_WAIT
+wait_signer
 
 # With a passphrase-free default key A (D28), the sign is not a step at
 # all: the same command signs, uploads and checks on its own, and the
@@ -664,6 +692,9 @@ else
 fi
 assert_contains "green banner for the automatic sign" "$OUT" "CATALOG CHECK GREEN."
 assert_state "the automatic sign completed the release" '.phase' 'catalog-checked'
+# The planted key must not outlive this scenario: the next one continues
+# from this state without a reset, and it must wait for its own sign.
+rm -rf "$work/home/.ck-dev-keys"
 
 # After the data-only push, the next release archives the completed state
 # itself and starts fresh (D27: no manual removal), running to the checked
@@ -673,7 +704,7 @@ export FAKE_HEAD
 run_conductor next
 assert_contains "next points at the next release" "$OUT" 'The previous release is complete and pushed'
 assert_contains "next names the automatic archive" "$OUT" 'archives its state automatically'
-( sleep 2; sign_payload ) &
+start_signer
 CK_RELEASE_SIGN_WAIT=30
 export CK_RELEASE_SIGN_WAIT
 must_pass "auto after the finished release archives and starts the next" auto nginx
@@ -682,13 +713,14 @@ export CK_RELEASE_SIGN_WAIT
 assert_contains "the archive is noted" "$OUT" 'archived the old state to'
 assert_state "the new release is recorded" '.component' 'nginx'
 assert_state "the new release ran to the checked catalog" '.phase' 'catalog-checked'
+wait_signer
 FAKE_HEAD=1111111111111111111111111111111111111111
 export FAKE_HEAD
 
 # A Nginx release: no PHP scope, its own artifact name and signer, one
 # command to the checked catalog.
 reset
-( sleep 2; sign_payload ) &
+start_signer
 CK_RELEASE_SIGN_WAIT=30
 export CK_RELEASE_SIGN_WAIT
 must_pass "auto nginx waits for the sign and finishes in one command" auto nginx
@@ -710,11 +742,12 @@ assert_equals "nginx payload holds the whole set" "$(payload_runtimes)" \
 assert_contains "green banner" "$OUT" "CATALOG CHECK GREEN."
 assert_contains "nginx commit hint" "$OUT" \
   "git commit -m \"chore(catalog): catalog sequence 3 (nginx 1.31.0-ck1)\""
+wait_signer
 
 # A MySQL release: Linux only (D26), one archive, its own signer, one
 # command to the checked catalog.
 reset
-( sleep 2; sign_payload ) &
+start_signer
 CK_RELEASE_SIGN_WAIT=30
 export CK_RELEASE_SIGN_WAIT
 must_pass "auto mysql waits for the sign and finishes in one command" auto mysql
@@ -737,6 +770,7 @@ assert_equals "five archives attest in the mysql set" "$(grep -c '^attest ' "$lo
 assert_contains "green banner" "$OUT" "CATALOG CHECK GREEN."
 assert_contains "mysql commit hint" "$OUT" \
   "git commit -m \"chore(catalog): catalog sequence 3 (mysql 8.4.13.1-ck1)\""
+wait_signer
 
 # A re-sign: no build, no publish, the same runtime set at the next sequence.
 reset
