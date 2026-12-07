@@ -1,7 +1,7 @@
 {
   "schema": 1,
-  "sequence": 3,
-  "expires": 1803859200,
+  "sequence": 4,
+  "expires": 1804377600,
   "runtimes": [
     {
       "name": "mysql",
@@ -37,6 +37,29 @@
           "url": "https://github.com/ckm-php/ckm-dev/releases/download/nginx-1.30.8-ck1/nginx-1.30.8-ck1-macos-aarch64.tar.gz",
           "sha256": "2c875f69c480f10dd8966f5aac15e594db780afdb4a0d57213bd2723f1bbc03a",
           "size": 445404,
+          "format": "tar.gz"
+        }
+      ]
+    },
+    {
+      "name": "nginx",
+      "version": "1.30.8-ck2",
+      "license": "BSD-2-Clause AND (BSD-3-Clause WITH PCRE2-exception)",
+      "artifacts": [
+        {
+          "os": "linux",
+          "arch": "x86_64",
+          "url": "https://github.com/ckm-php/ckm-dev/releases/download/nginx-1.30.8-ck2/nginx-1.30.8-ck2-linux-x86_64.tar.gz",
+          "sha256": "6becb55393febc4e15d683f6ff8a0b92b033c45a098b19e00365f03d6253acb3",
+          "size": 2461655,
+          "format": "tar.gz"
+        },
+        {
+          "os": "macos",
+          "arch": "aarch64",
+          "url": "https://github.com/ckm-php/ckm-dev/releases/download/nginx-1.30.8-ck2/nginx-1.30.8-ck2-macos-aarch64.tar.gz",
+          "sha256": "0e01a156b565ae718e1e94ce72cff0a92c78e4da08a4a24c6059f474ec182d32",
+          "size": 445408,
           "format": "tar.gz"
         }
       ]
