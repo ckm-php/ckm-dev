@@ -379,7 +379,9 @@ pub fn trust_status(paths: Paths, json: bool) -> Result<()> {
     output::print_line(text)
 }
 
-/// `ck trust sync`: install the profile's local CA, elevating once.
+/// `ck trust sync`: install the profile's local CA into every store a
+/// browser or tool reads — the user's own NSS database and Firefox
+/// profiles without elevation, then the system store, elevating once.
 #[cfg(target_os = "linux")]
 pub fn trust_sync(paths: Paths, json: bool) -> Result<()> {
     let ca = paths.ca_cert_file();
@@ -390,31 +392,37 @@ pub fn trust_sync(paths: Paths, json: bool) -> Result<()> {
             ca.display()
         )));
     }
-    let exe =
-        std::env::current_exe().map_err(|e| ck_core::Error::os("find this program's path", e))?;
+    // The user's stores first: they need no elevation, so a canceled
+    // polkit prompt still leaves the browsers trusting the CA.
+    let (nss, firefox) = ck_core::trust::sync_user_stores(&paths.home, &ca)?;
+    let exe = ck_core::hosts::program_path()?;
     let ca_text = ca.display().to_string();
-    ck_core::hosts::launch(&exe, &["trust-apply", "--ca", &ca_text])?;
+    ck_core::hosts::launch_as(&exe, &["trust-apply", "--ca", &ca_text], "the trust sync")?;
     if json {
         output::print_ok(output::SyncBody {
             status: "synced".to_owned(),
         })
     } else {
-        output::print_line("the system store holds this profile's CA")
+        let nss = if nss { "browsers and tools" } else { "tools" };
+        output::print_line(&format!(
+            "the CA is trusted in the system store and in {nss} ({firefox} Firefox profile(s)); \
+             quit and reopen any browser that is open"
+        ))
     }
 }
 
-/// `ck trust remove`: take the profile's CA back out of the system store.
+/// `ck trust remove`: take the profile's CA back out of every store.
 #[cfg(target_os = "linux")]
-pub fn trust_remove(_paths: Paths, json: bool) -> Result<()> {
-    let exe =
-        std::env::current_exe().map_err(|e| ck_core::Error::os("find this program's path", e))?;
-    ck_core::hosts::launch(&exe, &["trust-remove"])?;
+pub fn trust_remove(paths: Paths, json: bool) -> Result<()> {
+    let exe = ck_core::hosts::program_path()?;
+    ck_core::hosts::launch_as(&exe, &["trust-remove"], "the trust removal")?;
+    ck_core::trust::remove_user_stores(&paths.home)?;
     if json {
         output::print_ok(output::SyncBody {
             status: "removed".to_owned(),
         })
     } else {
-        output::print_line("the profile's CA is out of the system store")
+        output::print_line("the profile's CA is out of the system store and the browser stores")
     }
 }
 

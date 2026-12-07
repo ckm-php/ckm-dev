@@ -47,9 +47,9 @@ describe('syncStatusLine', () => {
   });
 
   test('words every trust status', () => {
-    expect(syncStatusLine('trust', 'current')).toContain('HTTPS on 8443 is trusted');
-    expect(syncStatusLine('trust', 'synced')).toContain('now holds');
-    expect(syncStatusLine('trust', 'removed')).toContain('out of the system store');
-    expect(syncStatusLine('trust', 'not_installed')).toContain('does not hold');
+    expect(syncStatusLine('trust', 'current')).toContain('HTTPS on 8443 works');
+    expect(syncStatusLine('trust', 'synced')).toContain('reopen any browser');
+    expect(syncStatusLine('trust', 'removed')).toContain('browser stores');
+    expect(syncStatusLine('trust', 'not_installed')).toContain('not trusted yet');
   });
 });

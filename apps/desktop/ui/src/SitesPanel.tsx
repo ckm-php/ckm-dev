@@ -251,7 +251,7 @@ export function SitesPanel({ bridge }: { bridge: Bridge }) {
         ) : (
           <button
             type="button"
-            disabled={busy || trust === 'not_installed'}
+            disabled={busy}
             onClick={() =>
               void run(async () => {
                 const result = await bridge.trustSync();

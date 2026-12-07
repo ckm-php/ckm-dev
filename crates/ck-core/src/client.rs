@@ -369,9 +369,12 @@ impl ExitProbe {
 }
 
 /// Spawns `current_exe()` as a detached supervisor and does not wait for it.
-/// Dropping the `Child` later does not kill it.
+/// Dropping the `Child` later does not kill it. The path is checked against
+/// the file on disk first: a reinstall while the app runs replaces the
+/// binary, and spawning the deleted path would fail with a message about
+/// the supervisor rather than the one instruction that fixes it.
 fn spawn_supervisor(paths: &Paths) -> Result<Child> {
-    let exe = std::env::current_exe().map_err(|e| Error::os("find this program's path", e))?;
+    let exe = crate::hosts::program_path()?;
     sys::spawn_detached(&exe, paths)
 }
 

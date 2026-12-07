@@ -180,7 +180,7 @@ pub fn sync(paths: &Paths, hosts: &Path) -> Result<SyncSummary> {
         return Ok(SyncSummary::AlreadyCurrent);
     }
 
-    let exe = std::env::current_exe().map_err(|e| Error::os("find this program's path", e))?;
+    let exe = program_path()?;
     let rendered = block_path.display().to_string();
     let store = site::store_path(paths).display().to_string();
     launch(
@@ -289,24 +289,49 @@ pub fn helper_command(exe: &Path, args: &[&str], tool: ElevateTool) -> Command {
     command
 }
 
+/// This program's own path, checked against the file on disk before it is
+/// handed to an elevation tool. A reinstall while CK Dev runs replaces the
+/// file the process started from; the kernel then reports the old path with
+/// a ` (deleted)` suffix, `pkexec` cannot exec it, and the failure reads as
+/// exit 127 — a sync bug that is really "reopen the app". This turns that
+/// into the one instruction that fixes it.
+pub fn program_path() -> Result<PathBuf> {
+    let exe = std::env::current_exe().map_err(|e| Error::os("find this program's path", e))?;
+    let replaced = exe.display().to_string().ends_with(" (deleted)") || !exe.exists();
+    if replaced {
+        return Err(Error::Internal(
+            "CK Dev's program file was replaced while it was running (a reinstall); \
+             quit CK Dev, open it again, and retry"
+                .to_owned(),
+        ));
+    }
+    Ok(exe)
+}
+
 /// Runs the helper elevated: pkexec first (the desktop's polkit dialog),
 /// then sudo, but only when pkexec is not installed at all — a pkexec the
 /// user denied is the user saying no, and asking again through sudo would
 /// nag. Only the explicit sync paths call this; tests and agents never do.
 pub fn launch(exe: &Path, args: &[&str]) -> Result<()> {
+    launch_as(exe, args, "the hosts sync")
+}
+
+/// [`launch`] with the wording of whatever was being elevated, so a trust
+/// failure never talks about the hosts file's markers.
+pub fn launch_as(exe: &Path, args: &[&str], what: &'static str) -> Result<()> {
     match helper_command(exe, args, ElevateTool::Pkexec).status() {
         Ok(status) if status.success() => Ok(()),
         Ok(status) => Err(Error::Internal(format!(
-            "pkexec did not finish the sync (exit {}); run it from a desktop \
-             session with a polkit agent, or remove the markers from the hosts \
-             file by hand",
+            "pkexec did not finish {what} (exit {}); run it from a desktop \
+             session with a polkit agent, or run the matching `ck` command in \
+             a terminal",
             status.code().unwrap_or(-1),
         ))),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             match helper_command(exe, args, ElevateTool::Sudo).status() {
                 Ok(status) if status.success() => Ok(()),
                 Ok(status) => Err(Error::Internal(format!(
-                    "sudo did not finish the sync (exit {})",
+                    "sudo did not finish {what} (exit {})",
                     status.code().unwrap_or(-1),
                 ))),
                 Err(e) => Err(Error::os("run sudo", e)),

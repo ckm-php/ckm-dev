@@ -41,12 +41,12 @@ export function syncStatusLine(kind: 'hosts' | 'trust', status: string): string 
   }
   switch (status) {
     case 'current':
-      return 'The system store holds this profile’s local CA; HTTPS on 8443 is trusted.';
+      return 'This profile’s local CA is trusted by your browsers and the system store; HTTPS on 8443 works.';
     case 'synced':
-      return 'The system store now holds this profile’s local CA.';
+      return 'The CA is now trusted by your browsers and the system store. Quit and reopen any browser that was open.';
     case 'removed':
-      return 'The profile’s local CA is out of the system store.';
+      return 'The profile’s local CA is out of the system store and the browser stores.';
     default:
-      return 'The system store does not hold this profile’s local CA yet.';
+      return 'This profile’s local CA is not trusted yet; trust it once to make HTTPS on 8443 work.';
   }
 }

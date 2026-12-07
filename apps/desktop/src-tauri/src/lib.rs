@@ -396,9 +396,11 @@ fn trust_status() -> Result<SyncInfo, ErrorBody> {
     Ok(SyncInfo { status })
 }
 
-/// Installs the profile's local CA (`ck trust sync`). Elevated, so it
-/// runs off the async workers, and it needs the CA to exist: the first
-/// supervisor start creates it.
+/// Installs the profile's local CA into every store (`ck trust sync`):
+/// the user's own NSS database and Firefox profiles first (no elevation),
+/// then the system store through the elevated helper. Runs off the async
+/// workers because the system's prompt may wait for the user, and it
+/// needs the CA to exist: the first supervisor start creates it.
 #[cfg(target_os = "linux")]
 #[tauri::command]
 async fn trust_sync() -> Result<SyncInfo, ErrorBody> {
@@ -411,23 +413,29 @@ async fn trust_sync() -> Result<SyncInfo, ErrorBody> {
             ca.display()
         ))));
     }
-    let ca_text = ca.display().to_string();
+    let home = paths.home.clone();
     let sync = move || {
-        let exe = std::env::current_exe().map_err(|e| Error::os("find this program's path", e))?;
-        ck_core::hosts::launch(&exe, &["trust-apply", "--ca", &ca_text])
+        // The user's stores first: a canceled polkit prompt still leaves
+        // the browsers trusting the CA.
+        ck_core::trust::sync_user_stores(&home, &ca)?;
+        let exe = ck_core::hosts::program_path()?;
+        let ca_text = ca.display().to_string();
+        ck_core::hosts::launch_as(&exe, &["trust-apply", "--ca", &ca_text], "the trust sync")
     };
     run_blocking(sync).await?;
     Ok(SyncInfo { status: "synced" })
 }
 
-/// Takes the profile's CA back out of the system store (`ck trust
-/// remove`). Elevated, so it runs off the async workers.
+/// Takes the profile's CA back out of every store (`ck trust remove`).
 #[cfg(target_os = "linux")]
 #[tauri::command]
 async fn trust_remove() -> Result<SyncInfo, ErrorBody> {
+    let paths = current_paths()?;
+    let home = paths.home.clone();
     let remove = move || {
-        let exe = std::env::current_exe().map_err(|e| Error::os("find this program's path", e))?;
-        ck_core::hosts::launch(&exe, &["trust-remove"])
+        let exe = ck_core::hosts::program_path()?;
+        ck_core::hosts::launch_as(&exe, &["trust-remove"], "the trust removal")?;
+        ck_core::trust::remove_user_stores(&home)
     };
     run_blocking(remove).await?;
     Ok(SyncInfo { status: "removed" })
