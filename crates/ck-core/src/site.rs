@@ -323,18 +323,19 @@ mod tests {
 
     /// A profile in a fresh private folder, with a project folder to use as
     /// a site root. `validate` reads the disk, so the roots must exist. The
-    /// data folder is created the way [`layout::ensure`] creates it, so
-    /// `save` finds its parent the way the real callers do.
+    /// data folder is created the way the code creates it (`save` would
+    /// anyway), so the fixture works on Windows too: there a plain
+    /// `create_dir_all` folder fails the protected-DACL check.
     fn profile() -> (TempDir, Paths) {
         let dir = TempDir::new("site");
         let home = dir.path().join("home");
         fs::create_dir_all(home.join("projects").join("myapp")).unwrap();
-        crate::test_support::create_private(&dir.path().join("data")).unwrap();
         let paths = Paths {
             home,
             data: dir.path().join("data"),
             profile: Profile::Standard,
         };
+        layout::ensure_private_dir(&paths.data).unwrap();
         (dir, paths)
     }
 

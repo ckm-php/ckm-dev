@@ -344,7 +344,10 @@ mod tests {
         let dir = TempDir::new("hosts");
         let home = dir.path().join("home");
         fs::create_dir_all(home.join("projects").join("myapp")).unwrap();
-        crate::test_support::create_private(&dir.path().join("data")).unwrap();
+        // Created through the code's own call, so the fixture passes the
+        // Windows protected-DACL check the same way it passes 0700 on
+        // Unix: `write_raw` below would create it anyway.
+        layout::ensure_private_dir(&dir.path().join("data")).unwrap();
         let paths = Paths {
             home,
             data: dir.path().join("data"),
