@@ -121,6 +121,35 @@ state_init() {
 require_state() {
   need jq
   state_init
+  drop_stale_plan
+}
+
+# (D27) A recorded plan whose head has moved, and which never dispatched
+# anything, is a dead plan — most often a run that stopped at a red gate
+# while the fixes were being pushed. Exactly that shape archives itself,
+# and the caller continues with the fresh state [`state_init`] just wrote,
+# so the normal loop (fix, push, run again) never needs a manual removal.
+# Every other shape passes through untouched: a completed release's state
+# is archived by its own path, and anything that may be in flight still
+# meets the head guard at [`require_head_unchanged`].
+drop_stale_plan() {
+  [[ -f $STATE_FILE ]] || return 0
+  local head state_head phase probe_run clean_run publish_run catalog_run
+  head=$(current_head)
+  state_head=$(field head)
+  if [[ $head == "$state_head" ]]; then
+    return 0
+  fi
+  phase=$(field phase)
+  probe_run=$(field probe_run_id)
+  clean_run=$(field clean_run_id)
+  publish_run=$(field publish_run_id)
+  catalog_run=$(field catalog_run_id)
+  if [[ $phase == "new" && -z $probe_run && -z $clean_run && -z $publish_run && -z $catalog_run ]]; then
+    archive_state "the interrupted plan for $state_head was never dispatched; main has moved to $head"
+    state_init
+  fi
+  return 0
 }
 
 field() {

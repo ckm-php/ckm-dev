@@ -796,6 +796,62 @@ must_refuse "a changed head refuses to continue" 'main head changed' auto
 FAKE_HEAD=1111111111111111111111111111111111111111
 export FAKE_HEAD
 
+# A dead plan — a run that stopped at a red gate, dispatched nothing, and
+# whose head the fixes have since moved — archives itself, and the next
+# auto continues instead of demanding a manual removal (the fix-push-rerun
+# loop the release flow itself creates).
+reset
+jq -n --arg head "$FAKE_HEAD" '{
+  version: 2,
+  head: $head,
+  component: "php",
+  phase: "new",
+  probe_run_id: "",
+  clean_run_id: "",
+  publish_run_id: "",
+  catalog_run_id: ""
+}' >"$state/release-state.json"
+FAKE_HEAD=$OTHER_HEAD
+export FAKE_HEAD
+# This scenario has no planted key, so the sign gate waits: the signer
+# helper completes it, like the re-sign scenarios above.
+start_signer
+CK_RELEASE_SIGN_WAIT=30
+export CK_RELEASE_SIGN_WAIT
+must_pass "a dead plan for an older head archives itself and continues" auto php
+CK_RELEASE_SIGN_WAIT=2
+export CK_RELEASE_SIGN_WAIT
+wait_signer
+assert_contains "the archive says the plan was never dispatched" "$OUT" "was never dispatched"
+assert_state "the fresh plan is pinned to the new head" '.head' "$OTHER_HEAD"
+assert_state "the fresh plan carries the asked-for component" '.component' "php"
+assert_state "the recovered release ran to the checked catalog" '.phase' "catalog-checked"
+if ls "$state"/release-state.json.bak-* >/dev/null 2>&1; then
+  ok "the dead plan's state was archived beside the new one"
+else
+  bad "the dead plan's state was not archived"
+fi
+FAKE_HEAD=1111111111111111111111111111111111111111
+export FAKE_HEAD
+
+# A recorded run is in flight even at phase "new": the head guard stands.
+reset
+jq -n --arg head "$FAKE_HEAD" '{
+  version: 2,
+  head: $head,
+  component: "php",
+  phase: "new",
+  probe_run_id: "555",
+  clean_run_id: "",
+  publish_run_id: "",
+  catalog_run_id: ""
+}' >"$state/release-state.json"
+FAKE_HEAD=$OTHER_HEAD
+export FAKE_HEAD
+must_refuse "a recorded run under a changed head still refuses" 'main head changed' auto
+FAKE_HEAD=1111111111111111111111111111111111111111
+export FAKE_HEAD
+
 # A different component cannot hijack the in-flight release.
 must_refuse "auto refuses a different component" 'an in-flight php release is recorded' auto nginx
 must_refuse "prepare refuses a different component" 'an in-flight php release is recorded' prepare nginx
