@@ -52,6 +52,15 @@ jobs:
           stem="$RUNNER_TEMP/nginx/nginx-$version-$TARGET"
           CK_NGINX_ARCHIVE="$stem.tar.gz" CK_NGINX_DESCRIPTOR="$stem.json" \
             cargo test -p ck-core --locked nginx_candidate_runs_through_the_service_manager -- --ignored --nocapture
+          # Round 23: per-site routing by Host, and the site's HTTPS block
+          # under the profile's own CA. The TLS test is Linux only: the
+          # fetch pins the 8443 port.
+          CK_NGINX_ARCHIVE="$stem.tar.gz" CK_NGINX_DESCRIPTOR="$stem.json" \
+            cargo test -p ck-core --locked nginx_routes_each_site_to_its_own_line_by_host -- --ignored --nocapture
+          if [ "${{ matrix.os }}" = "linux" ]; then
+            CK_NGINX_ARCHIVE="$stem.tar.gz" \
+              cargo test -p ck-net --locked --test sites_tls -- --ignored --nocapture
+          fi
           echo "archive=$stem.tar.gz" >>"$GITHUB_OUTPUT"
           echo "descriptor=$stem.json" >>"$GITHUB_OUTPUT"
 

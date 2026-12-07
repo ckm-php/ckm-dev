@@ -6,7 +6,9 @@ import type {
   PathsInfo,
   RuntimeChange,
   ServiceInfo,
+  SiteInfo,
   StatusInfo,
+  SyncInfo,
   InstalledInfo,
 } from './index';
 
@@ -24,4 +26,14 @@ export const tauriBridge: Bridge = {
   useRuntime: (name, version) => invoke<RuntimeChange>('runtime_use', { name, version }),
   uninstallRuntime: (name, version) =>
     invoke<RuntimeChange>('runtime_uninstall', { name, version }),
+  sites: () => invoke<SiteInfo[]>('sites_list'),
+  siteAdd: (slug, root, php, frontController) =>
+    invoke<SiteInfo>('site_add', { slug, root, php, frontController }),
+  siteLine: (slug, line) => invoke<SiteInfo>('site_line', { slug, line }),
+  siteRemove: (slug) => invoke<SyncInfo>('site_remove', { slug }),
+  hostsStatus: () => invoke<SyncInfo>('hosts_status'),
+  hostsSync: () => invoke<SyncInfo>('hosts_sync'),
+  trustStatus: () => invoke<SyncInfo>('trust_status'),
+  trustSync: () => invoke<SyncInfo>('trust_sync'),
+  trustRemove: () => invoke<SyncInfo>('trust_remove'),
 };

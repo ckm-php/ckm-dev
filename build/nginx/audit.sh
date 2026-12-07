@@ -8,9 +8,12 @@ case "$2/$3" in
   linux/x86_64)
     header=$(LC_ALL=C readelf -hW "$binary")
     [[ $header == *ELF64* && $header == *'Advanced Micro Devices X86-64'* ]]
+    # `libssl` and `libcrypto` are the system OpenSSL the SSL module links
+    # (round 23); the deb's Depends and the catalog README carry them. The
+    # t64-renamed sonames on newer hosts resolve to the same libraries.
     LC_ALL=C readelf -dW "$binary" | awk '
       /RPATH|RUNPATH/ { bad = 1 }
-      /NEEDED/ && $0 !~ /\[(libc|libm|libpthread|librt|libdl)\.so\.[0-9]+\]/ { bad = 1 }
+      /NEEDED/ && $0 !~ /\[(libc|libm|libpthread|librt|libdl|libssl|libcrypto)\.so\.[0-9a-zA-Z]+\]/ { bad = 1 }
       /NEEDED/ && $0 ~ /\[libc\.so\.6\]/ { libc = 1 }
       END { exit bad || !libc }
     '

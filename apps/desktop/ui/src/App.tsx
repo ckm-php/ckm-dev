@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { ServicesPanel } from './ServicesPanel';
 import { RuntimesPanel } from './RuntimesPanel';
+import { SitesPanel } from './SitesPanel';
 import type { AppInfo, Bridge, PathsInfo } from './bridge';
 
 type InfoState =
@@ -56,6 +57,7 @@ export function App({ bridge, isMock }: AppProps) {
           </p>
           <ServicesPanel bridge={bridge} />
           <RuntimesPanel bridge={bridge} />
+          <SitesPanel bridge={bridge} />
         </>
       )}
     </main>

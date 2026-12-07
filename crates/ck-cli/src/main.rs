@@ -5,6 +5,9 @@
 //! 4 unknown service, 5 port in use, 6 start failed, 7 stop failed, 8 busy,
 //! 9 version mismatch).
 
+// The hidden Linux helper's file arguments (round 23), and the site
+// command's web root on every OS.
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use ck_core::{Error, Paths, Result, branding, supervisor};
@@ -44,6 +47,53 @@ enum Command {
     },
     /// Show the build, profile, folders and IPC endpoint. Creates nothing.
     Paths(JsonFlag),
+    /// The elevated half of `ck hosts sync` (hidden): validate the rendered
+    /// block against the user's site store, then merge it into the hosts
+    /// file. Nothing here elevates; the sync that launched this did.
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    HostsApply {
+        /// The rendered block, written by the sync that elevates us.
+        #[arg(long)]
+        rendered: PathBuf,
+        /// The user's site store, re-read and cross-checked as root.
+        #[arg(long)]
+        sites: PathBuf,
+    },
+    /// The elevated half of `ck trust sync` (hidden): validate the profile's
+    /// CA, then install it into the system store. Nothing here elevates.
+    #[cfg(all(target_os = "linux", feature = "certs"))]
+    #[command(hide = true)]
+    TrustApply {
+        /// The profile's own CA, re-validated as root before anything is
+        /// installed.
+        #[arg(long)]
+        ca: PathBuf,
+    },
+    /// The elevated half of `ck trust remove` (hidden): take the CA back out
+    /// of the system store. Nothing here elevates.
+    #[cfg(all(target_os = "linux", feature = "certs"))]
+    #[command(hide = true)]
+    TrustRemove,
+    /// Manage the sites this profile serves (round 23).
+    Site {
+        #[command(subcommand)]
+        command: SiteCommand,
+    },
+    /// Sync the sites' hosts lines into the system hosts file (Linux
+    /// this round, D26).
+    #[cfg(target_os = "linux")]
+    Hosts {
+        #[command(subcommand)]
+        command: HostsCommand,
+    },
+    /// Install the profile's local CA into the system trust store (Linux
+    /// this round, D26).
+    #[cfg(target_os = "linux")]
+    Trust {
+        #[command(subcommand)]
+        command: TrustCommand,
+    },
     /// Install a runtime version from the signed catalog.
     #[cfg(feature = "net")]
     Install {
@@ -101,6 +151,60 @@ struct JsonFlag {
     json: bool,
 }
 
+#[derive(Subcommand)]
+enum SiteCommand {
+    /// List the sites, each with its domain, line and web root.
+    List(JsonFlag),
+    /// Add a site. `--php` defaults to the newest installed PHP line.
+    /// Everything it needs is rendered at the next supervisor start.
+    Add {
+        slug: String,
+        /// The site's web root: an existing folder outside CK Dev's own
+        /// data folder.
+        root: PathBuf,
+        /// The PHP minor line the site is served on ("8.5").
+        #[arg(long)]
+        php: Option<String>,
+        /// Unknown paths fall back to `index.php?$query_string`
+        /// (Laravel/Symfony style).
+        #[arg(long)]
+        front_controller: bool,
+        #[command(flatten)]
+        flag: JsonFlag,
+    },
+    /// Change a site's PHP line.
+    Line {
+        slug: String,
+        line: String,
+        #[command(flatten)]
+        flag: JsonFlag,
+    },
+    /// Remove a site from the list.
+    Remove {
+        slug: String,
+        #[command(flatten)]
+        flag: JsonFlag,
+    },
+}
+
+#[derive(Subcommand)]
+enum HostsCommand {
+    /// Whether the system hosts file holds the sites' current block.
+    Status(JsonFlag),
+    /// Sync the block, elevating only when it would change something.
+    Sync(JsonFlag),
+}
+
+#[derive(Subcommand)]
+enum TrustCommand {
+    /// Whether the system store holds this profile's local CA.
+    Status(JsonFlag),
+    /// Install the local CA, elevating once.
+    Sync(JsonFlag),
+    /// Remove the local CA from the system store, elevating once.
+    Remove(JsonFlag),
+}
+
 impl Command {
     /// Whether this command reports in JSON, errors included.
     fn json(&self) -> bool {
@@ -111,12 +215,32 @@ impl Command {
                 SupervisorCommand::Stop(flag) => flag.json,
                 SupervisorCommand::Run { .. } => false,
             },
+            Self::Site { command } => match command {
+                SiteCommand::List(flag)
+                | SiteCommand::Add { flag, .. }
+                | SiteCommand::Line { flag, .. }
+                | SiteCommand::Remove { flag, .. } => flag.json,
+            },
+            #[cfg(target_os = "linux")]
+            Self::Hosts { command } => match command {
+                HostsCommand::Status(flag) | HostsCommand::Sync(flag) => flag.json,
+            },
+            #[cfg(target_os = "linux")]
+            Self::Trust { command } => match command {
+                TrustCommand::Status(flag)
+                | TrustCommand::Sync(flag)
+                | TrustCommand::Remove(flag) => flag.json,
+            },
             #[cfg(feature = "net")]
             Self::Install { flag, .. }
             | Self::Update { flag, .. }
             | Self::Use { flag, .. }
             | Self::Uninstall { flag, .. }
             | Self::Installed(flag) => flag.json,
+            #[cfg(target_os = "linux")]
+            Self::HostsApply { .. } => false,
+            #[cfg(all(target_os = "linux", feature = "certs"))]
+            Self::TrustApply { .. } | Self::TrustRemove => false,
         }
     }
 }
@@ -168,6 +292,44 @@ async fn dispatch(command: Command, paths: Paths) -> Result<()> {
             SupervisorCommand::Run { .. } => commands::supervisor_run(paths).await,
         },
         Command::Paths(flag) => commands::paths(paths, flag.json),
+        Command::Site { command } => match command {
+            SiteCommand::List(flag) => commands::site_list(paths, flag.json),
+            SiteCommand::Add {
+                slug,
+                root,
+                php,
+                front_controller,
+                flag,
+            } => commands::site_add(
+                paths,
+                &slug,
+                &root,
+                php.as_deref(),
+                front_controller,
+                flag.json,
+            ),
+            SiteCommand::Line { slug, line, flag } => {
+                commands::site_line(paths, &slug, &line, flag.json)
+            }
+            SiteCommand::Remove { slug, flag } => commands::site_remove(paths, &slug, flag.json),
+        },
+        #[cfg(target_os = "linux")]
+        Command::Hosts { command } => match command {
+            HostsCommand::Status(flag) => commands::hosts_status(paths, flag.json),
+            HostsCommand::Sync(flag) => commands::hosts_sync(paths, flag.json),
+        },
+        #[cfg(target_os = "linux")]
+        Command::Trust { command } => match command {
+            TrustCommand::Status(flag) => commands::trust_status(paths, flag.json),
+            TrustCommand::Sync(flag) => commands::trust_sync(paths, flag.json),
+            TrustCommand::Remove(flag) => commands::trust_remove(paths, flag.json),
+        },
+        #[cfg(target_os = "linux")]
+        Command::HostsApply { rendered, sites } => commands::hosts_apply(&rendered, &sites),
+        #[cfg(all(target_os = "linux", feature = "certs"))]
+        Command::TrustApply { ca } => commands::trust_apply(&ca),
+        #[cfg(all(target_os = "linux", feature = "certs"))]
+        Command::TrustRemove => commands::trust_remove_helper(),
         #[cfg(feature = "net")]
         Command::Install {
             name,

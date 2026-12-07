@@ -19,6 +19,7 @@ url.workspace = true
 # the archives the PHP install tests serve.
 [dev-dependencies]
 base64.workspace = true
+ck-certs.workspace = true
 ck-release.workspace = true
 ed25519-dalek.workspace = true
 flate2.workspace = true

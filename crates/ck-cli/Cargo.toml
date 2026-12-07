@@ -8,11 +8,14 @@ publish.workspace = true
 # `cargo run -p ck-cli` runs `ck`, not the test service below.
 default-run = "ck"
 
-# The CLI links TLS only for the install commands. Cross-target clippy uses
-# `--no-default-features`, so `ring` is not built for a foreign target.
+# The CLI links TLS only for the install commands, and the local CA's
+# generator only for the supervisor host it also is. Cross-target clippy
+# uses `--no-default-features`, so `ring` is not built for a foreign
+# target.
 [features]
-default = ["net"]
+default = ["net", "certs"]
 net = ["dep:ck-net"]
+certs = ["dep:ck-certs"]
 
 [[bin]]
 name = "ck"
@@ -26,6 +29,7 @@ name = "ck-test-service"
 path = "tests/support/test_service.rs"
 
 [dependencies]
+ck-certs = { workspace = true, optional = true }
 ck-core.workspace = true
 ck-net = { workspace = true, optional = true }
 clap.workspace = true

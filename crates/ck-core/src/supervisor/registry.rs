@@ -22,6 +22,7 @@ use crate::install::{self, InstalledRuntime};
 use crate::paths::{Paths, Profile};
 use crate::service::adapters;
 use crate::service::spec::{ServiceId, ServiceSpec, StopSignal};
+use crate::site;
 
 /// `state/dev-services.json`.
 ///
@@ -105,7 +106,10 @@ pub fn load(paths: &Paths) -> Result<Vec<ServiceSpec>> {
 /// returned.
 fn real(paths: &Paths) -> Result<Vec<ServiceSpec>> {
     let installed = install::installed(paths)?;
-    config::generate(paths, &installed)?;
+    // A corrupt or invalid site store refuses the start (fail closed), the
+    // same way the catalog state does; a missing store is simply no sites.
+    let sites = site::load(paths)?;
+    config::generate(paths, &installed, &sites)?;
     let mysql = selected(paths, &installed, "mysql")?;
     if mysql.is_some() && config::mysql_init_pending(paths) {
         // The block below is the only slow part of a first start; say so,

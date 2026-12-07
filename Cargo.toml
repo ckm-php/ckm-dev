@@ -5,6 +5,7 @@ members = [
   "crates/ck-core",
   "crates/ck-cli",
   "crates/ck-net",
+  "crates/ck-certs",
   "crates/ck-release",
   "apps/desktop/src-tauri",
 ]
@@ -18,6 +19,7 @@ publish = false
 
 [workspace.dependencies]
 base64 = "0.23.1"
+ck-certs = { path = "crates/ck-certs" }
 ck-core = { path = "crates/ck-core" }
 ck-net = { path = "crates/ck-net" }
 ck-release = { path = "crates/ck-release" }
@@ -28,8 +30,11 @@ ed25519-dalek = { version = "3.0.0", default-features = false }
 flate2 = "1.1.11"
 getrandom = "0.4.3"
 libc = "0.2.191"
-# TLS for ck-net only. `ring` is the provider; it is set on ck-net's agent,
-# never installed process-wide.
+# The local CA's generator, in `ck-certs` only (D16 note, D30): like
+# `ck-net`, the only other crate that links TLS, it stays out of the
+# cross-target lint set. `x509-parser` is its pure-Rust reader, shared
+# with the profile check the trust helper runs.
+rcgen = { version = "0.14.11", features = ["pem", "x509-parser"] }
 rustls = { version = "0.23.46", default-features = false, features = [
   "ring",
   "std",
@@ -60,6 +65,9 @@ ureq = { version = "3.5.2", default-features = false, features = [
   "platform-verifier",
 ] }
 url = "2.5.8"
+# Pure-Rust X.509 reader for ck-certs' expiry check and profile validation,
+# pinned to the same major rcgen itself uses, so one parser serves both.
+x509-parser = "0.18"
 windows-sys = { version = "0.61.2", features = [
   "Win32_Foundation",
   "Win32_Security",

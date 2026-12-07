@@ -144,6 +144,31 @@ pub struct InstalledBody {
     pub runtimes: Vec<RuntimeBody>,
 }
 
+/// One site as `ck site list` reports it.
+#[derive(Serialize)]
+pub struct SiteBody {
+    pub slug: String,
+    pub domain: String,
+    pub root: String,
+    pub php_line: String,
+    pub php_installed: bool,
+    pub front_controller: bool,
+}
+
+/// Body of `ck site list --json`.
+#[derive(Serialize)]
+pub struct SitesBody {
+    pub sites: Vec<SiteBody>,
+}
+
+/// One sync status, as `ck hosts status`, `ck trust status` and the
+/// remove commands report it.
+#[derive(Serialize)]
+pub struct SyncBody {
+    /// `current`, `needs_sync`, `synced`, `not_installed` or `removed`.
+    pub status: String,
+}
+
 /// Prints `body` as a successful JSON document on stdout.
 pub fn print_ok<T: Serialize>(body: T) -> Result<()> {
     let document = Document {

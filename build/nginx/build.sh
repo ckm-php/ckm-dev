@@ -40,7 +40,19 @@ pcre=$(ck_fetch_unpack pcre2 "$work/src")
 jobs=$(ck_jobs)
 (
   cd "$src"
+  # `--with-http_ssl_module` is round 23's requirement: the HTTPS server
+  # blocks the generated config carries are nothing without it. The TLS
+  # library is the system OpenSSL the host distro ships (the deb's Depends
+  # and the audit's allow-list carry it), like the MySQL build's libaio.
+  # Linux only for now (D26): macOS HTTPS is deferred with the rest of its
+  # round, and the macOS artifact keeps the round-17 module set, so its
+  # build and audit stay exactly as they are.
+  ssl_flags=(--with-http_ssl_module --with-http_v2_module)
+  if [ "$os" != "linux" ]; then
+    ssl_flags=()
+  fi
   ./configure --prefix=/usr/local/nginx --with-pcre="$pcre" \
+    "${ssl_flags[@]}" \
     --without-http_gzip_module --without-http_auth_basic_module --without-http_ssi_module
   make -j "$jobs"
 )

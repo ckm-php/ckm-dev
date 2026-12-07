@@ -22,6 +22,7 @@ test = false
 tauri-build = { workspace = true }
 
 [dependencies]
+ck-certs = { workspace = true }
 ck-core = { workspace = true }
 ck-net = { workspace = true }
 ck-sys = { workspace = true }

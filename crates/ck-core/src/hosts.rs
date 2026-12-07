@@ -1,0 +1,662 @@
+//! The hosts file: one marked block, merged exactly, elevated only when it
+//! is out of date (round 23).
+//!
+//! Everything here is pure about the hosts file except [`apply`] — the
+//! validating helper the elevated process runs — and [`sync`] — the
+//! explicit action that writes the block and launches that helper. Neither
+//! is ever run by a test or an agent against the real `/etc/hosts`:
+//! [`apply`] takes the hosts path as an argument, so its tests use a
+//! private fixture, and [`sync`]'s elevation is the owner's acceptance.
+//!
+//! The contract every future round keeps:
+//!
+//! - CK Dev's hosts lines live only inside the markers, and only a sync
+//!   the user asked for writes them. Nothing at service start, nothing in
+//!   the background, never a prompt the user did not trigger.
+//! - Every foreign line survives byte-for-byte, before, after, and in
+//!   place of our block's old position.
+//! - The block is ours top to bottom: a foreign line someone plants
+//!   between the markers does not survive a sync.
+//!
+//! One recorded window, not half-fixed: between [`apply`]'s read of the
+//! hosts file and its atomic rename, another process (a DHCP client, a
+//! VPN) may edit the file, and our rename then replaces that edit. The
+//! write itself is always whole; only a concurrent *foreign* edit can be
+//! lost, and `/etc/hosts` has no lock convention any tool honors, so the
+//! window is documented rather than papered over.
+
+use std::{fs, io, path::Path, path::PathBuf, process::Command};
+
+use crate::error::{Error, Result};
+use crate::layout;
+use crate::paths::Paths;
+use crate::site::{self, Site};
+
+/// The line our block starts with. Exact: anything else is a foreign line.
+pub const BEGIN_MARKER: &str = "# ck-dev sites BEGIN";
+
+/// The line our block ends with. Exact: anything else is a foreign line.
+pub const END_MARKER: &str = "# ck-dev sites END";
+
+/// The hosts file the elevated helper writes. Linux only this round (D26);
+/// the pure merge and the validation work on every OS.
+#[cfg(target_os = "linux")]
+pub const HOSTS_FILE: &str = "/etc/hosts";
+
+/// The block exactly as it appears inside the markers, rendered from the
+/// site list alone: sorted domains, one `127.0.0.1` line each, ending with
+/// a newline after the end marker. No sites, no block at all.
+pub fn render_block(sites: &[Site]) -> String {
+    let mut domains: Vec<String> = sites.iter().map(|site| site.domain()).collect();
+    domains.sort();
+    domains.dedup();
+    if domains.is_empty() {
+        return String::new();
+    }
+    let mut block = String::new();
+    block.push_str(BEGIN_MARKER);
+    block.push('\n');
+    block.push_str("# Everything between these markers is CK Dev's and is\n");
+    block.push_str("# replaced on every sync; everything outside them is left alone.\n");
+    for domain in &domains {
+        block.push_str("127.0.0.1 ");
+        block.push_str(domain);
+        block.push('\n');
+    }
+    block.push_str(END_MARKER);
+    block.push('\n');
+    block
+}
+
+/// Replaces our block in `hosts` with `block`, byte-exactly.
+///
+/// Without markers the block is appended after every foreign line (one
+/// blank line keeps it readable). With markers our whole block, and only
+/// it, is replaced — removed entirely when `block` is empty. A half or
+/// duplicated block is refused rather than guessed at: the file names
+/// itself broken, and the fix is by hand.
+pub fn merge_block(hosts: &str, block: &str) -> Result<String> {
+    let begins = marker_offsets(hosts, BEGIN_MARKER);
+    let ends = marker_offsets(hosts, END_MARKER);
+    match (begins.as_slice(), ends.as_slice()) {
+        ([], []) => {
+            if block.is_empty() {
+                return Ok(hosts.to_owned());
+            }
+            if hosts.is_empty() {
+                return Ok(block.to_owned());
+            }
+            if hosts.ends_with('\n') {
+                Ok(format!("{hosts}{block}"))
+            } else {
+                Ok(format!("{hosts}\n{block}"))
+            }
+        }
+        ([begin], [end]) => {
+            let (begin, end) = (*begin, *end);
+            // The suffix starts after the end marker's own line, whatever
+            // terminated it (`\n` or `\r\n`, or nothing at the end of the
+            // file); the block brings its own terminator, so the marker's
+            // never kept.
+            let after_end = hosts[end..]
+                .find('\n')
+                .map(|newline| end + newline + 1)
+                .unwrap_or(hosts.len());
+            if begin > after_end {
+                return Err(Error::Internal(
+                    "the hosts file's ck-dev block is broken: the END marker comes before \
+                     the BEGIN marker; fix or remove the markers by hand"
+                        .to_owned(),
+                ));
+            }
+            Ok(format!(
+                "{}{}{}",
+                &hosts[..begin],
+                block,
+                &hosts[after_end..]
+            ))
+        }
+        _ => Err(Error::Internal(
+            "the hosts file holds more than one ck-dev block, or only half of one; \
+             fix or remove the markers by hand"
+                .to_owned(),
+        )),
+    }
+}
+
+/// What a sync would find in the hosts file, for `ck hosts status` and the
+/// app's notice. A malformed block is not current: the next sync refuses
+/// it with the reason instead of writing over a guess.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostsStatus {
+    /// The hosts file holds exactly the block the sites spell.
+    Current,
+    /// No block yet, a stale block, or a broken one.
+    NeedsSync,
+}
+
+/// Whether the hosts file already holds exactly the block the sites spell.
+pub fn status(sites: &[Site], hosts: &str) -> HostsStatus {
+    let block = render_block(sites);
+    match merge_block(hosts, &block) {
+        Ok(merged) if merged == hosts => HostsStatus::Current,
+        _ => HostsStatus::NeedsSync,
+    }
+}
+
+/// `<data>/config/hosts-block.txt`: what a sync writes and the elevated
+/// helper re-checks against the store.
+pub fn block_file(paths: &Paths) -> PathBuf {
+    paths.config_dir().join("hosts-block.txt")
+}
+
+/// The outcome of one [`sync`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncSummary {
+    /// The hosts file already held the block; nothing was launched.
+    AlreadyCurrent,
+    /// The block differs, so the elevated helper ran.
+    Elevated,
+}
+
+/// The explicit action behind `ck hosts sync` and the app's Sync button
+/// (round 23, checkpoint 4): render the block from the store, write it for
+/// the helper to re-check, and only when the hosts file would actually
+/// change, launch the helper elevated. Never at service start, never in
+/// the background.
+pub fn sync(paths: &Paths, hosts: &Path) -> Result<SyncSummary> {
+    let sites = site::load(paths)?;
+    let block = render_block(&sites);
+    // The data folder is created if this is the profile's first write, so
+    // a sync works before any supervisor start.
+    layout::ensure_private_dir(&paths.data)?;
+    layout::ensure_private_dir(&paths.config_dir())?;
+    let block_path = block_file(paths);
+    layout::write_atomic(&block_path, block.as_bytes())?;
+
+    let current = fs::read_to_string(hosts).map_err(|e| Error::io("read", hosts, e))?;
+    let merged = merge_block(&current, &block)?;
+    if merged == current {
+        return Ok(SyncSummary::AlreadyCurrent);
+    }
+
+    let exe = std::env::current_exe().map_err(|e| Error::os("find this program's path", e))?;
+    let rendered = block_path.display().to_string();
+    let store = site::store_path(paths).display().to_string();
+    launch(
+        &exe,
+        &["hosts-apply", "--rendered", &rendered, "--sites", &store],
+    )?;
+    Ok(SyncSummary::Elevated)
+}
+
+/// The outcome of one [`apply`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApplySummary {
+    /// The hosts file changed.
+    Applied,
+    /// It already held the block; nothing was written.
+    AlreadyCurrent,
+}
+
+/// The root-side half of a sync, run by the elevated helper.
+///
+/// The user's site store is re-read and the block rendered again from it,
+/// so the rendered file the sync wrote cannot say anything the store does
+/// not: a stale, truncated or hand-edited `hosts-block.txt` is refused, not
+/// merged. Then the block is merged into `hosts`, and nothing outside the
+/// markers can change. The web roots are not checked here: the helper runs
+/// as root, where the user's folders are not its to inspect, and only the
+/// domains ever reach the hosts file.
+pub fn apply(rendered: &Path, sites: &Path, hosts: &Path) -> Result<ApplySummary> {
+    let store = fs::read(sites).map_err(|e| Error::io("read", sites, e))?;
+    let list = site::parse(&store, sites)?;
+    let expected = render_block(&list);
+
+    let actual = fs::read_to_string(rendered).map_err(|e| Error::io("read", rendered, e))?;
+    if actual != expected {
+        return Err(Error::Internal(format!(
+            "{} does not match {} (the rendered block is stale; run the sync again)",
+            rendered.display(),
+            sites.display()
+        )));
+    }
+
+    let current = fs::read_to_string(hosts).map_err(|e| Error::io("read", hosts, e))?;
+    let merged = merge_block(&current, &expected)?;
+    if merged == current {
+        return Ok(ApplySummary::AlreadyCurrent);
+    }
+    write_hosts_atomic(hosts, &merged)?;
+    Ok(ApplySummary::Applied)
+}
+
+/// Writes the hosts file the way the system expects it: a hidden
+/// temporary file in the same folder, flushed to disk, the original mode
+/// kept, then a rename, and the folder flushed so the rename reaches the
+/// disk too. A crash never leaves half a file, and the mode never changes
+/// under the system's hands. `layout::write_atomic` is not used because
+/// the hosts file is world-readable by design, not private like the data
+/// folder.
+fn write_hosts_atomic(hosts: &Path, contents: &str) -> Result<()> {
+    use std::fs::File;
+    use std::io::Write as _;
+
+    let dir = hosts
+        .parent()
+        .ok_or_else(|| Error::Internal(format!("{} has no parent folder", hosts.display())))?;
+    let name = hosts
+        .file_name()
+        .ok_or_else(|| Error::Internal(format!("{} is not a file name", hosts.display())))?;
+    let tmp = dir.join(format!(".{}.ck-new", name.to_string_lossy()));
+    let mode = fs::metadata(hosts)
+        .map_err(|e| Error::io("read the mode of", hosts, e))?
+        .permissions();
+    let mut file = File::create(&tmp).map_err(|e| Error::io("create", &tmp, e))?;
+    file.write_all(contents.as_bytes())
+        .map_err(|e| Error::io("write", &tmp, e))?;
+    file.sync_all().map_err(|e| Error::io("flush", &tmp, e))?;
+    fs::set_permissions(&tmp, mode).map_err(|e| Error::io("set the mode of", &tmp, e))?;
+    fs::rename(&tmp, hosts).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        Error::io("replace", hosts, e)
+    })?;
+    // Best effort: the folder entry too, so the rename itself survives a
+    // crash. A folder that cannot be opened for this is not a failure.
+    if let Ok(folder) = File::open(dir) {
+        let _ = folder.sync_all();
+    }
+    Ok(())
+}
+
+/// How the helper is run elevated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ElevateTool {
+    /// The desktop's polkit dialog.
+    Pkexec,
+    /// The terminal's password prompt.
+    Sudo,
+}
+
+/// The command one elevated run uses, without spawning anything: the tests
+/// pin the exact shape here, because running it would prompt the owner.
+pub fn helper_command(exe: &Path, args: &[&str], tool: ElevateTool) -> Command {
+    let mut command = Command::new(match tool {
+        ElevateTool::Pkexec => "pkexec",
+        ElevateTool::Sudo => "sudo",
+    });
+    command.arg(exe).args(args);
+    command
+}
+
+/// Runs the helper elevated: pkexec first (the desktop's polkit dialog),
+/// then sudo, but only when pkexec is not installed at all — a pkexec the
+/// user denied is the user saying no, and asking again through sudo would
+/// nag. Only the explicit sync paths call this; tests and agents never do.
+pub fn launch(exe: &Path, args: &[&str]) -> Result<()> {
+    match helper_command(exe, args, ElevateTool::Pkexec).status() {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(Error::Internal(format!(
+            "pkexec did not finish the sync (exit {}); run it from a desktop \
+             session with a polkit agent, or remove the markers from the hosts \
+             file by hand",
+            status.code().unwrap_or(-1),
+        ))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            match helper_command(exe, args, ElevateTool::Sudo).status() {
+                Ok(status) if status.success() => Ok(()),
+                Ok(status) => Err(Error::Internal(format!(
+                    "sudo did not finish the sync (exit {})",
+                    status.code().unwrap_or(-1),
+                ))),
+                Err(e) => Err(Error::os("run sudo", e)),
+            }
+        }
+        Err(e) => Err(Error::os("run pkexec", e)),
+    }
+}
+
+/// The byte offsets where a whole line of `hosts` is exactly `marker`. A
+/// line-terminating `\r` is tolerated, so a file someone's editor saved
+/// with CRLF endings still finds its block instead of growing a second
+/// one; any other trailing byte is a foreign line and never matches.
+fn marker_offsets(hosts: &str, marker: &str) -> Vec<usize> {
+    let mut found = Vec::new();
+    let mut offset = 0;
+    for line in hosts.split('\n') {
+        if line.strip_suffix('\r').unwrap_or(line) == marker {
+            found.push(offset);
+        }
+        offset += line.len() + 1;
+    }
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::paths::Profile;
+    use crate::test_support::TempDir;
+
+    /// A profile with a real project folder, so `site::save`'s disk checks
+    /// pass and the store can be written the way the sync writes it.
+    fn profile() -> (TempDir, Paths) {
+        let dir = TempDir::new("hosts");
+        let home = dir.path().join("home");
+        fs::create_dir_all(home.join("projects").join("myapp")).unwrap();
+        crate::test_support::create_private(&dir.path().join("data")).unwrap();
+        let paths = Paths {
+            home,
+            data: dir.path().join("data"),
+            profile: Profile::Standard,
+        };
+        (dir, paths)
+    }
+
+    fn one_site(paths: &Paths) -> Site {
+        Site {
+            slug: "myapp".to_owned(),
+            root: paths.home.join("projects").join("myapp"),
+            php_line: "8.5".to_owned(),
+            front_controller: true,
+        }
+    }
+
+    fn hosts_fixture() -> String {
+        "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n".to_owned()
+    }
+
+    #[test]
+    fn the_block_is_empty_without_sites() {
+        assert_eq!(render_block(&[]), "");
+    }
+
+    #[test]
+    fn the_block_lists_sorted_domains_between_exact_markers() {
+        let (_dir, paths) = profile();
+        let mut second = one_site(&paths);
+        second.slug = "zulu".to_owned();
+        let mut third = one_site(&paths);
+        third.slug = "alpha".to_owned();
+        let block = render_block(&[third.clone(), one_site(&paths), second]);
+        assert_eq!(
+            block,
+            format!(
+                "{BEGIN_MARKER}\n\
+                 # Everything between these markers is CK Dev's and is\n\
+                 # replaced on every sync; everything outside them is left alone.\n\
+                 127.0.0.1 alpha.test\n\
+                 127.0.0.1 myapp.test\n\
+                 127.0.0.1 zulu.test\n\
+                 {END_MARKER}\n"
+            ),
+            "{block}"
+        );
+    }
+
+    #[test]
+    fn a_block_is_appended_after_every_foreign_line() {
+        let block = render_block(&[one_site(&profile().1)]);
+        let hosts = hosts_fixture();
+        let merged = merge_block(&hosts, &block).unwrap();
+        // Exactly the block is added: no separator line, so a removal
+        // later leaves exactly nothing behind.
+        assert_eq!(merged, format!("{hosts}{block}"));
+    }
+
+    #[test]
+    fn a_file_without_a_trailing_newline_still_gets_the_block() {
+        let block = render_block(&[one_site(&profile().1)]);
+        let hosts = "127.0.0.1 localhost";
+        let merged = merge_block(hosts, &block).unwrap();
+        assert_eq!(merged, format!("{hosts}\n{block}"));
+    }
+
+    #[test]
+    fn an_empty_block_with_no_markers_changes_nothing() {
+        let hosts = hosts_fixture();
+        assert_eq!(merge_block(&hosts, "").unwrap(), hosts);
+    }
+
+    #[test]
+    fn an_existing_block_is_replaced_in_place() {
+        let (_dir, paths) = profile();
+        let old = {
+            let mut site = one_site(&paths);
+            site.slug = "oldone".to_owned();
+            render_block(&[site])
+        };
+        let new = render_block(&[one_site(&paths)]);
+        let hosts = format!("127.0.0.1 localhost\n\n{old}# a foreign comment after our block\n");
+        let merged = merge_block(&hosts, &new).unwrap();
+        assert_eq!(
+            merged,
+            format!(
+                "127.0.0.1 localhost\n\n{}# a foreign comment after our block\n",
+                new
+            )
+        );
+    }
+
+    #[test]
+    fn an_empty_block_removes_our_lines_and_ours_alone() {
+        let block = render_block(&[one_site(&profile().1)]);
+        let hosts = format!("127.0.0.1 localhost\n{block}# foreign tail\n");
+        let merged = merge_block(&hosts, "").unwrap();
+        assert_eq!(merged, "127.0.0.1 localhost\n# foreign tail\n");
+    }
+
+    #[test]
+    fn a_block_only_file_becomes_empty_when_the_sites_do() {
+        let block = render_block(&[one_site(&profile().1)]);
+        assert_eq!(merge_block(&block, "").unwrap(), "");
+    }
+
+    #[test]
+    fn the_same_block_leaves_the_file_byte_untouched() {
+        let block = render_block(&[one_site(&profile().1)]);
+        let hosts = format!("127.0.0.1 localhost\n\n{block}");
+        let merged = merge_block(&hosts, &block).unwrap();
+        assert_eq!(merged, hosts);
+    }
+
+    /// A file saved with CRLF endings still finds its block instead of
+    /// growing a second one; only the terminator is tolerated, never any
+    /// other trailing byte.
+    #[test]
+    fn crlf_terminated_markers_are_still_our_block() {
+        let (_dir, paths) = profile();
+        let site = one_site(&paths);
+        let old = render_block(std::slice::from_ref(&site)).replace('\n', "\r\n");
+        let hosts = format!("127.0.0.1 localhost\r\n\r\n{old}# foreign tail\r\n");
+        let new = render_block(std::slice::from_ref(&site));
+        let merged = merge_block(&hosts, &new).unwrap();
+        assert_eq!(
+            merged,
+            format!("127.0.0.1 localhost\r\n\r\n{new}# foreign tail\r\n")
+        );
+    }
+
+    /// A marker with any other trailing byte is a foreign line: with no
+    /// exact markers left, the block is appended. (One exact marker alone
+    /// would be a half block, which the merge refuses instead.)
+    #[test]
+    fn a_marker_with_a_trailing_space_is_a_foreign_line() {
+        let block = render_block(&[one_site(&profile().1)]);
+        let hosts = format!("{BEGIN_MARKER} \n127.0.0.1 myapp.test\n{END_MARKER} \n");
+        let merged = merge_block(&hosts, &block).unwrap();
+        assert_eq!(merged, format!("{hosts}{block}"));
+    }
+
+    /// The merge works in byte offsets, so multi-byte text survives both
+    /// directions without splitting a character.
+    #[test]
+    fn multi_byte_foreign_lines_are_preserved_exactly() {
+        let (_dir, paths) = profile();
+        let block = render_block(std::slice::from_ref(&one_site(&paths)));
+        let hosts = "# Μύκονος island server\n127.0.0.1 localhost\n".to_owned();
+        let merged = merge_block(&hosts, &block).unwrap();
+        assert_eq!(merged, format!("{hosts}{block}"));
+        let removed = merge_block(&merged, "").unwrap();
+        assert_eq!(removed, hosts);
+    }
+
+    #[test]
+    fn half_or_duplicated_markers_are_refused() {
+        let block = render_block(&[one_site(&profile().1)]);
+        for hosts in [
+            format!("{BEGIN_MARKER}\n127.0.0.1 myapp.test\n"),
+            format!("127.0.0.1 myapp.test\n{END_MARKER}\n"),
+            format!("{block}{block}"),
+            format!("{END_MARKER}\n127.0.0.1 myapp.test\n{BEGIN_MARKER}\n"),
+        ] {
+            assert!(
+                matches!(merge_block(&hosts, &block), Err(Error::Internal(message)) if message.contains("markers")),
+                "this file must be refused:\n{hosts}"
+            );
+        }
+    }
+
+    #[test]
+    fn status_is_current_only_for_the_exact_block() {
+        let (_dir, paths) = profile();
+        let site = one_site(&paths);
+        let block = render_block(std::slice::from_ref(&site));
+
+        assert_eq!(
+            status(
+                std::slice::from_ref(&site),
+                &format!("127.0.0.1 localhost\n\n{block}")
+            ),
+            HostsStatus::Current
+        );
+        assert_eq!(
+            status(std::slice::from_ref(&site), &hosts_fixture()),
+            HostsStatus::NeedsSync
+        );
+        // A stale block: the domain list changed.
+        let mut other = one_site(&paths);
+        other.slug = "other".to_owned();
+        let stale = render_block(&[other]);
+        assert_eq!(
+            status(&[site], &format!("127.0.0.1 localhost\n\n{stale}")),
+            HostsStatus::NeedsSync
+        );
+    }
+
+    #[test]
+    fn apply_merges_the_block_and_keeps_the_hosts_mode() {
+        let (dir, paths) = profile();
+        let sites_path = site::store_path(&paths);
+        site::save(&paths, &[one_site(&paths)]).unwrap();
+
+        // The sync's rendered file, exactly as the real sync writes it.
+        let rendered = block_file(&paths);
+        layout::ensure_private_dir(&paths.config_dir()).unwrap();
+        layout::write_atomic(&rendered, render_block(&[one_site(&paths)]).as_bytes()).unwrap();
+
+        // A hosts fixture in the same private folder, world-readable like
+        // the real one.
+        let hosts = dir.path().join("hosts");
+        fs::write(&hosts, hosts_fixture()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&hosts, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        assert_eq!(
+            apply(&rendered, &sites_path, &hosts).unwrap(),
+            ApplySummary::Applied
+        );
+        let contents = fs::read_to_string(&hosts).unwrap();
+        assert!(
+            contents.starts_with(&hosts_fixture()),
+            "the foreign lines changed"
+        );
+        assert!(contents.contains("127.0.0.1 myapp.test"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&hosts).unwrap().permissions().mode() & 0o777,
+                0o644
+            );
+        }
+        // The second run changes nothing and writes nothing.
+        assert_eq!(
+            apply(&rendered, &sites_path, &hosts).unwrap(),
+            ApplySummary::AlreadyCurrent
+        );
+    }
+
+    #[test]
+    fn apply_removes_the_block_when_the_last_site_is_gone() {
+        let (dir, paths) = profile();
+        let sites_path = site::store_path(&paths);
+        site::save(&paths, &[]).unwrap();
+        let rendered = block_file(&paths);
+        layout::ensure_private_dir(&paths.config_dir()).unwrap();
+        layout::write_atomic(&rendered, b"").unwrap();
+
+        let hosts = dir.path().join("hosts");
+        let old_block = render_block(&[one_site(&paths)]);
+        // The state a previous insert left: the block right after the
+        // foreign lines, nothing else.
+        fs::write(&hosts, format!("127.0.0.1 localhost\n{old_block}")).unwrap();
+        apply(&rendered, &sites_path, &hosts).unwrap();
+        assert_eq!(fs::read_to_string(&hosts).unwrap(), "127.0.0.1 localhost\n");
+    }
+
+    #[test]
+    fn apply_refuses_a_rendered_file_the_store_does_not_spell() {
+        let (dir, paths) = profile();
+        let sites_path = site::store_path(&paths);
+        site::save(&paths, &[one_site(&paths)]).unwrap();
+        let rendered = dir.path().join("stale-block");
+        fs::write(
+            &rendered,
+            format!("{BEGIN_MARKER}\n127.0.0.1 planted.test\n{END_MARKER}\n"),
+        )
+        .unwrap();
+        let hosts = dir.path().join("hosts");
+        fs::write(&hosts, hosts_fixture()).unwrap();
+        let err = apply(&rendered, &sites_path, &hosts).unwrap_err();
+        assert!(
+            matches!(&err, Error::Internal(message) if message.contains("stale")),
+            "{err:?}"
+        );
+        // And the hosts file was not touched.
+        assert_eq!(fs::read_to_string(&hosts).unwrap(), hosts_fixture());
+    }
+
+    #[test]
+    fn apply_refuses_a_malformed_store() {
+        let (dir, _paths) = profile();
+        let sites_path = dir.path().join("not-json");
+        fs::write(&sites_path, b"not json").unwrap();
+        let rendered = dir.path().join("block");
+        fs::write(&rendered, b"").unwrap();
+        let hosts = dir.path().join("hosts");
+        fs::write(&hosts, hosts_fixture()).unwrap();
+        let err = apply(&rendered, &sites_path, &hosts).unwrap_err();
+        assert!(matches!(err, Error::SiteStoreInvalid { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn helper_commands_run_the_tool_then_the_program_and_its_args() {
+        let exe = Path::new("/usr/bin/ck-desktop");
+        let args = ["hosts-apply", "--rendered", "/tmp/a", "--sites", "/tmp/b"];
+        for (tool, wanted) in [
+            (ElevateTool::Pkexec, "\"pkexec\" \"/usr/bin/ck-desktop\""),
+            (ElevateTool::Sudo, "\"sudo\" \"/usr/bin/ck-desktop\""),
+        ] {
+            let command = helper_command(exe, &args, tool);
+            let rendered = format!("{command:?}");
+            assert!(rendered.contains(wanted), "{tool:?}: {rendered}");
+            for arg in args {
+                assert!(rendered.contains(&format!("\"{arg}\"")), "{rendered}");
+            }
+        }
+    }
+}

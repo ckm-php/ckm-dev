@@ -15,6 +15,15 @@
     "allow-runtime-install",
     "allow-runtime-update",
     "allow-runtime-use",
-    "allow-runtime-uninstall"
+    "allow-runtime-uninstall",
+    "allow-sites-list",
+    "allow-site-add",
+    "allow-site-line",
+    "allow-site-remove",
+    "allow-hosts-status",
+    "allow-hosts-sync",
+    "allow-trust-status",
+    "allow-trust-sync",
+    "allow-trust-remove"
   ]
 }

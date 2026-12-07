@@ -201,6 +201,36 @@ impl Paths {
     fn service_logs_dir(&self) -> PathBuf {
         self.logs_dir().join(SERVICES_DIR)
     }
+
+    /// `<data>/ca`: the local certificate authority and the sites'
+    /// certificates (round 23). Private like every data subfolder; the
+    /// provider creates it lazily, so a profile without sites stays
+    /// untouched.
+    pub fn ca_dir(&self) -> PathBuf {
+        self.data.join("ca")
+    }
+
+    /// `<data>/ca/ca.crt`: the local CA, the trust anchor `ck trust sync`
+    /// installs.
+    pub fn ca_cert_file(&self) -> PathBuf {
+        self.ca_dir().join("ca.crt")
+    }
+
+    /// `<data>/ca/ca.key`: the CA's private key, never overwritten, never
+    /// read by anything but the issuer.
+    pub fn ca_key_file(&self) -> PathBuf {
+        self.ca_dir().join("ca.key")
+    }
+
+    /// `<data>/ca/sites/<slug>.crt`.
+    pub fn site_cert_file(&self, slug: &str) -> PathBuf {
+        self.ca_dir().join("sites").join(format!("{slug}.crt"))
+    }
+
+    /// `<data>/ca/sites/<slug>.key`.
+    pub fn site_key_file(&self, slug: &str) -> PathBuf {
+        self.ca_dir().join("sites").join(format!("{slug}.key"))
+    }
 }
 
 /// Whether `file_name`, in `downloads/` or `runtimes/.staging/`, is a part
@@ -300,9 +330,11 @@ pub fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
     result
 }
 
-/// Creates and checks one folder the generated configs land in, refusing a
-/// planted link before anything is created through it.
-pub(crate) fn ensure_private_dir(path: &Path) -> Result<()> {
+/// Creates and checks one folder the generated configs and the
+/// certificate store land in, refusing a planted link before anything is
+/// created through it. Public for the one crate that writes its own
+/// private folders (`ck-certs`' certificate store).
+pub fn ensure_private_dir(path: &Path) -> Result<()> {
     let exists = real_dir_exists(path)?;
     if cfg!(unix) || !exists {
         create_private_dir(path)?;

@@ -1,0 +1,19 @@
+[package]
+name = "ck-certs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+ck-core = { workspace = true }
+# The local CA's generator. Like ck-net, this crate links `ring`, so it is
+# native-only in the lint set (D16's note, D30) and the cross-target clippy
+# runs never build it.
+rcgen = { workspace = true }
+time = { workspace = true }
+x509-parser = { workspace = true }
+
+[lints]
+workspace = true

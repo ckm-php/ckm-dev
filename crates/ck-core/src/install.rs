@@ -512,6 +512,9 @@ mod tests {
     mod nginx;
 
     #[cfg(unix)]
+    mod sites;
+
+    #[cfg(unix)]
     mod mysql;
 
     use std::sync::Barrier;

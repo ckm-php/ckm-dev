@@ -1,4 +1,4 @@
-import type { Bridge, InstalledInfo, ServiceInfo, StatusInfo } from './index';
+import type { Bridge, InstalledInfo, ServiceInfo, SiteInfo, StatusInfo } from './index';
 
 /**
  * The mock bridge behind the "Mock data" label: a tiny in-memory app core
@@ -40,6 +40,13 @@ const installed: InstalledInfo[] = [
 ];
 
 const supervisor = { pid: 4242, version: '0.0.0-mock' };
+
+// The mock's sites, mirroring the real store's rules: a slug exists once,
+// `php_installed` follows the installed runtimes, and the hosts and trust
+// syncs answer like the real reads.
+const sites: SiteInfo[] = [];
+let hostsCurrent = true;
+let trustInstalled = false;
 let supervisorRunning = false;
 
 function service(id: string): MockService {
@@ -170,4 +177,71 @@ export const mockBridge: Bridge = {
     installed.splice(installed.indexOf(found), 1);
     return { name, version, outcome: 'uninstalled' };
   },
+  sites: () => Promise.resolve([...sites]),
+  siteAdd: async (slug, root, php, frontController) => {
+    if (sites.some((row) => row.slug === slug)) {
+      throw new Error(`site ${slug}: already exists; remove it first`);
+    }
+    const line = php ?? newestInstalledLine();
+    if (line === null) {
+      throw new Error('no PHP line is installed to default to; pick one or install PHP first');
+    }
+    const site: SiteInfo = {
+      slug,
+      domain: `${slug}.test`,
+      root,
+      php_line: line,
+      php_installed: installed.some(
+        (row) => row.name === 'php' && row.version.startsWith(`${line}.`),
+      ),
+      front_controller: frontController,
+    };
+    sites.push(site);
+    hostsCurrent = false;
+    return Promise.resolve({ ...site });
+  },
+  siteLine: async (slug, line) => {
+    const found = sites.find((row) => row.slug === slug);
+    if (!found) {
+      throw new Error(`site ${slug}: is not in the site list`);
+    }
+    found.php_line = line;
+    found.php_installed = installed.some(
+      (row) => row.name === 'php' && row.version.startsWith(`${line}.`),
+    );
+    return Promise.resolve({ ...found });
+  },
+  siteRemove: async (slug) => {
+    const index = sites.findIndex((row) => row.slug === slug);
+    if (index === -1) {
+      throw new Error(`site ${slug}: is not in the site list`);
+    }
+    sites.splice(index, 1);
+    hostsCurrent = false;
+    return Promise.resolve({ status: 'removed' });
+  },
+  hostsStatus: () =>
+    Promise.resolve({ status: sites.length === 0 || hostsCurrent ? 'current' : 'needs_sync' }),
+  hostsSync: () => {
+    hostsCurrent = true;
+    return Promise.resolve({ status: sites.length === 0 ? 'current' : 'synced' });
+  },
+  trustStatus: () => Promise.resolve({ status: trustInstalled ? 'current' : 'not_installed' }),
+  trustSync: () => {
+    trustInstalled = true;
+    return Promise.resolve({ status: 'synced' });
+  },
+  trustRemove: () => {
+    trustInstalled = false;
+    return Promise.resolve({ status: 'removed' });
+  },
 };
+
+/** The newest installed PHP line, the add form's default. */
+function newestInstalledLine(): string | null {
+  const lines = installed
+    .filter((row) => row.name === 'php')
+    .map((row) => row.version.split('.').slice(0, 2).join('.'))
+    .sort();
+  return lines.length > 0 ? lines[lines.length - 1] : null;
+}

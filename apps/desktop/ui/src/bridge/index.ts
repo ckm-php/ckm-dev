@@ -53,6 +53,20 @@ export interface RuntimeChange {
   outcome: string;
 }
 
+export interface SiteInfo {
+  slug: string;
+  domain: string;
+  root: string;
+  php_line: string;
+  php_installed: boolean;
+  front_controller: boolean;
+}
+
+/** One sync status: `current`, `needs_sync`, `synced`, `not_installed` or `removed`. */
+export interface SyncInfo {
+  status: string;
+}
+
 /**
  * Everything the UI can ask the app core to do. Every method forwards to
  * the same supervisor and runtime layer the `ck` CLI uses; the mock exists
@@ -71,6 +85,20 @@ export interface Bridge {
   updateRuntime(name: string, version: string): Promise<RuntimeChange>;
   useRuntime(name: string, version: string): Promise<RuntimeChange>;
   uninstallRuntime(name: string, version: string): Promise<RuntimeChange>;
+  sites(): Promise<SiteInfo[]>;
+  siteAdd(
+    slug: string,
+    root: string,
+    php: string | null,
+    frontController: boolean,
+  ): Promise<SiteInfo>;
+  siteLine(slug: string, line: string): Promise<SiteInfo>;
+  siteRemove(slug: string): Promise<SyncInfo>;
+  hostsStatus(): Promise<SyncInfo>;
+  hostsSync(): Promise<SyncInfo>;
+  trustStatus(): Promise<SyncInfo>;
+  trustSync(): Promise<SyncInfo>;
+  trustRemove(): Promise<SyncInfo>;
 }
 
 export interface SelectedBridge {

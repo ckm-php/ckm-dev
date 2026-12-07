@@ -15,6 +15,7 @@ use serde::Serialize;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::time::timeout;
 
+use crate::certs::CertProvider;
 use crate::error::{Error, ErrorBody, ErrorCode, Result};
 use crate::ipc::endpoint::Endpoint;
 use crate::ipc::protocol::{
@@ -28,6 +29,7 @@ use crate::layout;
 use crate::paths::{BuildKind, Paths};
 use crate::service::Manager;
 use crate::service::manager::RecordOutcome;
+use crate::site;
 
 use self::lock::InstanceLock;
 
@@ -60,7 +62,7 @@ const CLIENT_NAME_CHARS: usize = 64;
 ///   When a protected service will not stop, the supervisor keeps running.
 /// - **Logs:** plain UTC lines on stderr, which `client::ensure` points at
 ///   `logs/supervisor.log`.
-pub async fn run(paths: Paths) -> Result<()> {
+pub async fn run(paths: Paths, certs: &dyn CertProvider) -> Result<()> {
     layout::ensure(&paths)?;
     let Some(lock) = InstanceLock::try_acquire(&paths)? else {
         return Ok(());
@@ -74,7 +76,7 @@ pub async fn run(paths: Paths) -> Result<()> {
     let mut listener = Listener::bind(&endpoint, &lock)?;
     let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
 
-    let served = serve(&mut listener, &permits, &endpoint, paths).await;
+    let served = serve(&mut listener, &permits, &endpoint, paths, certs).await;
 
     // Only the lock holder may remove the socket, so the socket goes first.
     // The lock is released right after, so a new supervisor can start while
@@ -88,15 +90,23 @@ pub async fn run(paths: Paths) -> Result<()> {
     served.and(closed)
 }
 
-/// Startup after the bind (signal handlers, registry, adoption), then the
-/// accept loop. Returns once a shutdown has stopped every service.
+/// Startup after the bind (signal handlers, certificates, registry,
+/// adoption), then the accept loop. Returns once a shutdown has stopped
+/// every service.
 async fn serve(
     listener: &mut Listener,
     permits: &Arc<Semaphore>,
     endpoint: &Endpoint,
     paths: Paths,
+    certs: &dyn CertProvider,
 ) -> Result<()> {
     let mut signals = sys::Signals::install()?;
+    // The sites' certificates exist before any config names them (round
+    // 23, D30), so the HTTPS blocks always point at real files. A failure
+    // refuses the start; the registry's own load of the store would refuse
+    // the same corrupt file a moment later anyway.
+    let sites = site::load(&paths)?;
+    certs.ensure_certs(&paths, &sites)?;
     let specs = registry::load(&paths)?;
     let manager = Manager::new(paths, specs)?;
     for outcome in manager.adopt().await? {

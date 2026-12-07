@@ -98,7 +98,7 @@ async fn nginx_candidate_runs_through_the_service_manager() {
     let web = paths.web_dir().join("phpmyadmin");
     let conf = config::nginx_conf_path(paths);
     let installed = crate::install::installed(paths).unwrap();
-    config::generate(paths, &installed).unwrap();
+    config::generate(paths, &installed, &[]).unwrap();
     fs::write(web.join("index.html"), b"ck-nginx-static").unwrap();
     fs::write(web.join("test.php"), b"<?php /* never served */").unwrap();
     for (name, _) in DENIED_SOURCE {
@@ -113,7 +113,7 @@ async fn nginx_candidate_runs_through_the_service_manager() {
     let backend = tokio::spawn(fastcgi_reply(listener));
     let mut installed = installed;
     installed.extend(installed_php(&["8.5.13-ck1"]));
-    config::generate(paths, &installed).unwrap();
+    config::generate(paths, &installed, &[]).unwrap();
     run_candidate(paths, &root, &conf, Some(backend_port), "200").await;
     timeout(Duration::from_secs(5), backend)
         .await

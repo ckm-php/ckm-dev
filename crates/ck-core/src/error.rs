@@ -130,6 +130,17 @@ pub enum Error {
     #[error("process {pid} is not the recorded process: {reason}")]
     IdentityMismatch { pid: u32, reason: String },
 
+    /// A site definition that breaks a rule, such as a slug outside
+    /// `[a-z0-9-]` or a PHP line with no fixed FPM port.
+    #[error("site {slug}: {reason}")]
+    InvalidSite { slug: String, reason: String },
+
+    /// The site store that cannot be read as what it is. A corrupt
+    /// `sites.json` refuses the supervisor start instead of silently
+    /// dropping sites, so the error names the file to fix or delete.
+    #[error("the site list in {path} is not valid: {reason}")]
+    SiteStoreInvalid { path: String, reason: String },
+
     /// A catalog that breaks an envelope or schema rule: its size, format,
     /// an unknown field or a field's value.
     #[error("the catalog is not valid: {reason}")]
@@ -257,6 +268,8 @@ impl Error {
             | Self::InvalidServiceId(_)
             | Self::InvalidSpec { .. }
             | Self::IdentityMismatch { .. }
+            | Self::InvalidSite { .. }
+            | Self::SiteStoreInvalid { .. }
             | Self::CatalogInvalid { .. }
             | Self::CatalogUntrusted { .. }
             | Self::CatalogExpired { .. }

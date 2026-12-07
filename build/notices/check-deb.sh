@@ -28,10 +28,12 @@ command -v dpkg-deb >/dev/null 2>&1 || fail "dpkg-deb is required"
 
 expected_depends='
 libcairo2
+libcrypto3
 libdbus-1-3
 libgdk-pixbuf-2.0-0
 libglib2.0-0
 libgtk-3-0
+libssl3
 libsoup-3.0-0
 libwebkit2gtk-4.1-0
 '

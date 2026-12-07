@@ -125,3 +125,48 @@ describe('the mock bridge', () => {
     ).toBeUndefined();
   });
 });
+
+describe('the mock bridge sites and syncs', () => {
+  test('adds a site with the newest installed line, then refuses the duplicate', async () => {
+    await mockBridge.siteAdd('alpha', '/mock/alpha', null, false);
+    const sites = await mockBridge.sites();
+    expect(sites).toHaveLength(1);
+    expect(sites[0].domain).toBe('alpha.test');
+    // The mock has php 8.5.13-ck1 installed, so that is the default line.
+    expect(sites[0].php_line).toBe('8.5');
+    expect(sites[0].php_installed).toBe(true);
+    await expect(mockBridge.siteAdd('alpha', '/mock/alpha', null, false)).rejects.toThrow(
+      'already exists',
+    );
+  });
+
+  test('the hosts status follows the site list, not the lines', async () => {
+    await mockBridge.hostsSync();
+    // A line change leaves the domains alone, so the block stays current.
+    await mockBridge.siteLine('alpha', '8.5');
+    expect((await mockBridge.hostsStatus()).status).toBe('current');
+    // A new domain is a new hosts line: the block is out of date.
+    await mockBridge.siteAdd('beta', '/mock/beta', '8.5', false);
+    expect((await mockBridge.hostsStatus()).status).toBe('needs_sync');
+    expect((await mockBridge.hostsSync()).status).toBe('synced');
+    await mockBridge.siteRemove('beta');
+    expect((await mockBridge.hostsStatus()).status).toBe('needs_sync');
+    await mockBridge.hostsSync();
+  });
+
+  test('a line without an installed runtime shows it', async () => {
+    const site = await mockBridge.siteLine('alpha', '8.4');
+    expect(site.php_installed).toBe(false);
+  });
+
+  test('removal takes the site out and the trust sync round-trips', async () => {
+    expect((await mockBridge.trustStatus()).status).toBe('not_installed');
+    expect((await mockBridge.trustSync()).status).toBe('synced');
+    expect((await mockBridge.trustStatus()).status).toBe('current');
+    expect((await mockBridge.trustRemove()).status).toBe('removed');
+    expect((await mockBridge.trustStatus()).status).toBe('not_installed');
+    expect((await mockBridge.siteRemove('alpha')).status).toBe('removed');
+    await expect(mockBridge.siteRemove('alpha')).rejects.toThrow('not in the site list');
+    expect(await mockBridge.sites()).toHaveLength(0);
+  });
+});

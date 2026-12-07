@@ -66,7 +66,7 @@ impl TempDir {
 
 /// Creates `path` as a fresh private folder; an error means it exists or
 /// cannot be made, and the caller decides what that means.
-fn create_private(path: &Path) -> std::io::Result<()> {
+pub(crate) fn create_private(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         let mut builder = std::fs::DirBuilder::new();

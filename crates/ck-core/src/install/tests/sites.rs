@@ -1,0 +1,225 @@
+use std::net::Ipv4Addr;
+use std::time::Duration;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::time::timeout;
+
+use super::*;
+use crate::catalog::schema::Sha256Digest;
+use crate::config;
+use crate::ports;
+use crate::service::{Manager, ServiceId, ServiceState};
+use crate::{layout, site};
+
+/// Round 23's contract: one real Nginx serves every site on its own PHP
+/// line by `Host`, exactly as the generated config spells it. Two small
+/// FastCGI peers stand in for the two installed lines — the routing, not
+/// PHP itself, is what this proves; the PHP build jobs prove the lines.
+/// A site whose line is not installed answers 503, and the default
+/// phpMyAdmin server keeps answering for every host it does not know.
+#[tokio::test]
+#[ignore = "requires a locally built or CI-built Nginx candidate and its descriptor"]
+async fn nginx_routes_each_site_to_its_own_line_by_host() {
+    let archive =
+        PathBuf::from(std::env::var_os("CK_NGINX_ARCHIVE").expect("set CK_NGINX_ARCHIVE"));
+    let descriptor = std::env::var_os("CK_NGINX_DESCRIPTOR").expect("set CK_NGINX_DESCRIPTOR");
+    let descriptor: Value = serde_json::from_slice(&fs::read(descriptor).unwrap()).unwrap();
+    let bytes = fs::read(&archive).unwrap();
+    let platform = Platform::current().unwrap();
+    assert_eq!(descriptor["name"], "nginx");
+    assert_eq!(descriptor["os"], platform.os.as_str());
+    assert_eq!(descriptor["cpu"], platform.arch.as_str());
+    assert_eq!(
+        descriptor["file"],
+        archive.file_name().unwrap().to_str().unwrap()
+    );
+    assert_eq!(descriptor["size"].as_u64().unwrap(), bytes.len() as u64);
+    assert_eq!(descriptor["sha256"], Sha256Digest::of(&bytes).to_string());
+
+    let version = descriptor["version"].as_str().unwrap();
+    let setup = Setup::for_runtime("nginx", &[(version, bytes)]);
+    let name = RuntimeName::new("nginx").unwrap();
+    let root = setup.paths.runtime_dir(&name, &ver(version));
+    setup
+        .runtime_service()
+        .install("nginx", version, || at(NOW))
+        .unwrap();
+    let paths = &setup.paths;
+
+    // The site roots, inside the profile's home: real folders with an
+    // index.php, so the generated `try_files` finds what it hands to PHP.
+    // The missing-line site's root exists too — the store requires one —
+    // but holds nothing, because its 503 stub never reads from it.
+    let alpha_root = paths.home.join("alpha");
+    let zulu_root = paths.home.join("zulu");
+    let legacy_root = paths.home.join("legacy");
+    fs::create_dir_all(&alpha_root).unwrap();
+    fs::create_dir_all(&zulu_root).unwrap();
+    fs::create_dir_all(&legacy_root).unwrap();
+    fs::write(alpha_root.join("index.php"), b"<?php echo 'alpha';").unwrap();
+    fs::write(zulu_root.join("index.php"), b"<?php echo 'zulu';").unwrap();
+
+    // Two sites on two installed lines, one on a missing line, plus the
+    // phpMyAdmin files the default server serves.
+    let sites = vec![
+        site::Site {
+            slug: "alpha".to_owned(),
+            root: alpha_root,
+            php_line: "8.5".to_owned(),
+            front_controller: true,
+        },
+        site::Site {
+            slug: "zulu".to_owned(),
+            root: zulu_root,
+            php_line: "8.4".to_owned(),
+            front_controller: false,
+        },
+        site::Site {
+            slug: "legacy".to_owned(),
+            root: legacy_root,
+            php_line: "8.2".to_owned(),
+            front_controller: false,
+        },
+    ];
+    site::save(paths, &sites).unwrap();
+
+    let installed = installed_php(&["8.5.13-ck1", "8.4.8"]);
+    config::generate(paths, &installed, &sites).unwrap();
+    let conf = config::nginx_conf_path(paths);
+    // After the generation, the default server's folder exists.
+    let web = paths.web_dir().join("phpmyadmin");
+    fs::write(web.join("index.html"), b"ck-nginx-static").unwrap();
+
+    // Two FastCGI peers on free ports answer for the two lines, so every
+    // site's request can be told apart by which peer served it.
+    let first = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let alpha_port = first.local_addr().unwrap().port();
+    let second = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let zulu_port = second.local_addr().unwrap().port();
+    let alpha_peer = tokio::spawn(fastcgi_says(first, "line 8.5"));
+    let zulu_peer = tokio::spawn(fastcgi_says(second, "line 8.4"));
+
+    // The web port moves to a free port too, away from both peers, and
+    // the two upstream ports the config pins move to the peers.
+    let (reserve, web_port) = loop {
+        let reserve = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = reserve.local_addr().unwrap().port();
+        if port != alpha_port && port != zulu_port {
+            break (reserve, port);
+        }
+    };
+    let contents = fs::read_to_string(&conf).unwrap();
+    let mut rendered = contents.replace(
+        &format!("listen 127.0.0.1:{};", ports::WEB),
+        &format!("listen 127.0.0.1:{web_port};"),
+    );
+    for (line, peer) in [("8.5", alpha_port), ("8.4", zulu_port)] {
+        let pinned = format!(
+            "server 127.0.0.1:{};",
+            ports::php_fpm(line).expect("the line has a fixed port")
+        );
+        assert!(rendered.contains(&pinned), "no upstream for line {line}");
+        rendered = rendered.replace(&pinned, &format!("server 127.0.0.1:{peer};"));
+    }
+    layout::write_atomic(&conf, rendered.as_bytes()).unwrap();
+
+    let mut spec = crate::service::adapters::nginx(paths, &root).unwrap();
+    spec.port = web_port;
+    let pid_file = paths.run_dir().join("nginx.pid");
+    let log = paths.service_log(&ServiceId::new("nginx").unwrap());
+    let manager = Manager::new(paths.clone(), vec![spec]).unwrap();
+    drop(reserve);
+    let status = manager
+        .start("nginx")
+        .await
+        .unwrap_or_else(|err| panic!("{err}\n{}", fs::read_to_string(log).unwrap_or_default()));
+
+    let responses = timeout(Duration::from_secs(5), async {
+        let alpha_page = request_site(web_port, "alpha.test", "/").await?;
+        let zulu_page = request_site(web_port, "zulu.test", "/").await?;
+        let legacy_page = request_site(web_port, "legacy.test", "/").await?;
+        let unknown_page = request_site(web_port, "other.test", "/").await?;
+        Ok::<_, std::io::Error>((alpha_page, zulu_page, legacy_page, unknown_page))
+    })
+    .await;
+
+    let master = fs::read_to_string(&pid_file);
+    let stopped = manager.stop("nginx").await.unwrap();
+    assert_eq!(stopped.state, ServiceState::Stopped);
+    assert!(
+        !pid_file.exists(),
+        "a graceful stop removes the master pidfile"
+    );
+    assert_eq!(master.unwrap().trim().parse::<u32>().ok(), status.pid);
+
+    let (alpha_page, zulu_page, legacy_page, unknown_page) =
+        responses.unwrap().expect("every request answered");
+    assert!(
+        alpha_page.contains("line 8.5"),
+        "alpha must reach its own line: {alpha_page}"
+    );
+    assert!(
+        zulu_page.contains("line 8.4"),
+        "zulu must reach its own line: {zulu_page}"
+    );
+    assert!(
+        legacy_page.starts_with("HTTP/1.1 503 "),
+        "a missing line answers 503, not a wrong line: {legacy_page}"
+    );
+    assert!(
+        unknown_page.contains("ck-nginx-static"),
+        "an unknown host reaches the phpMyAdmin default server: {unknown_page}"
+    );
+
+    layout::write_atomic(&conf, contents.as_bytes()).unwrap();
+    timeout(Duration::from_secs(5), alpha_peer)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    timeout(Duration::from_secs(5), zulu_peer)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+/// One HTTP request naming the site it asks for, the way a browser does.
+async fn request_site(port: u16, host: &str, path: &str) -> std::io::Result<String> {
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await?;
+    stream
+        .write_all(
+            format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").as_bytes(),
+        )
+        .await?;
+    let mut response = String::new();
+    stream.read_to_string(&mut response).await?;
+    Ok(response)
+}
+
+/// The FastCGI peer's half: reads one request's records, then answers with
+/// `marker` as the page body, so each site's line can be told apart.
+async fn fastcgi_says(listener: TcpListener, marker: &'static str) -> std::io::Result<()> {
+    let (mut stream, _) = listener.accept().await?;
+    loop {
+        let mut header = [0; 8];
+        stream.read_exact(&mut header).await?;
+        let length = u16::from_be_bytes([header[4], header[5]]);
+        let mut body = vec![0; usize::from(length) + usize::from(header[6])];
+        stream.read_exact(&mut body).await?;
+        if header[1] == 5 && length == 0 {
+            break;
+        }
+    }
+    let stdout = format!("Content-Type: text/plain\r\n\r\n{marker}");
+    let bytes = stdout.as_bytes();
+    let [hi, lo] = u16::try_from(bytes.len()).unwrap().to_be_bytes();
+    stream.write_all(&[1, 6, 0, 1, hi, lo, 0, 0]).await?;
+    stream.write_all(bytes).await?;
+    stream.write_all(&[1, 6, 0, 1, 0, 0, 0, 0]).await?;
+    stream
+        .write_all(&[1, 3, 0, 1, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+        .await?;
+    Ok(())
+}

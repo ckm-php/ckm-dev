@@ -16,6 +16,15 @@ fn main() {
         "runtime_update",
         "runtime_use",
         "runtime_uninstall",
+        "sites_list",
+        "site_add",
+        "site_line",
+        "site_remove",
+        "hosts_status",
+        "hosts_sync",
+        "trust_status",
+        "trust_sync",
+        "trust_remove",
     ]);
     tauri_build::try_build(Attributes::new().app_manifest(manifest)).expect("tauri-build failed");
 }
