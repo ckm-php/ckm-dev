@@ -3,6 +3,7 @@ name = "ck-net"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 publish.workspace = true
 
 # The only crate that links TLS. `ring` compiles C, so this crate is left out

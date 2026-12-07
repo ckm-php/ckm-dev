@@ -3,6 +3,7 @@ name = "ck-release"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 publish.workspace = true
 
 # The release tool for the PHP build pipeline. It runs in CI and in this
