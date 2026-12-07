@@ -52,7 +52,7 @@ jobs=$(ck_jobs)
     ssl_flags=()
   fi
   ./configure --prefix=/usr/local/nginx --with-pcre="$pcre" \
-    "${ssl_flags[@]}" \
+    ${ssl_flags[@]+"${ssl_flags[@]}"} \
     --without-http_gzip_module --without-http_auth_basic_module --without-http_ssi_module
   make -j "$jobs"
 )
