@@ -8,6 +8,8 @@
 //! arguments, and [`run`] answers that launch by running the supervisor
 //! instead of the window. One binary, both halves (D19).
 
+// The hidden Linux helper's argument types (round 23).
+#[cfg(target_os = "linux")]
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -430,6 +432,44 @@ async fn trust_remove() -> Result<SyncInfo, ErrorBody> {
     run_blocking(remove).await?;
     Ok(SyncInfo { status: "removed" })
 }
+
+// The five sync commands above are Linux only (D26), but they exist on
+// every platform: one unconditional `generate_handler` list names them,
+// and a window opened on another OS answers "Linux only" instead of
+// failing to compile. The deb — the only package this round ships — is
+// Linux.
+#[cfg(not(target_os = "linux"))]
+macro_rules! linux_only {
+    ($name:ident, $doc:expr) => {
+        #[doc = $doc]
+        #[tauri::command]
+        fn $name() -> Result<SyncInfo, ErrorBody> {
+            Err(body(&Error::Internal(
+                "the sync paths are Linux only this round (D26)".to_owned(),
+            )))
+        }
+    };
+}
+
+#[cfg(not(target_os = "linux"))]
+linux_only!(
+    hosts_status,
+    "Whether the system hosts file holds the sites' current block."
+);
+#[cfg(not(target_os = "linux"))]
+linux_only!(hosts_sync, "Syncs the sites' hosts block.");
+#[cfg(not(target_os = "linux"))]
+linux_only!(
+    trust_status,
+    "Whether the system store holds this profile's CA."
+);
+#[cfg(not(target_os = "linux"))]
+linux_only!(trust_sync, "Installs the profile's local CA.");
+#[cfg(not(target_os = "linux"))]
+linux_only!(
+    trust_remove,
+    "Takes the profile's CA back out of the system store."
+);
 
 /// Runs blocking `work` on the blocking executor, mapping both the join
 /// failure and the task's error to the wire error body.
