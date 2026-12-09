@@ -108,6 +108,34 @@ pub fn effective_uid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
+/// Opens `path` for reading without following a symbolic link as its last
+/// component (`O_NOFOLLOW`: a link fails with `ELOOP`) and without waiting
+/// on a FIFO or device (`O_NONBLOCK`), so the caller can check what it
+/// opened with `File::metadata` before reading it. Links in the folders
+/// above the last component are still followed.
+pub fn open_no_follow(path: &std::path::Path) -> io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+}
+
+/// Opens the folder at `path` without following a symbolic link as its last
+/// component (`O_DIRECTORY | O_NOFOLLOW`): a link or anything else that is
+/// not a folder fails (Linux reports a link as `ENOTDIR` here). The caller
+/// then checks what it holds with `File::metadata` and reaches the folder's
+/// entries through the descriptor, never through the path again.
+pub fn open_dir_no_follow(path: &std::path::Path) -> io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)
+}
+
 /// A process's real, effective and saved user ids.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Owner {

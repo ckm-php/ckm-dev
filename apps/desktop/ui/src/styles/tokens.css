@@ -1,0 +1,101 @@
+/* Design tokens. Neutral greys, one blue accent; light by default, dark through the OS setting. */
+:root {
+  color-scheme: light dark;
+
+  --font-sans: 'Inter Variable', system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  --font-mono: ui-monospace, 'SF Mono', 'Cascadia Code', Menlo, Consolas, monospace;
+
+  --text-xs: 11px;
+  --text-sm: 12px;
+  --text-md: 14px;
+  --text-lg: 16px;
+  --text-xl: 18px;
+  --text-2xl: 24px;
+  --leading: 1.5;
+  --weight-normal: 400;
+  --weight-medium: 500;
+  --weight-semibold: 600;
+
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+  --space-6: 32px;
+
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 12px;
+  --radius-full: 999px;
+
+  --sidebar-width: 220px;
+  --control-h-sm: 28px;
+  --control-h-md: 34px;
+
+  --bg: #f6f6f7;
+  --surface: #ffffff;
+  --surface-2: #f0f0f2;
+  --border: #e2e2e6;
+  --border-strong: #cdcdd3;
+  --text: #1d1d21;
+  --text-muted: #6b6b75;
+  --accent: #2563eb;
+  --accent-hover: #1d4ed8;
+  --accent-fg: #ffffff;
+  --accent-subtle: #e8effd;
+  --accent-solid: #2563eb;
+  --accent-solid-hover: #1d4ed8;
+  --success: #15803d;
+  --success-subtle: #e7f5ec;
+  --warning: #b45309;
+  --warning-subtle: #fdf3e3;
+  --danger: #c62828;
+  --danger-hover: #a91f1f;
+  --danger-subtle: #fbeaea;
+  --danger-solid: #c62828;
+  --danger-solid-hover: #a91f1f;
+  --info: #2563eb;
+  --info-subtle: #e8effd;
+  --hover: rgb(0 0 0 / 0.05);
+  --selected: rgb(0 0 0 / 0.08);
+  --focus-ring: 0 0 0 2px var(--bg), 0 0 0 4px var(--accent);
+
+  --shadow-sm: 0 1px 2px rgb(0 0 0 / 0.06);
+  --shadow-md: 0 2px 8px rgb(0 0 0 / 0.08), 0 1px 2px rgb(0 0 0 / 0.04);
+  --shadow-lg: 0 12px 32px rgb(0 0 0 / 0.16), 0 2px 6px rgb(0 0 0 / 0.06);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #18181b;
+    --surface: #212125;
+    --surface-2: #2a2a2f;
+    --border: #34343a;
+    --border-strong: #46464e;
+    --text: #ececef;
+    --text-muted: #9d9da7;
+    --accent: #4f8cf7;
+    --accent-hover: #6b9ff9;
+    --accent-fg: #ffffff;
+    --accent-subtle: #1e2a40;
+    --accent-solid: #2f6fe0;
+    --accent-solid-hover: #3d7cec;
+    --success: #4ade80;
+    --success-subtle: #17291e;
+    --warning: #fbbf24;
+    --warning-subtle: #2e2614;
+    --danger: #f87171;
+    --danger-hover: #fca5a5;
+    --danger-subtle: #321b1c;
+    --danger-solid: #c93434;
+    --danger-solid-hover: #d94545;
+    --info: #60a5fa;
+    --info-subtle: #1b2638;
+    --hover: rgb(255 255 255 / 0.05);
+    --selected: rgb(255 255 255 / 0.09);
+
+    --shadow-sm: 0 1px 2px rgb(0 0 0 / 0.3);
+    --shadow-md: 0 2px 8px rgb(0 0 0 / 0.35);
+    --shadow-lg: 0 12px 32px rgb(0 0 0 / 0.5);
+  }
+}

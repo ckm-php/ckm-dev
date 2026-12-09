@@ -47,6 +47,10 @@ enum Command {
     },
     /// Show the build, profile, folders and IPC endpoint. Creates nothing.
     Paths(JsonFlag),
+    /// Restart the supervisor so site and runtime changes are rendered, then
+    /// put back exactly the services that were running (the window's Apply
+    /// changes & restart).
+    Apply(JsonFlag),
     /// The elevated half of `ck hosts sync` (hidden): validate the rendered
     /// block against the user's site store, then merge it into the hosts
     /// file. Nothing here elevates; the sync that launched this did.
@@ -94,15 +98,21 @@ enum Command {
         #[command(subcommand)]
         command: TrustCommand,
     },
-    /// Install a runtime version from the signed catalog.
+    /// Install a runtime version from the signed catalog. Nginx and MySQL
+    /// default to the newest version for this computer; PHP needs one.
+    /// One Nginx, one MySQL and one patch per PHP line (Linux and macOS):
+    /// a second is refused, so update it instead. The running services are
+    /// restarted around it.
     #[cfg(feature = "net")]
     Install {
         name: String,
-        version: String,
+        version: Option<String>,
         #[command(flatten)]
         flag: JsonFlag,
     },
-    /// Install and select a newer PHP patch, or a newer Nginx or MySQL version (Linux and macOS).
+    /// Install and select a newer PHP patch, or a newer Nginx or MySQL
+    /// version, keeping it only when its service starts on it (Linux and
+    /// macOS). The running services are restarted around it.
     #[cfg(feature = "net")]
     Update {
         name: String,
@@ -110,7 +120,8 @@ enum Command {
         #[command(flatten)]
         flag: JsonFlag,
     },
-    /// Select an installed PHP, Nginx or MySQL version, including a rollback (Linux and macOS).
+    /// Select an installed PHP, Nginx or MySQL version, including a rollback
+    /// (Linux and macOS). The running services are restarted around it.
     #[cfg(feature = "net")]
     Use {
         name: String,
@@ -119,6 +130,7 @@ enum Command {
         flag: JsonFlag,
     },
     /// Remove an installed PHP, Nginx or MySQL version (Linux and macOS).
+    /// The running services are restarted around it.
     #[cfg(feature = "net")]
     Uninstall {
         name: String,
@@ -209,7 +221,7 @@ impl Command {
     /// Whether this command reports in JSON, errors included.
     fn json(&self) -> bool {
         match self {
-            Self::Status(flag) | Self::Paths(flag) => flag.json,
+            Self::Status(flag) | Self::Paths(flag) | Self::Apply(flag) => flag.json,
             Self::Start { flag, .. } | Self::Stop { flag, .. } => flag.json,
             Self::Supervisor { command } => match command {
                 SupervisorCommand::Stop(flag) => flag.json,
@@ -281,10 +293,9 @@ fn run(command: Command) -> Result<()> {
 }
 
 async fn dispatch(command: Command, paths: Paths) -> Result<()> {
-    #[cfg(feature = "net")]
-    let update = matches!(&command, Command::Update { .. });
     match command {
         Command::Status(flag) => commands::status(&paths, flag.json).await,
+        Command::Apply(flag) => commands::apply(&paths, flag.json).await,
         Command::Start { service, flag } => commands::start(&paths, &service, flag.json).await,
         Command::Stop { service, flag } => commands::stop(&paths, &service, flag.json).await,
         Command::Supervisor { command } => match command {
@@ -335,34 +346,33 @@ async fn dispatch(command: Command, paths: Paths) -> Result<()> {
             name,
             version,
             flag,
+        } => {
+            let policy = ck_core::download::policy::TransportPolicy::current(paths.profile);
+            let transport = ck_net::HttpTransport::new(&policy);
+            commands::install(&paths, &transport, &name, version.as_deref(), flag.json).await
         }
-        | Command::Update {
+        #[cfg(feature = "net")]
+        Command::Update {
             name,
             version,
             flag,
         } => {
             let policy = ck_core::download::policy::TransportPolicy::current(paths.profile);
             let transport = ck_net::HttpTransport::new(&policy);
-            commands::install(&paths, &transport, &name, &version, flag.json, update)
+            commands::update(&paths, &transport, &name, &version, flag.json).await
         }
         #[cfg(feature = "net")]
         Command::Use {
             name,
             version,
             flag,
-        } => {
-            ck_core::runtime::select(&paths, &name, &version)?;
-            commands::print_runtime_change(&name, &version, "selected", flag.json)
-        }
+        } => commands::select(&paths, &name, &version, flag.json).await,
         #[cfg(feature = "net")]
         Command::Uninstall {
             name,
             version,
             flag,
-        } => {
-            ck_core::runtime::uninstall(&paths, &name, &version)?;
-            commands::print_runtime_change(&name, &version, "uninstalled", flag.json)
-        }
+        } => commands::uninstall(&paths, &name, &version, flag.json).await,
         #[cfg(feature = "net")]
         Command::Installed(flag) => commands::installed(&paths, flag.json),
     }
@@ -383,11 +393,26 @@ mod tests {
             panic!("install command was not parsed");
         };
         assert_eq!(name, "php");
-        assert_eq!(version, "8.5.13-ck1");
+        assert_eq!(version.as_deref(), Some("8.5.13-ck1"));
+
+        // Nginx and MySQL may leave the version out: the newest is installed.
+        for runtime in ["nginx", "mysql"] {
+            let cli = Cli::try_parse_from(["ck", "install", runtime]).expect("parse install");
+            let Command::Install { name, version, .. } = cli.command else {
+                panic!("install command was not parsed");
+            };
+            assert_eq!((name.as_str(), version), (runtime, None));
+        }
+        // Update still names its version.
+        assert!(Cli::try_parse_from(["ck", "update", "nginx"]).is_err());
 
         let cli = Cli::try_parse_from(["ck", "installed", "--json"]).expect("parse installed");
         assert!(cli.command.json());
         assert!(matches!(cli.command, Command::Installed(_)));
+
+        let cli = Cli::try_parse_from(["ck", "apply", "--json"]).expect("parse apply");
+        assert!(cli.command.json());
+        assert!(matches!(cli.command, Command::Apply(_)));
 
         for verb in ["update", "use", "uninstall"] {
             let cli = Cli::try_parse_from(["ck", verb, "php", "8.5.13-ck1", "--json"])

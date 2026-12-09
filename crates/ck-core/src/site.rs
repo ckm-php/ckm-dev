@@ -11,7 +11,7 @@
 //! supervisor start is better than a silently missing site. A missing store
 //! is simply no sites.
 
-use std::{fs, io, path::Path, path::PathBuf};
+use std::{fs, io, io::Write as _, path::Path, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -201,6 +201,146 @@ pub fn add(paths: &Paths, site: Site) -> Result<Site> {
     sites.push(site.clone());
     save(paths, &sites)?;
     Ok(site)
+}
+
+/// Adds a site whose web root CK Dev creates, writing a starter
+/// `index.php` greeting into it (the window's "Create starter site").
+///
+/// Nothing is ever overwritten: a folder that already holds an
+/// `index.php` is refused before any write, and the file itself is opened
+/// with `create_new`, so even a race cannot clobber one. A folder that is
+/// missing is created only after its resolved path is proved to be outside
+/// this profile's data folder — the data folder holds private state that
+/// must never become web-readable. If anything fails after the page was
+/// written, the page is taken back out, and so is the folder when this
+/// call created it (L9).
+pub fn scaffold(paths: &Paths, site: Site) -> Result<Site> {
+    site.validate_shape()?;
+    if load(paths)?
+        .iter()
+        .any(|existing| existing.slug == site.slug)
+    {
+        return Err(invalid(
+            &site.slug,
+            "already exists; remove it first if you mean to replace it",
+        ));
+    }
+    let index = site.root.join("index.php");
+    match fs::symlink_metadata(&index) {
+        Ok(_) => return Err(overwrite_refused(&site.slug)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(Error::io("inspect", &index, e)),
+    }
+    // Resolve the folder, or the would-be folder, before creating
+    // anything: a path inside the data folder must not even get a folder.
+    let resolved = if site.root.exists() {
+        site.validate(paths)?;
+        fs::canonicalize(&site.root).map_err(|e| Error::io("read", &site.root, e))?
+    } else {
+        let parent = site
+            .root
+            .parent()
+            .ok_or_else(|| invalid(&site.slug, "the web root has no parent folder"))?;
+        let parent = fs::canonicalize(parent).map_err(|_| {
+            invalid(
+                &site.slug,
+                "the web root's parent folder does not exist (or cannot be read)",
+            )
+        })?;
+        let name = site
+            .root
+            .file_name()
+            .ok_or_else(|| invalid(&site.slug, "the web root has no folder name"))?;
+        parent.join(name)
+    };
+    let data = fs::canonicalize(&paths.data).unwrap_or_else(|_| paths.data.clone());
+    if resolved == data || resolved.starts_with(&data) || data.starts_with(&resolved) {
+        return Err(invalid(
+            &site.slug,
+            "the web root is CK Dev's own data folder, at it, inside it or around it; \
+             a site is served from a project folder outside it",
+        ));
+    }
+    // Only the folder itself is ever taken back, and only while empty:
+    // parents `create_dir_all` made along the way are left alone.
+    let created_root = matches!(
+        fs::symlink_metadata(&site.root),
+        Err(e) if e.kind() == io::ErrorKind::NotFound
+    );
+    let undo_root = |created: bool| {
+        if created {
+            let _ = fs::remove_dir(&site.root);
+        }
+    };
+    fs::create_dir_all(&site.root).map_err(|e| Error::io("create", &site.root, e))?;
+    let page = starter_page(&site);
+    let mut file = match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&index)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            return Err(overwrite_refused(&site.slug));
+        }
+        Err(e) => {
+            undo_root(created_root);
+            return Err(Error::io("create", &index, e));
+        }
+    };
+    if let Err(e) = file.write_all(page.as_bytes()) {
+        drop(file);
+        let _ = fs::remove_file(&index);
+        undo_root(created_root);
+        return Err(Error::io("write", &index, e));
+    }
+    drop(file);
+    let root = site.root.clone();
+    match add(paths, site) {
+        Ok(site) => Ok(site),
+        Err(e) => {
+            // The store kept nothing, so the page goes too: a folder with
+            // a greeting and no site would only confuse.
+            let _ = fs::remove_file(&index);
+            if created_root {
+                let _ = fs::remove_dir(&root);
+            }
+            Err(e)
+        }
+    }
+}
+
+/// The message for a folder that already holds its own `index.php`.
+fn overwrite_refused(slug: &str) -> Error {
+    invalid(
+        slug,
+        "the web root already holds an index.php; CK Dev never overwrites one — \
+         add the site as it is, or choose another folder",
+    )
+}
+
+/// The starter page: the domain, the PHP version it runs on, and nothing
+/// else. The slug is already validated (`a-z`, `0-9`, `-`), so the domain
+/// needs no escaping. The folder is named by PHP itself at request time
+/// (`__DIR__`, escaped), never written into the file: a folder name is
+/// the user's text, and spliced into PHP source it could run as code (L1).
+fn starter_page(site: &Site) -> String {
+    format!(
+        "<?php\n\n\
+         // CK Dev's starter page. Edit this file to begin.\n\
+         header('Content-Type: text/html; charset=utf-8');\n\
+         ?>\n\
+         <!doctype html>\n\
+         <html lang=\"en\">\n\
+         <head><meta charset=\"utf-8\"><title>{domain}</title></head>\n\
+         <body>\n\
+         <h1>{domain} is ready.</h1>\n\
+         <p>It is served by PHP <?= htmlspecialchars(PHP_VERSION) ?> through CK Dev.</p>\n\
+         <p>Edit <code>index.php</code> in <code><?= htmlspecialchars(__DIR__) ?></code> to begin.</p>\n\
+         </body>\n\
+         </html>\n",
+        domain = site.domain(),
+    )
 }
 
 /// Changes a site's PHP line. The line needs no fixed port check here:
@@ -536,6 +676,89 @@ mod tests {
             matches!(&err, Error::InvalidSite { reason, .. } if reason.contains("no fixed FPM port")),
             "{err:?}"
         );
+    }
+
+    #[test]
+    fn a_scaffolded_site_gets_a_starter_page_and_a_store_entry() {
+        let (_dir, paths) = profile();
+        let root = paths.home.join("projects").join("fresh");
+        let entry = Site {
+            root: root.clone(),
+            ..site(&paths, "fresh", "8.5")
+        };
+
+        let added = scaffold(&paths, entry).unwrap();
+
+        assert_eq!(added.slug, "fresh");
+        let page = fs::read_to_string(root.join("index.php")).unwrap();
+        assert!(page.contains("fresh.test is ready."));
+        assert!(
+            page.contains("PHP_VERSION"),
+            "the page names the PHP it runs"
+        );
+        // L1: the folder is named by PHP at request time, never spliced
+        // into the source.
+        assert!(page.contains("htmlspecialchars(__DIR__)"));
+        assert!(!page.contains(&root.display().to_string()));
+        assert_eq!(load(&paths).unwrap(), [added]);
+    }
+
+    /// L9: a scaffold that fails after creating its folder takes the folder
+    /// back too. The store's folder is a link here, which `save` refuses
+    /// only after the page was written.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_scaffold_takes_back_the_folder_it_created() {
+        let (dir, paths) = profile();
+        let elsewhere = dir.path().join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, paths.state_dir()).unwrap();
+        let root = paths.home.join("projects").join("fresh");
+        let entry = Site {
+            root: root.clone(),
+            ..site(&paths, "fresh", "8.5")
+        };
+
+        let err = scaffold(&paths, entry).unwrap_err();
+
+        assert!(matches!(err, Error::NotPrivate { .. }), "{err:?}");
+        assert!(!root.exists(), "the folder the scaffold created is gone");
+        assert!(
+            paths.home.join("projects").join("myapp").exists(),
+            "folders it did not create stay"
+        );
+    }
+
+    #[test]
+    fn scaffold_never_overwrites_an_existing_index_php() {
+        let (_dir, paths) = profile();
+        let root = paths.home.join("projects").join("myapp");
+        let index = root.join("index.php");
+        fs::write(&index, "the user's own page").unwrap();
+
+        let err = scaffold(&paths, site(&paths, "myapp", "8.5")).unwrap_err();
+
+        assert!(
+            matches!(&err, Error::InvalidSite { reason, .. } if reason.contains("never overwrites")),
+            "{err:?}"
+        );
+        assert_eq!(fs::read_to_string(&index).unwrap(), "the user's own page");
+        assert!(load(&paths).unwrap().is_empty());
+    }
+
+    #[test]
+    fn scaffold_refuses_a_folder_inside_the_data_folder_without_creating_it() {
+        let (_dir, paths) = profile();
+        let root = paths.data.join("site");
+        let entry = Site {
+            root: root.clone(),
+            ..site(&paths, "sneaky", "8.5")
+        };
+
+        let err = scaffold(&paths, entry).unwrap_err();
+
+        assert!(matches!(err, Error::InvalidSite { .. }), "{err:?}");
+        assert!(!root.exists(), "nothing was created inside the data folder");
     }
 
     #[test]

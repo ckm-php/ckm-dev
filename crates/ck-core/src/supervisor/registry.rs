@@ -88,6 +88,30 @@ pub fn load(paths: &Paths) -> Result<Vec<ServiceSpec>> {
     }
 }
 
+/// Reads every store a supervisor start reads — the site list, the
+/// installed runtimes and their selections, or a debug build's dev
+/// services — and writes nothing. Apply & restart calls it before it stops
+/// anything, so a store the new supervisor would refuse is refused while
+/// every service still runs (round 24 review, M2).
+///
+/// The configs, the MySQL initialization and the certificates are not
+/// rehearsed here: they write, and their failures are reported by the
+/// start itself.
+pub fn preflight(paths: &Paths) -> Result<()> {
+    site::load(paths)?;
+    match paths.profile {
+        Profile::Standard => {
+            let installed = install::installed(paths)?;
+            selected(paths, &installed, "mysql")?;
+            selected(paths, &installed, "nginx")?;
+            #[cfg(unix)]
+            config::php_lines(paths, &installed)?;
+            Ok(())
+        }
+        Profile::Isolated => dev::load(paths).map(|_| ()),
+    }
+}
+
 /// The real web-stack services of a standard profile.
 ///
 /// 1. [`install::installed`] lists `runtimes/` directly: no catalog and no

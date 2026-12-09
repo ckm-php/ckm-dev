@@ -7,23 +7,70 @@
 //! `current_exe()` with the CLI's hidden `supervisor run --detached`
 //! arguments, and [`run`] answers that launch by running the supervisor
 //! instead of the window. One binary, both halves (D19).
+//!
+//! The window never names the supervisor (round 25, D32): it is "the CK Dev
+//! engine". Opening the app starts it and brings back the services the user
+//! last left running ([`engine_boot`]); Start all / Stop all replace the
+//! supervisor's own start and stop, and quitting the app stops nothing.
 
-// The hidden Linux helper's argument types (round 23).
+use std::future::Future;
+// The hidden Linux helpers' argument types (round 23).
 #[cfg(target_os = "linux")]
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, PoisonError};
 use std::time::SystemTime;
 
 use ck_core::branding::DISPLAY_NAME;
+use ck_core::catalog::listing::{self, Listing};
 use ck_core::catalog::trust::{CATALOG_URL, Trust};
 use ck_core::download::policy::TransportPolicy;
 use ck_core::ipc::endpoint::Endpoint;
 use ck_core::ipc::protocol::{ServiceStatus, StatusReply};
 use ck_core::paths::{BuildKind, Paths, Profile};
 use ck_core::runtime::{self, RuntimeService};
+use ck_core::service::restart::{self, Around, Live};
+use ck_core::service::{ServiceId, ServiceState, desired, fleet};
 use ck_core::{Error, ErrorBody, ErrorCode, client, install::InstallOutcome, layout, supervisor};
 use ck_net::HttpTransport;
 use serde::Serialize;
 use tauri::Manager;
+use tauri_plugin_opener::OpenerExt;
+
+/// The engine's one gate (round 25): every command that starts, stops or
+/// restarts the engine or changes what it runs holds it, so two of them
+/// never interleave — the boot, Start all and Stop all, a service's start
+/// and stop, Apply & restart, the runtime actions, the site setup and the
+/// hosts and trust repairs (each a prompt that must not overlap another).
+/// `status` never takes it, so the window keeps polling during a download.
+struct Engine {
+    gate: Arc<tauri::async_runtime::Mutex<()>>,
+    /// Why the launch's boot did not finish, shown until a Start all
+    /// succeeds. Its own lock, so `status` never waits for the gate.
+    boot_error: std::sync::Mutex<Option<ErrorBody>>,
+}
+
+impl Engine {
+    fn new() -> Self {
+        Self {
+            gate: Arc::new(tauri::async_runtime::Mutex::new(())),
+            boot_error: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn boot_error(&self) -> Option<ErrorBody> {
+        self.boot_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn set_boot_error(&self, error: Option<ErrorBody>) {
+        *self
+            .boot_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = error;
+    }
+}
 
 /// What the UI shows about the running app.
 #[derive(Debug, Serialize)]
@@ -40,7 +87,7 @@ fn app_info() -> AppInfo {
     }
 }
 
-/// The supervisor line of the services panel, `null` when none is running.
+/// The engine line of the services page, `null` when none is running.
 #[derive(Debug, Serialize)]
 pub struct SupervisorInfo {
     pid: u32,
@@ -52,6 +99,8 @@ pub struct SupervisorInfo {
 pub struct StatusInfo {
     supervisor: Option<SupervisorInfo>,
     services: Vec<ServiceStatus>,
+    /// Why the launch's boot did not finish; `None` once it did.
+    boot_error: Option<ErrorBody>,
 }
 
 /// One installed runtime version with its selected badge.
@@ -73,8 +122,8 @@ pub struct InstallResult {
     path: String,
 }
 
-/// What a selection or removal reports: `ck use`, `ck update` and
-/// `ck uninstall` in one shape.
+/// What an update or removal reports: `ck update` and `ck uninstall` in
+/// one shape.
 #[derive(Debug, Serialize)]
 pub struct RuntimeChange {
     name: String,
@@ -107,10 +156,16 @@ fn paths_info() -> Result<PathsInfo, ErrorBody> {
     })
 }
 
-/// Status never starts a supervisor; no supervisor is not an error.
+/// Status never starts the engine and never waits for the gate; no engine
+/// is not an error.
 #[tauri::command]
-async fn status() -> Result<StatusInfo, ErrorBody> {
+async fn status(engine: tauri::State<'_, Engine>) -> Result<StatusInfo, ErrorBody> {
+    read_status(&engine).await
+}
+
+async fn read_status(engine: &Engine) -> Result<StatusInfo, ErrorBody> {
     let paths = current_paths()?;
+    let boot_error = engine.boot_error();
     match client::connect(&paths).await {
         Ok(mut connection) => {
             let hello = connection.hello().clone();
@@ -121,57 +176,238 @@ async fn status() -> Result<StatusInfo, ErrorBody> {
                     version: hello.version,
                 }),
                 services: reply.services,
+                boot_error,
             })
         }
         Err(error) if error.code() == ErrorCode::SupervisorUnavailable => Ok(StatusInfo {
             supervisor: None,
             services: Vec::new(),
+            boot_error,
         }),
         Err(error) => Err(body(&error)),
     }
 }
 
-/// Starts the supervisor without starting any service, then reports its
-/// status: the dashboard's way through "not running" to the rows that the
-/// registry derives from the installed runtimes. With no runtime installed
-/// the supervisor still starts, with no services registered.
+/// Start all: starts the engine when it is not running, then every service
+/// the sites need ([`fleet::needed`]: MySQL, each site's PHP line, Nginx),
+/// in the registry's order. A service that fails is reported after the
+/// others were started. Nothing elevates.
 #[tauri::command]
-async fn supervisor_start() -> Result<StatusInfo, ErrorBody> {
+async fn services_start_all(engine: tauri::State<'_, Engine>) -> Result<StatusInfo, ErrorBody> {
+    let _gate = engine.gate.lock().await;
     let paths = current_paths()?;
-    let mut connection = client::ensure(&paths).await.map_err(|e| body(&e))?;
-    let hello = connection.hello().clone();
-    let reply: StatusReply = connection.status().await.map_err(|e| body(&e))?;
-    Ok(StatusInfo {
-        supervisor: Some(SupervisorInfo {
-            pid: hello.pid,
-            version: hello.version,
-        }),
-        services: reply.services,
-    })
+    start_services(&paths, None).await.map_err(|e| body(&e))?;
+    // A Start all that worked supersedes whatever the launch's boot hit.
+    engine.set_boot_error(None);
+    read_status(&engine).await
 }
 
-/// Starts a service, starting the supervisor first if needed (`ck start`).
+/// Stop all: stops each running service, Nginx first so no site answers
+/// half-served, then the rest in reverse start order. The engine itself
+/// keeps running (it is never shut down from the window), and none is
+/// started when none runs.
 #[tauri::command]
-async fn service_start(service: String) -> Result<ServiceStatus, ErrorBody> {
+async fn services_stop_all(engine: tauri::State<'_, Engine>) -> Result<StatusInfo, ErrorBody> {
+    let _gate = engine.gate.lock().await;
+    let paths = current_paths()?;
+    stop_services(&paths).await.map_err(|e| body(&e))?;
+    read_status(&engine).await
+}
+
+/// Starts a service, starting the engine first if needed (`ck start`).
+#[tauri::command]
+async fn service_start(
+    engine: tauri::State<'_, Engine>,
+    service: String,
+) -> Result<ServiceStatus, ErrorBody> {
+    let _gate = engine.gate.lock().await;
     let paths = current_paths()?;
     let mut connection = client::ensure(&paths).await.map_err(|e| body(&e))?;
     connection.start(&service).await.map_err(|e| body(&e))
 }
 
-/// Stops a service, starting the supervisor first if needed (`ck stop`).
+/// Stops a service, starting the engine first if needed (`ck stop`).
 #[tauri::command]
-async fn service_stop(service: String) -> Result<ServiceStatus, ErrorBody> {
+async fn service_stop(
+    engine: tauri::State<'_, Engine>,
+    service: String,
+) -> Result<ServiceStatus, ErrorBody> {
+    let _gate = engine.gate.lock().await;
     let paths = current_paths()?;
     let mut connection = client::ensure(&paths).await.map_err(|e| body(&e))?;
     connection.stop(&service).await.map_err(|e| body(&e))
 }
 
-/// Stops every service and the supervisor; never starts one (`ck
-/// supervisor stop`). False when none was running.
-#[tauri::command]
-async fn supervisor_stop() -> Result<bool, ErrorBody> {
-    let paths = current_paths()?;
-    client::shutdown(&paths).await.map_err(|e| body(&e))
+/// Starts the engine when needed, then each of `listed` it registers, or
+/// what the sites need when `listed` is `None`, in the registry's order.
+/// A service already running is left alone. A failed start is recorded and
+/// the rest still start; the failures come back as one `start_failed`.
+async fn start_services(paths: &Paths, listed: Option<Vec<ServiceId>>) -> Result<(), Error> {
+    let mut connection = client::ensure(paths).await?;
+    let services = connection.status().await?.services;
+    let registered: Vec<ServiceId> = services.iter().map(|status| status.id.clone()).collect();
+    let wanted = match listed {
+        Some(listed) => registered
+            .into_iter()
+            .filter(|id| listed.contains(id))
+            .collect(),
+        None => fleet::needed(&ck_core::site::load(paths)?, &registered),
+    };
+    let mut failed = Vec::new();
+    for id in wanted {
+        let running = services
+            .iter()
+            .any(|status| status.id == id && status.state == ServiceState::Running);
+        if running {
+            continue;
+        }
+        match connection.start(id.as_str()).await {
+            Ok(_) => {}
+            // The engine answered: the next start can still go ahead.
+            Err(error @ Error::Remote { .. }) => failed.push((id, error)),
+            // The connection is gone; the rest would fail the same way.
+            Err(error) => {
+                failed.push((id, error));
+                break;
+            }
+        }
+    }
+    failures(failed, |service, reason| Error::StartFailed {
+        service,
+        reason,
+    })
+}
+
+/// Stops each running or starting service: Nginx first, then the others in
+/// reverse registry order (the PHP lines before the database). The engine
+/// keeps running; with no engine there is nothing to stop.
+async fn stop_services(paths: &Paths) -> Result<(), Error> {
+    let mut connection = match client::connect(paths).await {
+        Ok(connection) => connection,
+        Err(error) if error.code() == ErrorCode::SupervisorUnavailable => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let mut order: Vec<ServiceId> = connection
+        .status()
+        .await?
+        .services
+        .into_iter()
+        .rev()
+        .filter(|status| matches!(status.state, ServiceState::Running | ServiceState::Starting))
+        .map(|status| status.id)
+        .collect();
+    // Stable: the rest keep their reverse registry order.
+    order.sort_by_key(|id| id.as_str() != "nginx");
+    let mut failed = Vec::new();
+    for id in order {
+        match connection.stop(id.as_str()).await {
+            Ok(_) => {}
+            Err(error @ Error::Remote { .. }) => failed.push((id, error)),
+            Err(error) => {
+                failed.push((id, error));
+                break;
+            }
+        }
+    }
+    failures(failed, |service, reason| Error::StopFailed {
+        service,
+        reason,
+    })
+}
+
+/// The services a Start all or Stop all could not change, as one error
+/// (`start_failed` or `stop_failed`, from `make`) naming each.
+fn failures(
+    failed: Vec<(ServiceId, Error)>,
+    make: impl FnOnce(String, String) -> Error,
+) -> Result<(), Error> {
+    if failed.is_empty() {
+        return Ok(());
+    }
+    let service = failed
+        .iter()
+        .map(|(id, _)| id.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let reason = failed
+        .iter()
+        .map(|(id, error)| format!("{id}: {error}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    Err(make(service, reason))
+}
+
+/// The launch's boot, under the gate the setup hook took for it. Nothing
+/// elevates here.
+///
+/// 1. Resolves an update an interrupted run left (`restart::recover_pending`)
+///    before the engine starts: with no engine running, a rollback happens
+///    with it stopped, and the engine never starts on a half-done update.
+/// 2. Removes the extra Nginx and MySQL versions (`runtime::prune_extras`),
+///    skipping a slot whose service is still up in an engine left running
+///    (quitting the app stops nothing).
+/// 3. Starts the engine (`client::ensure`); a failure ends the boot.
+/// 4. Starts the services the user last left running (`desired::load`), or,
+///    on a first run with no record, what the sites need.
+///
+/// A failure in steps 1, 2 or 4 is recorded and the later steps still run.
+async fn engine_boot(paths: &Paths) -> Result<(), Error> {
+    let mut problems = Vec::new();
+    match restart::recover_pending(&mut Live::new(paths), paths).await {
+        Ok(outcome) => {
+            if let Err(error) = settle(outcome, |_| {
+                "the interrupted update was resolved".to_owned()
+            }) {
+                problems.push(error.to_string());
+            }
+        }
+        Err(error) => problems.push(format!("resolving an interrupted update: {error}")),
+    }
+    let pruned = match active_services(paths).await {
+        Ok(active) => runtime::prune_extras(paths, &active).map(|_| ()),
+        Err(error) => Err(error),
+    };
+    if let Err(error) = pruned {
+        problems.push(format!(
+            "removing the extra Nginx and MySQL versions: {error}"
+        ));
+    }
+    if let Err(error) = client::ensure(paths).await {
+        problems.push(error.to_string());
+        return Err(Error::Internal(problems.join("; ")));
+    }
+    match desired::load(paths) {
+        Ok(listed) => {
+            if let Err(error) = start_services(paths, listed).await {
+                problems.push(error.to_string());
+            }
+        }
+        // An unreadable record starts nothing behind the user's back.
+        Err(error) => problems.push(format!("reading the services to bring back: {error}")),
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(Error::Internal(problems.join("; ")))
+    }
+}
+
+/// The services a running engine has up (starting, running or stopping);
+/// empty when no engine answers. Never starts one.
+async fn active_services(paths: &Paths) -> Result<Vec<ServiceId>, Error> {
+    let mut client = match client::connect(paths).await {
+        Ok(client) => client,
+        Err(Error::SupervisorUnavailable { .. }) => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    Ok(client
+        .status()
+        .await?
+        .services
+        .into_iter()
+        .filter(|service| !matches!(service.state, ServiceState::Stopped | ServiceState::Failed))
+        .map(|service| service.id)
+        .collect())
 }
 
 /// The installed runtime versions with their selected badges
@@ -192,76 +428,299 @@ fn runtime_installed() -> Result<Vec<InstalledInfo>, ErrorBody> {
 }
 
 /// Installs a version from the signed catalog (`ck install`): the compiled
-/// trust and catalog URL only, exactly like the CLI. The whole install is
-/// blocking work, so it runs off the async workers that serve status and
-/// service commands.
+/// trust and catalog URL only, exactly like the CLI. With no version, Nginx
+/// and MySQL get the newest the catalog offers; PHP needs one. A second
+/// Nginx or MySQL, or a second patch of a PHP line, is refused ("update it
+/// instead"). An install that fills an empty slot stops the engine, installs
+/// and puts the engine back; anything else leaves it alone.
 #[tauri::command]
-async fn runtime_install(name: String, version: String) -> Result<InstallResult, ErrorBody> {
+async fn runtime_install(
+    engine: tauri::State<'_, Engine>,
+    name: String,
+    version: Option<String>,
+) -> Result<InstallResult, ErrorBody> {
+    let _gate = engine.gate.lock().await;
     let paths = current_paths()?;
-    let (task_name, task_version) = (name.clone(), version.clone());
-    let install = move || -> Result<InstallOutcome, Error> {
+    let task_name = name.clone();
+    let (version, outcome) = run_engine(move || async move {
         let trust = Trust::release()?;
-        let url = CATALOG_URL.ok_or_else(|| {
-            Error::Internal("no catalog URL is compiled into this build".to_owned())
-        })?;
         let transport = HttpTransport::new(&TransportPolicy::current(paths.profile));
-        let service = RuntimeService::new(&paths, &trust, &transport, url)?;
-        service.install(&task_name, &task_version, SystemTime::now)
-    };
-    let outcome = run_blocking(install).await?;
+        let service = RuntimeService::new(&paths, &trust, &transport, catalog_url()?)?;
+        let work = || match version.as_deref() {
+            Some(version) => Ok((
+                version.to_owned(),
+                service.install(&task_name, version, SystemTime::now)?,
+            )),
+            None => {
+                let (version, outcome) = service.install_newest(&task_name, SystemTime::now)?;
+                Ok((version.to_string(), outcome))
+            }
+        };
+        let stop = runtime::install_changes_slot(&paths, &task_name, version.as_deref())?;
+        let outcome = maintain(&paths, stop, work).await?;
+        settle(outcome, |(version, _)| {
+            format!("{task_name} {version} is installed")
+        })
+    })
+    .await?;
     Ok(install_result(&name, &version, &outcome))
 }
 
-/// Installs and selects a newer version of an installed component
-/// (`ck update`), off the async workers like the install.
+/// Replaces the installed version of a slot with a newer one (`ck update`):
+/// the engine stops, the new version is installed and selected, and it is
+/// kept only when its service reaches Running on it — then the old version
+/// is removed. Otherwise the old version comes back and the error says why.
 #[tauri::command]
-async fn runtime_update(name: String, version: String) -> Result<RuntimeChange, ErrorBody> {
+async fn runtime_update(
+    engine: tauri::State<'_, Engine>,
+    name: String,
+    version: String,
+) -> Result<RuntimeChange, ErrorBody> {
+    let _gate = engine.gate.lock().await;
     let paths = current_paths()?;
     let (task_name, task_version) = (name.clone(), version.clone());
-    let update = move || -> Result<(), Error> {
+    let kept = run_engine(move || async move {
+        if !runtime::has_version_slots(&task_name) {
+            return Err(Error::Internal(
+                "updates are available only for PHP, Nginx and MySQL on Linux and macOS".to_owned(),
+            ));
+        }
         let trust = Trust::release()?;
-        let url = CATALOG_URL.ok_or_else(|| {
-            Error::Internal("no catalog URL is compiled into this build".to_owned())
-        })?;
         let transport = HttpTransport::new(&TransportPolicy::current(paths.profile));
-        let service = RuntimeService::new(&paths, &trust, &transport, url)?;
-        service.update(&task_name, &task_version, SystemTime::now)
-    };
-    run_blocking(update).await?;
+        let service = RuntimeService::new(&paths, &trust, &transport, catalog_url()?)?;
+        let outcome = restart::update_in_place(
+            &mut Live::new(&paths),
+            &paths,
+            &service,
+            &task_name,
+            &task_version,
+            SystemTime::now,
+        )
+        .await?;
+        settle(outcome, |_| format!("{task_name} {task_version} is in use"))
+    })
+    .await?;
     Ok(RuntimeChange {
         name,
         version,
-        outcome: "selected",
+        outcome: if kept.is_some() {
+            "selected"
+        } else {
+            "current"
+        },
     })
 }
 
-/// Selects an installed version offline, including a rollback (`ck use`).
-/// A file-system walk and writes, so it runs off the UI thread.
+/// Removes an installed version offline (`ck uninstall`), with the engine
+/// stopped around it when the version is one the engine can run.
 #[tauri::command]
-async fn runtime_use(name: String, version: String) -> Result<RuntimeChange, ErrorBody> {
+async fn runtime_uninstall(
+    engine: tauri::State<'_, Engine>,
+    name: String,
+    version: String,
+) -> Result<RuntimeChange, ErrorBody> {
+    let _gate = engine.gate.lock().await;
     let paths = current_paths()?;
     let (task_name, task_version) = (name.clone(), version.clone());
-    let select = move || runtime::select(&paths, &task_name, &task_version);
-    run_blocking(select).await?;
-    Ok(RuntimeChange {
-        name,
-        version,
-        outcome: "selected",
+    run_engine(move || async move {
+        let stop = runtime::has_version_slots(&task_name);
+        let work = || runtime::uninstall(&paths, &task_name, &task_version);
+        let outcome = maintain(&paths, stop, work).await?;
+        settle(outcome, |()| {
+            format!("{task_name} {task_version} is removed")
+        })
     })
-}
-
-/// Removes an installed version offline (`ck uninstall`). Deleting an
-/// install tree can take seconds, so it runs off the UI thread.
-#[tauri::command]
-async fn runtime_uninstall(name: String, version: String) -> Result<RuntimeChange, ErrorBody> {
-    let paths = current_paths()?;
-    let (task_name, task_version) = (name.clone(), version.clone());
-    let remove = move || runtime::uninstall(&paths, &task_name, &task_version);
-    run_blocking(remove).await?;
+    .await?;
     Ok(RuntimeChange {
         name,
         version,
         outcome: "uninstalled",
+    })
+}
+
+/// Runs a runtime change inside `restart::around` when it changes what the
+/// engine runs (`stop`), like the CLI's own; an engine that was not running
+/// stays stopped.
+async fn maintain<T>(
+    paths: &Paths,
+    stop: bool,
+    work: impl FnOnce() -> Result<T, Error>,
+) -> Result<Around<T>, Error> {
+    if stop {
+        restart::around(&mut Live::new(paths), false, work).await
+    } else {
+        Ok(Around {
+            work: work(),
+            restart: Ok(None),
+        })
+    }
+}
+
+/// The change's value when the change and the engine after it both
+/// worked. A failed change is its error, with the engine's trouble
+/// appended; a change that worked while a service did not come back is an
+/// error that says the change was made (`done`) and what did not return.
+fn settle<T>(outcome: Around<T>, done: impl FnOnce(&T) -> String) -> Result<T, Error> {
+    let Around { work, restart } = outcome;
+    let value = match work {
+        Ok(value) => value,
+        Err(error) => return Err(restart::with_restart_problem(error, &restart)),
+    };
+    let problem = match restart {
+        Ok(Some(report)) => report.problem(),
+        Ok(None) => None,
+        Err(error) => Some(error),
+    };
+    match problem {
+        None => Ok(value),
+        Some(problem) => Err(Error::Internal(format!(
+            "{}, but the engine did not fully come back: {problem}",
+            done(&value)
+        ))),
+    }
+}
+
+/// The catalog URL compiled into this build.
+fn catalog_url() -> Result<&'static str, Error> {
+    CATALOG_URL
+        .ok_or_else(|| Error::Internal("no catalog URL is compiled into this build".to_owned()))
+}
+
+/// One catalog version the picker shows (`ck_core::catalog::listing`'s
+/// shape, flattened for the window).
+#[derive(Debug, Serialize)]
+struct ListingRow {
+    name: String,
+    version: String,
+    license: String,
+    installed: bool,
+    selected: bool,
+}
+
+/// A selected installed runtime with a newer catalog version.
+#[derive(Debug, Serialize)]
+struct UpdateInfo {
+    name: String,
+    installed: String,
+    newest: String,
+    newest_installed: bool,
+}
+
+/// The whole Runtimes panel in one read.
+#[derive(Debug, Serialize)]
+struct ListingInfo {
+    sequence: u64,
+    expires: u64,
+    expired: bool,
+    age_seconds: Option<u64>,
+    runtimes: Vec<ListingRow>,
+    updates: Vec<UpdateInfo>,
+}
+
+impl From<Listing> for ListingInfo {
+    fn from(listing: Listing) -> Self {
+        Self {
+            sequence: listing.sequence,
+            expires: listing.expires,
+            expired: listing.expired,
+            age_seconds: listing.age_seconds,
+            runtimes: listing
+                .runtimes
+                .into_iter()
+                .map(|row| ListingRow {
+                    name: row.name.as_str().to_owned(),
+                    version: row.version.as_str().to_owned(),
+                    license: row.license,
+                    installed: row.installed,
+                    selected: row.selected,
+                })
+                .collect(),
+            updates: listing
+                .updates
+                .into_iter()
+                .map(|update| UpdateInfo {
+                    name: update.name.as_str().to_owned(),
+                    installed: update.installed.as_str().to_owned(),
+                    newest: update.newest.as_str().to_owned(),
+                    newest_installed: update.newest_installed,
+                })
+                .collect(),
+        }
+    }
+}
+
+/// The catalog's versions for this computer from the verified cache only,
+/// with no network. `None` when nothing is cached yet, so the panel can
+/// say so and offer Refresh.
+#[tauri::command]
+fn catalog_available() -> Result<Option<ListingInfo>, ErrorBody> {
+    let paths = current_paths()?;
+    layout::ensure(&paths).map_err(|error| body(&error))?;
+    let trust = Trust::release().map_err(|error| body(&error))?;
+    let listing =
+        listing::cached_listing(&paths, &trust, SystemTime::now()).map_err(|error| body(&error))?;
+    Ok(listing.map(ListingInfo::from))
+}
+
+/// Refreshes the signed catalog through the compiled trust and URL (the
+/// same verified path `ck install` uses) and returns its listing. Runs off
+/// the async workers: the fetch and verification are blocking work.
+#[tauri::command]
+async fn catalog_refresh() -> Result<ListingInfo, ErrorBody> {
+    let paths = current_paths()?;
+    let refresh = move || -> Result<Listing, Error> {
+        let trust = Trust::release()?;
+        let transport = HttpTransport::new(&TransportPolicy::current(paths.profile));
+        listing::available(
+            &paths,
+            &trust,
+            &transport,
+            catalog_url()?,
+            SystemTime::now(),
+        )
+    };
+    let listing = run_blocking(refresh).await?;
+    Ok(ListingInfo::from(listing))
+}
+
+/// One service that did not come back after the restart.
+#[derive(Debug, Serialize)]
+struct FailedInfo {
+    service: String,
+    reason: String,
+}
+
+/// What "Apply changes & restart" did (`ck apply`).
+#[derive(Debug, Serialize)]
+struct ApplyInfo {
+    supervisor_was_running: bool,
+    restarted: Vec<String>,
+    failed: Vec<FailedInfo>,
+    services: Vec<ServiceStatus>,
+}
+
+/// Restarts the engine so site and runtime store changes are rendered,
+/// then puts back exactly the services that were running (`ck apply`).
+#[tauri::command]
+async fn apply_restart(engine: tauri::State<'_, Engine>) -> Result<ApplyInfo, ErrorBody> {
+    let _gate = engine.gate.lock().await;
+    let paths = current_paths()?;
+    let mut session = Live::new(&paths);
+    let report = ck_core::service::apply(&mut session)
+        .await
+        .map_err(|error| body(&error))?;
+    Ok(ApplyInfo {
+        supervisor_was_running: report.supervisor_was_running,
+        restarted: report.restarted,
+        failed: report
+            .failed
+            .into_iter()
+            .map(|failure| FailedInfo {
+                service: failure.service,
+                reason: failure.reason,
+            })
+            .collect(),
+        services: report.services,
     })
 }
 
@@ -270,21 +729,67 @@ async fn runtime_uninstall(name: String, version: String) -> Result<RuntimeChang
 struct SiteInfo {
     slug: String,
     domain: String,
+    /// The address [`site_open`] opens, from [`site_url`].
+    url: String,
     root: String,
     php_line: String,
     php_installed: bool,
     front_controller: bool,
+    /// The site certificate's expiry as Unix seconds; `None` before the
+    /// first engine start issues one.
+    certificate_expires: Option<u64>,
 }
 
 fn site_info(paths: &Paths, site: &ck_core::site::Site) -> SiteInfo {
+    let certificate_expires = ck_certs::site_certificate_expiry(paths, &site.slug);
     SiteInfo {
         slug: site.slug.clone(),
         domain: site.domain(),
+        url: site_url(site, certificate_expires.is_some()),
         root: site.root.display().to_string(),
         php_line: site.php_line.clone(),
         php_installed: ck_core::site::line_installed(paths, &site.php_line),
         front_controller: site.front_controller,
+        certificate_expires,
     }
+}
+
+/// A site's address, built from the store's own domain, never from UI
+/// text: HTTPS on D15's port once the site's certificate exists (the engine
+/// issues it at its next start), plain HTTP on the web port before that, so
+/// a new site never opens onto a port with no server block for it.
+fn site_url(site: &ck_core::site::Site, has_certificate: bool) -> String {
+    if has_certificate {
+        format!("https://{}:{}/", site.domain(), ck_core::ports::HTTPS)
+    } else {
+        format!("http://{}:{}/", site.domain(), ck_core::ports::WEB)
+    }
+}
+
+/// The stored site named `slug`: the folder and domain the open actions
+/// use always come from the store, never from the window.
+fn find_site(paths: &Paths, slug: &str) -> Result<ck_core::site::Site, ErrorBody> {
+    let sites = ck_core::site::load(paths).map_err(|error| body(&error))?;
+    sites
+        .into_iter()
+        .find(|site| site.slug == slug)
+        .ok_or_else(|| {
+            body(&Error::Internal(format!(
+                "site {slug} is not in the site list"
+            )))
+        })
+}
+
+/// The site's folder, refused when it is gone.
+fn site_folder(paths: &Paths, slug: &str) -> Result<std::path::PathBuf, ErrorBody> {
+    let site = find_site(paths, slug)?;
+    if !site.root.is_dir() {
+        return Err(body(&Error::Internal(format!(
+            "the folder {} no longer exists",
+            site.root.display()
+        ))));
+    }
+    Ok(site.root)
 }
 
 /// One sync status as the window shows it: `current`, `needs_sync`,
@@ -295,7 +800,7 @@ struct SyncInfo {
 }
 
 /// The sites this profile serves (`ck site list`), with the installed-line
-/// badge the rows show. No supervisor and no network.
+/// badge the rows show. No engine and no network.
 #[tauri::command]
 fn sites_list() -> Result<Vec<SiteInfo>, ErrorBody> {
     let paths = current_paths()?;
@@ -305,7 +810,7 @@ fn sites_list() -> Result<Vec<SiteInfo>, ErrorBody> {
 }
 
 /// Adds a site (`ck site add`): a store write only, served at the next
-/// supervisor start.
+/// engine start.
 #[tauri::command]
 fn site_add(
     slug: String,
@@ -314,25 +819,167 @@ fn site_add(
     front_controller: bool,
 ) -> Result<SiteInfo, ErrorBody> {
     let paths = current_paths()?;
-    let line = match php {
-        Some(line) => line,
-        None => ck_core::site::newest_installed_line(&paths).ok_or_else(|| {
-            body(&Error::Internal(
-                "no PHP line is installed to default to; pick one or install PHP first".to_owned(),
-            ))
-        })?,
-    };
     let site = ck_core::site::add(
         &paths,
         ck_core::site::Site {
             slug,
             root: root.into(),
-            php_line: line,
+            php_line: site_php_line(&paths, php)?,
             front_controller,
         },
     )
     .map_err(|error| body(&error))?;
     Ok(site_info(&paths, &site))
+}
+
+/// The PHP line a new site is added on: the picker's choice, or the newest
+/// installed line, with a message when neither exists.
+fn site_php_line(paths: &Paths, php: Option<String>) -> Result<String, ErrorBody> {
+    match php {
+        Some(line) => Ok(line),
+        None => ck_core::site::newest_installed_line(paths).ok_or_else(|| {
+            body(&Error::Internal(
+                "no PHP line is installed to default to; pick one or install PHP first".to_owned(),
+            ))
+        }),
+    }
+}
+
+/// Creates a folder with a starter `index.php` and adds the site in one
+/// click (the window's "Create starter site"; no CLI command yet). Never
+/// overwrites a page the folder already holds; the core writes nothing in
+/// that case.
+#[tauri::command]
+fn site_scaffold(
+    slug: String,
+    root: String,
+    php: Option<String>,
+    front_controller: bool,
+) -> Result<SiteInfo, ErrorBody> {
+    let paths = current_paths()?;
+    let site = ck_core::site::scaffold(
+        &paths,
+        ck_core::site::Site {
+            slug,
+            root: root.into(),
+            php_line: site_php_line(&paths, php)?,
+            front_controller,
+        },
+    )
+    .map_err(|error| body(&error))?;
+    Ok(site_info(&paths, &site))
+}
+
+/// Opens a site in the default browser and returns the URL it used
+/// ([`site_url`]).
+#[tauri::command]
+fn site_open(app: tauri::AppHandle, slug: String) -> Result<String, ErrorBody> {
+    let paths = current_paths()?;
+    let site = find_site(&paths, &slug)?;
+    let has_certificate = ck_certs::site_certificate_expiry(&paths, &site.slug).is_some();
+    let url = site_url(&site, has_certificate);
+    app.opener()
+        .open_url(&url, None::<&str>)
+        .map_err(|error| body(&Error::Internal(format!("cannot open {url}: {error}"))))?;
+    Ok(url)
+}
+
+/// Opens the site's folder in the file manager. The folder comes from the
+/// store by slug; the opener plugin is called from Rust, so the window
+/// needs no opener permission.
+#[tauri::command]
+fn site_open_folder(app: tauri::AppHandle, slug: String) -> Result<(), ErrorBody> {
+    let paths = current_paths()?;
+    let folder = site_folder(&paths, &slug)?;
+    let text = folder.to_str().ok_or_else(|| {
+        body(&Error::Internal(format!(
+            "the folder {} has a name the file manager cannot be given",
+            folder.display()
+        )))
+    })?;
+    app.opener().open_path(text, None::<&str>).map_err(|error| {
+        body(&Error::Internal(format!(
+            "cannot open {}: {error}",
+            folder.display()
+        )))
+    })
+}
+
+/// The terminals tried for Open terminal, in order, each with the flag that
+/// names its working folder. `x-terminal-emulator` (Debian's alternative)
+/// has no portable flag, so it gets the folder as its working directory
+/// only, which every candidate also gets.
+#[cfg(target_os = "linux")]
+const TERMINALS: &[(&str, Option<&str>)] = &[
+    ("x-terminal-emulator", None),
+    ("gnome-terminal", Some("--working-directory=")),
+    ("konsole", Some("--workdir")),
+    ("xfce4-terminal", Some("--working-directory=")),
+];
+
+/// Opens the user's terminal in the site's folder: the first of
+/// [`TERMINALS`] found in an absolute `PATH` folder ([`find_program`]),
+/// spawned by that absolute path, so a program in the site's folder (the
+/// child's working folder) is never the one started. Spawned with an
+/// argument list, never a shell; the child drops the `GDK_BACKEND=x11`
+/// this app pins for itself (D26), so the terminal starts on the session's
+/// own backend. The child is reaped on a thread of its own.
+#[cfg(target_os = "linux")]
+#[tauri::command]
+fn site_open_terminal(slug: String) -> Result<(), ErrorBody> {
+    let paths = current_paths()?;
+    let folder = site_folder(&paths, &slug)?;
+    let search = std::env::var_os("PATH");
+    for (program, flag) in TERMINALS {
+        let Some(exe) = find_program(program, search.as_deref()) else {
+            continue;
+        };
+        let mut command = std::process::Command::new(exe);
+        command
+            .current_dir(&folder)
+            .env_remove("GDK_BACKEND")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        match flag {
+            Some(flag) if flag.ends_with('=') => {
+                let mut arg = std::ffi::OsString::from(flag);
+                arg.push(folder.as_os_str());
+                command.arg(arg);
+            }
+            Some(flag) => {
+                command.arg(flag).arg(&folder);
+            }
+            None => {}
+        }
+        match command.spawn() {
+            Ok(mut child) => {
+                std::thread::spawn(move || child.wait());
+                return Ok(());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(body(&Error::os("start a terminal", error))),
+        }
+    }
+    Err(body(&Error::Internal(
+        "no terminal was found; install gnome-terminal, konsole or xfce4-terminal".to_owned(),
+    )))
+}
+
+/// The first absolute folder in `search` (a `PATH` value) that holds
+/// `program` as an executable file. Relative and empty entries, which name
+/// the current folder, are skipped.
+#[cfg(target_os = "linux")]
+fn find_program(program: &str, search: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::env::split_paths(search?)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(program))
+        .find(|candidate| {
+            std::fs::metadata(candidate)
+                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        })
 }
 
 /// Changes a site's PHP line (`ck site line`).
@@ -349,6 +996,100 @@ fn site_remove(slug: String) -> Result<SyncInfo, ErrorBody> {
     let paths = current_paths()?;
     ck_core::site::remove(&paths, &slug).map_err(|error| body(&error))?;
     Ok(SyncInfo { status: "removed" })
+}
+
+/// What the site setup did: each of `current` (already in place) or
+/// `synced` (written by the one elevated call), whether that call ran, and
+/// the user trust stores that could not be changed.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Serialize)]
+struct SetupInfo {
+    hosts: &'static str,
+    trust: &'static str,
+    elevated: bool,
+    failed: Vec<ck_core::trust::StoreFailure>,
+}
+
+/// The site setup, the Add-site flow's one elevated step (round 25, D32):
+/// the hosts block and the CA together, behind at most one prompt.
+///
+/// 1. Starts the engine, so the profile's CA exists.
+/// 2. Imports the CA into the user's browser stores (no elevation).
+/// 3. When the hosts file holds the sites' block and the system store holds
+///    this CA, stops there: no prompt at all.
+/// 4. Otherwise writes the rendered block into the private config folder
+///    and runs `setup-apply` elevated once, which validates the block and
+///    the CA before writing either.
+#[cfg(target_os = "linux")]
+#[tauri::command]
+async fn system_setup(engine: tauri::State<'_, Engine>) -> Result<SetupInfo, ErrorBody> {
+    let _gate = engine.gate.lock().await;
+    let paths = current_paths()?;
+    run_engine(move || async move { setup_steps(&paths).await }).await
+}
+
+#[cfg(target_os = "linux")]
+async fn setup_steps(paths: &Paths) -> Result<SetupInfo, Error> {
+    use ck_core::{hosts, trust};
+
+    client::ensure(paths).await?;
+    let ca = paths.ca_cert_file();
+    if !ca.exists() {
+        return Err(Error::Internal(format!(
+            "{} does not exist after the engine started; see the engine log",
+            ca.display()
+        )));
+    }
+    // The user's stores first: a canceled prompt still leaves the browsers
+    // trusting the CA.
+    let failed = trust::sync_user_stores(paths, &ca).failed;
+
+    let sites = ck_core::site::load(paths)?;
+    let hosts_path = Path::new(hosts::HOSTS_FILE);
+    let current = std::fs::read_to_string(hosts_path)
+        .map_err(|error| Error::io("read", hosts_path, error))?;
+    let hosts_current = matches!(hosts::status(&sites, &current), hosts::HostsStatus::Current);
+    // Only the system store decides the prompt: the browser stores were
+    // synced above without elevation, and one that cannot be read must not
+    // force a prompt.
+    let trust_current = trust::system_status(paths) == trust::StoreStatus::Current;
+    let word = |current: bool| if current { "current" } else { "synced" };
+    if hosts_current && trust_current {
+        return Ok(SetupInfo {
+            hosts: "current",
+            trust: "current",
+            elevated: false,
+            failed,
+        });
+    }
+
+    layout::ensure_private_dir(&paths.data)?;
+    layout::ensure_private_dir(&paths.config_dir())?;
+    let block_path = hosts::block_file(paths);
+    layout::write_atomic(&block_path, hosts::render_block(&sites).as_bytes())?;
+    let exe = hosts::program_path()?;
+    let rendered = block_path.display().to_string();
+    let store = ck_core::site::store_path(paths).display().to_string();
+    let ca_text = ca.display().to_string();
+    hosts::launch_as(
+        &exe,
+        &[
+            "setup-apply",
+            "--rendered",
+            &rendered,
+            "--sites",
+            &store,
+            "--ca",
+            &ca_text,
+        ],
+        "the site setup",
+    )?;
+    Ok(SetupInfo {
+        hosts: word(hosts_current),
+        trust: word(trust_current),
+        elevated: true,
+        failed,
+    })
 }
 
 /// Whether the system hosts file holds the sites' current block
@@ -372,7 +1113,8 @@ fn hosts_status() -> Result<SyncInfo, ErrorBody> {
 /// workers like every maintenance action.
 #[cfg(target_os = "linux")]
 #[tauri::command]
-async fn hosts_sync() -> Result<SyncInfo, ErrorBody> {
+async fn hosts_sync(engine: tauri::State<'_, Engine>) -> Result<SyncInfo, ErrorBody> {
+    let _gate = engine.gate.lock().await;
     let paths = current_paths()?;
     let sync =
         move || ck_core::hosts::sync(&paths, std::path::Path::new(ck_core::hosts::HOSTS_FILE));
@@ -383,17 +1125,46 @@ async fn hosts_sync() -> Result<SyncInfo, ErrorBody> {
     Ok(SyncInfo { status })
 }
 
-/// Whether the system store holds this profile's CA (`ck trust status`).
+/// Every store that reads this profile's CA, each on its own (`ck trust
+/// status`): the panel says *"trusted in your browsers, missing from the
+/// system store"* instead of one word for three stores.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Serialize)]
+struct TrustInfo {
+    /// The one-word summary, kept for callers that only have room for one.
+    status: &'static str,
+    stores: ck_core::trust::TrustStores,
+}
+
+/// Reads every store. It runs `certutil` once or twice per store, so it
+/// runs off the async workers like every other command that spawns.
 #[cfg(target_os = "linux")]
 #[tauri::command]
-fn trust_status() -> Result<SyncInfo, ErrorBody> {
+async fn trust_status() -> Result<TrustInfo, ErrorBody> {
     let paths = current_paths()?;
-    let status = match ck_core::trust::status(&paths) {
-        ck_core::trust::TrustStatus::Current => "current",
-        ck_core::trust::TrustStatus::NeedsSync => "needs_sync",
-        ck_core::trust::TrustStatus::NotInstalled => "not_installed",
-    };
-    Ok(SyncInfo { status })
+    let stores = run_blocking(move || ck_core::trust::status(&paths)).await?;
+    Ok(TrustInfo {
+        status: stores.overall().as_str(),
+        stores,
+    })
+}
+
+/// What a trust sync or removal did: `synced` or `removed`, and each user
+/// store that could not be changed. Every store is best-effort, so one
+/// failed sandbox never blocks the others or the system store.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Serialize)]
+struct TrustSyncInfo {
+    status: &'static str,
+    failed: Vec<ck_core::trust::StoreFailure>,
+}
+
+#[cfg(not(target_os = "linux"))]
+#[tauri::command]
+fn trust_status() -> Result<SyncInfo, ErrorBody> {
+    Err(body(&Error::Internal(
+        "the trust stores are Linux only this round (D26)".to_owned(),
+    )))
 }
 
 /// Installs the profile's local CA into every store (`ck trust sync`):
@@ -403,7 +1174,8 @@ fn trust_status() -> Result<SyncInfo, ErrorBody> {
 /// needs the CA to exist: the first supervisor start creates it.
 #[cfg(target_os = "linux")]
 #[tauri::command]
-async fn trust_sync() -> Result<SyncInfo, ErrorBody> {
+async fn trust_sync(engine: tauri::State<'_, Engine>) -> Result<TrustSyncInfo, ErrorBody> {
+    let _gate = engine.gate.lock().await;
     let paths = current_paths()?;
     let ca = paths.ca_cert_file();
     if !ca.exists() {
@@ -413,35 +1185,41 @@ async fn trust_sync() -> Result<SyncInfo, ErrorBody> {
             ca.display()
         ))));
     }
-    let home = paths.home.clone();
     let sync = move || {
         // The user's stores first: a canceled polkit prompt still leaves
         // the browsers trusting the CA.
-        ck_core::trust::sync_user_stores(&home, &ca)?;
+        let synced = ck_core::trust::sync_user_stores(&paths, &ca);
         let exe = ck_core::hosts::program_path()?;
         let ca_text = ca.display().to_string();
-        ck_core::hosts::launch_as(&exe, &["trust-apply", "--ca", &ca_text], "the trust sync")
+        ck_core::hosts::launch_as(&exe, &["trust-apply", "--ca", &ca_text], "the trust sync")?;
+        Ok(synced.failed)
     };
-    run_blocking(sync).await?;
-    Ok(SyncInfo { status: "synced" })
+    let failed = run_blocking(sync).await?;
+    Ok(TrustSyncInfo {
+        status: "synced",
+        failed,
+    })
 }
 
 /// Takes the profile's CA back out of every store (`ck trust remove`).
 #[cfg(target_os = "linux")]
 #[tauri::command]
-async fn trust_remove() -> Result<SyncInfo, ErrorBody> {
+async fn trust_remove(engine: tauri::State<'_, Engine>) -> Result<TrustSyncInfo, ErrorBody> {
+    let _gate = engine.gate.lock().await;
     let paths = current_paths()?;
-    let home = paths.home.clone();
     let remove = move || {
         let exe = ck_core::hosts::program_path()?;
         ck_core::hosts::launch_as(&exe, &["trust-remove"], "the trust removal")?;
-        ck_core::trust::remove_user_stores(&home)
+        Ok(ck_core::trust::remove_user_stores(&paths).failed)
     };
-    run_blocking(remove).await?;
-    Ok(SyncInfo { status: "removed" })
+    let failed = run_blocking(remove).await?;
+    Ok(TrustSyncInfo {
+        status: "removed",
+        failed,
+    })
 }
 
-// The five sync commands above are Linux only (D26), but they exist on
+// The four sync commands above are Linux only (D26), but they exist on
 // every platform: one unconditional `generate_handler` list names them,
 // and a window opened on another OS answers "Linux only" instead of
 // failing to compile. The deb — the only package this round ships — is
@@ -467,17 +1245,37 @@ linux_only!(
 #[cfg(not(target_os = "linux"))]
 linux_only!(hosts_sync, "Syncs the sites' hosts block.");
 #[cfg(not(target_os = "linux"))]
-linux_only!(
-    trust_status,
-    "Whether the system store holds this profile's CA."
-);
-#[cfg(not(target_os = "linux"))]
 linux_only!(trust_sync, "Installs the profile's local CA.");
 #[cfg(not(target_os = "linux"))]
 linux_only!(
     trust_remove,
     "Takes the profile's CA back out of the system store."
 );
+
+/// The round-25 commands that are Linux only (D26): the same "Linux only"
+/// answer on another OS, so the one `generate_handler` list compiles
+/// everywhere.
+#[cfg(not(target_os = "linux"))]
+fn linux_only_this_round(what: &str) -> ErrorBody {
+    body(&Error::Internal(format!(
+        "{what} is Linux only this round (D26)"
+    )))
+}
+
+/// The site setup (hosts block and CA) is Linux only this round.
+#[cfg(not(target_os = "linux"))]
+#[tauri::command]
+fn system_setup() -> Result<(), ErrorBody> {
+    Err(linux_only_this_round("the site setup"))
+}
+
+/// Opening a terminal in a site's folder is Linux only this round.
+#[cfg(not(target_os = "linux"))]
+#[tauri::command]
+fn site_open_terminal(slug: String) -> Result<(), ErrorBody> {
+    let _ = slug;
+    Err(linux_only_this_round("Open terminal"))
+}
 
 /// Runs blocking `work` on the blocking executor, mapping both the join
 /// failure and the task's error to the wire error body.
@@ -492,6 +1290,21 @@ async fn run_blocking<T: Send + 'static>(
             )))
         })
         .and_then(|result| result.map_err(|e| body(&e)))
+}
+
+/// Runs engine `work` — async IPC steps around changes that block
+/// (downloads, file trees, the elevation prompt) — on the blocking
+/// executor, driven there by the app's runtime. A blocking-pool thread is
+/// not an async context, so `block_on` is allowed on it (tokio's
+/// `Handle::block_on` contract; checked with IPC and timers in round 25),
+/// and the async workers that serve `status` never block.
+async fn run_engine<T, F, Fut>(work: F) -> Result<T, ErrorBody>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future<Output = Result<T, Error>>,
+{
+    run_blocking(move || tauri::async_runtime::block_on(work())).await
 }
 
 /// The folders of this run; a fresh data folder is created only when an
@@ -612,6 +1425,26 @@ fn run_trust_remove() -> Result<(), Error> {
     Ok(())
 }
 
+/// The elevated half of the site setup (round 25, D32), before any GTK
+/// code: `ck_core::setup` reads the rendered block, the site store, the CA
+/// and the hosts file once each, validates all of them, and only then
+/// writes the hosts file and installs those same CA bytes. Nothing here
+/// elevates; `system_setup` launched this.
+#[cfg(target_os = "linux")]
+fn run_setup_apply(args: &ck_core::setup::SetupArgs) -> Result<(), Error> {
+    let hosts = Path::new(ck_core::hosts::HOSTS_FILE);
+    let prepared = ck_core::setup::prepare(args, hosts, &ck_certs::validate_ca_bytes)?;
+    match ck_core::setup::commit(prepared, hosts)? {
+        ck_core::hosts::ApplySummary::Applied => {
+            eprintln!("ck setup: the hosts block is in place and the CA is installed");
+        }
+        ck_core::hosts::ApplySummary::AlreadyCurrent => {
+            eprintln!("ck setup: the hosts file already holds the block; the CA is installed");
+        }
+    }
+    Ok(())
+}
+
 /// Restarts this executable with a clean child environment, then exits with
 /// the child's status. Called once, from the main thread, before any GTK
 /// code runs. The arguments pass through unchanged, so a supervisor launch
@@ -726,36 +1559,132 @@ pub fn run() -> tauri::Result<()> {
         }
         return Ok(());
     }
+    #[cfg(target_os = "linux")]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg.to_str() == Some("setup-apply"))
+    {
+        // Always the helper, like `hosts-apply`: unparseable arguments end
+        // in a message and exit code 2, never in a root-owned window.
+        let args: Vec<std::ffi::OsString> = std::env::args_os().skip(2).collect();
+        let parsed = match ck_core::setup::parse_args(&args) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                eprintln!("ck setup-apply: {error}");
+                std::process::exit(2);
+            }
+        };
+        if let Err(error) = run_setup_apply(&parsed) {
+            eprintln!("ck setup-apply: {error}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![
             app_info,
             paths_info,
             status,
-            supervisor_start,
+            services_start_all,
+            services_stop_all,
             service_start,
             service_stop,
-            supervisor_stop,
+            apply_restart,
             runtime_installed,
             runtime_install,
             runtime_update,
-            runtime_use,
             runtime_uninstall,
+            catalog_available,
+            catalog_refresh,
             sites_list,
             site_add,
+            site_scaffold,
+            site_open,
+            site_open_folder,
+            site_open_terminal,
             site_line,
             site_remove,
             hosts_status,
             hosts_sync,
             trust_status,
             trust_sync,
-            trust_remove
+            trust_remove,
+            system_setup
         ])
+        .manage(Engine::new())
         .setup(|app| {
             let window = app
                 .get_webview_window("main")
                 .ok_or("window `main` is missing from tauri.conf.json")?;
             window.set_title(DISPLAY_NAME)?;
+            // The boot takes the gate here, before the window can send a
+            // command, and holds it until it is done; the window itself is
+            // never blocked.
+            let gate = Arc::clone(&app.state::<Engine>().gate).try_lock_owned()?;
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let _gate = gate;
+                let booted = match current_paths() {
+                    Ok(paths) => run_engine(move || async move { engine_boot(&paths).await }).await,
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = booted {
+                    handle.state::<Engine>().set_boot_error(Some(error));
+                }
+            });
             Ok(())
         })
         .run(tauri::generate_context!())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    /// Open terminal looks only in absolute `PATH` folders, for an
+    /// executable file, so a planted program in the site's folder (a
+    /// relative or empty entry) is never the one found.
+    #[test]
+    fn a_terminal_is_found_only_in_absolute_path_folders() {
+        let root = std::env::temp_dir().join(format!("ck-desktop-find-{}", std::process::id()));
+        let bin = root.join("bin");
+        let other = root.join("other");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let tool = bin.join("konsole");
+        std::fs::write(&tool, b"").unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let plain = other.join("konsole");
+        std::fs::write(&plain, b"").unwrap();
+        std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        // A relative entry that does lead to an executable `konsole`.
+        let planted = root.join("planted");
+        std::fs::create_dir_all(&planted).unwrap();
+        let fake = planted.join("konsole");
+        std::fs::write(&fake, b"").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        let up = PathBuf::from("../".repeat(cwd.components().count()));
+        let relative = up.join(planted.strip_prefix("/").unwrap());
+        assert!(relative.is_relative() && relative.join("konsole").is_file());
+
+        let search = std::env::join_paths([
+            Path::new(""),
+            relative.as_path(),
+            other.as_path(),
+            bin.as_path(),
+        ])
+        .unwrap();
+        assert_eq!(find_program("konsole", Some(&search)), Some(tool));
+        assert_eq!(find_program("konsole", None), None);
+        let only_relative = std::env::join_paths([relative.as_path()]).unwrap();
+        assert_eq!(find_program("konsole", Some(&only_relative)), None);
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }

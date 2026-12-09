@@ -1,0 +1,167 @@
+import { describe, expect, test } from 'vitest';
+import type { InstalledInfo, ServiceInfo, SiteInfo } from '../bridge';
+import { createFlow, failedStep, isDone, runFlow, type FlowBridge } from './addSiteFlow';
+
+const request = {
+  slug: 'myapp',
+  root: '/code/myapp',
+  phpLine: '8.4',
+  frontController: true,
+  starter: false,
+};
+
+function site(slug: string, root: string): SiteInfo {
+  return {
+    slug,
+    domain: `${slug}.test`,
+    url: `https://${slug}.test:8443/`,
+    root,
+    php_line: '8.4',
+    php_installed: true,
+    front_controller: true,
+    certificate_expires: null,
+  };
+}
+
+function running(id: string): ServiceInfo {
+  return { id, state: 'running', pid: 1, port: 1, since: null, protected: false };
+}
+
+/** A fake app core that records each call and can fail a named call once. */
+function fakeBridge(options: { installed?: InstalledInfo[]; failOnce?: string } = {}) {
+  const calls: string[] = [];
+  const installed = [...(options.installed ?? [])];
+  const sites: SiteInfo[] = [];
+  let failOnce = options.failOnce;
+  const call = (name: string) => {
+    calls.push(name);
+    if (failOnce === name) {
+      failOnce = undefined;
+      throw new Error(`${name} went wrong`);
+    }
+  };
+  const bridge: FlowBridge = {
+    sites: async () => [...sites],
+    siteAdd: async (slug, root) => {
+      call(`siteAdd ${slug}`);
+      sites.push(site(slug, root));
+      return site(slug, root);
+    },
+    siteScaffold: async (slug, root) => {
+      call(`siteScaffold ${slug}`);
+      sites.push(site(slug, root));
+      return site(slug, root);
+    },
+    installed: async () => [...installed],
+    catalog: async () => null,
+    refreshCatalog: async () => ({
+      sequence: 1,
+      expires: 0,
+      expired: false,
+      age_seconds: 0,
+      updates: [],
+      runtimes: ['8.4.9-ck1', '8.4.10-ck1', '8.5.1-ck1'].map((version) => ({
+        name: 'php',
+        version,
+        license: 'PHP-3.01',
+        installed: false,
+        selected: false,
+      })),
+    }),
+    installRuntime: async (name, version) => {
+      call(`install ${name} ${version ?? 'newest'}`);
+      const resolved = version ?? '1.30.8-ck2';
+      installed.push({ name, version: resolved, selected: true });
+      return { name, version: resolved, outcome: 'installed', path: '' };
+    },
+    systemSetup: async () => {
+      call('systemSetup');
+      return { hosts: 'synced', trust: 'synced', elevated: true, failed: [] };
+    },
+    applyRestart: async () => {
+      call('applyRestart');
+      return { supervisor_was_running: true, restarted: [], failed: [], services: [] };
+    },
+    startAll: async () => {
+      call('startAll');
+      return {
+        supervisor: null,
+        services: [running('nginx'), running('php-8-4')],
+        boot_error: null,
+      };
+    },
+  };
+  return { bridge, calls };
+}
+
+describe('the Add site flow', () => {
+  test('saves, installs only what is missing, sets up once and starts the services', async () => {
+    const { bridge, calls } = fakeBridge();
+    const state = await runFlow(createFlow(request), bridge);
+    expect(isDone(state)).toBe(true);
+    expect(state.site?.domain).toBe('myapp.test');
+    expect(calls).toEqual([
+      'siteAdd myapp',
+      'install nginx newest',
+      // The newest patch of the chosen line, not the newest PHP.
+      'install php 8.4.10-ck1',
+      'systemSetup',
+      'applyRestart',
+      'startAll',
+    ]);
+  });
+
+  test('installs nothing when Nginx and the line are already on disk', async () => {
+    const { bridge, calls } = fakeBridge({
+      installed: [
+        { name: 'nginx', version: '1.30.8-ck1', selected: true },
+        { name: 'php', version: '8.4.9-ck1', selected: true },
+      ],
+    });
+    const state = await runFlow(createFlow({ ...request, starter: true }), bridge);
+    expect(calls).toEqual(['siteScaffold myapp', 'systemSetup', 'applyRestart', 'startAll']);
+    expect(state.steps.find((step) => step.id === 'install')?.note).toContain('already');
+  });
+
+  test('a failed step stops the flow, and Retry resumes from it', async () => {
+    const { bridge, calls } = fakeBridge({ failOnce: 'systemSetup' });
+    const failed = await runFlow(createFlow(request), bridge);
+    expect(failedStep(failed)?.id).toBe('setup');
+    expect(failedStep(failed)?.error?.text).toBe('SystemSetup went wrong.');
+    expect(failed.steps.map((step) => step.status)).toEqual(['done', 'done', 'failed', 'pending']);
+
+    calls.length = 0;
+    const retried = await runFlow(failed, bridge);
+    expect(isDone(retried)).toBe(true);
+    expect(calls).toEqual(['systemSetup', 'applyRestart', 'startAll']);
+  });
+
+  test('a rerun from the start finds the saved site and the installed runtimes', async () => {
+    const { bridge, calls } = fakeBridge();
+    await runFlow(createFlow(request), bridge);
+    calls.length = 0;
+    const again = await runFlow(createFlow(request), bridge);
+    expect(isDone(again)).toBe(true);
+    expect(calls).toEqual(['systemSetup', 'applyRestart', 'startAll']);
+  });
+
+  test('a name already used by another folder fails the save step', async () => {
+    const { bridge } = fakeBridge();
+    await runFlow(createFlow(request), bridge);
+    const other = await runFlow(createFlow({ ...request, root: '/code/other' }), bridge);
+    expect(failedStep(other)?.id).toBe('save');
+    expect(failedStep(other)?.error?.details).toContain('already uses /code/myapp');
+  });
+
+  test('a service that is not running after Start all fails the last step', async () => {
+    const { bridge } = fakeBridge();
+    bridge.startAll = async () => ({
+      supervisor: null,
+      services: [running('nginx')],
+      boot_error: null,
+    });
+    const state = await runFlow(createFlow(request), bridge);
+    expect(failedStep(state)?.id).toBe('restart');
+    expect(failedStep(state)?.error?.details).toContain('php-8-4 did not start');
+  });
+});

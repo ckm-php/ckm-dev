@@ -2,7 +2,8 @@ import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { App } from './App';
 import { getBridge } from './bridge';
-import './app.css';
+import { ConfirmProvider, ToastProvider } from './components';
+import './styles/index.css';
 
 const rootElement = document.getElementById('root');
 if (!rootElement) {
@@ -13,6 +14,10 @@ const { bridge, isMock } = await getBridge();
 
 createRoot(rootElement).render(
   <StrictMode>
-    <App bridge={bridge} isMock={isMock} />
+    <ToastProvider>
+      <ConfirmProvider>
+        <App bridge={bridge} isMock={isMock} />
+      </ConfirmProvider>
+    </ToastProvider>
   </StrictMode>,
 );

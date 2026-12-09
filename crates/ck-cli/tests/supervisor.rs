@@ -13,7 +13,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use ck_core::ErrorCode;
-use ck_core::service::{ServiceId, ServiceState};
+use ck_core::service::{ServiceId, ServiceState, desired};
 
 use support::{Proc, Program, TestProfile, dummy, free_ports, hold_port, wait_until};
 
@@ -52,13 +52,23 @@ fn start_spawns_one_supervisor_and_supervisor_stop_ends_everything() {
         assert_eq!((now.state, now.pid), (ServiceState::Running, started.pid));
     }
     let supervisor = profile.process(supervisor, Program::Ck);
-    let two = profile.process(
+    let two_service = profile.process(
         two.pid.expect("a running service has a pid"),
         Program::TestService,
     );
 
+    // The supervisor records what the user left running (round 25).
+    let mut wanted = desired::load(profile.paths()).unwrap().expect("written");
+    wanted.sort();
+    assert_eq!(wanted, [one.id.clone(), two.id.clone()]);
+
     let stopped = profile.stop("one");
     assert_eq!((stopped.state, stopped.pid), (ServiceState::Stopped, None));
+    let left_running = vec![two.id.clone()];
+    assert_eq!(
+        desired::load(profile.paths()).unwrap(),
+        Some(left_running.clone())
+    );
 
     // Before `supervisor stop`, which it would otherwise start again.
     profile.fails(&["start", "unknown", "--json"], ErrorCode::UnknownService);
@@ -66,9 +76,11 @@ fn start_spawns_one_supervisor_and_supervisor_stop_ends_everything() {
     let stopped = profile.ok(&["supervisor", "stop", "--json"]);
     assert_eq!(stopped["was_running"].as_bool(), Some(true), "{stopped}");
     wait_until(EXIT_WAIT, "the supervisor and its service to exit", || {
-        !supervisor.is_alive() && !two.is_alive()
+        !supervisor.is_alive() && !two_service.is_alive()
     });
     assert_eq!(profile.status().supervisor, None);
+    // Shutdown stops every service but leaves the list for the next launch.
+    assert_eq!(desired::load(profile.paths()).unwrap(), Some(left_running));
 }
 
 #[test]
@@ -643,4 +655,35 @@ fn a_service_that_exits_while_starting_fails_the_start() {
     profile.fails(&["start", "svc", "--json"], ErrorCode::StartFailed);
     let service = profile.status().service("svc");
     assert_eq!((service.state, service.pid), (ServiceState::Failed, None));
+}
+
+/// `ck use` changes a PHP selection while the engine runs: it stops the
+/// supervisor (whose instance lock the change takes), makes the change,
+/// starts a new supervisor and brings back what was running.
+#[cfg(unix)]
+#[test]
+fn a_runtime_change_stops_the_engine_around_it_and_brings_back_what_ran() {
+    use ck_core::catalog::schema::{RuntimeName, RuntimeVersion};
+
+    let [port] = free_ports();
+    let profile = TestProfile::new(vec![dummy("one", port)]);
+    let one = profile.start("one");
+    assert_eq!(one.state, ServiceState::Running, "{one:?}");
+    let before = profile.status().supervisor.expect("a supervisor runs");
+    // A PHP patch on disk, as an install leaves it.
+    let php = RuntimeName::new("php").unwrap();
+    let version = RuntimeVersion::new("8.5.12-ck1").unwrap();
+    fs::create_dir_all(profile.paths().runtime_dir(&php, &version)).unwrap();
+
+    let changed = profile.ok(&["use", "php", "8.5.12-ck1", "--json"]);
+
+    assert_eq!(changed["outcome"].as_str(), Some("selected"), "{changed}");
+    assert_eq!(
+        fs::read_to_string(profile.paths().state_dir().join("php-8.5.active")).unwrap(),
+        "8.5.12-ck1\n"
+    );
+    let after = profile.status();
+    let supervisor = after.supervisor.expect("the supervisor is back");
+    assert_ne!(supervisor, before, "a new supervisor read the change");
+    assert_eq!(after.service("one").state, ServiceState::Running);
 }

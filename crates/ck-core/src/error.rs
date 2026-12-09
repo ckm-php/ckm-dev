@@ -215,9 +215,31 @@ pub enum Error {
     #[error("{name} {version} is not installed")]
     NotInstalled { name: String, version: String },
 
+    /// Apply & restart failed after it had stopped the supervisor (or while
+    /// stopping it). `running` is what was running before, so the window
+    /// and `ck apply` can say exactly what is down now; the code is the
+    /// underlying error's.
+    #[error(
+        "{source} (the restart stopped partway; running before it: {})",
+        service_list(.running)
+    )]
+    RestartInterrupted {
+        running: Vec<String>,
+        source: Box<Error>,
+    },
+
     /// Any other failure, with its context in the message.
     #[error("{0}")]
     Internal(String),
+}
+
+/// `a, b` for an error message, or `none`.
+fn service_list(services: &[String]) -> String {
+    if services.is_empty() {
+        "none".to_owned()
+    } else {
+        services.join(", ")
+    }
 }
 
 /// `text` from outside the app (a signed payload's parse error, an archive
@@ -253,6 +275,7 @@ impl Error {
             Self::Busy { .. } => ErrorCode::Busy,
             Self::VersionMismatch { .. } => ErrorCode::VersionMismatch,
             Self::Remote { code, .. } => *code,
+            Self::RestartInterrupted { source, .. } => source.code(),
             Self::FrameTooLarge { .. } | Self::FrameTruncated | Self::Malformed(_) => {
                 ErrorCode::BadRequest
             }

@@ -726,15 +726,23 @@ mod tests {
         // Simulate a profile created by M3a, with no saved selection.
         setup.install(old).unwrap();
         assert_selected(old);
-        service.install("php", staged, || at(NOW)).unwrap();
-        assert_selected(old);
-        assert!(uninstall_php(&setup.paths, "php", old).is_err());
-
+        // One patch per line (round 25): a second is refused before any
+        // request, and the update path is named.
         let requests = setup.requests();
+        let refused = service.install("php", staged, || at(NOW)).unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .contains("php 8.5.12-ck1 is already installed; update it instead"),
+            "{refused}"
+        );
+        assert_selected(old);
+
         assert!(service.update("php", "8.4.2-ck1", || at(NOW)).is_err());
         assert_eq!(setup.requests(), requests);
-        service.update("php", staged, || at(EXPIRES)).unwrap();
+        service.update("php", staged, || at(NOW)).unwrap();
         assert_selected(staged);
+        let requests = setup.requests();
         assert!(service.update("php", old, || at(NOW)).is_err());
         assert_eq!(setup.requests(), requests);
 
@@ -744,6 +752,7 @@ mod tests {
             .reply(&latest_url, FakeReply::ok(Vec::new()));
         assert!(service.update("php", latest, || at(NOW)).is_err());
         assert_selected(staged);
+        assert!(crate::runtime::pending(&setup.paths).unwrap().is_empty());
         setup
             .transport
             .reply(&latest_url, FakeReply::ok(archive(latest)));
@@ -810,11 +819,16 @@ mod tests {
             assert_eq!(selected, [ver(version)]);
         };
 
-        // An old profile with no selection runs its newest mysql (8.4.13.1).
         service.install("mysql", old, || at(NOW)).unwrap();
-        // A second install pins the running version first, like Nginx: the
-        // newer binary never silently takes over the same databases.
-        service.install("mysql", new, || at(NOW)).unwrap();
+        // One MySQL (round 25): a second install is refused, so the newer
+        // binary never silently takes over the same databases.
+        let refused = service.install("mysql", new, || at(NOW)).unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .contains("mysql 8.4.13-ck1 is already installed; update it instead"),
+            "{refused}"
+        );
         verify_selected(old);
         // Update installs the newer four-part version and selects it.
         service.update("mysql", new, || at(NOW)).unwrap();
@@ -842,6 +856,170 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn another_php_line_installs_beside_the_first() {
+        let _spawns = test_support::spawn_guard();
+        let setup = Setup::new(&[("8.5.12-ck1", archive("85")), ("8.4.2-ck1", archive("84"))]);
+        setup.install("8.5.12-ck1").unwrap();
+        let outcome = setup
+            .runtime_service()
+            .install("php", "8.4.2-ck1", || at(NOW))
+            .unwrap();
+        assert!(
+            matches!(outcome, InstallOutcome::Installed(_)),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            setup.runtime_service().installed().unwrap(),
+            installed_php(&["8.4.2-ck1", "8.5.12-ck1"])
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_update_rolls_back_to_the_old_selection_or_finishes_without_it() {
+        use crate::runtime::{finish, pending, prune_extras, rollback, uninstall};
+        use crate::supervisor::registry;
+
+        let _spawns = test_support::spawn_guard();
+        let old = "1.30.8-ck1";
+        let new = "1.30.8-ck2";
+        let nginx = RuntimeName::new("nginx").unwrap();
+        let setup = Setup::for_runtime("nginx", &[(old, archive(old)), (new, archive(new))]);
+        let service = setup.runtime_service();
+        let selection = registry::selection_path(&setup.paths, "nginx");
+        service.install("nginx", old, || at(NOW)).unwrap();
+
+        let update = service
+            .begin_update("nginx", new, || at(NOW))
+            .unwrap()
+            .expect("a newer version is an update");
+        assert_eq!((update.previous.as_str(), update.next.as_str()), (old, new));
+        assert!(update.installed_next);
+        assert_eq!(update.service_id().unwrap().as_str(), "nginx");
+        assert_eq!(fs::read_to_string(&selection).unwrap(), format!("{new}\n"));
+        // The marker is what a crash leaves for the next launch.
+        assert_eq!(
+            pending(&setup.paths).unwrap(),
+            std::slice::from_ref(&update)
+        );
+        // Neither a second update nor the cleanup touches a pending slot,
+        // and the old version, no longer selected, stays for the rollback.
+        assert!(service.begin_update("nginx", new, || at(NOW)).is_err());
+        assert!(prune_extras(&setup.paths, &[]).unwrap().is_empty());
+        let err = uninstall(&setup.paths, "nginx", old).unwrap_err();
+        assert!(err.to_string().contains("unfinished update"), "{err}");
+
+        // A failed check: the old selection comes back first, then the new
+        // folder goes. A second rollback finds nothing left to do.
+        rollback(&setup.paths, &update).unwrap();
+        assert_eq!(fs::read_to_string(&selection).unwrap(), format!("{old}\n"));
+        assert!(setup.paths.runtime_dir(&nginx, &ver(old)).is_dir());
+        assert!(is_gone(&setup.paths.runtime_dir(&nginx, &ver(new))));
+        assert!(pending(&setup.paths).unwrap().is_empty());
+        rollback(&setup.paths, &update).unwrap();
+        // The old version runs again, so finishing would remove it: refused.
+        assert!(finish(&setup.paths, &update).is_err());
+        assert!(setup.paths.runtime_dir(&nginx, &ver(old)).is_dir());
+
+        // A passed check: the old version goes, the new one stays selected.
+        let update = service
+            .begin_update("nginx", new, || at(NOW))
+            .unwrap()
+            .unwrap();
+        finish(&setup.paths, &update).unwrap();
+        finish(&setup.paths, &update).unwrap();
+        assert_eq!(fs::read_to_string(&selection).unwrap(), format!("{new}\n"));
+        assert!(is_gone(&setup.paths.runtime_dir(&nginx, &ver(old))));
+        assert!(pending(&setup.paths).unwrap().is_empty());
+    }
+
+    /// A PHP patch that was already on disk before the update is the
+    /// user's: a rollback selects the old patch again and leaves it.
+    #[cfg(unix)]
+    #[test]
+    fn a_rollback_keeps_a_php_patch_the_update_did_not_install() {
+        use crate::runtime::{pending, rollback, select};
+
+        let _spawns = test_support::spawn_guard();
+        let old = "8.5.12-ck1";
+        let new = "8.5.13-ck1";
+        let setup = Setup::new(&[(old, archive(old)), (new, archive(new))]);
+        // Two patches from before round 25, the older one selected.
+        setup.install(old).unwrap();
+        setup.install(new).unwrap();
+        select(&setup.paths, "php", old).unwrap();
+        let requests = setup.requests();
+
+        let update = setup
+            .runtime_service()
+            .begin_update("php", new, || at(NOW))
+            .unwrap()
+            .unwrap();
+        assert!(!update.installed_next);
+        assert_eq!(setup.requests(), requests, "nothing was downloaded");
+        rollback(&setup.paths, &update).unwrap();
+        let selection = crate::config::php_selection_path(&setup.paths, "8.5");
+        assert_eq!(fs::read_to_string(selection).unwrap(), format!("{old}\n"));
+        assert_eq!(
+            setup.runtime_service().installed().unwrap(),
+            installed_php(&[old, new])
+        );
+        assert!(pending(&setup.paths).unwrap().is_empty());
+    }
+
+    /// Nginx and MySQL install their newest catalog version when none is
+    /// named; PHP needs a version, refused before any request.
+    #[cfg(unix)]
+    #[test]
+    fn a_version_less_install_takes_the_newest_nginx_and_refuses_php() {
+        let _spawns = test_support::spawn_guard();
+        let setup = Setup::for_runtime(
+            "nginx",
+            &[
+                ("1.30.8-ck1", archive("ck1")),
+                ("1.30.8-ck2", archive("ck2")),
+            ],
+        );
+        let service = setup.runtime_service();
+        let refused = service.install_newest("php", || at(NOW)).unwrap_err();
+        assert!(refused.to_string().contains("needs a version"), "{refused}");
+        assert_eq!(setup.requests(), 0);
+
+        let (version, outcome) = service.install_newest("nginx", || at(NOW)).unwrap();
+        assert_eq!(version.as_str(), "1.30.8-ck2");
+        assert!(
+            matches!(outcome, InstallOutcome::Installed(_)),
+            "{outcome:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_mysql_update_stays_within_its_line() {
+        use crate::runtime::pending;
+
+        let _spawns = test_support::spawn_guard();
+        let old = "8.4.13-ck1";
+        let setup = Setup::for_runtime(
+            "mysql",
+            &[(old, archive(old)), ("9.1.0-ck1", archive("9.1"))],
+        );
+        let service = setup.runtime_service();
+        service.install("mysql", old, || at(NOW)).unwrap();
+        let requests = setup.requests();
+        let refused = service
+            .begin_update("mysql", "9.1.0-ck1", || at(NOW))
+            .unwrap_err();
+        assert!(
+            refused.to_string().contains("within the 8.4 line"),
+            "{refused}"
+        );
+        assert_eq!(setup.requests(), requests);
+        assert!(pending(&setup.paths).unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn php_maintenance_refuses_a_busy_supervisor_or_a_leftover_service_record() {
         use crate::runtime::{select as select_php, uninstall as uninstall_php};
         use crate::service::ServiceId;
@@ -856,7 +1034,7 @@ mod tests {
             result
                 .unwrap_err()
                 .to_string()
-                .contains("ck supervisor stop")
+                .contains("engine is running, so nothing was changed")
         );
         assert_eq!(setup.requests(), 0);
         drop(lock);

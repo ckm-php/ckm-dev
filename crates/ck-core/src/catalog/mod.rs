@@ -16,6 +16,7 @@
 //! folders. App code passes [`Trust::release`]; tests pass their own keys.
 
 pub mod envelope;
+pub mod listing;
 pub mod schema;
 pub mod state;
 pub mod trust;

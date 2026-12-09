@@ -1,0 +1,96 @@
+/**
+ * The Add-site form's helpers: a site name from the chosen folder, the
+ * name check, and the PHP choices. The name rule mirrors
+ * `ck_core::site::validate_slug`, which stays the authority: the window
+ * only checks early so the user sees the problem before pressing Add.
+ */
+
+const MAX_SLUG = 63;
+
+/** Folder names that are a project's web root, not its name (`myapp/public` is `myapp`). */
+const WEB_ROOT_NAMES = new Set(['public', 'public_html', 'web', 'www', 'htdocs']);
+
+/** Why a name is refused, or null when the core would accept it. */
+export function slugProblem(slug: string): string | null {
+  if (slug.length === 0) {
+    return 'Give the site a name.';
+  }
+  if (slug.length > MAX_SLUG) {
+    return 'The name is longer than 63 characters.';
+  }
+  if (!/^[a-z0-9-]+$/.test(slug)) {
+    return 'Use only a-z, 0-9 and -.';
+  }
+  if (slug.startsWith('-') || slug.endsWith('-')) {
+    return 'The name cannot start or end with -.';
+  }
+  if (slug === 'localhost') {
+    return 'The name localhost is reserved.';
+  }
+  return null;
+}
+
+/** Turns any text into a name the core accepts, or `''` when nothing usable is left. */
+export function toSlug(text: string): string {
+  const slug = text
+    .normalize('NFKD')
+    .replace(/[̀-ͯ]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, MAX_SLUG)
+    .replace(/-+$/, '');
+  return slugProblem(slug) === null ? slug : '';
+}
+
+/**
+ * The site name a chosen folder suggests: its last folder name, or the one
+ * above it when the last is a web root such as `public`.
+ */
+export function slugFromFolder(path: string): string {
+  const parts = path.split(/[/\\]+/).filter((part) => part.length > 0);
+  let name = parts[parts.length - 1] ?? '';
+  if (WEB_ROOT_NAMES.has(name.toLowerCase()) && parts.length > 1) {
+    name = parts[parts.length - 2];
+  }
+  return toSlug(name);
+}
+
+/** The PHP line of a version: `8.5.13-ck1` is `8.5`. */
+export function phpLineOf(version: string): string {
+  return version.split('.').slice(0, 2).join('.');
+}
+
+/** Orders PHP lines newest first: `8.10` comes before `8.9`. */
+function newestLineFirst(a: string, b: string): number {
+  const [majorA = 0, minorA = 0] = a.split('.').map(Number);
+  const [majorB = 0, minorB = 0] = b.split('.').map(Number);
+  return majorB - majorA || minorB - minorA;
+}
+
+export interface PhpChoice {
+  line: string;
+  label: string;
+  /** False when choosing it makes Add install the line first. */
+  installed: boolean;
+}
+
+/**
+ * The PHP version select's options, newest first: every installed line,
+ * then each line the catalog offers that is not installed yet, marked so the
+ * user knows Add installs it.
+ */
+export function phpChoices(installedLines: string[], catalogLines: string[]): PhpChoice[] {
+  const installed = new Set(installedLines);
+  const all = [...new Set([...installedLines, ...catalogLines])].sort(newestLineFirst);
+  return all.map((line) =>
+    installed.has(line)
+      ? { line, label: `PHP ${line}`, installed: true }
+      : { line, label: `PHP ${line} (will be installed)`, installed: false },
+  );
+}
+
+/** The choice the form starts on: the newest installed line, else the newest offered. */
+export function defaultPhpLine(choices: PhpChoice[]): string {
+  return (choices.find((choice) => choice.installed) ?? choices[0])?.line ?? '';
+}

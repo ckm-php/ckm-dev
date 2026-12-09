@@ -1,6 +1,6 @@
 # Catalog
 
-The runtime catalog lists every file ckm-dev downloads: the exact URL, SHA256, size, version, OS and CPU of each (D3). The owner signs it offline, and it is published on GitHub Releases (D6, D25). The app checks it with `ck_core::catalog` (see "Runtime catalog and downloader" in `docs/ARCHITECTURE.md`).
+The runtime catalog lists every file ckm-dev downloads: the exact URL, SHA256, size, version, OS and CPU of each (D3). The owner signs it offline, and it is published on GitHub Releases (D6, D25). The app checks it with `ck_core::catalog`.
 
 Where everything lives:
 
@@ -27,7 +27,7 @@ Catalog sequence 1 is published. The owner's two public keys are compiled into `
 
 ## Format
 
-The format and the app's checks below were built in M1b (round 7) and confirmed by the owner on 2026-11-19 (`docs/plans/round-7.md`).
+The format and the app's checks below were built in M1b (round 7) and confirmed by the owner on 2026-11-19.
 
 There is one published file per schema, `catalog-v1.json`. It is a single JSON envelope, with no detached signature file:
 

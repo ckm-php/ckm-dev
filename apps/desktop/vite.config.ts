@@ -18,6 +18,8 @@ export default defineConfig(({ mode }) => ({
   build: {
     outDir: 'dist',
     emptyOutDir: true,
+    // Never inline assets: an inlined font becomes a `data:` URL, which the strict CSP blocks.
+    assetsInlineLimit: 0,
   },
   test: {
     // Relative to `root`; keeps Vitest away from the Playwright specs in ui/e2e.

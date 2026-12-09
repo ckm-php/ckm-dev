@@ -1,7 +1,3 @@
-.claude
-docs
-AGENTS.md
-CLAUDE.md
 target/
 node_modules/
 dist/

@@ -4,21 +4,36 @@ import { mockBridge } from './mock';
 // The mock keeps module-level state; the flows below build on each other so
 // the whole surface is covered once, then the additions are cleaned up.
 afterAll(async () => {
-  await mockBridge.stopSupervisor();
-  await mockBridge.uninstallRuntime('php', '8.5.14-ck1').catch(() => undefined);
+  await mockBridge.stopAll();
+  await mockBridge.uninstallRuntime('mysql', '8.4.13.1-ck1').catch(() => undefined);
 });
 
 describe('the mock bridge', () => {
-  test('reports no supervisor and no rows while nothing runs', async () => {
+  test('reports no engine and no rows while nothing runs', async () => {
     const status = await mockBridge.status();
     expect(status.supervisor).toBeNull();
     expect(status.services).toEqual([]);
+    expect(status.boot_error).toBeNull();
   });
 
-  test('starting the supervisor registers the installed services, stopped', async () => {
-    const status = await mockBridge.startSupervisor();
+  test('Stop all with no engine starts nothing', async () => {
+    const status = await mockBridge.stopAll();
+    expect(status.supervisor).toBeNull();
+  });
+
+  test('Start all starts the engine and what the sites need', async () => {
+    // No sites yet: the database and the front door only, not the PHP line.
+    const status = await mockBridge.startAll();
     expect(status.supervisor?.pid).toBeGreaterThan(0);
-    expect(status.services.map((service) => service.id).sort()).toEqual(['nginx', 'php-8-5']);
+    const state = (id: string) => status.services.find((service) => service.id === id)?.state;
+    expect(state('nginx')).toBe('running');
+    expect(state('php-8-5')).toBe('stopped');
+  });
+
+  test('Stop all stops every service and leaves the engine running', async () => {
+    await mockBridge.startService('php-8-5');
+    const status = await mockBridge.stopAll();
+    expect(status.supervisor).not.toBeNull();
     expect(status.services.every((service) => service.state === 'stopped')).toBe(true);
   });
 
@@ -27,41 +42,9 @@ describe('the mock bridge', () => {
     expect(started.state).toBe('running');
     expect(started.pid).toBeGreaterThan(0);
 
-    const running = await mockBridge.status();
-    expect(running.services.find((service) => service.id === 'nginx')?.state).toBe('running');
-
     const stopped = await mockBridge.stopService('nginx');
     expect(stopped.state).toBe('stopped');
     expect(stopped.pid).toBeNull();
-  });
-
-  test('stopping the supervisor empties the rows until it is started again', async () => {
-    expect(await mockBridge.stopSupervisor()).toBe(true);
-    const down = await mockBridge.status();
-    expect(down.supervisor).toBeNull();
-    expect(down.services).toEqual([]);
-
-    await mockBridge.startSupervisor();
-    const up = await mockBridge.status();
-    expect(up.services.every((service) => service.state === 'stopped')).toBe(true);
-  });
-
-  test('starting a service while no supervisor runs starts it first', async () => {
-    await mockBridge.stopSupervisor();
-    const started = await mockBridge.startService('php-8-5');
-    expect(started.state).toBe('running');
-    const status = await mockBridge.status();
-    expect(status.supervisor).not.toBeNull();
-    await mockBridge.stopService('php-8-5');
-  });
-
-  test('maintenance refuses while the supervisor runs', async () => {
-    // The previous test left the supervisor running.
-    await expect(mockBridge.useRuntime('php', '8.5.13-ck1')).rejects.toThrow(/stopped supervisor/);
-    await expect(mockBridge.uninstallRuntime('php', '8.5.13-ck1')).rejects.toThrow(
-      /stopped supervisor/,
-    );
-    expect(await mockBridge.stopSupervisor()).toBe(true);
   });
 
   test('lists the installed runtimes with their selected badges', async () => {
@@ -70,59 +53,50 @@ describe('the mock bridge', () => {
     expect(installed).toContainEqual({ name: 'nginx', version: '1.30.8-ck1', selected: true });
   });
 
-  test('installs a version without selecting it', async () => {
-    const result = await mockBridge.installRuntime('php', '8.5.14-ck1');
-    expect(result.outcome).toBe('installed');
-
-    const staged = await mockBridge.installed();
-    expect(staged).toContainEqual({ name: 'php', version: '8.5.14-ck1', selected: false });
-    expect(staged).toContainEqual({ name: 'php', version: '8.5.13-ck1', selected: true });
+  test('a second version of a slot is refused while the engine runs', async () => {
+    await expect(mockBridge.installRuntime('nginx', '1.30.8-ck2')).rejects.toThrow(
+      'nginx 1.30.8-ck1 is already installed; update it instead',
+    );
+    await expect(mockBridge.installRuntime('php', '8.5.14-ck1')).rejects.toThrow(
+      'update it instead',
+    );
+    // Another PHP line is a slot of its own, and a present version is reported as such.
+    expect((await mockBridge.installRuntime('php', '8.4.2-ck1')).outcome).toBe('installed');
+    expect((await mockBridge.installRuntime('php', '8.4.2-ck1')).outcome).toBe('already-present');
+    await mockBridge.uninstallRuntime('php', '8.4.2-ck1');
   });
 
-  test('an already installed version is reported as present', async () => {
-    const result = await mockBridge.installRuntime('php', '8.5.14-ck1');
-    expect(result.outcome).toBe('already-present');
+  test('no version installs the newest Nginx or MySQL, never PHP', async () => {
+    const result = await mockBridge.installRuntime('mysql', null);
+    expect(result).toMatchObject({ version: '8.4.13.1-ck1', outcome: 'installed' });
+    expect(await mockBridge.installed()).toContainEqual({
+      name: 'mysql',
+      version: '8.4.13.1-ck1',
+      selected: true,
+    });
+    await expect(mockBridge.installRuntime('php', null)).rejects.toThrow('needs a version');
   });
 
   test('update refuses a component with no installed version', async () => {
-    await expect(mockBridge.updateRuntime('mysql', '8.0.40-ck1')).rejects.toThrow(
-      /install it first/,
-    );
-  });
-  test('updating an installed component installs and moves the selection', async () => {
-    await mockBridge.updateRuntime('php', '8.5.14-ck1');
-    const installed = await mockBridge.installed();
-    expect(installed).toContainEqual({ name: 'php', version: '8.5.14-ck1', selected: true });
-    expect(installed).toContainEqual({ name: 'php', version: '8.5.13-ck1', selected: false });
+    await expect(mockBridge.updateRuntime('php', '8.3.9-ck1')).rejects.toThrow(/install it first/);
   });
 
-  test('use rolls the selection back', async () => {
-    await mockBridge.useRuntime('php', '8.5.13-ck1');
-    const installed = await mockBridge.installed();
-    expect(installed).toContainEqual({ name: 'php', version: '8.5.13-ck1', selected: true });
-  });
-
-  test('a selected version with siblings refuses to uninstall', async () => {
-    await expect(mockBridge.uninstallRuntime('php', '8.5.13-ck1')).rejects.toThrow(/selected/);
-  });
-
-  test('a selected version alone uninstalls, like the core permits', async () => {
-    const result = await mockBridge.uninstallRuntime('nginx', '1.30.8-ck1');
-    expect(result.outcome).toBe('uninstalled');
-    const installed = await mockBridge.installed();
-    expect(installed.find((entry) => entry.name === 'nginx')).toBeUndefined();
-    // The panel's rows refresh from the registry, so put it back.
+  test('an update replaces the old version and never moves backwards', async () => {
+    expect((await mockBridge.updateRuntime('nginx', '1.30.8-ck2')).outcome).toBe('selected');
+    const nginx = (await mockBridge.installed()).filter((row) => row.name === 'nginx');
+    expect(nginx).toEqual([{ name: 'nginx', version: '1.30.8-ck2', selected: true }]);
+    await expect(mockBridge.updateRuntime('nginx', '1.30.8-ck1')).rejects.toThrow('older');
+    expect((await mockBridge.updateRuntime('nginx', '1.30.8-ck2')).outcome).toBe('current');
+    // Put the starting state back for the catalog tests below.
+    await mockBridge.uninstallRuntime('nginx', '1.30.8-ck2');
     await mockBridge.installRuntime('nginx', '1.30.8-ck1');
-    await mockBridge.useRuntime('nginx', '1.30.8-ck1');
   });
 
-  test('an unselected version uninstalls', async () => {
-    const result = await mockBridge.uninstallRuntime('php', '8.5.14-ck1');
+  test('the only version of a slot uninstalls', async () => {
+    const result = await mockBridge.uninstallRuntime('mysql', '8.4.13.1-ck1');
     expect(result.outcome).toBe('uninstalled');
     const installed = await mockBridge.installed();
-    expect(
-      installed.find((entry) => entry.name === 'php' && entry.version === '8.5.14-ck1'),
-    ).toBeUndefined();
+    expect(installed.find((entry) => entry.name === 'mysql')).toBeUndefined();
   });
 });
 
@@ -159,6 +133,29 @@ describe('the mock bridge sites and syncs', () => {
     expect(site.php_installed).toBe(false);
   });
 
+  test('the site setup puts hosts and trust in place, then has nothing to prompt for', async () => {
+    await mockBridge.siteAdd('gamma', '/mock/gamma', '8.5', false);
+    expect(await mockBridge.systemSetup()).toEqual({
+      hosts: 'synced',
+      trust: 'synced',
+      elevated: true,
+      failed: [],
+    });
+    expect((await mockBridge.hostsStatus()).status).toBe('current');
+    expect((await mockBridge.trustStatus()).status).toBe('current');
+    expect((await mockBridge.systemSetup()).elevated).toBe(false);
+    await mockBridge.trustRemove();
+    await mockBridge.siteRemove('gamma');
+    await mockBridge.hostsSync();
+  });
+
+  test('Start all starts the PHP line a site needs', async () => {
+    await mockBridge.siteLine('alpha', '8.5');
+    const status = await mockBridge.startAll();
+    expect(status.services.find((service) => service.id === 'php-8-5')?.state).toBe('running');
+    await mockBridge.stopAll();
+  });
+
   test('removal takes the site out and the trust sync round-trips', async () => {
     expect((await mockBridge.trustStatus()).status).toBe('not_installed');
     expect((await mockBridge.trustSync()).status).toBe('synced');
@@ -168,5 +165,53 @@ describe('the mock bridge sites and syncs', () => {
     expect((await mockBridge.siteRemove('alpha')).status).toBe('removed');
     await expect(mockBridge.siteRemove('alpha')).rejects.toThrow('not in the site list');
     expect(await mockBridge.sites()).toHaveLength(0);
+  });
+});
+
+describe('the mock catalog and one-click actions', () => {
+  test('the catalog marks what is installed and selected, and names the nginx update', async () => {
+    const listing = await mockBridge.catalog();
+    expect(listing).not.toBeNull();
+    const rows = listing!.runtimes;
+    expect(rows.find((row) => row.name === 'nginx' && row.version === '1.30.8-ck2')).toMatchObject({
+      installed: false,
+      selected: false,
+    });
+    expect(rows.find((row) => row.name === 'nginx' && row.version === '1.30.8-ck1')).toMatchObject({
+      installed: true,
+      selected: true,
+    });
+    expect(listing!.updates).toEqual([
+      { name: 'nginx', installed: '1.30.8-ck1', newest: '1.30.8-ck2', newest_installed: false },
+    ]);
+  });
+
+  test('apply restart brings back exactly the running services', async () => {
+    await mockBridge.startService('nginx');
+    const result = await mockBridge.applyRestart();
+    expect(result.supervisor_was_running).toBe(true);
+    expect(result.restarted).toEqual(['nginx']);
+    expect(result.failed).toEqual([]);
+    expect(result.services.find((service) => service.id === 'nginx')?.state).toBe('running');
+    expect(result.services.find((service) => service.id === 'php-8-5')?.state).toBe('stopped');
+    await mockBridge.stopAll();
+  });
+
+  test('a scaffolded site carries a certificate date and opens over HTTPS', async () => {
+    const site = await mockBridge.siteScaffold('starter', '/mock/starter', null, false);
+    expect(site.certificate_expires).toBe(1_924_905_600);
+    expect(site.url).toBe('https://starter.test:8443/');
+    expect(await mockBridge.siteOpen('starter')).toBe('https://starter.test:8443/');
+    await expect(mockBridge.siteOpen('absent')).rejects.toThrow('not in the site list');
+    await expect(mockBridge.siteOpenFolder('starter')).resolves.toBeUndefined();
+    await expect(mockBridge.siteOpenTerminal('absent')).rejects.toThrow('not in the site list');
+    await mockBridge.siteRemove('starter');
+  });
+
+  test('the trust status names each store', async () => {
+    const info = await mockBridge.trustStatus();
+    expect(info.status).toBe('not_installed');
+    expect(info.stores.nss).toEqual([{ label: 'browsers', status: 'not_installed' }]);
+    expect(info.stores.firefox_profiles.profiles).toBe(1);
   });
 });

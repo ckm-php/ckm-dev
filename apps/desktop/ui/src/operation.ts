@@ -1,3 +1,12 @@
+import type {
+  ApplyResult,
+  CatalogRow,
+  CatalogUpdate,
+  StoreFailure,
+  TrustInfo,
+  TrustStores,
+} from './bridge';
+
 /** The wording of the active-operation line, so tests can pin it. */
 
 export type OperationVerb = 'Installing' | 'Updating' | 'Selecting' | 'Removing';
@@ -49,4 +58,206 @@ export function syncStatusLine(kind: 'hosts' | 'trust', status: string): string 
     default:
       return 'This profile’s local CA is not trusted yet; trust it once to make HTTPS on 8443 work.';
   }
+}
+
+/** `under a minute old`, `3 minutes old`, `2 hours old`; the panel's age line. */
+export function catalogAgeText(seconds: number | null): string {
+  if (seconds === null) {
+    return 'not fetched yet';
+  }
+  if (seconds < 60) {
+    return 'under a minute old';
+  }
+  if (seconds < 3600) {
+    const minutes = Math.floor(seconds / 60);
+    return `${minutes} minute${minutes === 1 ? '' : 's'} old`;
+  }
+  const hours = Math.floor(seconds / 3600);
+  return `${hours} hour${hours === 1 ? '' : 's'} old`;
+}
+
+/** Dotted numbers first, then the `-ck<N>` revision, as the core orders versions. */
+export function compareVersions(a: string, b: string): number {
+  const [coreA, revisionA = '0'] = a.split('-ck');
+  const [coreB, revisionB = '0'] = b.split('-ck');
+  const numbersA = coreA.split('.').map(Number);
+  const numbersB = coreB.split('.').map(Number);
+  for (let index = 0; index < Math.max(numbersA.length, numbersB.length); index += 1) {
+    const difference = (numbersA[index] ?? 0) - (numbersB[index] ?? 0);
+    if (difference !== 0) {
+      return difference;
+    }
+  }
+  return Number(revisionA) - Number(revisionB);
+}
+
+/** The slot a version fills: Nginx and MySQL have one each, PHP one per line. */
+function slotOf(row: Pick<CatalogRow, 'name' | 'version'>): string {
+  return row.name === 'php' ? `php-${row.version.split('.').slice(0, 2).join('.')}` : row.name;
+}
+
+/**
+ * The one action a Runtimes row offers, with one version per slot (Nginx,
+ * MySQL, each PHP line):
+ * - `update` replaces the slot's version with the row's: the row an update
+ *   notice points at (even when an old PHP patch already left it on disk),
+ *   or any newer version while the slot is taken;
+ * - `install` fills an empty slot;
+ * - `null` otherwise: the version in use, an older version while the slot
+ *   is taken, or a leftover PHP patch (it can only be uninstalled).
+ */
+type RuntimeRowAction = 'install' | 'update' | null;
+
+export function runtimeRowAction(
+  row: Pick<CatalogRow, 'name' | 'version' | 'installed' | 'selected'>,
+  updates: CatalogUpdate[],
+  rows: Pick<CatalogRow, 'name' | 'version' | 'installed' | 'selected'>[],
+): RuntimeRowAction {
+  if (updates.some((item) => item.name === row.name && item.newest === row.version)) {
+    return 'update';
+  }
+  if (row.installed) {
+    return null;
+  }
+  const occupants = rows.filter(
+    (other) => other.installed && other.version !== row.version && slotOf(other) === slotOf(row),
+  );
+  if (occupants.length === 0) {
+    return 'install';
+  }
+  const current = occupants.find((other) => other.selected) ?? occupants[0];
+  return compareVersions(row.version, current.version) > 0 ? 'update' : null;
+}
+
+/** One update notice: `nginx 1.30.8-ck2 is available — Update`. */
+export function updateNotice(update: CatalogUpdate): string {
+  return `${update.name} ${update.newest} is available — Update`;
+}
+
+/**
+ * The first line Apply changes & restart shows, then one per failure. A
+ * service that did not come back is never listed as "back".
+ */
+export function applyLines(result: ApplyResult): string[] {
+  const failed = new Set(result.failed.map((failure) => failure.service));
+  const back = result.restarted.filter((service) => !failed.has(service));
+  const headline = !result.supervisor_was_running
+    ? 'CK Dev engine: started'
+    : result.restarted.length === 0
+      ? 'CK Dev engine: restarted; nothing was running'
+      : back.length === 0
+        ? 'CK Dev engine: restarted; nothing came back'
+        : `CK Dev engine: restarted; back: ${back.join(', ')}`;
+  return [
+    headline,
+    ...result.failed.map((failure) => `Could not bring back ${failure.service}: ${failure.reason}`),
+  ];
+}
+
+/** The site row's certificate badge: a real date, or the honest absence. */
+export function certificateExpiryText(expires: number | null, now = Date.now()): string {
+  if (expires === null) {
+    return 'no certificate yet';
+  }
+  const date = new Date(expires * 1000).toISOString().slice(0, 10);
+  return expires * 1000 <= now ? `certificate expired ${date}` : `certificate expires ${date}`;
+}
+
+/** One store's verdict as a word. */
+function trustWord(status: string): string {
+  switch (status) {
+    case 'current':
+      return 'current';
+    case 'needs_sync':
+      return 'needs sync';
+    case 'unknown':
+      return 'cannot be read or was refused';
+    default:
+      return 'not installed';
+  }
+}
+
+/** `a, b and c`, for a sentence. */
+function joinWords(items: string[]): string {
+  if (items.length <= 1) {
+    return items.join('');
+  }
+  return `${items.slice(0, -1).join(', ')} and ${items[items.length - 1]}`;
+}
+
+/**
+ * The trust row's sentence: what is trusted where, in the owner's words
+ * ("trusted in your browsers, missing from the system store"). Every store
+ * is named; a Firefox with no profiles is not a gap.
+ */
+export function trustSummaryText(stores: TrustStores): string {
+  const missing: string[] = [];
+  if (stores.system !== 'current') {
+    missing.push('the system store');
+  }
+  for (const store of stores.nss) {
+    if (store.status !== 'current') {
+      missing.push(store.label === 'browsers' ? 'your browsers' : store.label);
+    }
+  }
+  if (
+    stores.firefox_profiles.profiles > 0 &&
+    stores.firefox_profiles.trusted < stores.firefox_profiles.profiles
+  ) {
+    missing.push('Firefox');
+  }
+  if (missing.length === 0) {
+    return 'The CA is trusted in the system store and every browser store.';
+  }
+  const trustedSomewhere =
+    stores.system === 'current' ||
+    stores.nss.some((store) => store.status === 'current') ||
+    stores.firefox_profiles.trusted > 0;
+  return trustedSomewhere
+    ? `The CA is trusted in some stores, but not in ${joinWords(missing)}.`
+    : `The CA is not trusted yet in ${joinWords(missing)}.`;
+}
+
+/** The per-store detail under the trust sentence. */
+export function trustStoreText(stores: TrustStores): string {
+  const parts = [`system store: ${trustWord(stores.system)}`];
+  for (const store of stores.nss) {
+    parts.push(`${store.label}: ${trustWord(store.status)}`);
+  }
+  const firefox = stores.firefox_profiles;
+  parts.push(
+    firefox.profiles === 0
+      ? 'Firefox: no profile found'
+      : `Firefox: ${firefox.trusted} of ${firefox.profiles} profile(s) trust the CA`,
+  );
+  return parts.join(' · ');
+}
+
+/**
+ * Whether Remove CA has anything to take out: the system store holds a CA
+ * under our name, or any browser store or Firefox profile does. A partial
+ * or stale trust is exactly the state a user may want to clear.
+ */
+export function trustRemovable(trust: TrustInfo | null): boolean {
+  if (trust === null) {
+    return false;
+  }
+  const stores = trust.stores;
+  return (
+    stores.system !== 'not_installed' ||
+    stores.nss.some((store) => store.status === 'current' || store.status === 'needs_sync') ||
+    stores.firefox_profiles.trusted > 0
+  );
+}
+
+/**
+ * A trust sync's or removal's result: the status line, then one line per
+ * user store that could not be changed (each store is best-effort, so the
+ * others and the system store were).
+ */
+export function trustResultText(result: { status: string; failed?: StoreFailure[] }): string {
+  return [
+    syncStatusLine('trust', result.status),
+    ...(result.failed ?? []).map((failure) => `Not changed: ${failure.store}: ${failure.reason}`),
+  ].join(' ');
 }

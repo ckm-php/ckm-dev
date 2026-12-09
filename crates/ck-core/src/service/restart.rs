@@ -1,0 +1,1527 @@
+//! The engine around a change: stop the supervisor, do the change, start it
+//! again and put back exactly the services that were running.
+//!
+//! - [`apply`] is the window's Apply & restart and `ck apply`: a restart with
+//!   no change, so the stores (sites, runtime selections) are rendered.
+//! - [`around`] runs a runtime change (install, select, uninstall) with the
+//!   supervisor stopped, because those changes hold its instance lock.
+//! - [`update_in_place`] replaces a slot's version and keeps it only when
+//!   the slot's service reaches `Running` on it; otherwise the old version
+//!   comes back.
+//! - [`recover_pending`] resolves the updates an interrupted run left.
+//!
+//! Each is written against [`Session`], so tests drive it with an in-memory
+//! supervisor instead of processes. [`Live`] is the real session over the
+//! same IPC the CLI and the window use.
+//!
+//! Only services that were `Running` are remembered. A service that was
+//! `Starting` never reached a steady state and a `Failed` or `Stopped` one
+//! was not meant to be up, so neither is started behind the user's back.
+//!
+//! A preflight reads every store the new supervisor will read *before*
+//! anything stops, so a broken store is refused while every service still
+//! runs. A stop that fails while the supervisor still answers puts back what
+//! went down. Any failure after the stop began carries the remembered list
+//! ([`Error::RestartInterrupted`]), so the caller can say exactly what was
+//! running.
+
+use std::future::Future;
+use std::time::SystemTime;
+
+use crate::error::{Error, ErrorCode, Result};
+use crate::ipc::protocol::ServiceStatus;
+use crate::paths::Paths;
+use crate::runtime::{self, PendingUpdate, RuntimeService};
+use crate::service::desired;
+use crate::service::state::ServiceState;
+use crate::supervisor::lock::InstanceLock;
+use crate::{client, client::Client};
+
+/// What a restart did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestartReport {
+    /// Whether a supervisor was running before the restart.
+    pub supervisor_was_running: bool,
+    /// The services that were running, in status order, each started again.
+    /// One the new supervisor no longer registers (its runtime was
+    /// uninstalled) is left out.
+    pub restarted: Vec<String>,
+    /// The services that were running and did not come back.
+    pub failed: Vec<ServiceFailure>,
+    /// The new supervisor's status after the restart.
+    pub services: Vec<ServiceStatus>,
+}
+
+impl RestartReport {
+    /// The error for the services that did not come back, or `None` when
+    /// every one did. Its code is `start_failed`.
+    pub fn problem(&self) -> Option<Error> {
+        if self.failed.is_empty() {
+            return None;
+        }
+        Some(Error::StartFailed {
+            service: self
+                .failed
+                .iter()
+                .map(|failure| failure.service.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+            reason: format!(
+                "did not come back after the restart ({})",
+                self.failed
+                    .iter()
+                    .map(|failure| format!("{}: {}", failure.service, failure.reason))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ),
+        })
+    }
+}
+
+/// One service that was running before the restart and is not running after
+/// it, with the reason its start gave.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceFailure {
+    pub service: String,
+    pub reason: String,
+}
+
+/// What [`around`], [`update_in_place`] and [`recover_pending`] return once
+/// the supervisor was stopped: the change's own result, and what happened to
+/// the engine after it. An `Err` from those functions instead means nothing
+/// was stopped and the change never ran (a status error, a refused
+/// preflight, or a stop that failed and put back what went down).
+#[derive(Debug)]
+pub struct Around<T> {
+    /// The change's result.
+    pub work: Result<T>,
+    /// The engine after the change. `Ok(None)` when no supervisor ran before
+    /// and none was asked for: it stays stopped.
+    pub restart: Result<Option<RestartReport>>,
+}
+
+/// The updates [`recover_pending`] resolved.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Recovered {
+    /// Kept: the slot's service ran `next`, so `previous` was removed.
+    pub finished: Vec<PendingUpdate>,
+    /// Undone: `previous` is selected again.
+    pub rolled_back: Vec<PendingUpdate>,
+}
+
+/// `error`, with the engine's own trouble after it appended when there was
+/// any, for a caller that reports one message.
+pub fn with_restart_problem(error: Error, restart: &Result<Option<RestartReport>>) -> Error {
+    let problem = match restart {
+        Ok(Some(report)) => report.problem().map(|problem| problem.to_string()),
+        Ok(None) => None,
+        Err(restart) => Some(restart.to_string()),
+    };
+    match problem {
+        None => error,
+        Some(problem) => Error::Internal(format!("{error}; then the engine: {problem}")),
+    }
+}
+
+/// The supervisor operations a restart needs. [`Live`] is the real one;
+/// tests use an in-memory fake.
+pub trait Session {
+    /// The running supervisor's services, or `None` when none is running.
+    /// This never starts one.
+    fn status(&mut self) -> impl Future<Output = Result<Option<Vec<ServiceStatus>>>> + Send;
+
+    /// Reads the stores a supervisor start reads, writing nothing; an error
+    /// refuses the restart before anything stops.
+    fn preflight(&mut self) -> impl Future<Output = Result<()>> + Send;
+
+    /// Stops every service and the supervisor; `Ok(false)` when none ran.
+    fn stop_supervisor(&mut self) -> impl Future<Output = Result<bool>> + Send;
+
+    /// Starts a supervisor. It reads the service registry and the stores
+    /// itself, which is the point of the restart.
+    fn start_supervisor(&mut self) -> impl Future<Output = Result<()>> + Send;
+
+    /// Starts one registered service and returns its state once the start
+    /// finished (`Running` when it became ready).
+    fn start_service(
+        &mut self,
+        service: &str,
+    ) -> impl Future<Output = Result<ServiceStatus>> + Send;
+
+    /// Stops one registered service and returns its state after the stop.
+    fn stop_service(&mut self, service: &str)
+    -> impl Future<Output = Result<ServiceStatus>> + Send;
+}
+
+/// Reads the running set, checks the stores, stops the supervisor, starts
+/// it again, then starts each remembered service and reports the new
+/// status: [`around`] with no change and a forced start.
+///
+/// A supervisor that was not running is started (that is what "apply"
+/// means), with nothing to put back. A service that fails to come back is
+/// reported in [`RestartReport::failed`] and the other services still
+/// start. A store the new supervisor would refuse is an error before
+/// anything stops. A failure to stop or start the supervisor itself is an
+/// [`Error::RestartInterrupted`] naming what was running; when the stop
+/// failed while the supervisor still answers, the services it took down
+/// are started again first.
+pub async fn apply<S: Session + ?Sized>(session: &mut S) -> Result<RestartReport> {
+    around(session, true, || Ok(()))
+        .await?
+        .restart?
+        .ok_or_else(|| {
+            Error::Internal("the restart finished without starting the supervisor".to_owned())
+        })
+}
+
+/// Runs `work` with the supervisor stopped, then puts the engine back.
+///
+/// 1. Remembers the `Running` services.
+/// 2. When a supervisor will be started afterwards (one runs now, or
+///    `force_start`), checks the stores first; a refusal stops nothing.
+/// 3. Stops the supervisor, then runs `work`.
+/// 4. Starts the supervisor again when one ran before or `force_start`
+///    asks for it, and starts each remembered service; otherwise it stays
+///    stopped.
+///
+/// A failed `work` still gets step 4: [`Around::work`] carries its error
+/// and [`Around::restart`] the engine's state.
+pub async fn around<S, T, F>(session: &mut S, force_start: bool, work: F) -> Result<Around<T>>
+where
+    S: Session + ?Sized,
+    F: FnOnce() -> Result<T>,
+{
+    let running = remember(session).await?;
+    let start_after = force_start || running.is_some();
+    let running = running.unwrap_or_default();
+    if start_after {
+        session.preflight().await?;
+    }
+    let stopped = stop(session, &running).await?;
+    let work = work();
+    let restart = leave(session, running, start_after || stopped, stopped).await;
+    Ok(Around { work, restart })
+}
+
+/// Updates `name` to `version` in place, keeping the new version only when
+/// the slot's service reaches `Running` on it.
+///
+/// 1. Remembers the `Running` services, checks the stores, stops the
+///    supervisor.
+/// 2. [`RuntimeService::begin_update`] installs and selects `version`,
+///    recording the pending update. `Ok(None)` (already current) and a
+///    refusal just put the engine back.
+/// 3. Starts the supervisor and the slot's service (`nginx`, `mysql` or
+///    `php-<line>`); reaching `Running` through its readiness probe is the
+///    check. A service that was not running before is stopped again.
+/// 4. Passed: [`runtime::finish`] removes the old version, and the
+///    remembered services come back.
+/// 5. Failed: stops the supervisor, [`runtime::rollback`] selects the old
+///    version again and removes the new one, and the engine is put back.
+///    [`Around::work`] is an error saying the old version was kept and why;
+///    a port another program holds is named as such.
+///
+/// A supervisor that was not running before is stopped again at the end.
+/// `work` is `Ok(Some(update))` for a kept update, `Ok(None)` when
+/// `version` was already selected.
+///
+/// The services to bring back at the next launch
+/// (`state/desired-services.json`) are put back exactly as they were at
+/// the end: the check's start and stop are not the user's.
+pub async fn update_in_place<S, F>(
+    session: &mut S,
+    paths: &Paths,
+    service: &RuntimeService<'_>,
+    name: &str,
+    version: &str,
+    clock: F,
+) -> Result<Around<Option<PendingUpdate>>>
+where
+    S: Session + ?Sized,
+    F: Fn() -> SystemTime,
+{
+    let desired_before = desired::snapshot(paths)?;
+    let outcome = replace(session, paths, service, name, version, clock).await;
+    let restored = desired::restore(paths, desired_before);
+    match (outcome, restored) {
+        (Ok(mut outcome), Err(error)) => {
+            let problem = format!(
+                "the services to bring back at the next launch could not be put back: {error}"
+            );
+            outcome.work = match outcome.work {
+                Ok(_) => Err(Error::Internal(format!(
+                    "{name} {version} runs, but {problem}"
+                ))),
+                Err(work) => Err(Error::Internal(format!("{work}; {problem}"))),
+            };
+            Ok(outcome)
+        }
+        (outcome, _) => outcome,
+    }
+}
+
+/// [`update_in_place`] without the desired-services snapshot.
+async fn replace<S, F>(
+    session: &mut S,
+    paths: &Paths,
+    service: &RuntimeService<'_>,
+    name: &str,
+    version: &str,
+    clock: F,
+) -> Result<Around<Option<PendingUpdate>>>
+where
+    S: Session + ?Sized,
+    F: Fn() -> SystemTime,
+{
+    let running = remember(session).await?;
+    let had_supervisor = running.is_some();
+    let running = running.unwrap_or_default();
+    session.preflight().await?;
+    let stopped = stop(session, &running).await?;
+    let was_running = had_supervisor || stopped;
+
+    let update = match service.begin_update(name, version, clock) {
+        Ok(Some(update)) => update,
+        Ok(None) => {
+            let restart = leave(session, running, was_running, stopped).await;
+            return Ok(Around {
+                work: Ok(None),
+                restart,
+            });
+        }
+        Err(error) => {
+            let restart = leave(session, running, was_running, stopped).await;
+            return Ok(Around {
+                work: Err(error),
+                restart,
+            });
+        }
+    };
+
+    if let Err(reason) = check(session, &update, &running).await {
+        return Ok(undo(
+            session,
+            paths,
+            update,
+            &reason,
+            running,
+            was_running,
+            stopped,
+        )
+        .await);
+    }
+    let work = match runtime::finish(paths, &update) {
+        Ok(()) => Ok(Some(update)),
+        Err(error) => Err(Error::Internal(format!(
+            "{name} {} runs, but {name} {} could not be removed: {error}",
+            update.next, update.previous
+        ))),
+    };
+    let restart = if was_running {
+        bring_back(session, running, stopped).await.map(Some)
+    } else {
+        // The check started a supervisor that was not running before.
+        session
+            .stop_supervisor()
+            .await
+            .map(|_| None)
+            .map_err(|error| interrupted(Vec::new(), error))
+    };
+    Ok(Around { work, restart })
+}
+
+/// Resolves the updates an interrupted run left (`state/<slot>.pending`),
+/// for the app's start.
+///
+/// An update whose slot service is `Running` with `next` selected passed
+/// its check: [`runtime::finish`] keeps it, with nothing stopped. So is
+/// one that can only go forward ([`PendingUpdate::only_next_remains`]:
+/// `previous` is gone, `next` installed and selected), whatever runs.
+/// Every other one is rolled back, all of them inside one [`around`] (the
+/// supervisor stops once and comes back with the services that were
+/// running). With no pending update nothing is touched. A finish or
+/// rollback that fails, or a marker whose state cannot be read, leaves its
+/// marker for the next start; the first such error is [`Around::work`]'s,
+/// and the other markers are still resolved. An `Err` (a refused preflight
+/// or a failed stop) comes after the finishes but before any rollback.
+pub async fn recover_pending<S: Session + ?Sized>(
+    session: &mut S,
+    paths: &Paths,
+) -> Result<Around<Recovered>> {
+    let pending = runtime::pending(paths)?;
+    if pending.is_empty() {
+        return Ok(Around {
+            work: Ok(Recovered::default()),
+            restart: Ok(None),
+        });
+    }
+    let services = session.status().await?.unwrap_or_default();
+    let mut recovered = Recovered::default();
+    let mut first_error = None;
+    let mut to_roll_back = Vec::new();
+    for update in pending {
+        let keep = update.service_id().and_then(|id| {
+            let runs = services
+                .iter()
+                .any(|status| status.id == id && status.state == ServiceState::Running);
+            Ok((runs && update.next_selected(paths)?) || update.only_next_remains(paths)?)
+        });
+        match keep {
+            Ok(true) => match runtime::finish(paths, &update) {
+                Ok(()) => recovered.finished.push(update),
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            },
+            Ok(false) => to_roll_back.push(update),
+            Err(error) => {
+                first_error.get_or_insert(error);
+            }
+        }
+    }
+    let restart = if to_roll_back.is_empty() {
+        Ok(None)
+    } else {
+        let outcome = around(session, false, || {
+            for update in to_roll_back {
+                match runtime::rollback(paths, &update) {
+                    Ok(()) => recovered.rolled_back.push(update),
+                    Err(error) => {
+                        first_error.get_or_insert(error);
+                    }
+                }
+            }
+            Ok(())
+        })
+        .await?;
+        outcome.restart
+    };
+    Ok(Around {
+        work: first_error.map_or(Ok(recovered), Err),
+        restart,
+    })
+}
+
+/// The `Running` services, or `None` when no supervisor answers.
+async fn remember<S: Session + ?Sized>(session: &mut S) -> Result<Option<Vec<String>>> {
+    Ok(session.status().await?.map(|services| {
+        services
+            .into_iter()
+            .filter(|service| service.state == ServiceState::Running)
+            .map(|service| service.id.to_string())
+            .collect()
+    }))
+}
+
+/// Stops the supervisor; `Ok(false)` when none ran. A failed stop puts
+/// back what went down and names what was running.
+async fn stop<S: Session + ?Sized>(session: &mut S, running: &[String]) -> Result<bool> {
+    match session.stop_supervisor().await {
+        Ok(was_running) => Ok(was_running),
+        Err(error) => {
+            restore(session, running).await;
+            Err(interrupted(running.to_vec(), error))
+        }
+    }
+}
+
+/// After a change made with the supervisor stopped: starts it again and
+/// puts back `running` when `start` says so; otherwise it stays stopped.
+async fn leave<S: Session + ?Sized>(
+    session: &mut S,
+    running: Vec<String>,
+    start: bool,
+    supervisor_was_running: bool,
+) -> Result<Option<RestartReport>> {
+    if !start {
+        return Ok(None);
+    }
+    if let Err(error) = session.start_supervisor().await {
+        return Err(interrupted(running, error));
+    }
+    bring_back(session, running, supervisor_was_running)
+        .await
+        .map(Some)
+}
+
+/// With the supervisor up: starts each remembered service and reports the
+/// new status. A failure is reported and the others still start; a service
+/// the supervisor no longer registers is left out.
+async fn bring_back<S: Session + ?Sized>(
+    session: &mut S,
+    running: Vec<String>,
+    supervisor_was_running: bool,
+) -> Result<RestartReport> {
+    let mut restarted = Vec::new();
+    let mut failed = Vec::new();
+    for service in &running {
+        match session.start_service(service).await {
+            Ok(_) => restarted.push(service.clone()),
+            Err(error) if error.code() == ErrorCode::UnknownService => {}
+            Err(error) => {
+                restarted.push(service.clone());
+                failed.push(ServiceFailure {
+                    service: service.clone(),
+                    reason: error.to_string(),
+                });
+            }
+        }
+    }
+
+    let services = match session.status().await {
+        Ok(Some(services)) => services,
+        Ok(None) => {
+            let error = Error::SupervisorUnavailable {
+                detail: "it did not answer after the restart".to_owned(),
+            };
+            return Err(interrupted(running, error));
+        }
+        Err(error) => return Err(interrupted(running, error)),
+    };
+    Ok(RestartReport {
+        supervisor_was_running,
+        restarted,
+        failed,
+        services,
+    })
+}
+
+/// The update's check: the supervisor starts with `next` selected and the
+/// slot's service reaches `Running`. A service that was not running before
+/// is stopped again.
+async fn check<S: Session + ?Sized>(
+    session: &mut S,
+    update: &PendingUpdate,
+    running: &[String],
+) -> Result<()> {
+    session.start_supervisor().await?;
+    let id = update.service_id()?;
+    let status = session.start_service(id.as_str()).await?;
+    if status.state != ServiceState::Running {
+        return Err(Error::StartFailed {
+            service: id.to_string(),
+            reason: format!("it is {:?} instead of running", status.state).to_lowercase(),
+        });
+    }
+    if !running.iter().any(|service| service == id.as_str()) {
+        // Best effort: left running, it still runs `next`, which is kept.
+        let _ = session.stop_service(id.as_str()).await;
+    }
+    Ok(())
+}
+
+/// A failed check: stops the supervisor, selects `previous` again, removes
+/// `next`, and puts the engine back as it was.
+async fn undo<S: Session + ?Sized>(
+    session: &mut S,
+    paths: &Paths,
+    update: PendingUpdate,
+    reason: &Error,
+    running: Vec<String>,
+    was_running: bool,
+    stopped: bool,
+) -> Around<Option<PendingUpdate>> {
+    let PendingUpdate {
+        name,
+        previous,
+        next,
+        ..
+    } = &update;
+    if let Err(error) = session.stop_supervisor().await {
+        restore(session, &running).await;
+        return Around {
+            work: Err(Error::Internal(format!(
+                "{name} {next} did not start ({reason}), and the engine could not stop to go \
+                 back to {previous} ({error}); the next launch goes back"
+            ))),
+            restart: Err(interrupted(running, error)),
+        };
+    }
+    let work = match runtime::rollback(paths, &update) {
+        Ok(()) => {
+            let conflict = if reason.code() == ErrorCode::PortInUse
+                || reason.to_string().contains("already in use")
+            {
+                " It looks like a port conflict: another program is using a port it needs."
+            } else {
+                ""
+            };
+            Err(Error::Internal(format!(
+                "{name} {next} did not start, so {name} {previous} was kept: {reason}.{conflict}"
+            )))
+        }
+        Err(error) => Err(Error::Internal(format!(
+            "{name} {next} did not start ({reason}), and going back to {previous} failed: \
+             {error}; the next launch tries again"
+        ))),
+    };
+    let restart = leave(session, running, was_running, stopped).await;
+    Around { work, restart }
+}
+
+/// The error for a restart that stopped partway, with what was running.
+fn interrupted(running: Vec<String>, error: Error) -> Error {
+    Error::RestartInterrupted {
+        running,
+        source: Box::new(error),
+    }
+}
+
+/// After a failed stop: when the supervisor still answers, starts each
+/// remembered service it no longer runs. Best effort — the stop's own
+/// error is the one reported, and a supervisor that is gone is not
+/// started here (the caller decides that).
+async fn restore<S: Session + ?Sized>(session: &mut S, running: &[String]) {
+    let Ok(Some(services)) = session.status().await else {
+        return;
+    };
+    for service in running {
+        let still_running = services.iter().any(|status| {
+            status.id.as_str() == service.as_str() && status.state == ServiceState::Running
+        });
+        if !still_running {
+            let _ = session.start_service(service).await;
+        }
+    }
+}
+
+/// Waits up to two seconds for a stopped supervisor's instance lock. It
+/// removes its socket just before it releases the lock, so `shutdown` can
+/// see it gone a moment early; the change that runs next takes the lock.
+/// A lock still held then is left to that change, which refuses.
+async fn lock_released(paths: &Paths) {
+    for _ in 0..100 {
+        match InstanceLock::try_acquire(paths) {
+            Ok(None) => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
+            Ok(Some(_)) | Err(_) => return,
+        }
+    }
+}
+
+/// The real session: one IPC connection at a time to the profile's
+/// supervisor.
+pub struct Live<'a> {
+    paths: &'a Paths,
+    client: Option<Client>,
+}
+
+impl<'a> Live<'a> {
+    pub fn new(paths: &'a Paths) -> Self {
+        Self {
+            paths,
+            client: None,
+        }
+    }
+
+    /// The open connection, starting a supervisor only when called from a
+    /// path that means to (`start_supervisor` or a start after it).
+    async fn connected(&mut self) -> Result<&mut Client> {
+        if self.client.is_none() {
+            self.client = Some(client::ensure(self.paths).await?);
+        }
+        self.client.as_mut().ok_or_else(|| {
+            Error::Internal("the supervisor connection closed while it was opened".to_owned())
+        })
+    }
+
+    /// Keeps the connection after a reply, even an error reply (the
+    /// supervisor answered, so it is still in step); drops it otherwise.
+    fn settle(&mut self, reply: Result<ServiceStatus>) -> Result<ServiceStatus> {
+        match reply {
+            Ok(status) => Ok(status),
+            Err(error @ Error::Remote { .. }) => Err(error),
+            Err(error) => {
+                self.client = None;
+                Err(error)
+            }
+        }
+    }
+}
+
+impl Session for Live<'_> {
+    async fn status(&mut self) -> Result<Option<Vec<ServiceStatus>>> {
+        if let Some(client) = self.client.as_mut() {
+            let reply = client.status().await;
+            return match reply {
+                Ok(reply) => Ok(Some(reply.services)),
+                Err(error) => {
+                    self.client = None;
+                    Err(error)
+                }
+            };
+        }
+        match client::connect(self.paths).await {
+            Ok(mut client) => {
+                let services = client.status().await?.services;
+                self.client = Some(client);
+                Ok(Some(services))
+            }
+            Err(Error::SupervisorUnavailable { .. }) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn preflight(&mut self) -> Result<()> {
+        crate::supervisor::registry::preflight(self.paths)
+    }
+
+    async fn stop_supervisor(&mut self) -> Result<bool> {
+        // `shutdown` waits for the caller's connection to close first.
+        self.client = None;
+        let stopped = client::shutdown(self.paths).await?;
+        if stopped {
+            lock_released(self.paths).await;
+        }
+        Ok(stopped)
+    }
+
+    async fn start_supervisor(&mut self) -> Result<()> {
+        self.client = Some(client::ensure(self.paths).await?);
+        Ok(())
+    }
+
+    async fn start_service(&mut self, service: &str) -> Result<ServiceStatus> {
+        let reply = self.connected().await?.start(service).await;
+        self.settle(reply)
+    }
+
+    async fn stop_service(&mut self, service: &str) -> Result<ServiceStatus> {
+        let reply = self.connected().await?.stop(service).await;
+        self.settle(reply)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+    use crate::service::ServiceId;
+
+    /// An in-memory supervisor: a registry, a running set, and the calls it
+    /// received.
+    #[derive(Debug)]
+    struct Fake {
+        supervisor: bool,
+        registry: Vec<String>,
+        running: HashSet<String>,
+        /// A registry that replaces the current one at the next supervisor
+        /// start, as a store change would.
+        next_registry: Option<Vec<String>>,
+        failing: HashSet<String>,
+        /// The stores are broken: the preflight refuses.
+        refuse_preflight: bool,
+        /// The shutdown stops these services, then fails with the supervisor
+        /// still answering (a protected service that would not stop).
+        stop_fails_after: Option<Vec<String>>,
+        /// The next start of this service fails with this error.
+        refuse_once: Option<(String, Error)>,
+        /// The profile whose instance lock the supervisor holds while it
+        /// runs, as the real one does.
+        lock_paths: Option<Paths>,
+        lock: Option<InstanceLock>,
+        /// The profile whose `desired-services.json` a service start or
+        /// stop records, as the real supervisor does.
+        desired_paths: Option<Paths>,
+        calls: Vec<String>,
+    }
+
+    impl Fake {
+        fn new(registry: &[&str]) -> Self {
+            Self {
+                supervisor: true,
+                registry: registry.iter().map(|id| (*id).to_owned()).collect(),
+                running: HashSet::new(),
+                next_registry: None,
+                failing: HashSet::new(),
+                refuse_preflight: false,
+                stop_fails_after: None,
+                refuse_once: None,
+                lock_paths: None,
+                lock: None,
+                desired_paths: None,
+                calls: Vec::new(),
+            }
+        }
+
+        /// Records each service start and stop in `paths`' desired list.
+        #[cfg(unix)]
+        fn recording(mut self, paths: &Paths) -> Self {
+            self.desired_paths = Some(paths.clone());
+            self
+        }
+
+        fn remember(&self, service: &str, running: bool) {
+            if let Some(paths) = &self.desired_paths {
+                let id = ServiceId::new(service).unwrap();
+                if running {
+                    crate::service::desired::add(paths, &id).unwrap();
+                } else {
+                    crate::service::desired::remove(paths, &id).unwrap();
+                }
+            }
+        }
+
+        /// Holds `paths`' instance lock while the supervisor runs.
+        #[cfg(unix)]
+        fn locking(mut self, paths: &Paths) -> Self {
+            self.lock_paths = Some(paths.clone());
+            if self.supervisor {
+                self.take_lock();
+            }
+            self
+        }
+
+        fn take_lock(&mut self) {
+            if let Some(paths) = &self.lock_paths {
+                let lock = InstanceLock::try_acquire(paths).unwrap();
+                self.lock = Some(lock.expect("the lock is free when a supervisor starts"));
+            }
+        }
+
+        fn running(mut self, services: &[&str]) -> Self {
+            self.running
+                .extend(services.iter().map(|id| (*id).to_owned()));
+            self
+        }
+
+        fn failing(mut self, services: &[&str]) -> Self {
+            self.failing
+                .extend(services.iter().map(|id| (*id).to_owned()));
+            self
+        }
+
+        fn status_of(&self, service: &str) -> ServiceStatus {
+            ServiceStatus {
+                id: ServiceId::new(service).unwrap(),
+                state: if self.running.contains(service) {
+                    ServiceState::Running
+                } else {
+                    ServiceState::Stopped
+                },
+                pid: self.running.contains(service).then_some(4242),
+                port: 8900,
+                since: None,
+                adopted: false,
+                protected: false,
+                last_error: None,
+            }
+        }
+    }
+
+    impl Session for Fake {
+        async fn status(&mut self) -> Result<Option<Vec<ServiceStatus>>> {
+            self.calls.push("status".to_owned());
+            if !self.supervisor {
+                return Ok(None);
+            }
+            let statuses = self.registry.iter().map(|id| self.status_of(id)).collect();
+            Ok(Some(statuses))
+        }
+
+        async fn preflight(&mut self) -> Result<()> {
+            self.calls.push("preflight".to_owned());
+            if self.refuse_preflight {
+                return Err(Error::SiteStoreInvalid {
+                    path: "sites.json".to_owned(),
+                    reason: "it is not the site list schema".to_owned(),
+                });
+            }
+            Ok(())
+        }
+
+        async fn stop_supervisor(&mut self) -> Result<bool> {
+            self.calls.push("stop".to_owned());
+            if let Some(stopped) = self.stop_fails_after.take() {
+                for service in &stopped {
+                    self.running.remove(service);
+                }
+                return Err(Error::StopFailed {
+                    service: "mysql".to_owned(),
+                    reason: "it is protected and still running".to_owned(),
+                });
+            }
+            let was_running = self.supervisor;
+            self.supervisor = false;
+            self.running.clear();
+            self.lock = None;
+            Ok(was_running)
+        }
+
+        async fn start_supervisor(&mut self) -> Result<()> {
+            self.calls.push("start".to_owned());
+            if let Some(registry) = self.next_registry.take() {
+                self.registry = registry;
+            }
+            if !self.supervisor {
+                self.take_lock();
+            }
+            self.supervisor = true;
+            self.running.clear();
+            Ok(())
+        }
+
+        async fn start_service(&mut self, service: &str) -> Result<ServiceStatus> {
+            self.calls.push(format!("start {service}"));
+            if !self.supervisor {
+                return Err(Error::SupervisorUnavailable {
+                    detail: "it is not running".to_owned(),
+                });
+            }
+            if !self.registry.iter().any(|known| known == service) {
+                return Err(Error::UnknownService(service.to_owned()));
+            }
+            if self.failing.contains(service) {
+                return Err(Error::StartFailed {
+                    service: service.to_owned(),
+                    reason: "it exited while starting".to_owned(),
+                });
+            }
+            if self
+                .refuse_once
+                .as_ref()
+                .is_some_and(|(refused, _)| refused == service)
+                && let Some((_, error)) = self.refuse_once.take()
+            {
+                return Err(error);
+            }
+            self.running.insert(service.to_owned());
+            self.remember(service, true);
+            Ok(self.status_of(service))
+        }
+
+        async fn stop_service(&mut self, service: &str) -> Result<ServiceStatus> {
+            self.calls.push(format!("stop {service}"));
+            if !self.supervisor {
+                return Err(Error::SupervisorUnavailable {
+                    detail: "it is not running".to_owned(),
+                });
+            }
+            self.running.remove(service);
+            self.remember(service, false);
+            Ok(self.status_of(service))
+        }
+    }
+
+    fn states(services: &[ServiceStatus]) -> Vec<(&str, ServiceState)> {
+        services
+            .iter()
+            .map(|service| (service.id.as_str(), service.state))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn only_the_running_services_come_back() {
+        let mut fake = Fake::new(&["nginx", "php-8-5", "mysql"]).running(&["nginx", "php-8-5"]);
+
+        let report = apply(&mut fake).await.unwrap();
+
+        assert!(report.supervisor_was_running);
+        assert_eq!(report.restarted, ["nginx", "php-8-5"]);
+        assert!(report.failed.is_empty());
+        assert_eq!(
+            fake.calls,
+            [
+                "status",
+                "preflight",
+                "stop",
+                "start",
+                "start nginx",
+                "start php-8-5",
+                "status",
+            ]
+        );
+        assert_eq!(
+            states(&report.services),
+            [
+                ("nginx", ServiceState::Running),
+                ("php-8-5", ServiceState::Running),
+                ("mysql", ServiceState::Stopped),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_service_that_does_not_come_back_is_reported_not_hidden() {
+        let mut fake = Fake::new(&["nginx", "php-8-5"])
+            .running(&["nginx", "php-8-5"])
+            .failing(&["php-8-5"]);
+
+        let report = apply(&mut fake).await.unwrap();
+
+        assert_eq!(report.restarted, ["nginx", "php-8-5"]);
+        assert_eq!(
+            report.failed,
+            [ServiceFailure {
+                service: "php-8-5".to_owned(),
+                reason: "php-8-5 failed to start: it exited while starting".to_owned(),
+            }]
+        );
+        // The failure did not stop the other service, and the final status
+        // shows the truth.
+        assert_eq!(
+            states(&report.services),
+            [
+                ("nginx", ServiceState::Running),
+                ("php-8-5", ServiceState::Stopped),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_supervisor_start_re_reads_the_service_store() {
+        let mut fake = Fake::new(&["nginx"]).running(&["nginx"]);
+        // The store gained a PHP line before the restart, which the new
+        // supervisor registers; the old one never knew it.
+        fake.next_registry = Some(vec!["nginx".to_owned(), "php-8-5".to_owned()]);
+
+        let report = apply(&mut fake).await.unwrap();
+
+        assert_eq!(report.restarted, ["nginx"]);
+        assert_eq!(
+            states(&report.services),
+            [
+                ("nginx", ServiceState::Running),
+                ("php-8-5", ServiceState::Stopped),
+            ]
+        );
+        assert!(!fake.calls.iter().any(|call| call == "start php-8-5"));
+    }
+
+    #[tokio::test]
+    async fn applying_with_no_supervisor_starts_one_with_nothing_to_put_back() {
+        let mut fake = Fake::new(&["nginx"]);
+        fake.supervisor = false;
+
+        let report = apply(&mut fake).await.unwrap();
+
+        assert!(!report.supervisor_was_running);
+        assert!(report.restarted.is_empty());
+        assert!(report.failed.is_empty());
+        assert_eq!(states(&report.services), [("nginx", ServiceState::Stopped)]);
+        assert_eq!(
+            fake.calls,
+            ["status", "preflight", "stop", "start", "status"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_service_that_fails_after_the_restart_never_blocks_the_others() {
+        // The first start fails, the second succeeds: the loop keeps going.
+        let mut fake = Fake::new(&["nginx", "mysql"])
+            .running(&["nginx", "mysql"])
+            .failing(&["nginx"]);
+
+        let report = apply(&mut fake).await.unwrap();
+
+        assert_eq!(report.failed.len(), 1);
+        assert_eq!(report.failed[0].service, "nginx");
+        assert_eq!(
+            states(&report.services)[1],
+            ("mysql", ServiceState::Running)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_broken_store_is_refused_before_anything_stops() {
+        let mut fake = Fake::new(&["nginx", "php-8-5"]).running(&["nginx", "php-8-5"]);
+        fake.refuse_preflight = true;
+
+        let error = apply(&mut fake).await.unwrap_err();
+
+        assert!(matches!(error, Error::SiteStoreInvalid { .. }), "{error:?}");
+        assert_eq!(fake.calls, ["status", "preflight"]);
+        assert!(fake.supervisor, "the supervisor still runs");
+        assert_eq!(
+            fake.running,
+            HashSet::from(["nginx".to_owned(), "php-8-5".to_owned()]),
+            "every service still runs"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_stop_puts_back_what_went_down_and_names_what_ran() {
+        let mut fake = Fake::new(&["mysql", "nginx"]).running(&["mysql", "nginx"]);
+        // The shutdown took nginx down, then the protected mysql refused.
+        fake.stop_fails_after = Some(vec!["nginx".to_owned()]);
+
+        let error = apply(&mut fake).await.unwrap_err();
+
+        match &error {
+            Error::RestartInterrupted { running, source } => {
+                assert_eq!(running, &["mysql", "nginx"]);
+                assert!(matches!(**source, Error::StopFailed { .. }), "{source:?}");
+            }
+            other => panic!("expected RestartInterrupted, got {other:?}"),
+        }
+        assert!(
+            error
+                .to_string()
+                .contains("running before it: mysql, nginx")
+        );
+        assert_eq!(error.code(), crate::error::ErrorCode::StopFailed);
+        assert_eq!(
+            fake.calls,
+            ["status", "preflight", "stop", "status", "start nginx"]
+        );
+        assert_eq!(
+            fake.running,
+            HashSet::from(["mysql".to_owned(), "nginx".to_owned()]),
+            "nginx is back"
+        );
+    }
+
+    fn set(services: &[&str]) -> HashSet<String> {
+        services.iter().map(|id| (*id).to_owned()).collect()
+    }
+
+    #[tokio::test]
+    async fn failed_work_still_restarts_and_restores() {
+        let mut fake = Fake::new(&["nginx", "php-8-5", "mysql"]).running(&["nginx", "php-8-5"]);
+
+        let outcome = around(&mut fake, false, || -> Result<()> {
+            Err(Error::Internal("the install failed".to_owned()))
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(outcome.work.unwrap_err().to_string(), "the install failed");
+        let report = outcome.restart.unwrap().expect("the supervisor ran before");
+        assert_eq!(report.restarted, ["nginx", "php-8-5"]);
+        assert!(report.failed.is_empty());
+        assert_eq!(fake.running, set(&["nginx", "php-8-5"]));
+        assert_eq!(
+            fake.calls,
+            [
+                "status",
+                "preflight",
+                "stop",
+                "start",
+                "start nginx",
+                "start php-8-5",
+                "status",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stopped_supervisor_stays_stopped_unless_a_start_is_forced() {
+        let mut fake = Fake::new(&["nginx"]);
+        fake.supervisor = false;
+
+        let mut ran = false;
+        let outcome = around(&mut fake, false, || {
+            ran = true;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        assert!(ran);
+        assert!(outcome.work.is_ok());
+        assert_eq!(outcome.restart.unwrap(), None);
+        assert!(!fake.supervisor);
+        // No preflight: nothing will read the stores, so a broken one must
+        // not block a change made offline.
+        assert_eq!(fake.calls, ["status", "stop"]);
+
+        let outcome = around(&mut fake, true, || Ok(())).await.unwrap();
+        let report = outcome.restart.unwrap().expect("the start was forced");
+        assert!(!report.supervisor_was_running);
+        assert!(fake.supervisor);
+    }
+
+    /// An uninstall removes a running slot: the new supervisor does not
+    /// register it, which is not a service that failed to come back.
+    #[tokio::test]
+    async fn a_service_whose_runtime_is_gone_is_not_a_failure() {
+        let mut fake = Fake::new(&["nginx", "php-8-5"]).running(&["nginx", "php-8-5"]);
+        fake.next_registry = Some(vec!["nginx".to_owned()]);
+
+        let outcome = around(&mut fake, false, || Ok(())).await.unwrap();
+
+        let report = outcome.restart.unwrap().unwrap();
+        assert_eq!(report.restarted, ["nginx"]);
+        assert!(report.failed.is_empty());
+        assert!(report.problem().is_none());
+    }
+
+    /// The futures the window's async commands await must be `Send`.
+    #[test]
+    fn the_engine_futures_are_send() {
+        fn send<T: Send>(_: T) {}
+        let root = crate::test_support::TempDir::new("restart-send");
+        let paths = Paths {
+            home: root.path().to_path_buf(),
+            data: root.path().join("data"),
+            profile: crate::paths::Profile::Isolated,
+        };
+        let fixture = Runtimes::empty(&paths);
+        let service = fixture.service(&paths);
+        send(around(&mut Live::new(&paths), false, || Ok(())));
+        send(update_in_place(
+            &mut Live::new(&paths),
+            &paths,
+            &service,
+            "nginx",
+            "1.30.8-ck2",
+            SystemTime::now,
+        ));
+        send(recover_pending(&mut Live::new(&paths), &paths));
+    }
+
+    /// A signed catalog of Nginx versions served by a fake transport.
+    struct Runtimes {
+        trust: crate::catalog::trust::Trust,
+        transport: crate::download::transport::FakeTransport,
+    }
+
+    const NOW: u64 = 1_800_000_000;
+    const CATALOG_URL: &str =
+        "https://github.com/example/runtimes/releases/download/v1/catalog-v1.json";
+
+    #[cfg(unix)]
+    fn at(seconds: u64) -> SystemTime {
+        std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds)
+    }
+
+    impl Runtimes {
+        fn empty(paths: &Paths) -> Self {
+            Self::nginx(paths, &[])
+        }
+
+        fn nginx(paths: &Paths, versions: &[&str]) -> Self {
+            use crate::catalog::schema::Platform;
+            use crate::catalog::trust::test_signing::{self, TestKey};
+            use crate::catalog::trust::{SIGNING_CONTEXT, Trust};
+            use crate::download::transport::{FakeReply, FakeTransport};
+
+            crate::layout::ensure(paths).unwrap();
+            let platform = Platform::current().expect("a v1 computer");
+            let transport = FakeTransport::new();
+            let runtimes = versions
+                .iter()
+                .map(|version| {
+                    let url = format!(
+                        "https://github.com/example/runtimes/releases/download/v1/nginx-{version}.tar.gz"
+                    );
+                    let bytes = archive(version);
+                    transport.reply(&url, FakeReply::ok(bytes.clone()));
+                    test_signing::runtime(
+                        "nginx",
+                        version,
+                        serde_json::json!([test_signing::artifact(
+                            platform.os.as_str(),
+                            platform.arch.as_str(),
+                            &url,
+                            "tar.gz",
+                            &bytes,
+                        )]),
+                    )
+                })
+                .collect();
+            let key = TestKey::generate();
+            let payload =
+                test_signing::payload(1, NOW + 86_400, serde_json::Value::Array(runtimes));
+            transport.reply(
+                CATALOG_URL,
+                FakeReply::ok(key.sign(SIGNING_CONTEXT, &payload).to_bytes()),
+            );
+            Self {
+                trust: Trust::new(vec![key.verifying_key()], 0).unwrap(),
+                transport,
+            }
+        }
+
+        fn service<'a>(&'a self, paths: &'a Paths) -> RuntimeService<'a> {
+            RuntimeService::new(paths, &self.trust, &self.transport, CATALOG_URL).unwrap()
+        }
+    }
+
+    /// A tar.gz holding `bin/tool`.
+    fn archive(text: &str) -> Vec<u8> {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+
+        let mut header = tar::Header::new_ustar();
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_mode(0o755);
+        header.set_size(text.len() as u64);
+        let mut builder = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::default()));
+        builder
+            .append_data(&mut header, "bin/tool", text.as_bytes())
+            .unwrap();
+        builder.into_inner().unwrap().finish().unwrap()
+    }
+
+    /// An isolated profile for one update test.
+    #[cfg(unix)]
+    struct Profile {
+        _root: crate::test_support::TempDir,
+        paths: Paths,
+    }
+
+    #[cfg(unix)]
+    impl Profile {
+        fn new() -> Self {
+            let root = crate::test_support::TempDir::new("restart-update");
+            let paths = Paths {
+                home: root.path().to_path_buf(),
+                data: root.path().join("data"),
+                profile: crate::paths::Profile::Isolated,
+            };
+            Self { _root: root, paths }
+        }
+
+        fn has(&self, version: &str) -> bool {
+            let name = crate::catalog::schema::RuntimeName::new("nginx").unwrap();
+            let version = crate::catalog::schema::RuntimeVersion::new(version).unwrap();
+            self.paths.runtime_dir(&name, &version).is_dir()
+        }
+
+        fn selected(&self) -> String {
+            std::fs::read_to_string(crate::supervisor::registry::selection_path(
+                &self.paths,
+                "nginx",
+            ))
+            .unwrap()
+            .trim()
+            .to_owned()
+        }
+    }
+
+    /// Runs `future` on its own runtime, so a test holds the spawn guard
+    /// outside it.
+    #[cfg(unix)]
+    fn block_on<F: Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(future)
+    }
+
+    #[cfg(unix)]
+    const OLD: &str = "1.30.8-ck1";
+    #[cfg(unix)]
+    const NEW: &str = "1.30.8-ck2";
+    #[cfg(unix)]
+    const NEWER: &str = "1.30.8-ck3";
+
+    /// The check passes: the old version goes, and nginx, which was not
+    /// running before, is stopped again while the running set comes back.
+    /// The check's own start and stop leave no trace in the services to
+    /// bring back: a profile without that file still has none.
+    #[cfg(unix)]
+    #[test]
+    fn a_passed_update_removes_the_old_version() {
+        let _spawns = crate::test_support::spawn_guard();
+        block_on(async {
+            let profile = Profile::new();
+            let runtimes = Runtimes::nginx(&profile.paths, &[OLD, NEW]);
+            let service = runtimes.service(&profile.paths);
+            service.install("nginx", OLD, || at(NOW)).unwrap();
+            let mut fake = Fake::new(&["php-8-5", "nginx"])
+                .running(&["php-8-5"])
+                .locking(&profile.paths)
+                .recording(&profile.paths);
+
+            let outcome =
+                update_in_place(&mut fake, &profile.paths, &service, "nginx", NEW, || {
+                    at(NOW)
+                })
+                .await
+                .unwrap();
+
+            let update = outcome.work.unwrap().expect("an update");
+            assert_eq!((update.previous.as_str(), update.next.as_str()), (OLD, NEW));
+            assert!(!profile.has(OLD), "finish removed the old version");
+            assert!(profile.has(NEW));
+            assert_eq!(profile.selected(), NEW);
+            assert!(runtime::pending(&profile.paths).unwrap().is_empty());
+            let report = outcome.restart.unwrap().unwrap();
+            assert_eq!(report.restarted, ["php-8-5"]);
+            assert_eq!(fake.running, set(&["php-8-5"]));
+            assert_eq!(
+                fake.calls,
+                [
+                    "status",
+                    "preflight",
+                    "stop",
+                    "start",
+                    "start nginx",
+                    "stop nginx",
+                    "start php-8-5",
+                    "status",
+                ]
+            );
+            assert!(!profile.paths.desired_services_file().exists());
+        });
+    }
+
+    /// The check fails on a port conflict: the old version is selected
+    /// again, the new one removed, the engine comes back with the old one,
+    /// and the error says so.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_check_rolls_back_and_keeps_the_old_version() {
+        let _spawns = crate::test_support::spawn_guard();
+        block_on(async {
+            let profile = Profile::new();
+            let runtimes = Runtimes::nginx(&profile.paths, &[OLD, NEW]);
+            let service = runtimes.service(&profile.paths);
+            service.install("nginx", OLD, || at(NOW)).unwrap();
+            let mut fake = Fake::new(&["php-8-5", "nginx"])
+                .running(&["php-8-5", "nginx"])
+                .locking(&profile.paths)
+                .recording(&profile.paths);
+            let desired = b"{\"version\":1,\"running\":[\"php-8-5\"]}\n";
+            std::fs::write(profile.paths.desired_services_file(), desired).unwrap();
+            fake.refuse_once = Some((
+                "nginx".to_owned(),
+                Error::PortInUse {
+                    service: "nginx".to_owned(),
+                    port: 8443,
+                },
+            ));
+
+            let outcome =
+                update_in_place(&mut fake, &profile.paths, &service, "nginx", NEW, || {
+                    at(NOW)
+                })
+                .await
+                .unwrap();
+
+            let message = outcome.work.unwrap_err().to_string();
+            assert!(
+                message.contains("nginx 1.30.8-ck2 did not start, so nginx 1.30.8-ck1 was kept"),
+                "{message}"
+            );
+            assert!(message.contains("port conflict"), "{message}");
+            assert_eq!(profile.selected(), OLD);
+            assert!(profile.has(OLD));
+            assert!(!profile.has(NEW), "the rollback removed the new version");
+            assert!(runtime::pending(&profile.paths).unwrap().is_empty());
+            let report = outcome.restart.unwrap().unwrap();
+            assert!(report.failed.is_empty());
+            assert_eq!(fake.running, set(&["php-8-5", "nginx"]));
+            assert_eq!(
+                fake.calls,
+                [
+                    "status",
+                    "preflight",
+                    "stop",
+                    "start",
+                    "start nginx",
+                    "stop",
+                    "start",
+                    "start php-8-5",
+                    "start nginx",
+                    "status",
+                ]
+            );
+            assert_eq!(
+                std::fs::read(profile.paths.desired_services_file()).unwrap(),
+                desired,
+                "the update put the services to bring back back exactly"
+            );
+        });
+    }
+
+    /// At launch: no marker touches nothing; a marker whose service runs
+    /// the new version is finished in place; one whose service does not
+    /// run is rolled back with the supervisor stopped.
+    #[cfg(unix)]
+    #[test]
+    fn recovery_finishes_a_running_update_and_rolls_back_the_rest() {
+        let _spawns = crate::test_support::spawn_guard();
+        block_on(async {
+            let profile = Profile::new();
+            let runtimes = Runtimes::nginx(&profile.paths, &[OLD, NEW, NEWER]);
+            let service = runtimes.service(&profile.paths);
+            service.install("nginx", OLD, || at(NOW)).unwrap();
+
+            let mut fake = Fake::new(&["nginx"]).running(&["nginx"]);
+            let outcome = recover_pending(&mut fake, &profile.paths).await.unwrap();
+            assert_eq!(outcome.work.unwrap(), Recovered::default());
+            assert!(fake.calls.is_empty());
+
+            // An update that passed its check before the app went away.
+            let passed = service
+                .begin_update("nginx", NEW, || at(NOW))
+                .unwrap()
+                .unwrap();
+            let mut fake = Fake::new(&["nginx"])
+                .running(&["nginx"])
+                .locking(&profile.paths);
+            let outcome = recover_pending(&mut fake, &profile.paths).await.unwrap();
+            assert_eq!(outcome.work.unwrap().finished, [passed]);
+            assert_eq!(outcome.restart.unwrap(), None);
+            assert_eq!(fake.calls, ["status"]);
+            assert!(!profile.has(OLD));
+            assert_eq!(profile.selected(), NEW);
+            drop(fake);
+
+            // An update whose service is not running at the next launch.
+            let unchecked = service
+                .begin_update("nginx", NEWER, || at(NOW))
+                .unwrap()
+                .unwrap();
+            let mut fake = Fake::new(&["nginx", "php-8-5"])
+                .running(&["php-8-5"])
+                .locking(&profile.paths);
+            let outcome = recover_pending(&mut fake, &profile.paths).await.unwrap();
+            assert_eq!(outcome.work.unwrap().rolled_back, [unchecked]);
+            assert_eq!(profile.selected(), NEW);
+            assert!(!profile.has(NEWER));
+            assert!(runtime::pending(&profile.paths).unwrap().is_empty());
+            assert_eq!(fake.running, set(&["php-8-5"]));
+            assert_eq!(
+                fake.calls,
+                [
+                    "status",
+                    "status",
+                    "preflight",
+                    "stop",
+                    "start",
+                    "start php-8-5",
+                    "status",
+                ]
+            );
+        });
+    }
+
+    /// A marker whose old version is gone while the new one is installed
+    /// and selected can only go forward: it is finished at launch, with no
+    /// supervisor running and nothing started, instead of a rollback that
+    /// refuses at every launch.
+    #[cfg(unix)]
+    #[test]
+    fn recovery_rolls_forward_when_only_the_new_version_remains() {
+        let _spawns = crate::test_support::spawn_guard();
+        block_on(async {
+            let profile = Profile::new();
+            let runtimes = Runtimes::nginx(&profile.paths, &[OLD, NEW]);
+            let service = runtimes.service(&profile.paths);
+            service.install("nginx", OLD, || at(NOW)).unwrap();
+            let update = service
+                .begin_update("nginx", NEW, || at(NOW))
+                .unwrap()
+                .unwrap();
+            let name = crate::catalog::schema::RuntimeName::new("nginx").unwrap();
+            let old = crate::catalog::schema::RuntimeVersion::new(OLD).unwrap();
+            std::fs::remove_dir_all(profile.paths.runtime_dir(&name, &old)).unwrap();
+
+            let mut fake = Fake::new(&["nginx"]);
+            fake.supervisor = false;
+            let outcome = recover_pending(&mut fake, &profile.paths).await.unwrap();
+
+            assert_eq!(outcome.work.unwrap().finished, [update]);
+            assert_eq!(outcome.restart.unwrap(), None);
+            assert_eq!(fake.calls, ["status"]);
+            assert_eq!(profile.selected(), NEW);
+            assert!(profile.has(NEW));
+            assert!(runtime::pending(&profile.paths).unwrap().is_empty());
+        });
+    }
+}

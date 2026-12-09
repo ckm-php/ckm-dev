@@ -51,13 +51,19 @@ fn nginx_stages_switches_and_removes_versions_independently() {
     };
 
     service.install("nginx", old, || at(NOW)).unwrap();
-    service.install("nginx", new, || at(NOW)).unwrap();
+    // One Nginx (round 25): a second version is updated to, not installed.
+    let refused = service.install("nginx", new, || at(NOW)).unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .contains("nginx 1.30.8-ck1 is already installed; update it instead"),
+        "{refused}"
+    );
     verify_selection(old);
-    assert!(runtime::uninstall(&setup.paths, "nginx", old).is_err());
 
-    let requests = setup.requests();
-    service.update("nginx", new, || at(EXPIRES)).unwrap();
+    service.update("nginx", new, || at(NOW)).unwrap();
     verify_selection(new);
+    let requests = setup.requests();
     runtime::select(&setup.paths, "nginx", old).unwrap();
     verify_selection(old);
     runtime::uninstall(&setup.paths, "nginx", new).unwrap();

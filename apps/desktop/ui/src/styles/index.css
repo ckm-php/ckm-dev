@@ -1,0 +1,7 @@
+/* The one entry point for the app's styles; main.tsx imports this file. */
+@import '@fontsource-variable/inter';
+@import './tokens.css';
+@import './base.css';
+@import './layout.css';
+@import './components.css';
+@import './pages.css';

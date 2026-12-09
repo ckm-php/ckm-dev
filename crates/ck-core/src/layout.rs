@@ -10,6 +10,9 @@
 //! <data>/state/catalog-state.json  sequence and payload SHA-256 of the accepted catalog
 //! <data>/state/catalog.lock        empty; locked while a catalog is accepted
 //! <data>/state/phpmyadmin-secret   phpMyAdmin's cookie key (see the config module)
+//! <data>/state/desired-services.json  the services the user last left running (service::desired)
+//! <data>/state/<slot>.active       the selected version of a slot: nginx, mysql or php-<line>
+//! <data>/state/<slot>.pending      an update between its install and its check (runtime)
 //! <data>/catalog/catalog.json      the accepted catalog: its exact signed envelope
 //! <data>/downloads/<name>-<version>.lock                 empty; locked for an install or uninstall
 //! <data>/downloads/<name>-<version>.<pid>.<n>.part       a download in progress
@@ -52,6 +55,8 @@ const WEB_DIR: &str = "web";
 const DB_DIR: &str = "db";
 const MYSQL_DATA_DIR_NAME: &str = "mysql";
 const PART_SUFFIX: &str = ".part";
+/// The suffix of an update marker in `state/` ([`Paths::pending_update_file`]).
+pub(crate) const PENDING_SUFFIX: &str = ".pending";
 
 #[cfg(unix)]
 use self::unix as sys;
@@ -104,6 +109,19 @@ impl Paths {
     /// `<data>/state/dev-services.json`
     pub fn dev_services_file(&self) -> PathBuf {
         self.state_dir().join("dev-services.json")
+    }
+
+    /// `<data>/state/desired-services.json`: the services the user last
+    /// left running, written by the supervisor only (round 25).
+    pub fn desired_services_file(&self) -> PathBuf {
+        self.state_dir().join("desired-services.json")
+    }
+
+    /// `<data>/state/<slot>.pending`: an update of `slot` (`nginx`, `mysql`
+    /// or `php-<line>`) that has installed and selected its new version
+    /// but is not yet checked, finished or rolled back (round 25).
+    pub fn pending_update_file(&self, slot: &str) -> PathBuf {
+        self.state_dir().join(format!("{slot}{PENDING_SUFFIX}"))
     }
 
     /// `<data>/state/catalog-state.json`

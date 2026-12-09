@@ -1,0 +1,219 @@
+/* Page-level pieces: the mock label, forms and error details. */
+.mock-label {
+  display: inline-block;
+  padding: 2px var(--space-2);
+  border-radius: var(--radius-sm);
+  background: var(--warning-subtle);
+  color: var(--warning);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-semibold);
+}
+
+.page-intro {
+  color: var(--text-muted);
+}
+
+.form-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+  gap: var(--space-3);
+  align-items: end;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  font-size: var(--text-sm);
+  color: var(--text-muted);
+}
+
+.field-wide {
+  grid-column: 1 / -1;
+}
+
+.field-check {
+  flex-direction: row;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: var(--control-h-md);
+  color: var(--text);
+}
+
+.input {
+  height: var(--control-h-md);
+  padding: 0 var(--space-2);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  color: var(--text);
+  font-size: var(--text-md);
+  min-width: 0;
+}
+
+.input-sm {
+  height: var(--control-h-sm);
+  font-size: var(--text-sm);
+}
+
+.input:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+.input-with-button {
+  display: flex;
+  gap: var(--space-2);
+}
+
+.input-with-button .input {
+  flex: 1;
+}
+
+.form-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin-top: var(--space-3);
+}
+
+.error-details summary {
+  cursor: pointer;
+  font-size: var(--text-sm);
+}
+
+.error-details p {
+  margin-top: var(--space-1);
+  font-size: var(--text-sm);
+  word-break: break-word;
+}
+
+.update-list {
+  margin: 0;
+  padding-left: var(--space-4);
+}
+
+.row-busy {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--text-sm);
+  color: var(--text-muted);
+}
+
+.row-busy .progress {
+  width: 96px;
+}
+
+.list-row-detail {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.page-header + .page-intro {
+  margin-top: calc(-1 * var(--space-3));
+}
+
+.list-wrap .list-row-title,
+.list-wrap .list-row-subtitle,
+.list-wrap .list-row-detail {
+  white-space: normal;
+}
+
+/* A list row whose title links to a details page: the whole row is the link (a pseudo-element
+   stretched over it), while its trailing buttons stay above it and keep their own clicks. */
+.list-row:has(.row-link) {
+  position: relative;
+}
+.list-row:has(.row-link):hover {
+  background: var(--hover);
+}
+.row-link {
+  color: inherit;
+  text-decoration: none;
+}
+.row-link::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+}
+.row-link:focus-visible {
+  box-shadow: none;
+}
+.row-link:focus-visible::after {
+  box-shadow: inset 0 0 0 2px var(--accent);
+}
+.list-row:has(.row-link) .list-row-trailing {
+  position: relative;
+  z-index: 1;
+}
+
+.back-link {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  gap: 2px;
+  margin-bottom: calc(-1 * var(--space-3));
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
+  text-decoration: none;
+}
+.back-link:hover {
+  color: var(--text);
+}
+
+.input-with-suffix {
+  display: flex;
+  align-items: stretch;
+}
+.input-with-suffix .input {
+  flex: 1;
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+}
+.input-suffix {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 var(--space-2);
+  border: 1px solid var(--border-strong);
+  border-left: 0;
+  border-radius: 0 var(--radius-md) var(--radius-md) 0;
+  background: var(--surface-2);
+  color: var(--text-muted);
+  font-size: var(--text-md);
+}
+
+.field-hint {
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+}
+.field-error {
+  color: var(--danger);
+}
+.input[aria-invalid='true'] {
+  border-color: var(--danger);
+}
+
+.form-note {
+  margin-top: var(--space-3);
+  font-size: var(--text-sm);
+  color: var(--text-muted);
+  max-width: 640px;
+}
+
+.card-banner {
+  padding: var(--space-3) var(--space-3) 0;
+}
+
+.step-details {
+  margin-top: var(--space-3);
+  padding-left: calc(24px + var(--space-3));
+}
+a.btn {
+  text-decoration: none;
+}
+a.btn-secondary {
+  color: var(--text);
+}

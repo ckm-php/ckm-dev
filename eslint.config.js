@@ -6,8 +6,6 @@ import tseslint from 'typescript-eslint';
 export default defineConfig([
   // Flat-config ignores match from this folder, so nested outputs need `**/`.
   globalIgnores([
-    '.claude/',
-    'docs/',
     '**/target/',
     '**/dist/',
     'apps/desktop/src-tauri/gen/',

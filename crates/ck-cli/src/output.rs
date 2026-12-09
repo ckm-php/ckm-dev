@@ -13,7 +13,9 @@ use ck_core::branding;
 use ck_core::install::{InstallOutcome, InstalledRuntime};
 use ck_core::ipc::protocol::ServiceStatus;
 use ck_core::paths::{BuildKind, Profile};
-use ck_core::service::ServiceState;
+use ck_core::service::{RestartReport, ServiceState};
+#[cfg(target_os = "linux")]
+use ck_core::trust::{StoreFailure, StoreStatus, TrustStores};
 use ck_core::{Error, ErrorBody, Result};
 use serde::Serialize;
 
@@ -77,6 +79,40 @@ pub struct ServiceBody {
 pub struct SupervisorStopBody {
     /// False when no supervisor was running.
     pub was_running: bool,
+}
+
+/// One service that did not come back after `ck apply`.
+#[derive(Serialize)]
+pub struct FailedBody {
+    pub service: String,
+    pub reason: String,
+}
+
+/// Body of `ck apply --json`.
+#[derive(Serialize)]
+pub struct ApplyBody {
+    pub supervisor_was_running: bool,
+    pub restarted: Vec<String>,
+    pub failed: Vec<FailedBody>,
+    pub services: Vec<ServiceStatus>,
+}
+
+impl ApplyBody {
+    pub fn new(report: &RestartReport) -> Self {
+        Self {
+            supervisor_was_running: report.supervisor_was_running,
+            restarted: report.restarted.clone(),
+            failed: report
+                .failed
+                .iter()
+                .map(|failure| FailedBody {
+                    service: failure.service.clone(),
+                    reason: failure.reason.clone(),
+                })
+                .collect(),
+            services: report.services.clone(),
+        }
+    }
 }
 
 /// Body of `ck install --json`.
@@ -161,12 +197,63 @@ pub struct SitesBody {
     pub sites: Vec<SiteBody>,
 }
 
-/// One sync status, as `ck hosts status`, `ck trust status` and the
-/// remove commands report it.
+/// One sync status, as `ck hosts status` and the remove commands report it.
 #[derive(Serialize)]
 pub struct SyncBody {
     /// `current`, `needs_sync`, `synced`, `not_installed` or `removed`.
     pub status: String,
+}
+
+/// Body of `ck trust status --json`: the one-word summary plus every store
+/// on its own, because "the system store is current" is not the same answer
+/// as "your browsers trust it".
+#[cfg(target_os = "linux")]
+#[derive(Serialize)]
+pub struct TrustBody<'a> {
+    /// `current`, `needs_sync`, `not_installed` or `unknown`.
+    pub status: &'static str,
+    #[serde(flatten)]
+    pub stores: &'a TrustStores,
+}
+
+/// Body of `ck trust sync --json` and `ck trust remove --json`: the result,
+/// and each user store that could not be changed (every store is
+/// best-effort, so the others and the system store still were).
+#[cfg(target_os = "linux")]
+#[derive(Serialize)]
+pub struct TrustSyncBody<'a> {
+    /// `synced` or `removed`.
+    pub status: &'static str,
+    pub failed: &'a [StoreFailure],
+}
+
+/// The `ck trust status` text lines, one store each.
+#[cfg(target_os = "linux")]
+pub fn trust_lines(stores: &TrustStores) -> Vec<String> {
+    let mut lines = vec![format!("system store: {}", trust_word(stores.system))];
+    for store in &stores.nss {
+        lines.push(format!("{}: {}", store.label, trust_word(store.status)));
+    }
+    if stores.firefox_profiles.profiles == 0 {
+        lines.push("Firefox: no profile uses it here".to_owned());
+    } else {
+        lines.push(format!(
+            "Firefox: {} of {} profile(s) trust the CA",
+            stores.firefox_profiles.trusted, stores.firefox_profiles.profiles
+        ));
+    }
+    lines
+}
+
+/// The text word for one store's verdict.
+#[cfg(target_os = "linux")]
+const fn trust_word(status: StoreStatus) -> &'static str {
+    match status {
+        StoreStatus::Current => "current",
+        StoreStatus::NeedsSync => "needs sync",
+        StoreStatus::NotInstalled => "not installed",
+        StoreStatus::Unknown => "unknown",
+    }
 }
 
 /// Prints `body` as a successful JSON document on stdout.
@@ -245,6 +332,33 @@ pub fn service_line(service: &ServiceStatus) -> String {
     match service.pid {
         Some(pid) => format!("{}: {state} (pid {pid}, port {})", service.id, service.port),
         None => format!("{}: {state} (port {})", service.id, service.port),
+    }
+}
+
+/// The first text line `ck apply` prints.
+pub fn apply_headline(report: &RestartReport) -> String {
+    if !report.supervisor_was_running {
+        return "Supervisor: started".to_owned();
+    }
+    if report.restarted.is_empty() {
+        return "Supervisor: restarted; nothing was running".to_owned();
+    }
+    // A service that did not come back is not "back": its own line names it.
+    let back: Vec<&str> = report
+        .restarted
+        .iter()
+        .filter(|service| {
+            !report
+                .failed
+                .iter()
+                .any(|failure| &failure.service == *service)
+        })
+        .map(String::as_str)
+        .collect();
+    if back.is_empty() {
+        "Supervisor: restarted; nothing came back".to_owned()
+    } else {
+        format!("Supervisor: restarted; back: {}", back.join(", "))
     }
 }
 
@@ -375,6 +489,8 @@ mod tests {
 mod status_tests {
     use ck_core::ports;
     use ck_core::service::ServiceId;
+    #[cfg(target_os = "linux")]
+    use ck_core::trust::{BrowserStore, FirefoxStores, StoreStatus, TrustStores};
 
     use super::*;
 
@@ -439,6 +555,76 @@ mod status_tests {
                 format!("nginx: {name} (pid 99, port {})", ports::WEB)
             );
         }
+    }
+
+    #[test]
+    fn apply_headline_says_what_came_back() {
+        let report = |supervisor_was_running: bool, restarted: &[&str]| RestartReport {
+            supervisor_was_running,
+            restarted: restarted.iter().map(|id| (*id).to_owned()).collect(),
+            failed: Vec::new(),
+            services: Vec::new(),
+        };
+        assert_eq!(apply_headline(&report(false, &[])), "Supervisor: started");
+        assert_eq!(
+            apply_headline(&report(true, &[])),
+            "Supervisor: restarted; nothing was running"
+        );
+        assert_eq!(
+            apply_headline(&report(true, &["nginx", "php-8-5"])),
+            "Supervisor: restarted; back: nginx, php-8-5"
+        );
+        // L6: a service that failed to come back is not listed as back.
+        let failed = |restarted: &[&str], failed: &[&str]| RestartReport {
+            failed: failed
+                .iter()
+                .map(|id| ck_core::service::ServiceFailure {
+                    service: (*id).to_owned(),
+                    reason: format!("{id} failed to start: it exited"),
+                })
+                .collect(),
+            ..report(true, restarted)
+        };
+        assert_eq!(
+            apply_headline(&failed(&["nginx", "php-8-5"], &["php-8-5"])),
+            "Supervisor: restarted; back: nginx"
+        );
+        assert_eq!(
+            apply_headline(&failed(&["nginx"], &["nginx"])),
+            "Supervisor: restarted; nothing came back"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn trust_lines_report_each_store() {
+        let stores = TrustStores {
+            system: StoreStatus::Current,
+            nss: vec![
+                BrowserStore {
+                    label: "browsers".to_owned(),
+                    status: StoreStatus::Current,
+                },
+                BrowserStore {
+                    label: "snap:brave".to_owned(),
+                    status: StoreStatus::NotInstalled,
+                },
+            ],
+            firefox_profiles: FirefoxStores {
+                profiles: 2,
+                trusted: 1,
+                unreadable: 0,
+            },
+        };
+        assert_eq!(
+            trust_lines(&stores),
+            [
+                "system store: current",
+                "browsers: current",
+                "snap:brave: not installed",
+                "Firefox: 1 of 2 profile(s) trust the CA",
+            ]
+        );
     }
 
     #[test]

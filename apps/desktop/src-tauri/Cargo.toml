@@ -28,6 +28,8 @@ ck-net = { workspace = true }
 ck-sys = { workspace = true }
 serde = { workspace = true }
 tauri = { workspace = true }
+tauri-plugin-dialog = "2.8.4"
+tauri-plugin-opener = "2.7.3"
 tokio = { workspace = true }
 
 [lints]

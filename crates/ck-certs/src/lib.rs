@@ -30,7 +30,7 @@ use rcgen::{
 use time::{Duration, OffsetDateTime};
 
 use ck_core::certs::CertProvider;
-use ck_core::error::{Error, Result};
+use ck_core::error::{Error, Result, escape_untrusted};
 use ck_core::layout;
 use ck_core::paths::Paths;
 use ck_core::site::Site;
@@ -210,6 +210,16 @@ fn site_cert_current(paths: &Paths, site: &Site) -> bool {
     certificate.public_key().raw.ends_with(key.public_key_raw())
 }
 
+/// The site certificate's expiry as Unix seconds, read from the profile's
+/// own file. `None` when the certificate is missing or unreadable: a row
+/// without a date is honest, and the next supervisor start issues one.
+pub fn site_certificate_expiry(paths: &Paths, slug: &str) -> Option<u64> {
+    let pem = fs::read_to_string(paths.site_cert_file(slug)).ok()?;
+    let (_, parsed) = x509_parser::pem::parse_x509_pem(pem.as_bytes()).ok()?;
+    let certificate = parsed.parse_x509().ok()?;
+    Some(certificate.validity().not_after.timestamp() as u64)
+}
+
 /// The profile the trust helper accepts: exactly the CA this crate issues.
 /// Reads the file once and validates those bytes; the trust install then
 /// writes the same bytes, so nothing can change under the path between
@@ -229,13 +239,21 @@ pub fn validate_ca_profile(path: &Path) -> Result<()> {
 /// name constraints that permit `.test` alone while excluding the whole
 /// IPv4 and IPv6 space — a shape that, even trusted, can only ever
 /// validate `.test` names, which is why installing it is acceptable.
+///
+/// The bytes must be exactly one PEM certificate ([`single_pem_block`]):
+/// root installs the whole file, and the system bundle takes every block
+/// in it, so a second block after a valid first one would be trusted
+/// unchecked.
 pub fn validate_ca_bytes(bytes: &[u8], name: &Path) -> Result<()> {
-    let (_, parsed) = x509_parser::pem::parse_x509_pem(bytes).map_err(|e| {
-        Error::Internal(format!("{} is not a PEM certificate ({e})", name.display()))
-    })?;
-    let certificate = parsed
-        .parse_x509()
+    let der = single_pem_block(bytes, name)?;
+    let (rest, certificate) = x509_parser::parse_x509_certificate(&der)
         .map_err(|e| Error::Internal(format!("{} is not a certificate ({e})", name.display())))?;
+    if !rest.is_empty() {
+        return Err(Error::Internal(format!(
+            "{} carries data after its certificate",
+            name.display()
+        )));
+    }
 
     let subject = certificate
         .subject()
@@ -248,7 +266,7 @@ pub fn validate_ca_bytes(bytes: &[u8], name: &Path) -> Result<()> {
             "{} is not {} (its subject is \"{}\")",
             name.display(),
             CA_COMMON_NAME,
-            subject,
+            escape_untrusted(subject),
         )));
     }
     let basic = certificate
@@ -296,6 +314,54 @@ pub fn validate_ca_bytes(bytes: &[u8], name: &Path) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+const PEM_BEGIN: &[u8] = b"-----BEGIN CERTIFICATE-----";
+const PEM_END: &[u8] = b"-----END CERTIFICATE-----";
+
+/// The DER inside `bytes`, which must be exactly one PEM certificate:
+/// the BEGIN CERTIFICATE line first, then base64 lines only, then the END
+/// CERTIFICATE line, then nothing but ASCII whitespace. The raw bytes are
+/// checked here rather than trusted to the PEM reader, which skips text
+/// before a block, ends a block at any END line and decodes only the first
+/// block; other readers of the system bundle find blocks their own way.
+/// Because the body holds no dash, the file holds exactly one BEGIN and
+/// one END marker.
+fn single_pem_block(bytes: &[u8], name: &Path) -> Result<Vec<u8>> {
+    let refuse = |why: &str| {
+        Error::Internal(format!(
+            "{} is not exactly one PEM certificate ({why})",
+            name.display()
+        ))
+    };
+    let rest = bytes
+        .strip_prefix(PEM_BEGIN)
+        .ok_or_else(|| refuse("it must start with the BEGIN CERTIFICATE line"))?;
+    let body_and_end = rest
+        .strip_prefix(b"\r\n")
+        .or_else(|| rest.strip_prefix(b"\n"))
+        .ok_or_else(|| refuse("the BEGIN line carries more text"))?;
+    let end = body_and_end
+        .windows(PEM_END.len())
+        .position(|window| window == PEM_END)
+        .ok_or_else(|| refuse("it has no END CERTIFICATE line"))?;
+    let (body, after) = body_and_end.split_at(end);
+    let after = &after[PEM_END.len()..];
+    let base64_line = |byte: &u8| {
+        byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=' | b'\r' | b'\n')
+    };
+    if !body.ends_with(b"\n") || !body.iter().all(base64_line) {
+        return Err(refuse("its body is not base64 lines"));
+    }
+    if !after.iter().all(u8::is_ascii_whitespace) {
+        return Err(refuse("text follows the END line"));
+    }
+    let (_, pem) = x509_parser::pem::parse_x509_pem(bytes)
+        .map_err(|e| refuse(&format!("its PEM does not decode: {e}")))?;
+    if pem.label != "CERTIFICATE" {
+        return Err(refuse("its label is not CERTIFICATE"));
+    }
+    Ok(pem.contents)
 }
 
 /// One line for a certificate failure: the operation, then the underlying
@@ -476,7 +542,7 @@ mod tests {
         fs::write(paths.ca_cert_file(), b"not a certificate").unwrap();
         let err = RcgenProvider.ensure_certs(&paths, &[]).unwrap_err();
         assert!(
-            matches!(err, Error::Internal(ref message) if message.contains("not a PEM certificate")),
+            matches!(err, Error::Internal(ref message) if message.contains("not exactly one PEM certificate")),
             "{err:?}"
         );
         // The key is left exactly as it was: no silent rotation happened.
@@ -557,5 +623,73 @@ mod tests {
             matches!(err, Error::Internal(ref message) if message.contains("not CK Dev Local CA")),
             "{err:?}"
         );
+    }
+
+    /// Root installs the whole file, and the system bundle takes every
+    /// block in it, so the check must cover every byte: exactly one
+    /// CERTIFICATE block, nothing before it and only whitespace after it.
+    #[test]
+    fn the_profile_check_accepts_exactly_one_pem_block() {
+        let (dir, paths) = profile();
+        RcgenProvider.ensure_certs(&paths, &[]).unwrap();
+        let own = fs::read(paths.ca_cert_file()).unwrap();
+        // The app's own CA, byte for byte as it is written.
+        validate_ca_bytes(&own, &paths.ca_cert_file()).unwrap();
+
+        // A second, unconstrained CA to smuggle in.
+        let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let foreign = params.self_signed(&key).unwrap().pem().into_bytes();
+        let own_text = String::from_utf8(own.clone()).unwrap();
+        let end = "-----END CERTIFICATE-----";
+
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("two blocks", [own.clone(), foreign.clone()].concat()),
+            (
+                "two blocks, ours second",
+                [foreign.clone(), own.clone()].concat(),
+            ),
+            ("leading text", [b"note\n".to_vec(), own.clone()].concat()),
+            ("leading blank line", [b"\n".to_vec(), own.clone()].concat()),
+            (
+                "trailing garbage",
+                [own.clone(), b"garbage\n".to_vec()].concat(),
+            ),
+            (
+                "junk on the END line",
+                own_text
+                    .replacen(end, &format!("{end}junk"), 1)
+                    .into_bytes(),
+            ),
+            (
+                "a mismatched END label",
+                own_text
+                    .replacen(end, "-----END PRIVATE KEY-----", 1)
+                    .into_bytes(),
+            ),
+            (
+                "text on the BEGIN line",
+                own_text
+                    .replacen(
+                        "-----BEGIN CERTIFICATE-----",
+                        "-----BEGIN CERTIFICATE-----x",
+                        1,
+                    )
+                    .into_bytes(),
+            ),
+        ];
+        for (what, bytes) in cases {
+            let planted = dir.path().join("planted.crt");
+            fs::write(&planted, &bytes).unwrap();
+            assert!(
+                validate_ca_profile(&planted).is_err(),
+                "{what} must be refused"
+            );
+        }
+
+        // Trailing whitespace alone is still one block.
+        let padded = [own, b"\n \r\n".to_vec()].concat();
+        validate_ca_bytes(&padded, Path::new("padded.crt")).unwrap();
     }
 }

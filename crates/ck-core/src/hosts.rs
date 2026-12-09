@@ -7,6 +7,9 @@
 //! is ever run by a test or an agent against the real `/etc/hosts`:
 //! [`apply`] takes the hosts path as an argument, so its tests use a
 //! private fixture, and [`sync`]'s elevation is the owner's acceptance.
+//! [`plan`] is [`apply`]'s validation alone, over bytes already read, so a
+//! helper that writes more than the hosts file can check everything before
+//! it writes anything.
 //!
 //! The contract every future round keeps:
 //!
@@ -18,16 +21,18 @@
 //! - The block is ours top to bottom: a foreign line someone plants
 //!   between the markers does not survive a sync.
 //!
-//! One recorded window, not half-fixed: between [`apply`]'s read of the
-//! hosts file and its atomic rename, another process (a DHCP client, a
-//! VPN) may edit the file, and our rename then replaces that edit. The
+//! One recorded window, not half-fixed: between a helper's read of the
+//! hosts file and its atomic rename (for the combined setup helper, that
+//! span includes the CA check), another process (a DHCP client, a VPN)
+//! may edit the file, and our rename then replaces that edit. The
 //! write itself is always whole; only a concurrent *foreign* edit can be
 //! lost, and `/etc/hosts` has no lock convention any tool honors, so the
 //! window is documented rather than papered over.
 
-use std::{fs, io, path::Path, path::PathBuf, process::Command};
+use std::process::{Command, Stdio};
+use std::{fs, io, path::Path, path::PathBuf};
 
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, escape_untrusted};
 use crate::layout;
 use crate::paths::Paths;
 use crate::site::{self, Site};
@@ -199,48 +204,90 @@ pub enum ApplySummary {
     AlreadyCurrent,
 }
 
-/// The root-side half of a sync, run by the elevated helper.
-///
-/// The user's site store is re-read and the block rendered again from it,
-/// so the rendered file the sync wrote cannot say anything the store does
-/// not: a stale, truncated or hand-edited `hosts-block.txt` is refused, not
-/// merged. Then the block is merged into `hosts`, and nothing outside the
-/// markers can change. The web roots are not checked here: the helper runs
-/// as root, where the user's folders are not its to inspect, and only the
-/// domains ever reach the hosts file.
+/// The root-side half of a sync, run by the elevated helper: reads the
+/// three files once each, then [`plan`], then the write.
 pub fn apply(rendered: &Path, sites: &Path, hosts: &Path) -> Result<ApplySummary> {
     let store = fs::read(sites).map_err(|e| Error::io("read", sites, e))?;
-    let list = site::parse(&store, sites)?;
+    let block = fs::read(rendered).map_err(|e| Error::io("read", rendered, e))?;
+    let current = fs::read(hosts).map_err(|e| Error::io("read", hosts, e))?;
+    match plan(&block, rendered, &store, sites, &current, hosts)? {
+        HostsPlan::AlreadyCurrent => Ok(ApplySummary::AlreadyCurrent),
+        HostsPlan::Write(merged) => {
+            write_hosts_atomic(hosts, &merged)?;
+            Ok(ApplySummary::Applied)
+        }
+    }
+}
+
+/// What the hosts file must become, decided before anything is written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostsPlan {
+    /// The hosts file must become exactly this text.
+    Write(String),
+    /// It already holds the block; nothing is to be written.
+    AlreadyCurrent,
+}
+
+/// The validation half of [`apply`], over bytes the caller read once; the
+/// paths only name the files in messages, nothing is opened here.
+///
+/// The site store is parsed and the block rendered again from it, so the
+/// rendered file cannot say anything the store does not: a stale,
+/// truncated or hand-edited block is refused, not merged. Then the block
+/// is merged into the hosts text, and nothing outside the markers can
+/// change. The web roots are not checked: the helper runs as root, where
+/// the user's folders are not its to inspect, and only the domains ever
+/// reach the hosts file. Text that is not UTF-8 is refused, never
+/// converted, so every foreign byte survives exactly.
+pub fn plan(
+    rendered: &[u8],
+    rendered_path: &Path,
+    store: &[u8],
+    sites_path: &Path,
+    hosts: &[u8],
+    hosts_path: &Path,
+) -> Result<HostsPlan> {
+    let list = site::parse(store, sites_path)?;
     let expected = render_block(&list);
 
-    let actual = fs::read_to_string(rendered).map_err(|e| Error::io("read", rendered, e))?;
+    let actual = utf8(rendered, rendered_path)?;
     if actual != expected {
         return Err(Error::Internal(format!(
             "{} does not match {} (the rendered block is stale; run the sync again)",
-            rendered.display(),
-            sites.display()
+            rendered_path.display(),
+            sites_path.display()
         )));
     }
 
-    let current = fs::read_to_string(hosts).map_err(|e| Error::io("read", hosts, e))?;
-    let merged = merge_block(&current, &expected)?;
+    let current = utf8(hosts, hosts_path)?;
+    let merged = merge_block(current, &expected)?;
     if merged == current {
-        return Ok(ApplySummary::AlreadyCurrent);
+        return Ok(HostsPlan::AlreadyCurrent);
     }
-    write_hosts_atomic(hosts, &merged)?;
-    Ok(ApplySummary::Applied)
+    Ok(HostsPlan::Write(merged))
+}
+
+/// The bytes as text, refused with the same error a text read would give.
+fn utf8<'a>(bytes: &'a [u8], path: &Path) -> Result<&'a str> {
+    std::str::from_utf8(bytes).map_err(|e| {
+        Error::io(
+            "read",
+            path,
+            io::Error::new(io::ErrorKind::InvalidData, e.to_string()),
+        )
+    })
 }
 
 /// Writes the hosts file the way the system expects it: a hidden
-/// temporary file in the same folder, flushed to disk, the original mode
-/// kept, then a rename, and the folder flushed so the rename reaches the
-/// disk too. A crash never leaves half a file, and the mode never changes
-/// under the system's hands. `layout::write_atomic` is not used because
-/// the hosts file is world-readable by design, not private like the data
-/// folder.
-fn write_hosts_atomic(hosts: &Path, contents: &str) -> Result<()> {
+/// temporary file in the same folder, created fresh under a random name
+/// (never an existing file or link someone left there), flushed to disk,
+/// the original mode kept, then a rename, and the folder flushed so the
+/// rename reaches the disk too. A crash never leaves half a file, and the
+/// mode never changes under the system's hands. `layout::write_atomic` is
+/// not used because the hosts file is world-readable by design, not
+/// private like the data folder.
+pub(crate) fn write_hosts_atomic(hosts: &Path, contents: &str) -> Result<()> {
     use std::fs::File;
-    use std::io::Write as _;
 
     let dir = hosts
         .parent()
@@ -248,25 +295,56 @@ fn write_hosts_atomic(hosts: &Path, contents: &str) -> Result<()> {
     let name = hosts
         .file_name()
         .ok_or_else(|| Error::Internal(format!("{} is not a file name", hosts.display())))?;
-    let tmp = dir.join(format!(".{}.ck-new", name.to_string_lossy()));
     let mode = fs::metadata(hosts)
         .map_err(|e| Error::io("read the mode of", hosts, e))?
         .permissions();
-    let mut file = File::create(&tmp).map_err(|e| Error::io("create", &tmp, e))?;
-    file.write_all(contents.as_bytes())
-        .map_err(|e| Error::io("write", &tmp, e))?;
-    file.sync_all().map_err(|e| Error::io("flush", &tmp, e))?;
-    fs::set_permissions(&tmp, mode).map_err(|e| Error::io("set the mode of", &tmp, e))?;
-    fs::rename(&tmp, hosts).map_err(|e| {
+    let mut random = [0u8; 8];
+    getrandom::fill(&mut random)
+        .map_err(|e| Error::Internal(format!("cannot read the OS randomness: {e}")))?;
+    let suffix: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+    let tmp = dir.join(format!(".{}{TEMP_INFIX}{suffix}", name.to_string_lossy()));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options
+        .open(&tmp)
+        .map_err(|e| Error::io("create", &tmp, e))?;
+    if let Err(error) = fill_and_rename(file, &tmp, hosts, contents, mode) {
         let _ = fs::remove_file(&tmp);
-        Error::io("replace", hosts, e)
-    })?;
+        return Err(error);
+    }
     // Best effort: the folder entry too, so the rename itself survives a
     // crash. A folder that cannot be opened for this is not a failure.
     if let Ok(folder) = File::open(dir) {
         let _ = folder.sync_all();
     }
     Ok(())
+}
+
+/// The part of the temporary file's name between the hosts file's name and
+/// the random suffix.
+pub(crate) const TEMP_INFIX: &str = ".ck-new.";
+
+/// Writes `contents` into the fresh temporary file, gives it the hosts
+/// file's mode and renames it over the hosts file.
+fn fill_and_rename(
+    mut file: fs::File,
+    tmp: &Path,
+    hosts: &Path,
+    contents: &str,
+    mode: fs::Permissions,
+) -> Result<()> {
+    use std::io::Write as _;
+
+    file.write_all(contents.as_bytes())
+        .map_err(|e| Error::io("write", tmp, e))?;
+    file.sync_all().map_err(|e| Error::io("flush", tmp, e))?;
+    fs::set_permissions(tmp, mode).map_err(|e| Error::io("set the mode of", tmp, e))?;
+    fs::rename(tmp, hosts).map_err(|e| Error::io("replace", hosts, e))
 }
 
 /// How the helper is run elevated.
@@ -317,28 +395,79 @@ pub fn launch(exe: &Path, args: &[&str]) -> Result<()> {
 }
 
 /// [`launch`] with the wording of whatever was being elevated, so a trust
-/// failure never talks about the hosts file's markers.
+/// failure never talks about the hosts file's markers. Under pkexec the
+/// helper's error output is captured for the message ([`helper_failure`]);
+/// the prompt itself needs only the inherited input and output. Under sudo
+/// everything stays on the terminal, where the user already sees it.
 pub fn launch_as(exe: &Path, args: &[&str], what: &'static str) -> Result<()> {
-    match helper_command(exe, args, ElevateTool::Pkexec).status() {
-        Ok(status) if status.success() => Ok(()),
-        Ok(status) => Err(Error::Internal(format!(
-            "pkexec did not finish {what} (exit {}); run it from a desktop \
-             session with a polkit agent, or run the matching `ck` command in \
-             a terminal",
-            status.code().unwrap_or(-1),
-        ))),
+    let mut pkexec = helper_command(exe, args, ElevateTool::Pkexec);
+    pkexec
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::piped());
+    match pkexec.output() {
+        Ok(output) if output.status.success() => Ok(()),
+        Ok(output) => Err(helper_failure(
+            ElevateTool::Pkexec,
+            output.status.code(),
+            what,
+            &output.stderr,
+        )),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             match helper_command(exe, args, ElevateTool::Sudo).status() {
                 Ok(status) if status.success() => Ok(()),
-                Ok(status) => Err(Error::Internal(format!(
-                    "sudo did not finish {what} (exit {})",
-                    status.code().unwrap_or(-1),
-                ))),
+                Ok(status) => Err(helper_failure(ElevateTool::Sudo, status.code(), what, &[])),
                 Err(e) => Err(Error::os("run sudo", e)),
             }
         }
         Err(e) => Err(Error::os("run pkexec", e)),
     }
+}
+
+/// The most of the helper's error output a message carries.
+const HELPER_OUTPUT_LIMIT: usize = 400;
+
+/// The message for an elevated run that did not succeed. pkexec exits 126
+/// when the user dismissed its dialog and 127 when it could not get an
+/// authorization; the helper itself exits 2 on arguments it does not
+/// accept and 1 when it refused the change. Under sudo, 1 is also sudo's
+/// own failure, so only the exit code is named there.
+pub(crate) fn helper_failure(
+    tool: ElevateTool,
+    code: Option<i32>,
+    what: &str,
+    stderr: &[u8],
+) -> Error {
+    let exit = code.map_or_else(|| "a signal".to_owned(), |code| format!("exit {code}"));
+    let detail = helper_output(stderr);
+    let message = match (tool, code) {
+        (ElevateTool::Pkexec, Some(126 | 127)) => {
+            format!("{what} was canceled or not authorized, so nothing was changed ({exit})")
+        }
+        (ElevateTool::Pkexec, Some(2)) => {
+            format!("{what} did not run: the helper did not accept its arguments ({exit}){detail}")
+        }
+        (ElevateTool::Pkexec, Some(1)) => {
+            format!("the helper refused {what}{detail}")
+        }
+        (ElevateTool::Pkexec, _) => format!("pkexec did not finish {what} ({exit}){detail}"),
+        (ElevateTool::Sudo, _) => format!("sudo did not finish {what} ({exit})"),
+    };
+    Error::Internal(message)
+}
+
+/// The helper's error output for a message: trimmed, cut to
+/// [`HELPER_OUTPUT_LIMIT`] characters and escaped, after a colon; empty
+/// when there was none.
+fn helper_output(stderr: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    let text = text.trim();
+    if text.is_empty() {
+        return String::new();
+    }
+    let cut: String = text.chars().take(HELPER_OUTPUT_LIMIT).collect();
+    let more = if cut.len() < text.len() { "…" } else { "" };
+    format!(": {}{more}", escape_untrusted(&cut))
 }
 
 /// The byte offsets where a whole line of `hosts` is exactly `marker`. A
@@ -669,6 +798,42 @@ mod tests {
         fs::write(&hosts, hosts_fixture()).unwrap();
         let err = apply(&rendered, &sites_path, &hosts).unwrap_err();
         assert!(matches!(err, Error::SiteStoreInvalid { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn an_elevated_failure_names_its_cause() {
+        let what = "the site setup";
+        let message =
+            |tool, code, stderr: &[u8]| helper_failure(tool, code, what, stderr).to_string();
+        for code in [126, 127] {
+            let text = message(ElevateTool::Pkexec, Some(code), b"");
+            assert!(text.contains("canceled or not authorized"), "{text}");
+        }
+        let text = message(ElevateTool::Pkexec, Some(2), b"ck setup-apply: usage\n");
+        assert!(text.contains("did not accept its arguments"), "{text}");
+        let text = message(
+            ElevateTool::Pkexec,
+            Some(1),
+            b"ck setup-apply: /tmp/ca.crt is not a path-length-0 CA\n\x1b[31m",
+        );
+        assert!(
+            text.starts_with("the helper refused the site setup"),
+            "{text}"
+        );
+        assert!(text.contains("is not a path-length-0 CA"), "{text}");
+        assert!(
+            !text.contains('\u{1b}'),
+            "control characters are escaped: {text}"
+        );
+        let long = vec![b'x'; 5000];
+        assert!(message(ElevateTool::Pkexec, Some(1), &long).len() < 600);
+        // Under sudo, exit 1 is also sudo's own failure.
+        let text = message(ElevateTool::Sudo, Some(1), b"");
+        assert_eq!(text, "sudo did not finish the site setup (exit 1)");
+        // No message names a command to run instead.
+        for code in [None, Some(1), Some(2), Some(126), Some(127), Some(3)] {
+            assert!(!message(ElevateTool::Pkexec, code, b"").contains("`ck"));
+        }
     }
 
     #[test]

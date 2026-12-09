@@ -1,5 +1,3 @@
-.claude/
-docs/
 target/
 **/dist/
 apps/desktop/src-tauri/gen/

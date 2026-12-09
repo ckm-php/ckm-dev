@@ -28,6 +28,8 @@ use ck_core::download::transport::Transport;
 use ck_core::layout;
 #[cfg(feature = "net")]
 use ck_core::runtime::{self, RuntimeService};
+#[cfg(feature = "net")]
+use ck_core::service::restart::{self, Around, Live};
 
 /// `ck status [--json]`
 pub async fn status(paths: &Paths, json: bool) -> Result<()> {
@@ -83,6 +85,29 @@ fn print_service(service: ServiceStatus, json: bool) -> Result<()> {
     } else {
         output::print_line(&output::service_line(&service))
     }
+}
+
+/// Stops the supervisor, starts it again so the stores are rendered, and
+/// puts back exactly the services that were running (`ck apply`). A service
+/// that does not come back is printed as `<service>: <reason>`; the rest
+/// still run, and the command then exits non-zero (6, start failed) so a
+/// script never reads a partial restart as success. With `--json` the one
+/// document printed is then the error, whose message names each failure.
+pub async fn apply(paths: &Paths, json: bool) -> Result<()> {
+    let mut session = ck_core::service::restart::Live::new(paths);
+    let report = ck_core::service::apply(&mut session).await?;
+    if json {
+        if report.failed.is_empty() {
+            return output::print_ok(output::ApplyBody::new(&report));
+        }
+    } else {
+        output::print_line(&output::apply_headline(&report))?;
+        for failure in &report.failed {
+            output::print_line(&format!("{}: {}", failure.service, failure.reason))?;
+        }
+        output::print_line(&output::status_table(&report.services))?;
+    }
+    report.problem().map_or(Ok(()), Err)
 }
 
 /// `ck supervisor stop [--json]`. Not an error when none is running.
@@ -356,27 +381,22 @@ pub fn hosts_sync(paths: Paths, json: bool) -> Result<()> {
     }
 }
 
-/// `ck trust status`: whether the system store holds this profile's CA.
+/// `ck trust status`: every store that reads this profile's CA, each on its
+/// own — the system store, every browser NSS database and the Firefox
+/// profiles.
 #[cfg(target_os = "linux")]
 pub fn trust_status(paths: Paths, json: bool) -> Result<()> {
-    let status = match ck_core::trust::status(&paths) {
-        ck_core::trust::TrustStatus::Current => "current",
-        ck_core::trust::TrustStatus::NeedsSync => "needs_sync",
-        ck_core::trust::TrustStatus::NotInstalled => "not_installed",
-    };
+    let stores = ck_core::trust::status(&paths)?;
     if json {
-        return output::print_ok(output::SyncBody {
-            status: status.to_owned(),
+        return output::print_ok(output::TrustBody {
+            status: stores.overall().as_str(),
+            stores: &stores,
         });
     }
-    let text = match status {
-        "current" => "the system store holds this profile's CA",
-        "not_installed" => {
-            "the system store does not hold this profile's CA yet; run `ck trust sync`"
-        }
-        _ => "the installed CA is not this profile's; run `ck trust sync` to replace it",
-    };
-    output::print_line(text)
+    for line in output::trust_lines(&stores) {
+        output::print_line(&line)?;
+    }
+    Ok(())
 }
 
 /// `ck trust sync`: install the profile's local CA into every store a
@@ -393,22 +413,37 @@ pub fn trust_sync(paths: Paths, json: bool) -> Result<()> {
         )));
     }
     // The user's stores first: they need no elevation, so a canceled
-    // polkit prompt still leaves the browsers trusting the CA.
-    let (nss, firefox) = ck_core::trust::sync_user_stores(&paths.home, &ca)?;
+    // polkit prompt still leaves the browsers trusting the CA. Each store
+    // is best-effort: a failed one is reported, never a reason to skip the
+    // system store.
+    let synced = ck_core::trust::sync_user_stores(&paths, &ca);
     let exe = ck_core::hosts::program_path()?;
     let ca_text = ca.display().to_string();
     ck_core::hosts::launch_as(&exe, &["trust-apply", "--ca", &ca_text], "the trust sync")?;
     if json {
-        output::print_ok(output::SyncBody {
-            status: "synced".to_owned(),
-        })
-    } else {
-        let nss = if nss { "browsers and tools" } else { "tools" };
-        output::print_line(&format!(
-            "the CA is trusted in the system store and in {nss} ({firefox} Firefox profile(s)); \
-             quit and reopen any browser that is open"
-        ))
+        return output::print_ok(output::TrustSyncBody {
+            status: "synced",
+            failed: &synced.failed,
+        });
     }
+    output::print_line(&format!(
+        "the CA is trusted in the system store and in {} browser database(s) \
+         ({} Firefox profile(s)); quit and reopen any browser that is open",
+        synced.browser_databases, synced.firefox_profiles
+    ))?;
+    print_store_failures(&synced.failed)
+}
+
+/// One line per user store a sync or removal could not change.
+#[cfg(target_os = "linux")]
+fn print_store_failures(failed: &[ck_core::trust::StoreFailure]) -> Result<()> {
+    for failure in failed {
+        output::print_line(&format!(
+            "not changed: {}: {}",
+            failure.store, failure.reason
+        ))?;
+    }
+    Ok(())
 }
 
 /// `ck trust remove`: take the profile's CA back out of every store.
@@ -416,46 +451,175 @@ pub fn trust_sync(paths: Paths, json: bool) -> Result<()> {
 pub fn trust_remove(paths: Paths, json: bool) -> Result<()> {
     let exe = ck_core::hosts::program_path()?;
     ck_core::hosts::launch_as(&exe, &["trust-remove"], "the trust removal")?;
-    ck_core::trust::remove_user_stores(&paths.home)?;
+    let removed = ck_core::trust::remove_user_stores(&paths);
     if json {
-        output::print_ok(output::SyncBody {
-            status: "removed".to_owned(),
-        })
-    } else {
-        output::print_line("the profile's CA is out of the system store and the browser stores")
+        return output::print_ok(output::TrustSyncBody {
+            status: "removed",
+            failed: &removed.failed,
+        });
     }
+    output::print_line("the profile's CA is out of the system store and the browser stores")?;
+    print_store_failures(&removed.failed)
 }
 
-/// `ck install` and `ck update` use only the compiled trust and catalog URL.
+/// `ck install`: the compiled trust and catalog URL only. With no version,
+/// Nginx and MySQL install the newest the catalog offers this computer; PHP
+/// and the rest are refused in `ck_core::runtime`, which names the fix.
+/// An install that fills an empty slot runs with the engine stopped and
+/// puts it back; a version already present (or a refused second one)
+/// leaves the engine alone.
 #[cfg(feature = "net")]
-pub fn install(
+pub async fn install(
+    paths: &Paths,
+    transport: &dyn Transport,
+    name: &str,
+    version: Option<&str>,
+    json: bool,
+) -> Result<()> {
+    let trust = Trust::release()?;
+    let url = compiled_catalog_url()?;
+    let service = RuntimeService::new(paths, &trust, transport, url)?;
+    let work = || match version {
+        Some(version) => Ok((
+            version.to_owned(),
+            service.install(name, version, SystemTime::now)?,
+        )),
+        None => {
+            let (version, outcome) = service.install_newest(name, SystemTime::now)?;
+            Ok((version.to_string(), outcome))
+        }
+    };
+    let stop = runtime::install_changes_slot(paths, name, version)?;
+    let outcome = maintain(paths, stop, work).await?;
+    report_change(outcome, json, |(version, outcome)| {
+        let body = InstallBody::new(name, &version, &outcome);
+        if json {
+            return output::print_ok(body);
+        }
+        output::print_line(&output::install_line(&body))
+    })
+}
+
+/// `ck update`: the compiled trust and catalog URL only. The engine stops,
+/// the new version is installed and selected, and it is kept only when its
+/// service starts on it; otherwise the old version comes back.
+#[cfg(feature = "net")]
+pub async fn update(
     paths: &Paths,
     transport: &dyn Transport,
     name: &str,
     version: &str,
     json: bool,
-    update: bool,
 ) -> Result<()> {
+    if !runtime::has_version_slots(name) {
+        return Err(ck_core::Error::Internal(
+            "updates are available only for PHP, Nginx and MySQL on Linux and macOS".to_owned(),
+        ));
+    }
     let trust = Trust::release()?;
-    let url = CATALOG_URL.ok_or_else(|| {
-        ck_core::Error::Internal("no catalog URL is compiled into this build".to_owned())
-    })?;
+    let url = compiled_catalog_url()?;
     let service = RuntimeService::new(paths, &trust, transport, url)?;
-    if update {
-        service.update(name, version, SystemTime::now)?;
-        return print_runtime_change(name, version, "selected", json);
+    let mut session = Live::new(paths);
+    let outcome = restart::update_in_place(
+        &mut session,
+        paths,
+        &service,
+        name,
+        version,
+        SystemTime::now,
+    )
+    .await?;
+    report_change(outcome, json, |_| {
+        print_runtime_change(name, version, "selected", json)
+    })
+}
+
+/// `ck use`: selects an installed version with the engine stopped, then
+/// puts it back.
+#[cfg(feature = "net")]
+pub async fn select(paths: &Paths, name: &str, version: &str, json: bool) -> Result<()> {
+    let stop = runtime::has_version_slots(name);
+    let outcome = maintain(paths, stop, || runtime::select(paths, name, version)).await?;
+    report_change(outcome, json, |()| {
+        print_runtime_change(name, version, "selected", json)
+    })
+}
+
+/// `ck uninstall`: removes a version with the engine stopped, then puts
+/// back what still exists.
+#[cfg(feature = "net")]
+pub async fn uninstall(paths: &Paths, name: &str, version: &str, json: bool) -> Result<()> {
+    let stop = runtime::has_version_slots(name);
+    let outcome = maintain(paths, stop, || runtime::uninstall(paths, name, version)).await?;
+    report_change(outcome, json, |()| {
+        print_runtime_change(name, version, "uninstalled", json)
+    })
+}
+
+/// Runs a runtime change, inside `restart::around` when it changes what
+/// the engine runs (`stop`); a supervisor that was not running stays
+/// stopped.
+#[cfg(feature = "net")]
+async fn maintain<T>(
+    paths: &Paths,
+    stop: bool,
+    work: impl FnOnce() -> Result<T>,
+) -> Result<Around<T>> {
+    if stop {
+        restart::around(&mut Live::new(paths), false, work).await
+    } else {
+        Ok(Around {
+            work: work(),
+            restart: Ok(None),
+        })
     }
-    let outcome = service.install(name, version, SystemTime::now)?;
-    let body = InstallBody::new(name, version, &outcome);
-    if json {
-        return output::print_ok(body);
+}
+
+/// Reports a runtime change and the engine after it.
+///
+/// - The change failed: its error, with the engine's trouble appended.
+/// - The change worked and the engine is back: `print`'s output, exit 0.
+/// - The change worked but the engine is not fully back: the text output
+///   prints the change, one `<service>: <reason>` line per service that
+///   did not come back, then the error; `--json` prints only the error.
+///   The exit code is the engine error's (6 when a service did not come
+///   back).
+#[cfg(feature = "net")]
+fn report_change<T>(
+    outcome: Around<T>,
+    json: bool,
+    print: impl FnOnce(T) -> Result<()>,
+) -> Result<()> {
+    let Around { work, restart } = outcome;
+    let value = match work {
+        Ok(value) => value,
+        Err(error) => return Err(restart::with_restart_problem(error, &restart)),
+    };
+    let (problem, failed) = match restart {
+        Ok(Some(report)) => (report.problem(), report.failed),
+        Ok(None) => (None, Vec::new()),
+        Err(error) => (Some(error), Vec::new()),
+    };
+    if json && let Some(problem) = problem {
+        return Err(problem);
     }
-    output::print_line(&output::install_line(&body))
+    print(value)?;
+    for failure in &failed {
+        output::print_line(&format!("{}: {}", failure.service, failure.reason))?;
+    }
+    problem.map_or(Ok(()), Err)
+}
+
+#[cfg(feature = "net")]
+fn compiled_catalog_url() -> Result<&'static str> {
+    CATALOG_URL.ok_or_else(|| {
+        ck_core::Error::Internal("no catalog URL is compiled into this build".to_owned())
+    })
 }
 
 /// Reports a completed selection or removal.
 #[cfg(feature = "net")]
-pub fn print_runtime_change(name: &str, version: &str, outcome: &str, json: bool) -> Result<()> {
+fn print_runtime_change(name: &str, version: &str, outcome: &str, json: bool) -> Result<()> {
     if json {
         return output::print_ok(output::RuntimeChangeBody {
             name,

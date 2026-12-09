@@ -27,8 +27,9 @@ use crate::ipc::{
 };
 use crate::layout;
 use crate::paths::{BuildKind, Paths};
-use crate::service::Manager;
 use crate::service::manager::RecordOutcome;
+use crate::service::state::ServiceState;
+use crate::service::{Manager, ServiceId, desired};
 use crate::site;
 
 use self::lock::InstanceLock;
@@ -108,7 +109,7 @@ async fn serve(
     let sites = site::load(&paths)?;
     certs.ensure_certs(&paths, &sites)?;
     let specs = registry::load(&paths)?;
-    let manager = Manager::new(paths, specs)?;
+    let manager = Manager::new(paths.clone(), specs)?;
     for outcome in manager.adopt().await? {
         log_adoption(&outcome);
     }
@@ -116,6 +117,7 @@ async fn serve(
     let (shutdowns, mut requests) = mpsc::channel(MAX_CONNECTIONS);
     let shared = Arc::new(Shared {
         manager,
+        paths,
         hello: hello_reply(endpoint),
         stopping: AtomicBool::new(false),
         shutdowns,
@@ -212,6 +214,9 @@ struct ShutdownRequest {
 /// What every connection shares.
 struct Shared {
     manager: Manager,
+    /// For `state/desired-services.json`, which only [`Shared::start`] and
+    /// [`Shared::stop`] write (round 25).
+    paths: Paths,
     hello: HelloReply,
     /// Set while a shutdown stops the services; `start` is refused meanwhile,
     /// so a shutdown cannot leave a service running behind it.
@@ -362,6 +367,11 @@ impl Shared {
         log::info(format_args!("{client} asked to start {service}"));
         let result = self.manager.start(service).await;
         log_outcome("start", service, &result);
+        if let Ok(status) = &result
+            && status.state == ServiceState::Running
+        {
+            self.remember(&status.id, true);
+        }
         result
     }
 
@@ -369,7 +379,31 @@ impl Shared {
         log::info(format_args!("{client} asked to stop {service}"));
         let result = self.manager.stop(service).await;
         log_outcome("stop", service, &result);
+        if let Ok(status) = &result {
+            self.remember(&status.id, false);
+        }
         result
+    }
+
+    /// Records the user's start or stop in `state/desired-services.json`, so
+    /// the app brings back what was left running. Shutdown's stop of every
+    /// service does not come here, so a restart or reboot keeps the list.
+    ///
+    /// Synchronous, with no `.await` between the read and the write: on the
+    /// one-thread runtime two changes never interleave. A failed write is
+    /// logged and never fails the start or stop, which already happened.
+    fn remember(&self, id: &ServiceId, running: bool) {
+        let written = if running {
+            desired::add(&self.paths, id)
+        } else {
+            desired::remove(&self.paths, id)
+        };
+        if let Err(error) = written {
+            log::warn(format_args!(
+                "cannot record {id} as {} for the next launch: {error}",
+                if running { "running" } else { "stopped" }
+            ));
+        }
     }
 
     /// Asks the accept loop to shut down, and waits for the outcome.
