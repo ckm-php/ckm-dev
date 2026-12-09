@@ -211,9 +211,12 @@ $(cat "$data/logs/supervisor.log" 2>/dev/null || true)"
 
     # The certificate, its name link and its hash link are gone, and the
     # bundle no longer carries it.
-    [ ! -e "$installed_ca" ] && [ ! -L "$installed_ca" ] || fail "$installed_ca is still there"
-    [ ! -e "$links_dir/ck-dev-ca.pem" ] && [ ! -L "$links_dir/ck-dev-ca.pem" ] ||
+    if [ -e "$installed_ca" ] || [ -L "$installed_ca" ]; then
+        fail "$installed_ca is still there"
+    fi
+    if [ -e "$links_dir/ck-dev-ca.pem" ] || [ -L "$links_dir/ck-dev-ca.pem" ]; then
         fail "the name link $links_dir/ck-dev-ca.pem is still there"
+    fi
     if [ -L "$links_dir/$hash.0" ] && [ "$(readlink "$links_dir/$hash.0")" = ck-dev-ca.pem ]; then
         fail "the hash link $links_dir/$hash.0 is still there"
     fi
@@ -227,7 +230,9 @@ $leftovers"
 
     # Every file the package installed is gone.
     while IFS= read -r path; do
-        [ ! -e "$path" ] && [ ! -L "$path" ] || fail "the package file $path is still there"
+        if [ -e "$path" ] || [ -L "$path" ]; then
+            fail "the package file $path is still there"
+        fi
     done <"$work/package-files"
     say "the package's files are gone"
 

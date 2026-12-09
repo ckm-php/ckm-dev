@@ -203,7 +203,12 @@ mod unix {
                 Err(error) => return Err(error),
             }
         };
-        connection.send(&Request::Show {}, MAX_FRAME_BYTES).await
+        connection.send(&Request::Show {}, MAX_FRAME_BYTES).await?;
+        // Stay connected until the window has read the frame and closed its
+        // end: macOS cannot read the peer's credentials of a connection
+        // whose client has already gone, so an early close loses the frame.
+        let _ = timeout(CONNECT_WAIT, connection.recv::<Request>(MAX_FRAME_BYTES)).await;
+        Ok(())
     }
 
     pub(super) async fn next_show(held: &mut Held) -> Result<()> {

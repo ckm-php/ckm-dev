@@ -264,10 +264,12 @@ mod tests {
         UNIX_EPOCH + Duration::from_secs(seconds)
     }
 
+    #[cfg(unix)]
     fn name(text: &str) -> RuntimeName {
         RuntimeName::new(text).unwrap()
     }
 
+    #[cfg(unix)]
     fn version(text: &str) -> RuntimeVersion {
         RuntimeVersion::new(text).unwrap()
     }
@@ -306,6 +308,7 @@ mod tests {
                 .unwrap()
         }
 
+        #[cfg(unix)]
         /// The folder `install::installed` sees, without the archive.
         fn install_folder(&self, runtime: &str, text: &str) {
             fs::create_dir_all(self.paths.runtime_dir(&name(runtime), &version(text))).unwrap();
@@ -383,6 +386,8 @@ mod tests {
         assert!(listing.updates.is_empty());
     }
 
+    // Selections and update notices are Linux/macOS only (D26).
+    #[cfg(unix)]
     #[test]
     fn the_marks_and_the_update_follow_the_selection() {
         let here = Platform::current().expect("a v1 computer");
@@ -461,6 +466,8 @@ mod tests {
         assert!(fixture.listing(NOW).updates.is_empty());
     }
 
+    // Selections and update notices are Linux/macOS only (D26).
+    #[cfg(unix)]
     #[test]
     fn a_mysql_update_stays_within_its_line() {
         let here = Platform::current().expect("a v1 computer");

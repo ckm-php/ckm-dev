@@ -181,6 +181,8 @@ mod tests {
         );
     }
 
+    // The link text is a Linux `/proc` path; on Windows it is not absolute.
+    #[cfg(unix)]
     #[test]
     fn a_replaced_program_is_its_link_without_the_suffix_and_absolute() {
         assert_eq!(
