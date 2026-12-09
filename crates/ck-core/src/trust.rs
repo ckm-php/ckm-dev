@@ -467,13 +467,39 @@ pub fn install(bytes: &[u8]) -> Result<()> {
 pub const SYSTEM_LINKS_DIR: &str = "/etc/ssl/certs";
 
 /// Removes the links `update-ca-certificates` made for our file: the name
-/// link and the hash link `openssl rehash` derived from it. The bundle
-/// refresh does not clean them — it only looks at the folder it reads, and
-/// our file is already gone, so its own change counter stays at zero — and
-/// they would otherwise dangle in `/etc/ssl/certs` forever. Only symlinks
-/// whose target is exactly our installed path are touched.
+/// link (`ck-dev-ca.pem`, pointing at the installed file) and the hash link
+/// `openssl rehash` derived from it (`<hash>.0`, pointing at the name link
+/// by its bare name). The bundle refresh does not clean them — it only
+/// looks at the folder it reads, and our file is already gone, so its own
+/// change counter stays at zero — and they would otherwise dangle in
+/// `/etc/ssl/certs` forever.
+///
+/// Only symlinks are touched, and only two kinds: those whose target is
+/// exactly our installed path, and those whose target is exactly the name
+/// link (bare or absolute). The second kind goes even when the name link is
+/// already gone, so a hash link an earlier removal left dangling is still
+/// taken; a name link that points at another file is not ours, and its hash
+/// links stay.
 #[cfg(target_os = "linux")]
 fn remove_links(dir: &Path, installed: &Path) -> Result<()> {
+    let name_link = installed
+        .file_name()
+        .map(|name| dir.join(Path::new(name).with_extension("pem")));
+    let resolve = |target: PathBuf| {
+        if target.is_absolute() {
+            target
+        } else {
+            dir.join(target)
+        }
+    };
+    // Decided before any link goes: the folder's order is unspecified.
+    let name_link_ours =
+        name_link
+            .as_ref()
+            .is_some_and(|name_link| match fs::symlink_metadata(name_link) {
+                Err(e) => e.kind() == io::ErrorKind::NotFound,
+                Ok(_) => fs::read_link(name_link).is_ok_and(|target| resolve(target) == installed),
+            });
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -486,12 +512,9 @@ fn remove_links(dir: &Path, installed: &Path) -> Result<()> {
         let Ok(target) = fs::read_link(&path) else {
             continue;
         };
-        let target = if target.is_absolute() {
-            target
-        } else {
-            dir.join(target)
-        };
-        if target == installed {
+        let target = resolve(target);
+        let via_name_link = name_link_ours && name_link.as_ref() == Some(&target);
+        if target == installed || via_name_link {
             fs::remove_file(&path).map_err(|e| Error::io("remove", &path, e))?;
         }
     }
@@ -503,19 +526,25 @@ fn remove_links(dir: &Path, installed: &Path) -> Result<()> {
 /// file at CK Dev's reserved name is exactly the thing worth removing.
 #[cfg(target_os = "linux")]
 pub fn remove() -> Result<()> {
-    let installed = installed_path();
-    let links = remove_links(Path::new(SYSTEM_LINKS_DIR), &installed);
-    match fs::remove_file(&installed) {
-        Ok(()) => {
-            links?;
-            refresh_bundle()
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            // A stale removal: the links of an earlier run are still ours.
-            links
-        }
-        Err(e) => Err(Error::io("remove", &installed, e)),
-    }
+    remove_in(
+        Path::new(SYSTEM_LINKS_DIR),
+        &installed_path(),
+        refresh_bundle,
+    )
+}
+
+/// [`remove`] on any folder. The bundle is refreshed every time, also when
+/// the file was already gone or a link could not be removed, so the bundle
+/// never keeps a CA whose file is gone; the first error is returned.
+#[cfg(target_os = "linux")]
+fn remove_in(dir: &Path, installed: &Path, refresh: impl FnOnce() -> Result<()>) -> Result<()> {
+    let links = remove_links(dir, installed);
+    let file = match fs::remove_file(installed) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(Error::io("remove", installed, e)),
+        _ => Ok(()),
+    };
+    let refreshed = refresh();
+    links.and(file).and(refreshed)
 }
 
 /// Merges the local folder into the system bundle. `update-ca-certificates`
@@ -3519,6 +3548,9 @@ mod link_tests {
 
     use crate::test_support::TempDir;
 
+    /// The shape `update-ca-certificates` really leaves: the name link
+    /// points at the installed file, and the hash link `openssl rehash`
+    /// adds points at the name link, by its bare name.
     #[test]
     fn only_the_links_to_our_file_are_removed() {
         let dir = TempDir::new("trust-links");
@@ -3526,31 +3558,96 @@ mod link_tests {
         std::fs::write(&installed, "the CA").unwrap();
         let name_link = dir.path().join("ck-dev-ca.pem");
         let hash_link = dir.path().join("79d0e99f.0");
+        let absolute_hash_link = dir.path().join("79d0e99f.1");
         let foreign = dir.path().join("other-ca.pem");
+        let foreign_hash = dir.path().join("0a1b2c3d.0");
         symlink(&installed, &name_link).unwrap();
-        symlink(&installed, &hash_link).unwrap();
-        symlink(dir.path().join("foreign.crt"), &foreign).unwrap();
+        symlink("ck-dev-ca.pem", &hash_link).unwrap();
+        symlink(&name_link, &absolute_hash_link).unwrap();
+        symlink(dir.path().join("other-ca.crt"), &foreign).unwrap();
+        symlink("other-ca.pem", &foreign_hash).unwrap();
         let bundle = dir.path().join("ca-certificates.crt");
         std::fs::write(&bundle, "bundle").unwrap();
 
         super::remove_links(dir.path(), &installed).unwrap();
 
-        assert!(
-            std::fs::symlink_metadata(&name_link).is_err(),
-            "the name link is gone"
-        );
-        assert!(
-            std::fs::symlink_metadata(&hash_link).is_err(),
-            "the hash link is gone"
-        );
-        assert!(
-            std::fs::symlink_metadata(&foreign).is_ok(),
-            "a foreign link stays"
-        );
+        for (link, what) in [
+            (&name_link, "the name link"),
+            (&hash_link, "the hash link"),
+            (&absolute_hash_link, "an absolute hash link"),
+        ] {
+            assert!(std::fs::symlink_metadata(link).is_err(), "{what} is gone");
+        }
+        for (link, what) in [
+            (&foreign, "a foreign link"),
+            (&foreign_hash, "a foreign hash link"),
+        ] {
+            assert!(std::fs::symlink_metadata(link).is_ok(), "{what} stays");
+        }
         assert!(
             installed.exists(),
             "the installed file itself is not touched"
         );
         assert!(bundle.exists(), "a regular file in the folder stays");
+    }
+
+    /// The bundle is refreshed even when the file was already gone, and
+    /// even when a link could not be removed; the first error comes back.
+    #[test]
+    fn the_bundle_is_refreshed_whatever_happened_before() {
+        let dir = TempDir::new("trust-remove-refresh");
+        let installed = dir.path().join("ck-dev-ca.crt");
+        let refreshed = std::cell::Cell::new(0);
+        let refresh = || {
+            refreshed.set(refreshed.get() + 1);
+            Ok(())
+        };
+
+        super::remove_in(dir.path(), &installed, refresh).unwrap();
+        assert_eq!(refreshed.get(), 1, "the file was already gone");
+
+        // The links folder cannot be listed: its error comes back, after
+        // the file went and the bundle was refreshed.
+        std::fs::write(&installed, "the CA").unwrap();
+        let not_a_dir = dir.path().join("certs");
+        std::fs::write(&not_a_dir, "").unwrap();
+        let error = super::remove_in(&not_a_dir, &installed, refresh).unwrap_err();
+        assert!(error.to_string().contains("cannot list"), "{error}");
+        assert!(!installed.exists());
+        assert_eq!(refreshed.get(), 2);
+    }
+
+    /// An earlier removal took the name link but left the hash link
+    /// dangling: a second run still takes it. A name link that points at
+    /// another file is not ours, and neither are its hash links.
+    #[test]
+    fn a_dangling_hash_link_goes_and_a_foreign_name_link_stays() {
+        let stale = TempDir::new("trust-links-stale");
+        let hash_link = stale.path().join("79d0e99f.0");
+        symlink("ck-dev-ca.pem", &hash_link).unwrap();
+
+        super::remove_links(stale.path(), &stale.path().join("ck-dev-ca.crt")).unwrap();
+
+        assert!(
+            std::fs::symlink_metadata(&hash_link).is_err(),
+            "the dangling hash link is gone"
+        );
+
+        let foreign = TempDir::new("trust-links-foreign");
+        let name_link = foreign.path().join("ck-dev-ca.pem");
+        let hash_link = foreign.path().join("79d0e99f.0");
+        symlink(foreign.path().join("someone-else.crt"), &name_link).unwrap();
+        symlink("ck-dev-ca.pem", &hash_link).unwrap();
+
+        super::remove_links(foreign.path(), &foreign.path().join("ck-dev-ca.crt")).unwrap();
+
+        assert!(
+            std::fs::symlink_metadata(&name_link).is_ok(),
+            "a name link to another file stays"
+        );
+        assert!(
+            std::fs::symlink_metadata(&hash_link).is_ok(),
+            "its hash link stays"
+        );
     }
 }

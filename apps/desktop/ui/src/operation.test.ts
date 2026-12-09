@@ -174,20 +174,42 @@ describe('runtimeRowAction', () => {
       rows,
     );
 
+  const update = (version: string) => ({ kind: 'update', version });
+  const install = (version: string) => ({ kind: 'install', version });
+
   test('an update target is an Update, on disk or not, on its own PHP line', () => {
-    expect(action('php', '8.5.13-ck1')).toBe('update');
-    expect(action('php', '8.4.11-ck1')).toBe('update');
+    expect(action('php', '8.5.13-ck1')).toEqual(update('8.5.13-ck1'));
+    expect(action('php', '8.4.11-ck1')).toEqual(update('8.4.11-ck1'));
+  });
+
+  test('the selected installed row updates to the newest, so Installed shows it', () => {
+    const notices = [
+      ...updates,
+      { name: 'nginx', installed: '1.30.8-ck1', newest: '1.30.8-ck2', newest_installed: false },
+      { name: 'mysql', installed: '8.4.12.1-ck1', newest: '8.4.13.1-ck1', newest_installed: false },
+    ];
+    const withMysql = [...rows, row('mysql', '8.4.12.1-ck1', true, true)];
+    const on = (name: string, version: string) =>
+      runtimeRowAction(
+        withMysql.find((r) => r.name === name && r.version === version)!,
+        notices,
+        withMysql,
+      );
+    expect(on('nginx', '1.30.8-ck1')).toEqual(update('1.30.8-ck2'));
+    expect(on('mysql', '8.4.12.1-ck1')).toEqual(update('8.4.13.1-ck1'));
+    expect(on('php', '8.5.12-ck1')).toEqual(update('8.5.13-ck1'));
+    expect(on('php', '8.4.10-ck1')).toEqual(update('8.4.11-ck1'));
   });
 
   test('an empty slot installs: a new PHP line, a runtime not on disk', () => {
-    expect(action('php', '8.3.20-ck1')).toBe('install');
-    expect(action('mysql', '8.4.13.1-ck1')).toBe('install');
+    expect(action('php', '8.3.20-ck1')).toEqual(install('8.3.20-ck1'));
+    expect(action('mysql', '8.4.13.1-ck1')).toEqual(install('8.4.13.1-ck1'));
   });
 
   test('a taken slot never offers Install: newer updates, older has no action', () => {
-    expect(action('nginx', '1.30.8-ck2', [])).toBe('update');
+    expect(action('nginx', '1.30.8-ck2', [])).toEqual(update('1.30.8-ck2'));
     expect(action('nginx', '1.30.7-ck1', [])).toBeNull();
-    expect(action('php', '8.5.13-ck1', [])).toBe('update');
+    expect(action('php', '8.5.13-ck1', [])).toEqual(update('8.5.13-ck1'));
   });
 
   test('installed rows outside an update have no action', () => {

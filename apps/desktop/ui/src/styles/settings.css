@@ -1,0 +1,21 @@
+/* The Settings page. */
+.settings-switches {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.settings-theme {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-4);
+}
+
+.settings-theme-label {
+  font-weight: var(--weight-medium);
+}
+
+.settings-path {
+  overflow-wrap: anywhere;
+}

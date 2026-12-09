@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- The CK Dev mark: a "CK" monogram on the app's blue accent. The letters
+       are strokes, not text, so no font is needed to render the icon.
+       Regenerate the PNGs with `pnpm -C apps/desktop tauri icon` (see
+       build/deb/README.md). -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#3b82f6"/>
+      <stop offset="1" stop-color="#1d4ed8"/>
+    </linearGradient>
+  </defs>
+  <rect x="64" y="64" width="896" height="896" rx="200" fill="url(#bg)"/>
+  <g transform="translate(512 512) scale(0.82) translate(-490 -512)" fill="none" stroke="#ffffff" stroke-width="104" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M 491 371 A 200 200 0 1 0 491 653"/>
+    <path d="M 612 312 L 612 712"/>
+    <path d="M 830 312 L 618 512 L 830 712"/>
+  </g>
+</svg>

@@ -320,13 +320,20 @@ const PEM_BEGIN: &[u8] = b"-----BEGIN CERTIFICATE-----";
 const PEM_END: &[u8] = b"-----END CERTIFICATE-----";
 
 /// The DER inside `bytes`, which must be exactly one PEM certificate:
-/// the BEGIN CERTIFICATE line first, then base64 lines only, then the END
+/// the BEGIN CERTIFICATE line first, then the body, then the END
 /// CERTIFICATE line, then nothing but ASCII whitespace. The raw bytes are
 /// checked here rather than trusted to the PEM reader, which skips text
 /// before a block, ends a block at any END line and decodes only the first
 /// block; other readers of the system bundle find blocks their own way.
 /// Because the body holds no dash, the file holds exactly one BEGIN and
 /// one END marker.
+///
+/// The body is the strict form every encoder writes ([`strict_base64`]),
+/// so no reader can find a different certificate in it: lines of 64
+/// base64 characters, a last line of 1 to 64, padding only at the very
+/// end, no blank line, each line ending in `\n` or `\r\n` (rcgen writes
+/// CRLF on Windows). The DER the PEM reader decodes must be exactly the one
+/// decoded here.
 fn single_pem_block(bytes: &[u8], name: &Path) -> Result<Vec<u8>> {
     let refuse = |why: &str| {
         Error::Internal(format!(
@@ -347,12 +354,7 @@ fn single_pem_block(bytes: &[u8], name: &Path) -> Result<Vec<u8>> {
         .ok_or_else(|| refuse("it has no END CERTIFICATE line"))?;
     let (body, after) = body_and_end.split_at(end);
     let after = &after[PEM_END.len()..];
-    let base64_line = |byte: &u8| {
-        byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=' | b'\r' | b'\n')
-    };
-    if !body.ends_with(b"\n") || !body.iter().all(base64_line) {
-        return Err(refuse("its body is not base64 lines"));
-    }
+    let der = strict_base64(body).ok_or_else(|| refuse("its body is not strict base64 lines"))?;
     if !after.iter().all(u8::is_ascii_whitespace) {
         return Err(refuse("text follows the END line"));
     }
@@ -361,7 +363,83 @@ fn single_pem_block(bytes: &[u8], name: &Path) -> Result<Vec<u8>> {
     if pem.label != "CERTIFICATE" {
         return Err(refuse("its label is not CERTIFICATE"));
     }
+    if pem.contents != der {
+        return Err(refuse("its body decodes two ways"));
+    }
     Ok(pem.contents)
+}
+
+/// The characters on one full body line, as every PEM encoder wraps them.
+const PEM_LINE: usize = 64;
+
+/// Decodes a PEM body (every line with its terminator) in its one canonical
+/// form, or `None`: every line but the last exactly [`PEM_LINE`] base64
+/// characters, the last 1 to [`PEM_LINE`], no blank line, a total length
+/// that is a multiple of four (so the padding completes the last group),
+/// at most two `=` and only at the very end, and the unused bits of the
+/// last group zero.
+fn strict_base64(body: &[u8]) -> Option<Vec<u8>> {
+    let mut lines: Vec<&[u8]> = body.split(|byte| *byte == b'\n').collect();
+    // The body ends with a line terminator, so the last piece is empty.
+    if lines.pop() != Some(&[][..]) || lines.is_empty() {
+        return None;
+    }
+    let last = lines.len() - 1;
+    let mut text = Vec::with_capacity(lines.len() * PEM_LINE);
+    for (index, line) in lines.iter().enumerate() {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let fits = if index == last {
+            (1..=PEM_LINE).contains(&line.len())
+        } else {
+            line.len() == PEM_LINE
+        };
+        if !fits {
+            return None;
+        }
+        text.extend_from_slice(line);
+    }
+    if !text.len().is_multiple_of(4) {
+        return None;
+    }
+    let padding = text.iter().rev().take_while(|byte| **byte == b'=').count();
+    if padding > 2 {
+        return None;
+    }
+    let data = &text[..text.len() - padding];
+    let mut values = Vec::with_capacity(data.len());
+    for byte in data {
+        values.push(base64_value(*byte)?);
+    }
+    let mut der = Vec::with_capacity(values.len() * 3 / 4);
+    for group in values.chunks(4) {
+        let bits = group
+            .iter()
+            .fold(0u32, |acc, value| (acc << 6) | u32::from(*value))
+            << (6 * (4 - group.len()));
+        let bytes = bits.to_be_bytes();
+        match group.len() {
+            4 => der.extend_from_slice(&bytes[1..4]),
+            // The bits past the last whole byte must be zero, so no other
+            // text decodes to the same bytes.
+            3 if bytes[3] == 0 => der.extend_from_slice(&bytes[1..3]),
+            2 if bytes[2] == 0 && bytes[3] == 0 => der.push(bytes[1]),
+            _ => return None,
+        }
+    }
+    Some(der)
+}
+
+/// The value of one standard base64 character; `None` for any other byte,
+/// `=` included.
+fn base64_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'A'..=b'Z' => Some(byte - b'A'),
+        b'a'..=b'z' => Some(byte - b'a' + 26),
+        b'0'..=b'9' => Some(byte - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
 }
 
 /// One line for a certificate failure: the operation, then the underlying
@@ -689,7 +767,73 @@ mod tests {
         }
 
         // Trailing whitespace alone is still one block.
-        let padded = [own, b"\n \r\n".to_vec()].concat();
+        let padded = [own.clone(), b"\n \r\n".to_vec()].concat();
         validate_ca_bytes(&padded, Path::new("padded.crt")).unwrap();
+
+        // The same CA with either line ending passes: rcgen writes CRLF on
+        // Windows and LF elsewhere.
+        let lf = own_text.replace("\r\n", "\n");
+        let crlf = lf.replace('\n', "\r\n");
+        validate_ca_bytes(lf.as_bytes(), Path::new("lf.crt")).unwrap();
+        validate_ca_bytes(crlf.as_bytes(), Path::new("crlf.crt")).unwrap();
+
+        // Bodies a lenient reader would still decode are refused by the
+        // body rule itself: a blank line, a line of another width.
+        let mut lines: Vec<&str> = own_text.lines().collect();
+        let body: String = lines[1..lines.len() - 1].concat();
+        let rewrapped = format!(
+            "-----BEGIN CERTIFICATE-----\n{}\n{end}\n",
+            body.as_bytes()
+                .chunks(76)
+                .map(|chunk| std::str::from_utf8(chunk).unwrap())
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        lines.insert(2, "");
+        let blank = format!("{}\n", lines.join("\n"));
+        for (what, text) in [("a blank line", blank), ("76-character lines", rewrapped)] {
+            let err = single_pem_block(text.as_bytes(), Path::new("planted.crt")).unwrap_err();
+            assert!(
+                matches!(err, Error::Internal(ref message) if message.contains("strict base64")),
+                "{what} must be refused by the body rule: {err:?}"
+            );
+        }
+    }
+
+    /// The one canonical base64 form: padding only at the very end, zero
+    /// unused bits, no blank line, full lines before the last.
+    #[test]
+    fn a_pem_body_decodes_only_in_its_canonical_form() {
+        let full = "QUJD".repeat(16);
+        assert_eq!(strict_base64(b"QUJD\n").unwrap(), b"ABC");
+        assert_eq!(strict_base64(b"QUI=\r\n").unwrap(), b"AB");
+        assert_eq!(strict_base64(b"QQ==\n").unwrap(), b"A");
+        assert_eq!(
+            strict_base64(format!("{full}\nQQ==\n").as_bytes())
+                .unwrap()
+                .len(),
+            49
+        );
+        // A full last line is still a last line of 1 to 64 characters.
+        assert_eq!(
+            strict_base64(format!("{full}\n").as_bytes()).unwrap().len(),
+            48
+        );
+        for refused in [
+            "QQ==QUJD\n".to_owned(),     // padding inside the body
+            "QUJD\nQQ==\n".to_owned(),   // a short line before the last
+            "QUJD\n\n".to_owned(),       // a blank last line
+            format!("{full}\n\nQUJD\n"), // a blank line inside
+            "QR==\n".to_owned(),         // unused bits set
+            "QUJ\n".to_owned(),          // not a whole group
+            "Q===\n".to_owned(),         // three padding characters
+            "QUJD".to_owned(),           // no line terminator
+            "QU JD\n".to_owned(),        // a space
+            "QU\rJD\n".to_owned(),       // a carriage return inside a line
+            format!("{full}QUJD\n"),     // a line of 68 characters
+            "\n".to_owned(),             // no data at all
+        ] {
+            assert_eq!(strict_base64(refused.as_bytes()), None, "{refused:?}");
+        }
     }
 }

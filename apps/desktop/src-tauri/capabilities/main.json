@@ -32,6 +32,21 @@
     "allow-trust-sync",
     "allow-trust-remove",
     "allow-system-setup",
+    "allow-app-quit",
+    "allow-logs-sources",
+    "allow-logs-tail",
+    "allow-logs-read",
+    "allow-logs-open-folder",
+    "allow-settings-get",
+    "allow-settings-set",
+    "allow-autostart-set",
+    "allow-ports-check",
+    "allow-data-open-folder",
+    "allow-app-update-notice",
+    "allow-app-update-open",
+    "allow-engine-restart",
+    "allow-app-reopen",
+    "allow-uninstall-user",
     "dialog:allow-open"
   ]
 }

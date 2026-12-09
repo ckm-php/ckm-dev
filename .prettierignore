@@ -12,3 +12,6 @@ catalog/*.lock.json
 # signed envelope: never reformatted.
 catalog/payload-v1.json
 catalog/catalog-v1.json
+# Rendered by the Tauri bundler: one Desktop Entry key per line, so never
+# reformatted.
+build/deb/*.hbs

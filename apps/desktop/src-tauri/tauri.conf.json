@@ -14,7 +14,7 @@
       "cwd": ".."
     },
     "beforeBundleCommand": {
-      "script": "bash ../../../build/notices/collect.sh",
+      "script": "bash ../../../build/notices/collect.sh && cargo build -p ck-cli --release --locked --bin ck",
       "cwd": "."
     }
   },
@@ -27,7 +27,8 @@
         "width": 1100,
         "height": 720,
         "minWidth": 800,
-        "minHeight": 560
+        "minHeight": 560,
+        "visible": false
       }
     ],
     "security": {
@@ -54,13 +55,26 @@
           "libcairo2",
           "libgdk-pixbuf-2.0-0",
           "libdbus-1-3",
-          "libnss3-tools"
+          "libnss3-tools",
+          "libayatana-appindicator3-1"
         ],
         "files": {
-          "/usr/share/doc/ck-dev/copyright": "../../../build/notices/THIRD-PARTY-NOTICES.txt"
-        }
+          "/usr/bin/ck": "../../../target/release/ck",
+          "/usr/share/doc/ck-dev/copyright": "../../../build/notices/THIRD-PARTY-NOTICES.txt",
+          "/usr/share/metainfo/dev.ck.desktop.metainfo.xml": "../../../build/deb/dev.ck.desktop.metainfo.xml"
+        },
+        "desktopTemplate": "../../../build/deb/ck-dev.desktop.hbs",
+        "preRemoveScript": "../../../build/deb/prerm.sh",
+        "postRemoveScript": "../../../build/deb/postrm.sh"
       }
     },
-    "icon": ["icons/32x32.png", "icons/128x128.png", "icons/icon.icns", "icons/icon.ico"]
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/256x256.png",
+      "icons/512x512.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ]
   }
 }

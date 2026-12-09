@@ -1,12 +1,15 @@
 #!/bin/sh
-# Collects the licence notices of every crate linked into the shipped CK Dev
-# binary into build/notices/THIRD-PARTY-NOTICES.txt, one section per package.
+# Collects the licence notices of everything the CK Dev deb ships into
+# build/notices/THIRD-PARTY-NOTICES.txt, one section per package: every crate
+# linked into the app (ck-desktop) or the CLI (ck), then the font and icon set
+# bundled into the window's UI (Inter, lucide).
 # `tauri build` runs this before bundling (build.beforeBundleCommand), and the
 # deb maps the result to /usr/share/doc/ck-dev/copyright. Workspace members are
 # skipped: they are this project's own MIT code, named in the header instead.
 #
-# Fails if a shipped package declares no licence in its Cargo manifest, because
-# a distribution we cannot describe is a distribution we do not ship.
+# Fails if a shipped crate declares no licence in its Cargo manifest, or if the
+# UI packages' licence files are missing, because a distribution we cannot
+# describe is a distribution we do not ship.
 set -eu
 
 fail() {
@@ -22,8 +25,7 @@ command -v cargo >/dev/null 2>&1 || fail "cargo is required"
 command -v jq >/dev/null 2>&1 || fail "jq is required"
 
 out="$root/build/notices/THIRD-PARTY-NOTICES.txt"
-tmp_dir=${TMPDIR:-/tmp}/ck_notices_$$
-mkdir -p "$tmp_dir"
+tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/ck_notices.XXXXXX") || fail "cannot create a temporary folder"
 trap 'rm -rf "$tmp_dir"' EXIT INT TERM
 
 # One package per line: name, version, declared licence, in-workspace flag.
@@ -39,15 +41,17 @@ jq -r --arg root "$root" '
     | @tsv
 ' "$tmp_dir/meta.json" >"$tmp_dir/table.tsv" || fail "jq could not read the metadata"
 
-# The shipped dependency set: what `cargo tree -p ck-desktop --edges normal`
-# resolves. Normal edges only: build and dev dependencies never leave the
-# build machine, so their notices do not travel with the binary.
-cargo tree -p ck-desktop --edges normal --prefix none --locked --manifest-path "$root/Cargo.toml" |
+# The shipped dependency set: what `cargo tree --edges normal` resolves for
+# both shipped binaries, the app and the CLI (with its default features, as
+# beforeBundleCommand builds it). Normal edges only: build and dev
+# dependencies never leave the build machine, so their notices do not travel
+# with the binaries.
+cargo tree -p ck-desktop -p ck-cli --edges normal --prefix none --locked --manifest-path "$root/Cargo.toml" |
     sed 's/ (.*//' |
-    awk '{print $1, substr($2, 2)}' |
+    awk 'NF {print $1, substr($2, 2)}' |
     sort -u >"$tmp_dir/deps.txt" || fail "cargo tree failed"
 
-[ -s "$tmp_dir/deps.txt" ] || fail "no dependencies found for ck-desktop"
+[ -s "$tmp_dir/deps.txt" ] || fail "no dependencies found for ck-desktop and ck-cli"
 
 project_version=$(awk -F '\t' '$1 == "ck-desktop" {print $2; exit}' "$tmp_dir/table.tsv")
 [ -n "$project_version" ] || fail "ck-desktop is not in the metadata"
@@ -61,13 +65,20 @@ for dir in "$HOME"/.cargo/registry/src/*/; do
 done
 [ -n "$registry_dirs" ] || fail "no cargo registry sources in ~/.cargo/registry/src"
 
+# The workspace crates in the shipped set, named in the header: they are CK
+# Dev's own code, under the project licence.
+workspace_crates=$(while read -r name version; do
+    awk -F '\t' -v n="$name" -v v="$version" '$1 == n && $2 == v && $4 == "1" {print n}' "$tmp_dir/table.tsv"
+done <"$tmp_dir/deps.txt" | LC_ALL=C sort -u | paste -sd ',' - | sed 's/,/, /g')
+[ -n "$workspace_crates" ] || fail "no workspace crate in the shipped set"
+
 {
     printf 'CK Dev %s\n' "$project_version"
     printf 'Copyright (c) 2026 Set Maw Htay. Licensed under the MIT License.\n\n'
     cat "$root/LICENSE"
     printf '\nThis package also contains third-party software, listed below with\n'
-    printf 'the licence each package declares. The workspace crates (ck-desktop,\n'
-    printf 'ck-core, ck-net, ck-sys) are part of CK Dev and covered by the licence above.\n'
+    printf 'the licence each package declares. The workspace crates (%s)\n' "$workspace_crates"
+    printf 'are part of CK Dev and covered by the licence above.\n'
 } >"$out"
 
 missing=0
@@ -126,6 +137,33 @@ done <"$tmp_dir/deps.txt"
 
 [ "$missing" -eq 0 ] || fail "$missing shipped package(s) declare no licence; refusing to write incomplete notices"
 
+# The UI bundles the Inter font and lucide's icons into the window's assets.
+# Each must carry its licence file and the licence we expect; a change of
+# either is a change to review, not to ship silently.
+ui_modules="$root/apps/desktop/node_modules"
+ui_packages='@fontsource-variable/inter OFL-1.1
+lucide-react ISC'
+ui_count=0
+while read -r package expected; do
+    dir="$ui_modules/$package"
+    [ -f "$dir/package.json" ] || fail "$package is not installed in apps/desktop (run pnpm install)"
+    [ -f "$dir/LICENSE" ] || fail "$package ships no LICENSE file"
+    version=$(jq -er '.version' "$dir/package.json") || fail "$package has no version"
+    licence=$(jq -er '.license' "$dir/package.json") || fail "$package declares no licence"
+    [ "$licence" = "$expected" ] || fail "$package declares $licence, expected $expected"
+    {
+        printf '\n%s\n' '------------------------------------------------------------------------'
+        printf '%s %s -- %s\n' "$package" "$version" "$licence"
+        printf '%s\n\n' '------------------------------------------------------------------------'
+        printf '[LICENSE]\n\n'
+        cat "$dir/LICENSE"
+        printf '\n'
+    } >>"$out"
+    ui_count=$((ui_count + 1))
+done <<EOF_UI
+$ui_packages
+EOF_UI
+
 external=$(grep -c . "$tmp_dir/deps.txt")
-printf 'collect-notices: %d packages (%d workspace, %d third-party) -> %s\n' \
-    "$external" "$ours" "$((external - ours))" "$out"
+printf 'collect-notices: %d crates (%d workspace, %d third-party) and %d UI packages -> %s\n' \
+    "$external" "$ours" "$((external - ours))" "$ui_count" "$out"

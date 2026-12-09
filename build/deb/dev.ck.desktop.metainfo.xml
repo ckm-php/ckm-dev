@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- AppStream metadata for software centres. The deb installs it at
+     /usr/share/metainfo/dev.ck.desktop.metainfo.xml; the launchable is the
+     desktop entry tauri writes (named after productName). -->
+<component type="desktop-application">
+  <id>dev.ck.desktop</id>
+  <metadata_license>MIT</metadata_license>
+  <project_license>MIT</project_license>
+  <name>CK Dev</name>
+  <summary>Local development environment for PHP, Nginx and MySQL</summary>
+  <developer id="io.github.ckm-php">
+    <name>Set Maw Htay</name>
+  </developer>
+  <description>
+    <p>
+      CK Dev installs, runs and switches the tools a web developer needs on
+      this computer: PHP, Nginx and MySQL, with more runtimes on the way.
+    </p>
+    <ul>
+      <li>Each site picks its own PHP version and gets a .test domain with HTTPS.</li>
+      <li>Runtimes are downloaded on demand from a signed catalog and checked
+        against a SHA-256 pin.</li>
+      <li>Services listen on this computer only and keep running in the
+        background, with a tray icon and an optional start at login.</li>
+      <li>The ck command drives the same engine from a terminal.</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">CK Dev.desktop</launchable>
+  <url type="homepage">https://github.com/ckm-php/ckm-dev</url>
+  <url type="bugtracker">https://github.com/ckm-php/ckm-dev/issues</url>
+  <categories>
+    <category>Development</category>
+  </categories>
+  <keywords>
+    <keyword>PHP</keyword>
+    <keyword>Nginx</keyword>
+    <keyword>MySQL</keyword>
+    <keyword>localhost</keyword>
+    <keyword>web server</keyword>
+  </keywords>
+  <provides>
+    <binary>ck</binary>
+    <binary>ck-desktop</binary>
+  </provides>
+  <content_rating type="oars-1.1"/>
+</component>

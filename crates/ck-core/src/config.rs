@@ -89,6 +89,16 @@ pub fn generate(paths: &Paths, installed: &[InstalledRuntime], sites: &[Site]) -
     // names it, so it is created the same private way.
     layout::ensure_private_dir(&phpmyadmin_web_dir(paths))?;
     layout::ensure_private_dir(&phpmyadmin_tmp_dir(paths))?;
+    // Each site's server block names its own logs. Nginx refuses a whole
+    // config whose log folder is missing, which would stop every site, so
+    // the folder is made here, before the file that names it. A log at the
+    // rotation size is rotated at this start, the only time it rotates.
+    layout::ensure_private_dir(&paths.logs_dir())?;
+    layout::ensure_private_dir(&paths.site_logs_dir())?;
+    for site in sites {
+        layout::rotate_if_full(&paths.site_access_log(&site.slug));
+        layout::rotate_if_full(&paths.site_error_log(&site.slug));
+    }
     for (path, contents) in &files {
         layout::write_atomic(path, contents.as_bytes())?;
     }
@@ -878,6 +888,13 @@ fn render_site_server(paths: &Paths, site: &Site, php: &[PhpLine], https: bool) 
         .expect("site validation refused a PHP line with no fixed FPM port");
     let root = ConfigPath::new(&site.root)?.nginx();
     let served = php.iter().any(|candidate| candidate.line == site.php_line);
+    // The site's own logs, shared by its HTTP and HTTPS blocks; the Logs
+    // page reads them by the site's slug.
+    let logs = format!(
+        "\n        access_log {access};\n        error_log {error};\n",
+        access = ConfigPath::new(&paths.site_access_log(&site.slug))?.nginx(),
+        error = ConfigPath::new(&paths.site_error_log(&site.slug))?.nginx(),
+    );
     let head = if https {
         let cert = ConfigPath::new(&paths.site_cert_file(&site.slug))?.nginx();
         let key = ConfigPath::new(&paths.site_key_file(&site.slug))?.nginx();
@@ -888,7 +905,7 @@ fn render_site_server(paths: &Paths, site: &Site, php: &[PhpLine], https: bool) 
         server_name {domain};
         root {root};
         index index.php index.html;
-
+{logs}
         ssl_certificate {cert};
         ssl_certificate_key {key};
         ssl_protocols TLSv1.2 TLSv1.3;
@@ -898,6 +915,7 @@ fn render_site_server(paths: &Paths, site: &Site, php: &[PhpLine], https: bool) 
             tls = ports::HTTPS,
             domain = site.domain(),
             root = root,
+            logs = logs,
             cert = cert,
             key = key,
         )
@@ -909,12 +927,13 @@ fn render_site_server(paths: &Paths, site: &Site, php: &[PhpLine], https: bool) 
         server_name {domain};
         root {root};
         index index.php index.html;
-"#,
+{logs}"#,
             slug = site.slug,
             line = site.php_line,
             web = ports::WEB,
             domain = site.domain(),
             root = root,
+            logs = logs,
         )
     };
     if !served {
@@ -1901,6 +1920,74 @@ $cfg['VersionCheck'] = false;
         assert!(stub.contains("return 503;"), "{stub}");
         assert!(stub.contains("every path answers 503"), "{stub}");
         assert!(!stub.contains("fastcgi_pass"), "{stub}");
+
+        // Every site, the 503 stub too, writes its own two logs under
+        // `logs/sites/`; the default server keeps its access log off.
+        let logs = "/ck-fixture/Application Support/logs/sites";
+        for slug in ["alpha", "legacy", "zulu"] {
+            assert_eq!(
+                nginx
+                    .matches(&format!("access_log \"{logs}/{slug}.access.log\";"))
+                    .count(),
+                1,
+                "{slug}"
+            );
+            assert_eq!(
+                nginx
+                    .matches(&format!("error_log \"{logs}/{slug}.error.log\";"))
+                    .count(),
+                1,
+                "{slug}"
+            );
+        }
+        assert!(stub.contains("legacy.access.log"), "{stub}");
+        assert_eq!(nginx.matches("access_log off;").count(), 1);
+    }
+
+    /// The folder every site's log lines name exists once the configs are
+    /// generated, even when it was missing (Nginx refuses a config whose
+    /// log folder is missing, which would stop every site), and a site log
+    /// at the rotation size is rotated at that start.
+    #[test]
+    fn generated_site_logs_name_an_existing_folder_and_rotate_when_full() {
+        let (_root, paths) = profile("config-site-logs");
+        fs::remove_dir(paths.site_logs_dir()).unwrap();
+        let full = paths.site_access_log("alpha");
+        let installed = installed("php", &["8.5.13-ck1"]);
+        let sites = vec![site("alpha", "/ck-fixture/projects/alpha", "8.5", false)];
+        generate(&paths, &installed, &sites).unwrap();
+        layout::check_private_dir(&paths.site_logs_dir()).unwrap();
+
+        let nginx = fs::read_to_string(nginx_conf_path(&paths)).unwrap();
+        let named: Vec<PathBuf> = nginx
+            .lines()
+            .map(str::trim_start)
+            .filter(|line| line.starts_with("access_log \"") || line.starts_with("error_log \""))
+            .map(|line| {
+                let quoted = &line[line.find('"').unwrap() + 1..line.rfind('"').unwrap()];
+                assert!(!quoted.contains('\\'), "{quoted}");
+                PathBuf::from(quoted)
+            })
+            .collect();
+        // The engine's own error log and the site's two logs.
+        assert_eq!(named.len(), 3, "{nginx}");
+        assert!(named.contains(&full));
+        for path in &named {
+            assert!(path.parent().unwrap().is_dir(), "{}", path.display());
+        }
+
+        fs::File::create(&full)
+            .unwrap()
+            .set_len(layout::LOG_ROTATE_BYTES)
+            .unwrap();
+        generate(&paths, &installed, &sites).unwrap();
+        let mut rotated = full.clone().into_os_string();
+        rotated.push(".1");
+        assert!(!full.exists());
+        assert_eq!(
+            fs::metadata(rotated).unwrap().len(),
+            layout::LOG_ROTATE_BYTES
+        );
     }
 
     /// A site root is quoted for Nginx, which expands `$variables` inside
@@ -1986,6 +2073,12 @@ $cfg['VersionCheck'] = false;
         // default server: four handoffs to the one installed line.
         assert_eq!(nginx.matches("fastcgi_pass php_8_5;").count(), 4);
         assert_eq!(nginx.matches("return 503;").count(), 2);
+
+        // Both of myapp's blocks write to the same two logs.
+        let access = ConfigPath::new(&paths.site_access_log("myapp"))
+            .unwrap()
+            .nginx();
+        assert_eq!(nginx.matches(&format!("access_log {access};")).count(), 2);
     }
 
     #[test]

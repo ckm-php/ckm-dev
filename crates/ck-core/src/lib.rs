@@ -1,5 +1,8 @@
 //! Core library shared by the `ck` command and the desktop app.
 
+pub mod app_instance;
+pub mod app_update;
+pub mod autostart;
 pub mod branding;
 pub mod catalog;
 pub mod certs;
@@ -12,10 +15,13 @@ pub mod hosts;
 pub mod install;
 pub mod ipc;
 pub mod layout;
+pub mod logs;
 pub mod paths;
+pub mod portcheck;
 pub mod ports;
 pub mod runtime;
 pub mod service;
+pub mod settings;
 /// The combined hosts-and-trust helper: Linux only, like the two it joins.
 #[cfg(target_os = "linux")]
 pub mod setup;
@@ -25,6 +31,8 @@ pub mod supervisor;
 /// and the helpers that call it are Linux commands too.
 #[cfg(target_os = "linux")]
 pub mod trust;
+pub mod uninstall;
+pub mod upgrade;
 
 #[cfg(test)]
 mod test_support;

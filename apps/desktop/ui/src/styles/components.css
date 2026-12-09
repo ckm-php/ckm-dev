@@ -614,6 +614,16 @@ a.list-row:focus-visible {
   color: var(--text-muted);
   font-variant-numeric: tabular-nums;
 }
+.sidebar-count {
+  display: inline-block;
+  min-width: 18px;
+  padding: 0 var(--space-1);
+  border-radius: var(--radius-full);
+  background: var(--accent-solid);
+  color: var(--accent-fg);
+  font-weight: var(--weight-medium);
+  text-align: center;
+}
 .sidebar-footer {
   margin-top: auto;
   display: flex;

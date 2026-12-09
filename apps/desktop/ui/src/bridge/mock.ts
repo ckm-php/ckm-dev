@@ -1,13 +1,20 @@
 import type {
+  AppUpdate,
   Bridge,
   CatalogListing,
   InstalledInfo,
   InstallResult,
+  LogChunk,
+  LogLine,
+  LogSource,
+  PortInfo,
   ServiceInfo,
+  Settings,
   SiteInfo,
   StatusInfo,
   TrustInfo,
   TrustStores,
+  Upgrade,
 } from './index';
 
 /**
@@ -20,6 +27,15 @@ import type {
  * refused and an update replaces the old version; and the site setup
  * simulates success. It never touches a supervisor, a data folder or the
  * network, and it is kept out of production builds by the bridge selection.
+ *
+ * States that only an upgrade or the network can bring are off by default
+ * and turned on by the page's query string, for the visual check and the
+ * journeys: `?mock-upgrade=engine` or `?mock-upgrade=app` (the two upgrade
+ * banners), `?mock-app-update=1` (the app's update notice),
+ * `?mock-port-conflict=1` (another program on MySQL's port),
+ * `?mock-slow=<ms>` (each runtime install and the site setup take that long,
+ * at most 10 s, so a journey can leave the Add site flow mid-way) and
+ * `?mock-setup-fails=1` (the first site setup fails, so Retry can resume).
  */
 
 interface MockService extends ServiceInfo {
@@ -76,6 +92,159 @@ let supervisorRunning = false;
 
 /** A fixed expiry, so the mock's certificate badge never drifts. */
 const MOCK_CERTIFICATE_EXPIRES = 1_924_905_600;
+
+let storedSettings: Settings = { close_to_tray: true, theme: 'system', restore_at_login: true };
+let startAtLogin = false;
+let engineRestarted = false;
+let setupFailed = false;
+/** Requests "served" since the start, so Follow on a site's access log has lines to add. */
+let followedRequests = 0;
+
+/** One of the query-string switches above; null outside a browser (Vitest). */
+function mockSwitch(name: string): string | null {
+  if (typeof window === 'undefined') return null;
+  return new URLSearchParams(window.location.search).get(name);
+}
+
+/** Waits `?mock-slow=<ms>` (capped at 10 s); no wait without the switch. */
+function mockSlow(): Promise<void> {
+  const ms = Math.min(Number(mockSwitch('mock-slow') ?? 0) || 0, 10_000);
+  return ms > 0 ? new Promise((resolve) => setTimeout(resolve, ms)) : Promise.resolve();
+}
+
+function mockUpgrade(): Upgrade | null {
+  const wanted = mockSwitch('mock-upgrade');
+  if (wanted === 'app') return 'app';
+  return wanted === 'engine' && !engineRestarted ? 'engine' : null;
+}
+
+function mockAppUpdate(): AppUpdate | null {
+  return mockSwitch('mock-app-update') === '1'
+    ? { version: '0.2.0', url: 'https://github.com/ckm-php/ckm-dev/releases/tag/v0.2.0' }
+    : null;
+}
+
+const ENGINE_LOG: LogLine[] = [
+  { text: '2026-12-09T09:14:02Z info supervisor 0.0.0-mock started, pid 4242', level: 'info' },
+  { text: '2026-12-09T09:14:02Z info php-8-5: started, pid 2400', level: 'info' },
+  { text: '2026-12-09T09:14:03Z info nginx: started, pid 2401', level: 'info' },
+  {
+    text: '2026-12-09T09:14:03Z warn nginx: took 1.8 s to answer on 127.0.0.1:8900',
+    level: 'warning',
+  },
+  {
+    text: '2026-12-09T09:20:41Z error mysql cannot start: port 13306 is already in use',
+    level: 'error',
+  },
+];
+
+const SERVICE_LOGS: Record<string, LogLine[]> = {
+  nginx: [
+    {
+      text: '2026/12/09 09:14:03 [notice] 2401#0: using the "epoll" event method',
+      level: 'info',
+    },
+    { text: '2026/12/09 09:14:03 [notice] 2401#0: start worker processes', level: 'info' },
+    {
+      text: '2026/12/09 09:31:12 [warn] 2401#0: conflicting server name "myapp.test" on 127.0.0.1:8900, ignored',
+      level: 'warning',
+    },
+  ],
+  'php-8-5': [
+    { text: '[09-Dec-2026 09:14:02] NOTICE: fpm is running, pid 2400', level: 'info' },
+    {
+      text: '[09-Dec-2026 09:14:02] NOTICE: ready to handle connections',
+      level: 'info',
+    },
+    {
+      text: '[09-Dec-2026 09:40:17] WARNING: [pool www] server reached pm.max_children setting (5), consider raising it',
+      level: 'warning',
+    },
+  ],
+};
+
+function accessLine(domain: string, n: number): LogLine {
+  const paths = ['/', '/login', '/assets/app.css', '/api/users?page=2', '/favicon.ico'];
+  const status = n % 5 === 4 ? 404 : 200;
+  return {
+    text: `127.0.0.1 - - [09/Dec/2026:09:${String(15 + (n % 40)).padStart(2, '0')}:10 +0000] "GET ${paths[n % paths.length]} HTTP/2.0" ${status} ${512 + n * 37} "https://${domain}:8443/" "Mozilla/5.0"`,
+    level: null,
+  };
+}
+
+function errorLines(site: SiteInfo): LogLine[] {
+  return [
+    {
+      text: `2026/12/09 09:15:11 [error] 2402#0: *3 FastCGI sent in stderr: "PHP message: PHP Warning:  Undefined variable $user in ${site.root}/index.php on line 12" while reading response header from upstream, server: ${site.domain}`,
+      level: 'error',
+    },
+    {
+      text: `2026/12/09 09:19:40 [error] 2402#0: *9 open() "${site.root}/favicon.ico" failed (2: No such file or directory), server: ${site.domain}`,
+      level: 'error',
+    },
+  ];
+}
+
+/** Each log's lines now; null for an id the list does not hold. */
+function logLines(id: string): LogLine[] | null {
+  if (id === 'engine') return ENGINE_LOG;
+  if (id.startsWith('service:')) {
+    const service = services.find((entry) => `service:${entry.id}` === id);
+    return service ? (SERVICE_LOGS[service.id] ?? []) : null;
+  }
+  const site = sites.find(
+    (entry) => id === `site:${entry.slug}:access` || id === `site:${entry.slug}:error`,
+  );
+  if (!site) return null;
+  if (id.endsWith(':error')) return errorLines(site);
+  return Array.from({ length: 12 + followedRequests }, (_, n) => accessLine(site.domain, n));
+}
+
+function byteLength(lines: LogLine[]): number {
+  return lines.reduce((total, line) => total + new TextEncoder().encode(line.text).length + 1, 0);
+}
+
+function logChunk(id: string, lines: LogLine[], offset: number): LogChunk {
+  return { id, lines, offset, reset: false, truncated: false };
+}
+
+function logSourcesView(): LogSource[] {
+  const source = (
+    id: string,
+    label: string,
+    kind: LogSource['kind'],
+    owner: string | null,
+  ): LogSource => ({ id, label, kind, owner, size: byteLength(logLines(id) ?? []) });
+  return [
+    source('engine', 'CK Dev engine', 'engine', null),
+    ...services.map((entry) => source(`service:${entry.id}`, entry.id, 'service', entry.id)),
+    ...[...sites]
+      .sort((a, b) => a.slug.localeCompare(b.slug))
+      .flatMap((site) => [
+        source(`site:${site.slug}:access`, `${site.domain} access`, 'site_access', site.slug),
+        source(`site:${site.slug}:error`, `${site.domain} errors`, 'site_error', site.slug),
+      ]),
+  ];
+}
+
+function portsView(): PortInfo[] {
+  const nginxRunning = services.some((entry) => entry.id === 'nginx' && entry.state === 'running');
+  const web = (label: string, port: number): PortInfo =>
+    nginxRunning
+      ? { label, port, state: 'ck', service: 'nginx', holder: null }
+      : { label, port, state: 'free', service: null, holder: null };
+  const mysql: PortInfo =
+    mockSwitch('mock-port-conflict') === '1'
+      ? {
+          label: 'MySQL',
+          port: 13306,
+          state: 'other',
+          service: null,
+          holder: 'mysqld (user mysql)',
+        }
+      : { label: 'MySQL', port: 13306, state: 'free', service: null, holder: null };
+  return [web('HTTP', 8900), web('HTTPS', 8443), mysql];
+}
 
 function service(id: string): MockService {
   const found = services.find((entry) => entry.id === id);
@@ -163,6 +332,7 @@ function statusView(): StatusInfo {
     supervisor: supervisorRunning ? supervisor : null,
     services: supervisorRunning ? services.map((entry) => ({ ...entry })) : [],
     boot_error: null,
+    upgrade: mockUpgrade(),
   };
 }
 
@@ -286,6 +456,7 @@ export const mockBridge: Bridge = {
   catalog: () => Promise.resolve(catalogView()),
   refreshCatalog: () => Promise.resolve(catalogView()),
   installRuntime: async (name, requested) => {
+    await mockSlow();
     let version = requested;
     if (version === null) {
       if (name !== 'nginx' && name !== 'mysql') {
@@ -422,7 +593,12 @@ export const mockBridge: Bridge = {
     trustInstalled = false;
     return Promise.resolve({ status: 'removed' });
   },
-  systemSetup: () => {
+  systemSetup: async () => {
+    await mockSlow();
+    if (mockSwitch('mock-setup-fails') === '1' && !setupFailed) {
+      setupFailed = true;
+      throw new Error('the system prompt was dismissed');
+    }
     // Like the real command: the engine first (it creates the CA), then
     // nothing to prompt for when both are already in place.
     ensureSupervisor();
@@ -430,13 +606,95 @@ export const mockBridge: Bridge = {
     const trustWas = trustInstalled;
     hostsCurrent = true;
     trustInstalled = true;
-    return Promise.resolve({
+    return {
       hosts: hostsWere ? 'current' : 'synced',
       trust: trustWas ? 'current' : 'synced',
       elevated: !(hostsWere && trustWas),
       failed: [],
+    };
+  },
+  logSources: () => Promise.resolve(logSourcesView()),
+  logTail: async (id, maxBytes) => {
+    const lines = logLines(id);
+    if (lines === null) {
+      throw new Error(`unknown log: ${id}`);
+    }
+    // Whole lines from the end, within the asked size.
+    const kept: LogLine[] = [];
+    let size = 0;
+    for (const line of [...lines].reverse()) {
+      size += new TextEncoder().encode(line.text).length + 1;
+      if (maxBytes !== null && size > maxBytes) break;
+      kept.unshift(line);
+    }
+    return { ...logChunk(id, kept, byteLength(lines)), truncated: kept.length < lines.length };
+  },
+  logRead: async (id, offset) => {
+    if (logLines(id) === null) {
+      throw new Error(`unknown log: ${id}`);
+    }
+    // A site's access log grows by one request per poll; the others stay as they are.
+    if (id.endsWith(':access')) followedRequests += 1;
+    const lines = logLines(id) ?? [];
+    const size = byteLength(lines);
+    if (offset > size) {
+      return { ...logChunk(id, lines, size), reset: true };
+    }
+    let start = 0;
+    let index = 0;
+    while (index < lines.length && start < offset) {
+      start += new TextEncoder().encode(lines[index].text).length + 1;
+      index += 1;
+    }
+    return logChunk(id, lines.slice(index), size);
+  },
+  openLogFolder: () => Promise.resolve(),
+  settings: () =>
+    Promise.resolve({
+      settings: { ...storedSettings },
+      start_at_login: startAtLogin,
+      start_at_login_supported: true,
+      tray: true,
+    }),
+  saveSettings: (next) => {
+    storedSettings = { ...next };
+    return Promise.resolve({ ...storedSettings });
+  },
+  setStartAtLogin: (enabled) => {
+    startAtLogin = enabled;
+    return Promise.resolve(startAtLogin);
+  },
+  checkPorts: () => Promise.resolve(portsView()),
+  openDataFolder: () => Promise.resolve(),
+  appUpdate: () => Promise.resolve(mockAppUpdate()),
+  openAppUpdate: async () => {
+    if (mockAppUpdate() === null) {
+      throw new Error('there is no newer CK Dev release to open');
+    }
+  },
+  restartEngine: () => {
+    engineRestarted = true;
+    ensureSupervisor();
+    return Promise.resolve(statusView());
+  },
+  reopenApp: () => Promise.resolve(),
+  removeFromComputer: (purge) => {
+    const engineStopped = supervisorRunning;
+    const autostartRemoved = startAtLogin;
+    supervisorRunning = false;
+    for (const entry of services) {
+      entry.state = 'stopped';
+      entry.pid = null;
+    }
+    startAtLogin = false;
+    return Promise.resolve({
+      engine_stopped: engineStopped,
+      autostart_removed: autostartRemoved,
+      data_removed: purge,
+      problems: [],
     });
   },
+  quitApp: () => Promise.resolve(),
 };
 
 /** The newest installed PHP line, the add form's default. */

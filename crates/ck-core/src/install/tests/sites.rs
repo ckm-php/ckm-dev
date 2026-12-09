@@ -10,7 +10,7 @@ use crate::catalog::schema::Sha256Digest;
 use crate::config;
 use crate::ports;
 use crate::service::{Manager, ServiceId, ServiceState};
-use crate::{layout, site};
+use crate::{layout, logs, site};
 
 /// Round 23's contract: one real Nginx serves every site on its own PHP
 /// line by `Host`, exactly as the generated config spells it. Two small
@@ -18,6 +18,8 @@ use crate::{layout, site};
 /// PHP itself, is what this proves; the PHP build jobs prove the lines.
 /// A site whose line is not installed answers 503, and the default
 /// phpMyAdmin server keeps answering for every host it does not know.
+/// Each request is written to its own site's access log, which the Logs
+/// reader returns by the site's id.
 #[tokio::test]
 #[ignore = "requires a locally built or CI-built Nginx candidate and its descriptor"]
 async fn nginx_routes_each_site_to_its_own_line_by_host() {
@@ -171,6 +173,30 @@ async fn nginx_routes_each_site_to_its_own_line_by_host() {
         unknown_page.contains("ck-nginx-static"),
         "an unknown host reaches the phpMyAdmin default server: {unknown_page}"
     );
+
+    // Each site's request lands in that site's own access log, read back
+    // through the Logs page's reader; the unknown host lands in none.
+    for (slug, status) in [("alpha", " 200 "), ("zulu", " 200 "), ("legacy", " 503 ")] {
+        let id = format!("site:{slug}:access");
+        let chunk = logs::tail(paths, &id, logs::MAX_READ_BYTES).unwrap();
+        assert_eq!(chunk.lines.len(), 1, "{slug}: {:?}", chunk.lines);
+        let line = &chunk.lines[0].text;
+        assert!(line.contains("\"GET / HTTP/1.1\""), "{slug}: {line}");
+        assert!(line.contains(status), "{slug}: {line}");
+    }
+    let listed: Vec<String> = logs::sources(paths)
+        .unwrap()
+        .into_iter()
+        .map(|source| source.id)
+        .collect();
+    for slug in ["alpha", "legacy", "zulu"] {
+        assert!(
+            listed.contains(&format!("site:{slug}:access")),
+            "{listed:?}"
+        );
+        assert!(listed.contains(&format!("site:{slug}:error")), "{listed:?}");
+    }
+    assert!(!listed.iter().any(|id| id.contains("other")), "{listed:?}");
 
     layout::write_atomic(&conf, contents.as_bytes()).unwrap();
     timeout(Duration::from_secs(5), alpha_peer)

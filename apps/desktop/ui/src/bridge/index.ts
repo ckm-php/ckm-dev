@@ -30,11 +30,19 @@ export interface ServiceInfo {
   protected: boolean;
 }
 
+/**
+ * What changed under the open window (a package upgrade): `app` (its own file was replaced:
+ * Reopen CK Dev) or `engine` (the running engine is older: Restart the engine).
+ */
+export type Upgrade = 'engine' | 'app';
+
 export interface StatusInfo {
   supervisor: SupervisorInfo | null;
   services: ServiceInfo[];
   /** Why the launch's engine boot did not finish; null once it did (or after a Start all). */
   boot_error: BridgeFailure | null;
+  /** Null when nothing changed under the window. */
+  upgrade: Upgrade | null;
 }
 
 export interface InstalledInfo {
@@ -159,6 +167,96 @@ export interface TrustInfo extends SyncInfo {
   stores: TrustStores;
 }
 
+/** What a log belongs to. */
+export type LogKind = 'engine' | 'service' | 'site_access' | 'site_error';
+
+/** One log the Logs page can show; the page sends its `id`, never a path. */
+export interface LogSource {
+  /** `engine`, `service:<id>`, `site:<slug>:access` or `site:<slug>:error`. */
+  id: string;
+  label: string;
+  kind: LogKind;
+  /** The service id or the site slug; null for the engine. */
+  owner: string | null;
+  /** Bytes, when listed. */
+  size: number;
+}
+
+/** A level guessed from a line's text. */
+export type LogLevel = 'error' | 'warning' | 'info' | 'debug';
+
+export interface LogLine {
+  /** Control and bidi characters already replaced. */
+  text: string;
+  /** Null when the line names no level. */
+  level: LogLevel | null;
+}
+
+/** One read of a log: at most 256 KiB of whole lines. */
+export interface LogChunk {
+  id: string;
+  lines: LogLine[];
+  /** Where the next `logRead` starts. */
+  offset: number;
+  /** The log was rotated since the last read, so this one started at its beginning. */
+  reset: boolean;
+  /** Older text was left out to stay within the cap. */
+  truncated: boolean;
+}
+
+export type Theme = 'system' | 'light' | 'dark';
+
+/** What the Settings page stores (`<data>/state/settings.json`). */
+export interface Settings {
+  close_to_tray: boolean;
+  theme: Theme;
+  /** A launch at login brings back the services the user last left running. */
+  restore_at_login: boolean;
+}
+
+/** The Settings page in one read. */
+export interface SettingsInfo {
+  settings: Settings;
+  /** The autostart entry exists, is CK Dev's and is not turned off. */
+  start_at_login: boolean;
+  /** Start at login and the port check exist on this OS (Linux only this round). */
+  start_at_login_supported: boolean;
+  /** The tray was created this run, so close to tray applies. */
+  tray: boolean;
+}
+
+/** `free`, `ck` (held by CK Dev), `other` (another program) or `unknown`. */
+export type PortState = 'free' | 'ck' | 'other' | 'unknown';
+
+/** One port the engine needs and who holds it. */
+export interface PortInfo {
+  /** `HTTP`, `HTTPS` or `MySQL`. */
+  label: string;
+  port: number;
+  state: PortState;
+  /** The CK Dev service holding it, for `ck`. */
+  service: string | null;
+  /** The other program or user, for `other`. */
+  holder: string | null;
+}
+
+/** A newer CK Dev release (a notice only: nothing is downloaded). */
+export interface AppUpdate {
+  /** `X.Y.Z`. */
+  version: string;
+  /** The release page, built by the app core from the version. */
+  url: string;
+}
+
+/** What "Remove CK Dev from this computer" did. */
+export interface UninstallResult {
+  engine_stopped: boolean;
+  autostart_removed: boolean;
+  data_removed: boolean;
+  /** Each step that could not finish; the others still ran. */
+  problems: string[];
+}
+
 /**
  * Everything the UI can ask the app core to do. Every method forwards to
  * the same supervisor and runtime layer the `ck` CLI uses; the mock exists
@@ -220,6 +318,35 @@ export interface Bridge {
   trustRemove(): Promise<SyncInfo>;
   /** The hosts block and the CA together, behind at most one system prompt (Linux). */
   systemSetup(): Promise<SetupResult>;
+  /** The logs that exist now: the engine, each service, each site's access and error log. */
+  logSources(): Promise<LogSource[]>;
+  /** The end of a log; null asks for the reader's cap (256 KiB). */
+  logTail(id: string, maxBytes: number | null): Promise<LogChunk>;
+  /** The whole lines after `offset` (Follow's poll). */
+  logRead(id: string, offset: number): Promise<LogChunk>;
+  /** Opens the logs folder in the file manager. */
+  openLogFolder(): Promise<void>;
+  settings(): Promise<SettingsInfo>;
+  /** Stores the settings and returns them as stored. */
+  saveSettings(settings: Settings): Promise<Settings>;
+  /** Writes or removes the login entry; returns the new state. */
+  setStartAtLogin(enabled: boolean): Promise<boolean>;
+  /** The HTTP, HTTPS and MySQL ports and who holds each. */
+  checkPorts(): Promise<PortInfo[]>;
+  /** Opens the data folder in the file manager. */
+  openDataFolder(): Promise<void>;
+  /** The notice of this app start's one version check; null when there is none. */
+  appUpdate(): Promise<AppUpdate | null>;
+  /** Opens the notice's release page in the browser. */
+  openAppUpdate(): Promise<void>;
+  /** After an upgrade: stops the old engine and starts the new one with the services. */
+  restartEngine(): Promise<StatusInfo>;
+  /** After an upgrade: starts the new app and closes this window. */
+  reopenApp(): Promise<void>;
+  /** The user-level uninstall; `purge` also deletes the data folder (never a site's folder). */
+  removeFromComputer(purge: boolean): Promise<UninstallResult>;
+  /** Closes the app after the action in flight; the services keep running. */
+  quitApp(): Promise<void>;
 }
 
 export interface SelectedBridge {

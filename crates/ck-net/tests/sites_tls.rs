@@ -99,7 +99,16 @@ fn nginx_serves_a_sites_https_block_under_its_own_ca() {
     // 8443 is D15's HTTPS port; the generated line names it.
     let pinned = "listen 127.0.0.1:8443 ssl;";
     assert!(contents.contains(pinned));
-    let rendered = contents.replace(pinned, &format!("listen 127.0.0.1:{tls_port} ssl;"));
+    // The plain web port moves too: a CK Dev running on this machine holds
+    // 8900, and nginx refuses to start when any one listen fails.
+    let web = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let web_port = web.local_addr().unwrap().port();
+    drop(web);
+    let web_pinned = format!("listen 127.0.0.1:{};", ck_core::ports::WEB);
+    assert!(contents.contains(&web_pinned));
+    let rendered = contents
+        .replace(pinned, &format!("listen 127.0.0.1:{tls_port} ssl;"))
+        .replace(&web_pinned, &format!("listen 127.0.0.1:{web_port};"));
     layout::write_atomic(&conf, rendered.as_bytes()).unwrap();
     // Nginx needs the port, so the reservation ends here.
     drop(reserve);

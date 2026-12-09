@@ -1,8 +1,26 @@
 import { useEffect, useState } from 'react';
-import type { Bridge, CatalogUpdate, InstalledInfo, StatusInfo } from '../bridge';
-import { Button, Card, EmptyState, ListRow, PageHeader, StatusPill } from '../components';
-import { ChevronRight, Globe, Package, Plus, Power, Server } from '../components/icons';
+import type { AppUpdate, Bridge, CatalogUpdate, InstalledInfo, StatusInfo } from '../bridge';
+import {
+  Banner,
+  Button,
+  Card,
+  EmptyState,
+  ListRow,
+  PageHeader,
+  StatusPill,
+  useToast,
+} from '../components';
+import {
+  ChevronRight,
+  CircleArrowUp,
+  Globe,
+  Package,
+  Plus,
+  Power,
+  Server,
+} from '../components/icons';
 import { ADD_SITE_HREF, pageHref } from '../nav';
+import { mapError } from '../state/errorMap';
 import { toStatus } from '../state/serviceStatus';
 
 function go(href: string) {
@@ -12,11 +30,54 @@ function go(href: string) {
 interface Overview {
   installed: InstalledInfo[];
   sites: number;
+}
+
+interface DashboardProps {
+  bridge: Bridge;
+  status: StatusInfo | null;
+  /** The shared catalog state's update notices. */
   updates: CatalogUpdate[];
 }
 
-export function DashboardPage({ bridge, status }: { bridge: Bridge; status: StatusInfo | null }) {
+export function DashboardPage({ bridge, status, updates }: DashboardProps) {
   const [overview, setOverview] = useState<Overview | null>(null);
+  /** The app's own update notice (D33); null until the start's check found a newer release. */
+  const [notice, setNotice] = useState<AppUpdate | null>(null);
+  const toast = useToast();
+
+  // The app's one version check runs at start and may finish after this page opened, so the
+  // notice is read again with each status poll until there is one.
+  useEffect(() => {
+    if (notice !== null) return;
+    let active = true;
+    bridge.appUpdate().then(
+      (next) => {
+        if (active && next !== null) setNotice(next);
+      },
+      () => undefined,
+    );
+    return () => {
+      active = false;
+    };
+  }, [bridge, status, notice]);
+
+  const openRelease = () => {
+    bridge
+      .openAppUpdate()
+      .catch((reason: unknown) => toast.show({ kind: 'danger', text: mapError(reason).text }));
+  };
+  const noticeBanner = notice && (
+    <Banner
+      title={`CK Dev ${notice.version} is available`}
+      actions={
+        <Button size="sm" icon={CircleArrowUp} onClick={openRelease}>
+          View the release
+        </Button>
+      }
+    >
+      <p>Download the new package from the release page and install it over this one.</p>
+    </Banner>
+  );
 
   useEffect(() => {
     let active = true;
@@ -26,12 +87,8 @@ export function DashboardPage({ bridge, status }: { bridge: Bridge; status: Stat
         (s) => s.length,
         () => 0,
       ),
-      bridge.catalog().then(
-        (c) => c?.updates ?? [],
-        () => [] as CatalogUpdate[],
-      ),
-    ]).then(([installed, sites, updates]) => {
-      if (active) setOverview({ installed, sites, updates });
+    ]).then(([installed, sites]) => {
+      if (active) setOverview({ installed, sites });
     });
     return () => {
       active = false;
@@ -61,6 +118,7 @@ export function DashboardPage({ bridge, status }: { bridge: Bridge; status: Stat
     return (
       <>
         {header}
+        {noticeBanner}
         <EmptyState
           icon={Globe}
           title="Add your first site"
@@ -75,11 +133,10 @@ export function DashboardPage({ bridge, status }: { bridge: Bridge; status: Stat
     );
   }
 
-  const updates = overview?.updates ?? [];
-
   return (
     <>
       {header}
+      {noticeBanner}
       <Card title="Services" actions={<a href={pageHref('services')}>Manage</a>} flush>
         <ul className="list">
           {status === null && <ListRow title="Loading…" />}

@@ -12,7 +12,7 @@
 //! read programs from the data folder at all, so its isolated branch
 //! registers nothing.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -94,10 +94,21 @@ pub fn load(paths: &Paths) -> Result<Vec<ServiceSpec>> {
 /// anything, so a store the new supervisor would refuse is refused while
 /// every service still runs (round 24 review, M2).
 ///
-/// The configs, the MySQL initialization and the certificates are not
-/// rehearsed here: they write, and their failures are reported by the
+/// It also rehearses the read-only half of the start's CA check
+/// ([`check_ca`]) with no profile validator; [`preflight_with_ca`] adds
+/// one.
+///
+/// The configs, the MySQL initialization and the certificate issuance are
+/// not rehearsed here: they write, and their failures are reported by the
 /// start itself.
 pub fn preflight(paths: &Paths) -> Result<()> {
+    preflight_with_ca(paths, None)
+}
+
+/// [`preflight`], with `validate_ca` checking an existing CA's profile as
+/// the start does (`ck_certs::validate_ca_profile`, which this crate
+/// cannot name: ck-certs depends on it).
+pub fn preflight_with_ca(paths: &Paths, validate_ca: Option<CaValidator>) -> Result<()> {
     site::load(paths)?;
     match paths.profile {
         Profile::Standard => {
@@ -106,9 +117,35 @@ pub fn preflight(paths: &Paths) -> Result<()> {
             selected(paths, &installed, "nginx")?;
             #[cfg(unix)]
             config::php_lines(paths, &installed)?;
-            Ok(())
         }
-        Profile::Isolated => dev::load(paths).map(|_| ()),
+        Profile::Isolated => {
+            dev::load(paths)?;
+        }
+    }
+    check_ca(paths, validate_ca)
+}
+
+/// Checks a CA file's profile; an error refuses the CA.
+pub type CaValidator = fn(&Path) -> Result<()>;
+
+/// What the start's CA step refuses without writing (the certificate
+/// provider runs it before any service is registered): a certificate
+/// without its key, which is never regenerated, and, when both exist and
+/// `validate` is given, a certificate whose profile is not the CA's. No CA
+/// at all is fine: the start issues one.
+fn check_ca(paths: &Paths, validate: Option<CaValidator>) -> Result<()> {
+    let cert = paths.ca_cert_file();
+    let key = paths.ca_key_file();
+    match (cert.exists(), key.exists()) {
+        (true, true) => validate.map_or(Ok(()), |validate| validate(&cert)),
+        (true, false) => Err(Error::Internal(format!(
+            "{} exists without its key {}; a CA that may already be trusted \
+             is never silently regenerated. Restore the key, or remove both \
+             files to build a new CA (and trust it again).",
+            cert.display(),
+            key.display(),
+        ))),
+        (false, _) => Ok(()),
     }
 }
 
@@ -585,5 +622,37 @@ mod tests {
         } else {
             assert_eq!(php, ["php-8-5"]);
         }
+    }
+
+    /// The CA failures a supervisor start would refuse are refused by the
+    /// preflight, before Apply & restart or an update stops anything.
+    #[test]
+    fn the_preflight_refuses_the_ca_the_start_would_refuse() {
+        fn refuse(path: &Path) -> Result<()> {
+            Err(Error::Internal(format!("{} is not the CA", path.display())))
+        }
+        fn accept(_path: &Path) -> Result<()> {
+            Ok(())
+        }
+        let (_root, paths) = standard("registry-ca");
+
+        // No CA yet: the start issues one.
+        preflight(&paths).unwrap();
+        preflight_with_ca(&paths, Some(refuse)).unwrap();
+
+        // A certificate without its key is never regenerated.
+        layout::create_private_dir(&paths.ca_dir()).unwrap();
+        fs::write(paths.ca_cert_file(), b"certificate").unwrap();
+        let error = preflight(&paths).unwrap_err();
+        assert!(error.to_string().contains("without its key"), "{error}");
+        let error = preflight_with_ca(&paths, Some(accept)).unwrap_err();
+        assert!(error.to_string().contains("without its key"), "{error}");
+
+        // Both files: the profile check decides, when the caller has one.
+        fs::write(paths.ca_key_file(), b"key").unwrap();
+        preflight(&paths).unwrap();
+        preflight_with_ca(&paths, Some(accept)).unwrap();
+        let error = preflight_with_ca(&paths, Some(refuse)).unwrap_err();
+        assert!(error.to_string().contains("is not the CA"), "{error}");
     }
 }

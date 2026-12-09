@@ -13,13 +13,24 @@
 //! last left running ([`engine_boot`]); Start all / Stop all replace the
 //! supervisor's own start and stop, and quitting the app stops nothing.
 
+mod instance;
+mod logs;
+mod pkg;
+mod settings;
+mod tray;
+mod update;
+
 use std::future::Future;
+use std::path::Path;
 // The hidden Linux helpers' argument types (round 23).
 #[cfg(target_os = "linux")]
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError};
 use std::time::SystemTime;
 
+use ck_core::app_update::AppUpdate;
+use ck_core::autostart::BACKGROUND_ARG;
 use ck_core::branding::DISPLAY_NAME;
 use ck_core::catalog::listing::{self, Listing};
 use ck_core::catalog::trust::{CATALOG_URL, Trust};
@@ -30,6 +41,7 @@ use ck_core::paths::{BuildKind, Paths, Profile};
 use ck_core::runtime::{self, RuntimeService};
 use ck_core::service::restart::{self, Around, Live};
 use ck_core::service::{ServiceId, ServiceState, desired, fleet};
+use ck_core::upgrade::Upgrade;
 use ck_core::{Error, ErrorBody, ErrorCode, client, install::InstallOutcome, layout, supervisor};
 use ck_net::HttpTransport;
 use serde::Serialize;
@@ -72,6 +84,50 @@ impl Engine {
     }
 }
 
+/// What this launch of the window knows beyond the engine: how it was
+/// started, whether the tray exists and the update notice the start's
+/// check found. Shared by the tray, the Settings page and the notice.
+struct Shell {
+    /// Launched with `--background` (a login start): the window starts
+    /// hidden.
+    background: bool,
+    tray: AtomicBool,
+    app_update: std::sync::Mutex<Option<AppUpdate>>,
+}
+
+impl Shell {
+    fn new(background: bool) -> Self {
+        Self {
+            background,
+            tray: AtomicBool::new(false),
+            app_update: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// The tray was created this run, so close to tray can apply.
+    fn tray(&self) -> bool {
+        self.tray.load(Ordering::Relaxed)
+    }
+
+    fn set_tray(&self, created: bool) {
+        self.tray.store(created, Ordering::Relaxed);
+    }
+
+    fn app_update(&self) -> Option<AppUpdate> {
+        self.app_update
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn set_app_update(&self, update: Option<AppUpdate>) {
+        *self
+            .app_update
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = update;
+    }
+}
+
 /// What the UI shows about the running app.
 #[derive(Debug, Serialize)]
 pub struct AppInfo {
@@ -101,6 +157,9 @@ pub struct StatusInfo {
     services: Vec<ServiceStatus>,
     /// Why the launch's boot did not finish; `None` once it did.
     boot_error: Option<ErrorBody>,
+    /// The app or the engine changed under this window (an upgrade): the
+    /// window offers Reopen CK Dev or Restart the engine.
+    upgrade: Option<Upgrade>,
 }
 
 /// One installed runtime version with its selected badge.
@@ -171,6 +230,7 @@ async fn read_status(engine: &Engine) -> Result<StatusInfo, ErrorBody> {
             let hello = connection.hello().clone();
             let reply: StatusReply = connection.status().await.map_err(|e| body(&e))?;
             Ok(StatusInfo {
+                upgrade: update::detect(Some((&hello.version, hello.pid))),
                 supervisor: Some(SupervisorInfo {
                     pid: hello.pid,
                     version: hello.version,
@@ -183,6 +243,15 @@ async fn read_status(engine: &Engine) -> Result<StatusInfo, ErrorBody> {
             supervisor: None,
             services: Vec::new(),
             boot_error,
+            upgrade: update::detect(None),
+        }),
+        // An engine of another protocol version cannot report its status,
+        // but it is the case the engine banner exists for.
+        Err(error) if error.code() == ErrorCode::VersionMismatch => Ok(StatusInfo {
+            supervisor: None,
+            services: Vec::new(),
+            boot_error,
+            upgrade: update::detect_other_protocol(),
         }),
         Err(error) => Err(body(&error)),
     }
@@ -343,17 +412,23 @@ fn failures(
 /// 1. Resolves an update an interrupted run left (`restart::recover_pending`)
 ///    before the engine starts: with no engine running, a rollback happens
 ///    with it stopped, and the engine never starts on a half-done update.
-/// 2. Removes the extra Nginx and MySQL versions (`runtime::prune_extras`),
-///    skipping a slot whose service is still up in an engine left running
-///    (quitting the app stops nothing).
+/// 2. Keeps the newest installed Nginx and MySQL (`restart::keep_newest`):
+///    a slot whose newest allowed version is not selected switches to it
+///    through the Update action's check, then versions older than each
+///    selection are removed, never a newer one. A slot whose service is
+///    still up in an engine left running (quitting the app stops nothing)
+///    is left whole; a switch whose check fails keeps both versions and is
+///    reported here.
 /// 3. Starts the engine (`client::ensure`); a failure ends the boot.
 /// 4. Starts the services the user last left running (`desired::load`), or,
-///    on a first run with no record, what the sites need.
+///    on a first run with no record, what the sites need. A login launch
+///    (`login`, the `--background` start) skips this step when "Bring
+///    services back at login" is off ([`restores_services`]).
 ///
 /// A failure in steps 1, 2 or 4 is recorded and the later steps still run.
-async fn engine_boot(paths: &Paths) -> Result<(), Error> {
+async fn engine_boot(paths: &Paths, login: bool) -> Result<(), Error> {
     let mut problems = Vec::new();
-    match restart::recover_pending(&mut Live::new(paths), paths).await {
+    match restart::recover_pending(&mut live(paths), paths).await {
         Ok(outcome) => {
             if let Err(error) = settle(outcome, |_| {
                 "the interrupted update was resolved".to_owned()
@@ -363,27 +438,27 @@ async fn engine_boot(paths: &Paths) -> Result<(), Error> {
         }
         Err(error) => problems.push(format!("resolving an interrupted update: {error}")),
     }
-    let pruned = match active_services(paths).await {
-        Ok(active) => runtime::prune_extras(paths, &active).map(|_| ()),
-        Err(error) => Err(error),
-    };
-    if let Err(error) = pruned {
-        problems.push(format!(
-            "removing the extra Nginx and MySQL versions: {error}"
-        ));
-    }
+    let newest = restart::keep_newest(&mut live(paths), paths).await;
+    problems.extend(
+        newest
+            .problems
+            .iter()
+            .map(|error| format!("keeping the newest Nginx and MySQL: {error}")),
+    );
     if let Err(error) = client::ensure(paths).await {
         problems.push(error.to_string());
         return Err(Error::Internal(problems.join("; ")));
     }
-    match desired::load(paths) {
-        Ok(listed) => {
-            if let Err(error) = start_services(paths, listed).await {
-                problems.push(error.to_string());
+    if restores_services(paths, login, &mut problems) {
+        match desired::load(paths) {
+            Ok(listed) => {
+                if let Err(error) = start_services(paths, listed).await {
+                    problems.push(error.to_string());
+                }
             }
+            // An unreadable record starts nothing behind the user's back.
+            Err(error) => problems.push(format!("reading the services to bring back: {error}")),
         }
-        // An unreadable record starts nothing behind the user's back.
-        Err(error) => problems.push(format!("reading the services to bring back: {error}")),
     }
     if problems.is_empty() {
         Ok(())
@@ -392,22 +467,33 @@ async fn engine_boot(paths: &Paths) -> Result<(), Error> {
     }
 }
 
-/// The services a running engine has up (starting, running or stopping);
-/// empty when no engine answers. Never starts one.
-async fn active_services(paths: &Paths) -> Result<Vec<ServiceId>, Error> {
-    let mut client = match client::connect(paths).await {
-        Ok(client) => client,
-        Err(Error::SupervisorUnavailable { .. }) => return Ok(Vec::new()),
-        Err(error) => return Err(error),
-    };
-    Ok(client
-        .status()
-        .await?
-        .services
-        .into_iter()
-        .filter(|service| !matches!(service.state, ServiceState::Stopped | ServiceState::Failed))
-        .map(|service| service.id)
-        .collect())
+/// Whether the boot brings the services back: always for a normal launch;
+/// for a login launch only when the setting says so. Unreadable settings
+/// start nothing behind the user's back and are reported.
+fn restores_services(paths: &Paths, login: bool, problems: &mut Vec<String>) -> bool {
+    if !login {
+        return true;
+    }
+    match ck_core::settings::load(paths) {
+        Ok(settings) => settings.restore_at_login,
+        Err(error) => {
+            problems.push(format!("reading the settings: {error}"));
+            false
+        }
+    }
+}
+
+/// Close to tray: the window hides instead of closing when the setting is
+/// on and this run has a tray to bring it back from. Read at each close,
+/// so the Settings switch applies at once; an unreadable file means the
+/// default.
+fn hides_on_close(app: &tauri::AppHandle) -> bool {
+    app.state::<Shell>().tray()
+        && current_paths()
+            .ok()
+            .and_then(|paths| ck_core::settings::load(&paths).ok())
+            .unwrap_or_default()
+            .close_to_tray
 }
 
 /// The installed runtime versions with their selected badges
@@ -489,7 +575,7 @@ async fn runtime_update(
         let transport = HttpTransport::new(&TransportPolicy::current(paths.profile));
         let service = RuntimeService::new(&paths, &trust, &transport, catalog_url()?)?;
         let outcome = restart::update_in_place(
-            &mut Live::new(&paths),
+            &mut live(&paths),
             &paths,
             &service,
             &task_name,
@@ -547,7 +633,7 @@ async fn maintain<T>(
     work: impl FnOnce() -> Result<T, Error>,
 ) -> Result<Around<T>, Error> {
     if stop {
-        restart::around(&mut Live::new(paths), false, work).await
+        restart::around(&mut live(paths), false, work).await
     } else {
         Ok(Around {
             work: work(),
@@ -705,7 +791,7 @@ struct ApplyInfo {
 async fn apply_restart(engine: tauri::State<'_, Engine>) -> Result<ApplyInfo, ErrorBody> {
     let _gate = engine.gate.lock().await;
     let paths = current_paths()?;
-    let mut session = Live::new(&paths);
+    let mut session = live(&paths);
     let report = ck_core::service::apply(&mut session)
         .await
         .map_err(|error| body(&error))?;
@@ -891,6 +977,12 @@ fn site_open(app: tauri::AppHandle, slug: String) -> Result<String, ErrorBody> {
 fn site_open_folder(app: tauri::AppHandle, slug: String) -> Result<(), ErrorBody> {
     let paths = current_paths()?;
     let folder = site_folder(&paths, &slug)?;
+    open_folder(&app, &folder)
+}
+
+/// Opens a folder the app named (never one the window sent) in the file
+/// manager, through the opener plugin called from Rust.
+fn open_folder(app: &tauri::AppHandle, folder: &Path) -> Result<(), ErrorBody> {
     let text = folder.to_str().ok_or_else(|| {
         body(&Error::Internal(format!(
             "the folder {} has a name the file manager cannot be given",
@@ -903,6 +995,19 @@ fn site_open_folder(app: tauri::AppHandle, slug: String) -> Result<(), ErrorBody
             folder.display()
         )))
     })
+}
+
+/// Quits the window (the uninstall action's last step) once the engine
+/// action in flight is done, like the tray's Quit. The engine and its
+/// services keep running (D32).
+#[tauri::command]
+async fn app_quit(
+    app: tauri::AppHandle,
+    engine: tauri::State<'_, Engine>,
+) -> Result<(), ErrorBody> {
+    let _gate = engine.gate.lock().await;
+    app.exit(0);
+    Ok(())
 }
 
 /// The terminals tried for Open terminal, in order, each with the flag that
@@ -1317,6 +1422,13 @@ fn body(error: &Error) -> ErrorBody {
     ErrorBody::from(error)
 }
 
+/// The engine session every restart uses: its preflight checks the CA's
+/// profile too, as the supervisor start does, so a CA the start would
+/// refuse stops nothing.
+fn live(paths: &Paths) -> Live<'_> {
+    Live::new(paths).with_ca_check(ck_certs::validate_ca_profile)
+}
+
 fn install_result(name: &str, version: &str, outcome: &InstallOutcome) -> InstallResult {
     let (outcome, path) = match outcome {
         InstallOutcome::Installed(path) => ("installed", path),
@@ -1443,6 +1555,15 @@ fn run_setup_apply(args: &ck_core::setup::SetupArgs) -> Result<(), Error> {
         }
     }
     Ok(())
+}
+
+/// Whether this window launch carries [`BACKGROUND_ARG`] (the autostart
+/// entry's login start). `args_os`, so a non-Unicode argument simply does
+/// not match.
+fn is_background_launch() -> bool {
+    std::env::args_os()
+        .skip(1)
+        .any(|arg| arg.to_str() == Some(BACKGROUND_ARG))
 }
 
 /// Restarts this executable with a clean child environment, then exits with
@@ -1580,6 +1701,20 @@ pub fn run() -> tauri::Result<()> {
         }
         return Ok(());
     }
+    #[cfg(target_os = "linux")]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg.to_str() == Some("pkg-prerm"))
+    {
+        // Always the helper: any argument after it ends in exit code 2,
+        // never in a root-owned window.
+        std::process::exit(pkg::run_prerm(std::env::args_os().skip(2)));
+    }
+    let background = is_background_launch();
+    let guard = match instance::claim(background) {
+        instance::Claimed::Window(guard) => guard,
+        instance::Claimed::Handed => return Ok(()),
+    };
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
@@ -1611,14 +1746,62 @@ pub fn run() -> tauri::Result<()> {
             trust_status,
             trust_sync,
             trust_remove,
-            system_setup
+            system_setup,
+            app_quit,
+            logs::logs_sources,
+            logs::logs_tail,
+            logs::logs_read,
+            logs::logs_open_folder,
+            settings::settings_get,
+            settings::settings_set,
+            settings::autostart_set,
+            settings::ports_check,
+            settings::data_open_folder,
+            update::app_update_notice,
+            update::app_update_open,
+            update::engine_restart,
+            update::app_reopen,
+            pkg::uninstall_user
         ])
         .manage(Engine::new())
-        .setup(|app| {
+        .manage(Shell::new(background))
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event
+                && window.label() == "main"
+                && hides_on_close(window.app_handle())
+            {
+                api.prevent_close();
+                if let Err(error) = window.hide() {
+                    eprintln!("ck-desktop: cannot hide the window: {error}");
+                }
+            }
+        })
+        .setup(move |app| {
             let window = app
                 .get_webview_window("main")
                 .ok_or("window `main` is missing from tauri.conf.json")?;
             window.set_title(DISPLAY_NAME)?;
+            if let Some(guard) = guard {
+                instance::serve(app.handle(), guard);
+            }
+            // The window is created hidden (`visible: false`). A login
+            // launch leaves it so, unless there is no tray to open it from.
+            let background = app.state::<Shell>().background;
+            let tray = tray::create(app.handle());
+            app.state::<Shell>().set_tray(tray);
+            if !background || !tray {
+                window.show()?;
+            }
+            // The one version check of this app start (D10, D33), off the
+            // async workers: it waits on the network.
+            let notice_handle = app.handle().clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                let notice = current_paths()
+                    .ok()
+                    .and_then(|paths| update::check_at_start(&paths));
+                tray::set_app_update(&notice_handle, notice.as_ref());
+                notice_handle.state::<Shell>().set_app_update(notice);
+            });
             // The boot takes the gate here, before the window can send a
             // command, and holds it until it is done; the window itself is
             // never blocked.
@@ -1627,7 +1810,10 @@ pub fn run() -> tauri::Result<()> {
             tauri::async_runtime::spawn(async move {
                 let _gate = gate;
                 let booted = match current_paths() {
-                    Ok(paths) => run_engine(move || async move { engine_boot(&paths).await }).await,
+                    Ok(paths) => {
+                        run_engine(move || async move { engine_boot(&paths, background).await })
+                            .await
+                    }
                     Err(error) => Err(error),
                 };
                 if let Err(error) = booted {

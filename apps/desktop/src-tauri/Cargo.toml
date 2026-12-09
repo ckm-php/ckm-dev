@@ -27,10 +27,13 @@ ck-core = { workspace = true }
 ck-net = { workspace = true }
 ck-sys = { workspace = true }
 serde = { workspace = true }
-tauri = { workspace = true }
+# The tray (D33). On Linux it loads libayatana-appindicator3 at run time,
+# which the deb depends on.
+tauri = { workspace = true, features = ["tray-icon"] }
 tauri-plugin-dialog = "2.8.4"
 tauri-plugin-opener = "2.7.3"
 tokio = { workspace = true }
+url = { workspace = true }
 
 [lints]
 workspace = true

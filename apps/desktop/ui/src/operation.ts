@@ -98,15 +98,17 @@ function slotOf(row: Pick<CatalogRow, 'name' | 'version'>): string {
 
 /**
  * The one action a Runtimes row offers, with one version per slot (Nginx,
- * MySQL, each PHP line):
- * - `update` replaces the slot's version with the row's: the row an update
- *   notice points at (even when an old PHP patch already left it on disk),
- *   or any newer version while the slot is taken;
+ * MySQL, each PHP line), and the version it moves to:
+ * - `update` replaces the slot's version: on the selected row an update
+ *   notice starts from, to the notice's newest (so the Installed filter shows
+ *   it); on the row a notice points at (even when an old PHP patch already
+ *   left it on disk); or on any newer version while the slot is taken;
  * - `install` fills an empty slot;
- * - `null` otherwise: the version in use, an older version while the slot
- *   is taken, or a leftover PHP patch (it can only be uninstalled).
+ * - `null` otherwise: the version in use with no update, an older version
+ *   while the slot is taken, or a leftover PHP patch (it can only be
+ *   uninstalled).
  */
-type RuntimeRowAction = 'install' | 'update' | null;
+export type RuntimeRowAction = { kind: 'install' | 'update'; version: string } | null;
 
 export function runtimeRowAction(
   row: Pick<CatalogRow, 'name' | 'version' | 'installed' | 'selected'>,
@@ -114,19 +116,24 @@ export function runtimeRowAction(
   rows: Pick<CatalogRow, 'name' | 'version' | 'installed' | 'selected'>[],
 ): RuntimeRowAction {
   if (updates.some((item) => item.name === row.name && item.newest === row.version)) {
-    return 'update';
+    return { kind: 'update', version: row.version };
   }
   if (row.installed) {
-    return null;
+    const from = row.selected
+      ? updates.find((item) => item.name === row.name && item.installed === row.version)
+      : undefined;
+    return from ? { kind: 'update', version: from.newest } : null;
   }
   const occupants = rows.filter(
     (other) => other.installed && other.version !== row.version && slotOf(other) === slotOf(row),
   );
   if (occupants.length === 0) {
-    return 'install';
+    return { kind: 'install', version: row.version };
   }
   const current = occupants.find((other) => other.selected) ?? occupants[0];
-  return compareVersions(row.version, current.version) > 0 ? 'update' : null;
+  return compareVersions(row.version, current.version) > 0
+    ? { kind: 'update', version: row.version }
+    : null;
 }
 
 /** One update notice: `nginx 1.30.8-ck2 is available — Update`. */

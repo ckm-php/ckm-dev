@@ -7,12 +7,15 @@
 //!   The server checks the client's token SID; the client checks the server's
 //!   and that the current user owns the pipe.
 //!
-//! Clients never delete a socket. "Not found" or "connection refused" means no
-//! supervisor is running.
+//! Clients never delete a socket. "Not found" or "connection refused" means
+//! nothing listens: no supervisor (or, for the window's socket, no window)
+//! is running.
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+#[cfg(unix)]
+use crate::app_instance::AppLock;
 use crate::branding;
 use crate::error::{Error, Result};
 use crate::ipc::endpoint::Endpoint;
@@ -20,7 +23,8 @@ use crate::ipc::protocol::{HelloReply, PROTOCOL, Request, Response};
 use crate::ipc::{MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES};
 use crate::supervisor::lock::InstanceLock;
 
-/// The supervisor's end: accepts connections from the current user only.
+/// The listening end (the supervisor's, or on Unix the open window's):
+/// accepts connections from the current user only.
 #[derive(Debug)]
 pub struct Listener {
     inner: sys::Listener,
@@ -38,9 +42,20 @@ impl Listener {
         Self::bind_without_lock(endpoint)
     }
 
+    /// [`Listener::bind`] for the open window's socket (`app_instance`):
+    /// the same folder, mode, stale-socket and peer rules, with the
+    /// window's lock as the proof that this process may remove a stale
+    /// `app.sock`.
+    #[cfg(unix)]
+    pub(crate) fn bind_window(endpoint: &Endpoint, lock: &AppLock) -> Result<Self> {
+        // The borrow is the proof; nothing is read from the lock.
+        let _ = lock;
+        Self::bind_without_lock(endpoint)
+    }
+
     /// [`Listener::bind`] without the proof, so unit tests can listen without
     /// a supervisor. It may remove a stale socket, so outside tests only
-    /// `bind` calls it.
+    /// `bind` and `bind_window` (each with its lock) call it.
     fn bind_without_lock(endpoint: &Endpoint) -> Result<Self> {
         sys::Listener::bind(endpoint).map(|inner| Self { inner })
     }
@@ -335,9 +350,10 @@ mod unix {
         layout::check_private_dir(dir)
     }
 
-    /// Removes a socket left by a supervisor that died. Only the lock holder
-    /// gets here (through `Listener::bind`), so a live supervisor's socket is
-    /// never removed. Anything that is not a socket is left alone.
+    /// Removes a socket left by a supervisor (or window) that died. Only the
+    /// holder of the socket's lock gets here (through `Listener::bind` or
+    /// `Listener::bind_window`), so a live server's socket is never removed.
+    /// Anything that is not a socket is left alone.
     fn remove_stale_socket(socket: &Path) -> Result<()> {
         match fs::symlink_metadata(socket) {
             Ok(meta) if meta.file_type().is_socket() => {

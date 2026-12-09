@@ -9,7 +9,7 @@ use std::path::{Component, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::branding::{DATA_DIR_NAME, DEBUG_DATA_DIR_NAME};
+use crate::branding::{APP_ID, DATA_DIR_NAME, DEBUG_DATA_DIR_NAME};
 use crate::error::{Error, Result};
 
 /// Test-profile home. Debug builds only; must be absolute, with no `..`.
@@ -68,6 +68,22 @@ impl Paths {
             BuildKind::current(),
             &OsDirs::from_system(),
         )
+    }
+}
+
+impl Paths {
+    /// The XDG autostart entry that starts the app at login
+    /// (`<config>/autostart/dev.ck.desktop.desktop`, written only by the
+    /// `autostart` module). `<config>` is `dirs::config_dir()`
+    /// (`$XDG_CONFIG_HOME` or `~/.config`) in the standard profile, and
+    /// `<home>/.config` in a test profile, so a test never writes the
+    /// user's own folder. Reads the environment; creates nothing.
+    pub fn autostart_file(&self) -> Result<PathBuf> {
+        let config = match self.profile {
+            Profile::Isolated => self.home.join(".config"),
+            Profile::Standard => dirs::config_dir().ok_or(Error::NoUserFolder("config"))?,
+        };
+        Ok(config.join("autostart").join(format!("{APP_ID}.desktop")))
     }
 }
 

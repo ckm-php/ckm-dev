@@ -1,4 +1,4 @@
-/* Design tokens. Neutral greys, one blue accent; light by default, dark through the OS setting. */
+/* Design tokens. Neutral greys, one blue accent; light by default, dark by choice or by the OS. */
 :root {
   color-scheme: light dark;
 
@@ -65,8 +65,49 @@
   --shadow-lg: 0 12px 32px rgb(0 0 0 / 0.16), 0 2px 6px rgb(0 0 0 / 0.06);
 }
 
+/* Dark: chosen in Settings (`data-theme`), or the OS setting while the theme is System (no
+   attribute; `state/theme.ts`). The two blocks hold the same values. */
+:root[data-theme='light'] {
+  color-scheme: light;
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+
+  --bg: #18181b;
+  --surface: #212125;
+  --surface-2: #2a2a2f;
+  --border: #34343a;
+  --border-strong: #46464e;
+  --text: #ececef;
+  --text-muted: #9d9da7;
+  --accent: #4f8cf7;
+  --accent-hover: #6b9ff9;
+  --accent-fg: #ffffff;
+  --accent-subtle: #1e2a40;
+  --accent-solid: #2f6fe0;
+  --accent-solid-hover: #3d7cec;
+  --success: #4ade80;
+  --success-subtle: #17291e;
+  --warning: #fbbf24;
+  --warning-subtle: #2e2614;
+  --danger: #f87171;
+  --danger-hover: #fca5a5;
+  --danger-subtle: #321b1c;
+  --danger-solid: #c93434;
+  --danger-solid-hover: #d94545;
+  --info: #60a5fa;
+  --info-subtle: #1b2638;
+  --hover: rgb(255 255 255 / 0.05);
+  --selected: rgb(255 255 255 / 0.09);
+
+  --shadow-sm: 0 1px 2px rgb(0 0 0 / 0.3);
+  --shadow-md: 0 2px 8px rgb(0 0 0 / 0.35);
+  --shadow-lg: 0 12px 32px rgb(0 0 0 / 0.5);
+}
+
 @media (prefers-color-scheme: dark) {
-  :root {
+  :root:not([data-theme]) {
     --bg: #18181b;
     --surface: #212125;
     --surface-2: #2a2a2f;

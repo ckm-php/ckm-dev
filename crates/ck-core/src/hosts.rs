@@ -2,11 +2,14 @@
 //! is out of date (round 23).
 //!
 //! Everything here is pure about the hosts file except [`apply`] — the
-//! validating helper the elevated process runs — and [`sync`] — the
-//! explicit action that writes the block and launches that helper. Neither
-//! is ever run by a test or an agent against the real `/etc/hosts`:
-//! [`apply`] takes the hosts path as an argument, so its tests use a
-//! private fixture, and [`sync`]'s elevation is the owner's acceptance.
+//! validating helper the elevated process runs —, [`sync`] — the
+//! explicit action that writes the block and launches that helper — and
+//! [`remove_from`] — the package removal's root step, which only takes our
+//! block out (`ck-desktop pkg-prerm`, on `apt remove`). None is ever run
+//! by a test or an agent against the real `/etc/hosts`: [`apply`] and
+//! [`remove_from`] take the hosts path as an argument, so their tests use a
+//! private fixture, and [`sync`]'s elevation and the package removal are
+//! the owner's acceptance.
 //! [`plan`] is [`apply`]'s validation alone, over bytes already read, so a
 //! helper that writes more than the hosts file can check everything before
 //! it writes anything.
@@ -15,7 +18,8 @@
 //!
 //! - CK Dev's hosts lines live only inside the markers, and only a sync
 //!   the user asked for writes them. Nothing at service start, nothing in
-//!   the background, never a prompt the user did not trigger.
+//!   the background, never a prompt the user did not trigger. The one
+//!   other write is the package removal, which only takes the block out.
 //! - Every foreign line survives byte-for-byte, before, after, and in
 //!   place of our block's old position.
 //! - The block is ours top to bottom: a foreign line someone plants
@@ -126,6 +130,42 @@ pub fn merge_block(hosts: &str, block: &str) -> Result<String> {
              fix or remove the markers by hand"
                 .to_owned(),
         )),
+    }
+}
+
+/// `hosts` without our block, under [`merge_block`]'s marker rules:
+/// `Ok(None)` when there is no block, so nothing is to be written. A half,
+/// duplicated or swapped block is refused and left for the owner to fix.
+pub fn remove_block(hosts: &str) -> Result<Option<String>> {
+    let merged = merge_block(hosts, "")?;
+    if merged != hosts {
+        return Ok(Some(merged));
+    }
+    if marker_offsets(hosts, BEGIN_MARKER).is_empty()
+        && marker_offsets(hosts, END_MARKER).is_empty()
+    {
+        return Ok(None);
+    }
+    // Markers that remove nothing stand in the wrong order (an END line
+    // straight before the BEGIN line): not a block, never guessed at.
+    Err(Error::Internal(
+        "the hosts file's ck-dev markers are out of order; fix or remove them by hand".to_owned(),
+    ))
+}
+
+/// The root-side removal at package removal (`ck-desktop pkg-prerm`): reads
+/// `hosts` once, takes our block out with [`remove_block`] and writes the
+/// rest with [`write_hosts_atomic`]. Returns whether a block was removed;
+/// no block means no write, and a malformed block is left untouched.
+pub fn remove_from(hosts: &Path) -> Result<bool> {
+    let current = fs::read(hosts).map_err(|e| Error::io("read", hosts, e))?;
+    let current = utf8(&current, hosts)?;
+    match remove_block(current)? {
+        Some(rest) => {
+            write_hosts_atomic(hosts, &rest)?;
+            Ok(true)
+        }
+        None => Ok(false),
     }
 }
 
@@ -671,6 +711,63 @@ mod tests {
                 matches!(merge_block(&hosts, &block), Err(Error::Internal(message)) if message.contains("markers")),
                 "this file must be refused:\n{hosts}"
             );
+        }
+    }
+
+    /// The package removal's root step: only our block goes, every foreign
+    /// byte stays, a malformed block is left exactly as it is, and a file
+    /// without a block is never written.
+    #[test]
+    fn removing_the_block_keeps_every_foreign_byte() {
+        let (dir, paths) = profile();
+        let block = render_block(&[one_site(&paths)]);
+        let before = "127.0.0.1\tlocalhost # Μύκονος\r\n10.0.0.2 nas\n";
+        let after = "\n# a foreign comment after our block\n::1 ip6-localhost\n";
+        let hosts = dir.path().join("hosts");
+        fs::write(&hosts, format!("{before}{block}{after}")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&hosts, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        assert!(remove_from(&hosts).unwrap());
+        assert_eq!(
+            fs::read(&hosts).unwrap(),
+            format!("{before}{after}").as_bytes()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&hosts).unwrap().permissions().mode() & 0o777,
+                0o644
+            );
+        }
+
+        // No block: no change, and nothing is written (the file is not
+        // even replaced: its modification time stays).
+        let stamp = fs::metadata(&hosts).unwrap().modified().unwrap();
+        assert_eq!(remove_block(&format!("{before}{after}")).unwrap(), None);
+        assert!(!remove_from(&hosts).unwrap());
+        assert_eq!(fs::metadata(&hosts).unwrap().modified().unwrap(), stamp);
+
+        // Malformed: half, duplicated or swapped markers are refused and
+        // the file keeps every byte.
+        for malformed in [
+            format!("{before}{BEGIN_MARKER}\n127.0.0.1 myapp.test\n{after}"),
+            format!("{before}127.0.0.1 myapp.test\n{END_MARKER}\n{after}"),
+            format!("{before}{block}{block}{after}"),
+            format!("{before}{END_MARKER}\n{BEGIN_MARKER}\n{after}"),
+            format!("{before}{END_MARKER}\n127.0.0.1 x.test\n{BEGIN_MARKER}\n{after}"),
+        ] {
+            assert!(
+                remove_block(&malformed).is_err(),
+                "must be refused:\n{malformed}"
+            );
+            fs::write(&hosts, &malformed).unwrap();
+            assert!(remove_from(&hosts).is_err());
+            assert_eq!(fs::read_to_string(&hosts).unwrap(), malformed);
         }
     }
 

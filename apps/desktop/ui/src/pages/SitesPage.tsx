@@ -17,11 +17,11 @@ import {
   createFlow,
   failedStep,
   isDone,
-  runFlow,
   stepHint,
   stepLabel,
   type FlowState,
 } from '../state/addSiteFlow';
+import { useAddSiteFlow, type AddSiteFlowStore } from '../state/addSiteFlowStore';
 import { mapError, type MappedError } from '../state/errorMap';
 import {
   defaultPhpLine,
@@ -37,8 +37,8 @@ interface SitesPageProps {
   bridge: Bridge;
   /** `#/sites?add`: open the form and put focus on Choose folder. */
   addRequested: boolean;
-  /** Called after the Add site flow, which starts services, so the sidebar can catch up. */
-  onServicesChanged: () => void;
+  /** The Add site flow, held by App so it outlives this page. */
+  flowStore: AddSiteFlowStore;
 }
 
 /** The installed PHP lines, each once. */
@@ -54,7 +54,7 @@ function installedLines(installed: InstalledInfo[]): string[] {
  * site, installs what it lacks, sets up hosts and HTTPS and starts the
  * services, ending on an Open button.
  */
-export function SitesPage({ bridge, addRequested, onServicesChanged }: SitesPageProps) {
+export function SitesPage({ bridge, addRequested, flowStore }: SitesPageProps) {
   const toast = useToast();
   const [sites, setSites] = useState<SiteInfo[] | null>(null);
   const [choices, setChoices] = useState<PhpChoice[]>([]);
@@ -65,10 +65,7 @@ export function SitesPage({ bridge, addRequested, onServicesChanged }: SitesPage
   const [slugEdited, setSlugEdited] = useState(false);
   const [line, setLine] = useState('');
   const [frontController, setFrontController] = useState(false);
-  const [flow, setFlow] = useState<FlowState | null>(null);
-  const [flowBusy, setFlowBusy] = useState(false);
-  const [reloadKey, setReloadKey] = useState(0);
-  const flowRef = useRef(false);
+  const { flow, busy: flowBusy, runs } = useAddSiteFlow(flowStore);
   const requestRef = useRef(0);
   const chooseRef = useRef<HTMLButtonElement>(null);
 
@@ -100,9 +97,10 @@ export function SitesPage({ bridge, addRequested, onServicesChanged }: SitesPage
     );
   }, [bridge]);
 
+  // Again after each finished Add site run, which may have saved a site or installed PHP.
   useEffect(() => {
     void refresh();
-  }, [refresh]);
+  }, [refresh, runs]);
 
   // `#/sites?add` opens the form (adjusted while rendering, not in an effect), then focus moves
   // to Choose folder.
@@ -111,9 +109,12 @@ export function SitesPage({ bridge, addRequested, onServicesChanged }: SitesPage
     setAddSeen(addRequested);
     if (addRequested) setFormOpen(true);
   }
+  // An explicit Add request replaces a finished flow still on show (a running one stays).
   useEffect(() => {
-    if (addRequested) chooseRef.current?.focus();
-  }, [addRequested]);
+    if (!addRequested) return;
+    flowStore.close();
+    chooseRef.current?.focus();
+  }, [addRequested, flowStore]);
 
   const changeRoot = (value: string) => {
     setRoot(value);
@@ -137,32 +138,22 @@ export function SitesPage({ bridge, addRequested, onServicesChanged }: SitesPage
     setFrontController(false);
   };
 
-  // Started from the click only (never an effect), and guarded, so one press adds one site.
-  const runFrom = async (start: FlowState) => {
-    if (flowRef.current) return;
-    flowRef.current = true;
-    setFlowBusy(true);
+  // Started from the click only (never an effect); the store runs one flow at a time, so one
+  // press adds one site.
+  const runFrom = (start: FlowState) => {
+    if (flowBusy) return;
     setError(null);
-    setFlow(start);
-    try {
-      setFlow(await runFlow(start, bridge, setFlow));
-    } finally {
-      flowRef.current = false;
-      setFlowBusy(false);
-      setReloadKey((key) => key + 1);
-      onServicesChanged();
-      await refresh();
-    }
+    void flowStore.run(start, bridge);
   };
 
   const submit = (starter: boolean) => {
-    void runFrom(
+    runFrom(
       createFlow({ slug: slug.trim(), root: root.trim(), phpLine: line, frontController, starter }),
     );
   };
 
   const closeFlow = () => {
-    setFlow(null);
+    flowStore.close();
     setFormOpen(false);
     resetForm();
   };
@@ -201,7 +192,7 @@ export function SitesPage({ bridge, addRequested, onServicesChanged }: SitesPage
         <FlowCard
           flow={flow}
           busy={flowBusy}
-          onRetry={() => void runFrom(flow)}
+          onRetry={() => runFrom(flow)}
           onClose={closeFlow}
           onOpen={(target) => void openSite(target)}
         />
@@ -359,7 +350,7 @@ export function SitesPage({ bridge, addRequested, onServicesChanged }: SitesPage
         />
       )}
 
-      <RepairCard bridge={bridge} title="Hosts file and HTTPS" reloadKey={reloadKey} />
+      <RepairCard bridge={bridge} title="Hosts file and HTTPS" reloadKey={runs} />
     </>
   );
 }

@@ -13,18 +13,21 @@ import {
 } from '../components';
 import {
   ChevronLeft,
+  RotateCw,
   Code,
   Copy,
   ExternalLink,
   FolderOpen,
   Globe,
   Lock,
+  ScrollText,
   Terminal,
   Trash,
 } from '../components/icons';
-import { pageHref } from '../nav';
+import { logHref, pageHref } from '../nav';
 import { certificateExpiryText } from '../operation';
 import { mapError, type MappedError } from '../state/errorMap';
+import { phpLogId, siteLogId } from '../state/logView';
 import { phpLineOf } from '../state/siteForm';
 import { RepairCard } from './RepairCard';
 
@@ -43,6 +46,8 @@ export function SiteDetailsPage({ bridge, slug, onServicesChanged }: SiteDetails
   const [lines, setLines] = useState<string[]>([]);
   const [trust, setTrust] = useState<TrustInfo | null>(null);
   const [error, setError] = useState<MappedError | null>(null);
+  // Set only when a restart failed after the line was saved.
+  const [retry, setRetry] = useState<(() => void) | null>(null);
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false);
   const requestRef = useRef(0);
@@ -56,7 +61,9 @@ export function SiteDetailsPage({ bridge, slug, onServicesChanged }: SiteDetails
         if (requestRef.current === request) setTrust(trustInfo);
       },
       (reason: unknown) => {
-        if (requestRef.current === request) setError(mapError(reason));
+        if (requestRef.current !== request) return;
+        setError(mapError(reason));
+        setRetry(null);
       },
     );
     return Promise.all([bridge.sites(), bridge.installed()]).then(
@@ -72,7 +79,9 @@ export function SiteDetailsPage({ bridge, slug, onServicesChanged }: SiteDetails
         );
       },
       (reason: unknown) => {
-        if (requestRef.current === request) setError(mapError(reason));
+        if (requestRef.current !== request) return;
+        setError(mapError(reason));
+        setRetry(null);
       },
     );
   }, [bridge, slug]);
@@ -81,16 +90,22 @@ export function SiteDetailsPage({ bridge, slug, onServicesChanged }: SiteDetails
     void refresh();
   }, [refresh]);
 
-  const run = async (action: () => Promise<string | null>) => {
+  /** `retryFor` names the Retry for the failure, when it can offer one. */
+  const run = async (
+    action: () => Promise<string | null>,
+    retryFor?: () => (() => void) | null,
+  ) => {
     if (busyRef.current) return;
     busyRef.current = true;
     setBusy(true);
     setError(null);
+    setRetry(null);
     try {
       const text = await action();
       if (text) toast.show({ kind: 'success', text });
     } catch (reason: unknown) {
       setError(mapError(reason));
+      setRetry(() => retryFor?.() ?? null);
     } finally {
       await refresh();
       busyRef.current = false;
@@ -131,14 +146,34 @@ export function SiteDetailsPage({ bridge, slug, onServicesChanged }: SiteDetails
 
   // A new line serves only after a restart, so the change restarts and brings the services back,
   // starting the new line's PHP when anything was running.
-  const changeLine = (next: string) =>
-    void run(async () => {
-      await bridge.siteLine(site.slug, next);
-      const applied = await bridge.applyRestart();
-      if (applied.restarted.length > 0) await bridge.startAll();
-      onServicesChanged();
-      return `${site.domain} now runs PHP ${next}.`;
-    });
+  const changeLine = (next: string) => {
+    let saved = false;
+    void run(
+      async () => {
+        await bridge.siteLine(site.slug, next);
+        saved = true;
+        const applied = await bridge.applyRestart();
+        if (applied.restarted.length > 0) await bridge.startAll();
+        onServicesChanged();
+        return `${site.domain} now runs PHP ${next}.`;
+      },
+      () => (saved ? () => retryRestart(next) : null),
+    );
+  };
+
+  // The line is saved, but the restart left services down. A second Apply would remember only
+  // what runs now, so Retry restarts the engine with the services the user last left running,
+  // then starts what the sites need, the new line's PHP included.
+  const retryRestart = (next: string) =>
+    void run(
+      async () => {
+        await bridge.restartEngine();
+        await bridge.startAll();
+        onServicesChanged();
+        return `${site.domain} now runs PHP ${next}.`;
+      },
+      () => () => retryRestart(next),
+    );
 
   const remove = async () => {
     const ok = await confirm({
@@ -199,7 +234,22 @@ export function SiteDetailsPage({ bridge, slug, onServicesChanged }: SiteDetails
           </>
         }
       />
-      {error && <ErrorBanner error={error} onDismiss={() => setError(null)} />}
+      {error && (
+        <ErrorBanner
+          error={error}
+          actions={
+            retry && (
+              <Button size="sm" icon={RotateCw} disabled={busy} onClick={retry}>
+                Retry
+              </Button>
+            )
+          }
+          onDismiss={() => {
+            setError(null);
+            setRetry(null);
+          }}
+        />
+      )}
 
       <Card title="Site" aria-label="Site" flush>
         <ul className="list">
@@ -275,6 +325,36 @@ export function SiteDetailsPage({ bridge, slug, onServicesChanged }: SiteDetails
               </>
             }
             subtitle={https.text}
+          />
+          <ListRow
+            icon={ScrollText}
+            title="Logs"
+            subtitle={
+              site.php_installed
+                ? `Requests and errors for ${site.domain}. PHP's own errors are in the PHP ${site.php_line} log.`
+                : `Requests and errors for ${site.domain}.`
+            }
+            trailing={
+              <>
+                <a
+                  className="btn btn-secondary btn-sm"
+                  href={logHref(siteLogId(site.slug, 'access'))}
+                >
+                  Requests
+                </a>
+                <a
+                  className="btn btn-secondary btn-sm"
+                  href={logHref(siteLogId(site.slug, 'error'))}
+                >
+                  Errors
+                </a>
+                {site.php_installed && (
+                  <a className="btn btn-secondary btn-sm" href={logHref(phpLogId(site.php_line))}>
+                    PHP log
+                  </a>
+                )}
+              </>
+            }
           />
         </ul>
       </Card>

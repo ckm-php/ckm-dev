@@ -145,9 +145,31 @@ const STATES: { name: string; scrolled?: boolean; setup: (page: Page) => Promise
   },
   {
     name: 'settings',
+    scrolled: true,
     setup: async (page) => {
       await page.goto('/#/settings');
       await expect(page.getByRole('heading', { level: 1, name: 'Settings' })).toBeVisible();
+    },
+  },
+  {
+    name: 'banner-engine-updated',
+    setup: async (page) => {
+      await page.goto('/?mock-upgrade=engine#/dashboard');
+      await expect(page.getByRole('button', { name: 'Restart the engine' })).toBeVisible();
+    },
+  },
+  {
+    name: 'banner-app-updated',
+    setup: async (page) => {
+      await page.goto('/?mock-upgrade=app#/dashboard');
+      await expect(page.getByRole('button', { name: 'Reopen CK Dev' })).toBeVisible();
+    },
+  },
+  {
+    name: 'version-notice',
+    setup: async (page) => {
+      await page.goto('/?mock-app-update=1#/dashboard');
+      await expect(page.getByText('CK Dev 0.2.0 is available')).toBeVisible();
     },
   },
   {

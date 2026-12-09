@@ -17,6 +17,13 @@ import { mapError, type MappedError } from '../state/errorMap';
 import { toStatus } from '../state/serviceStatus';
 import type { StatusState } from '../state/useStatus';
 
+/** A failed action, with Retry when the restart left services down. */
+interface Failure {
+  error: MappedError;
+  title?: string;
+  retry?: () => void;
+}
+
 interface ServicesPageProps {
   bridge: Bridge;
   status: StatusInfo | null;
@@ -28,30 +35,47 @@ interface ServicesPageProps {
 export function ServicesPage({ bridge, status, run, busy }: ServicesPageProps) {
   const toast = useToast();
   const confirm = useConfirm();
-  const [error, setError] = useState<MappedError | null>(null);
+  const [failure, setFailure] = useState<Failure | null>(null);
 
   const act = (action: () => Promise<unknown>, success?: string) => {
-    setError(null);
+    setFailure(null);
     run(action).then(
       () => success && toast.show({ kind: 'success', text: success }),
-      (reason: unknown) => setError(mapError(reason)),
+      (reason: unknown) => setFailure({ error: mapError(reason) }),
+    );
+  };
+
+  // Retry restarts the engine with the services the user last left running: a second Apply
+  // would remember only what runs now, so it could not bring back what the first one lost.
+  const retryRestart = () => {
+    setFailure(null);
+    run(() => bridge.restartEngine()).then(
+      () => toast.show({ kind: 'success', text: 'CK Dev engine: restarted; services are back' }),
+      (reason: unknown) => setFailure({ error: mapError(reason), retry: retryRestart }),
     );
   };
 
   // Apply changes & restart puts back exactly the services that were running. A failure is
-  // shown, never hidden behind a green card.
+  // shown with Retry, never hidden behind a green card.
   const applyChanges = () => {
-    setError(null);
+    setFailure(null);
     let lines: string[] = [];
     run(async () => {
       lines = applyLines(await bridge.applyRestart());
     }).then(
       () => {
-        const [headline, ...failures] = lines;
+        const [headline, ...failed] = lines;
         if (headline) toast.show({ kind: 'success', text: headline });
-        for (const failure of failures) toast.show({ kind: 'danger', text: failure });
+        if (failed.length > 0) {
+          const text = failed.join('; ');
+          setFailure({
+            title: 'Not every service came back',
+            error: { text, details: text },
+            retry: retryRestart,
+          });
+        }
       },
-      (reason: unknown) => setError(mapError(reason)),
+      (reason: unknown) => setFailure({ error: mapError(reason), retry: retryRestart }),
     );
   };
 
@@ -88,7 +112,20 @@ export function ServicesPage({ bridge, status, run, busy }: ServicesPageProps) {
         Apply changes &amp; restart renders site and runtime changes, then brings back exactly the
         services that were running.
       </p>
-      {error && <ErrorBanner error={error} onDismiss={() => setError(null)} />}
+      {failure && (
+        <ErrorBanner
+          error={failure.error}
+          title={failure.title}
+          actions={
+            failure.retry && (
+              <Button size="sm" icon={RotateCw} disabled={busy} onClick={failure.retry}>
+                Retry
+              </Button>
+            )
+          }
+          onDismiss={() => setFailure(null)}
+        />
+      )}
       {status && !engine && (
         <EmptyState
           icon={Power}

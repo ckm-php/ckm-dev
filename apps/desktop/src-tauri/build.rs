@@ -32,6 +32,21 @@ fn main() {
         "trust_sync",
         "trust_remove",
         "system_setup",
+        "app_quit",
+        "logs_sources",
+        "logs_tail",
+        "logs_read",
+        "logs_open_folder",
+        "settings_get",
+        "settings_set",
+        "autostart_set",
+        "ports_check",
+        "data_open_folder",
+        "app_update_notice",
+        "app_update_open",
+        "engine_restart",
+        "app_reopen",
+        "uninstall_user",
     ]);
     tauri_build::try_build(Attributes::new().app_manifest(manifest)).expect("tauri-build failed");
 }

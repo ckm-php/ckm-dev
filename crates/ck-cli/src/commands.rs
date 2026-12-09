@@ -28,8 +28,9 @@ use ck_core::download::transport::Transport;
 use ck_core::layout;
 #[cfg(feature = "net")]
 use ck_core::runtime::{self, RuntimeService};
+use ck_core::service::restart::Live;
 #[cfg(feature = "net")]
-use ck_core::service::restart::{self, Around, Live};
+use ck_core::service::restart::{self, Around};
 
 /// `ck status [--json]`
 pub async fn status(paths: &Paths, json: bool) -> Result<()> {
@@ -94,7 +95,7 @@ fn print_service(service: ServiceStatus, json: bool) -> Result<()> {
 /// script never reads a partial restart as success. With `--json` the one
 /// document printed is then the error, whose message names each failure.
 pub async fn apply(paths: &Paths, json: bool) -> Result<()> {
-    let mut session = ck_core::service::restart::Live::new(paths);
+    let mut session = live(paths);
     let report = ck_core::service::apply(&mut session).await?;
     if json {
         if report.failed.is_empty() {
@@ -121,6 +122,20 @@ pub async fn supervisor_stop(paths: &Paths, json: bool) -> Result<()> {
     } else {
         "Supervisor: not running"
     })
+}
+
+/// The engine session every restart uses. With `ck-certs` (the default,
+/// and every shipped binary) its preflight checks the CA's profile too, as
+/// the supervisor start does, so a CA the start would refuse stops
+/// nothing; a cross-target lint build has no CA check to run.
+#[cfg(feature = "certs")]
+fn live(paths: &Paths) -> Live<'_> {
+    Live::new(paths).with_ca_check(ck_certs::validate_ca_profile)
+}
+
+#[cfg(not(feature = "certs"))]
+fn live(paths: &Paths) -> Live<'_> {
+    Live::new(paths)
 }
 
 /// `ck supervisor run [--detached]`, hidden: `ck_core::supervisor::run`.
@@ -519,7 +534,7 @@ pub async fn update(
     let trust = Trust::release()?;
     let url = compiled_catalog_url()?;
     let service = RuntimeService::new(paths, &trust, transport, url)?;
-    let mut session = Live::new(paths);
+    let mut session = live(paths);
     let outcome = restart::update_in_place(
         &mut session,
         paths,
@@ -556,6 +571,162 @@ pub async fn uninstall(paths: &Paths, name: &str, version: &str, json: bool) -> 
     })
 }
 
+/// Whether `ck uninstall --all` may go ahead, decided before anything is
+/// touched.
+#[cfg(feature = "net")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Confirm {
+    Go,
+    /// Ask on the terminal first.
+    Ask,
+    /// Not on a terminal and no `--yes`: nothing is touched.
+    Refuse,
+}
+
+/// `--yes` goes ahead; otherwise ask on a terminal and refuse elsewhere, so
+/// a script never removes anything it did not say yes to.
+#[cfg(feature = "net")]
+pub fn confirmation(yes: bool, terminal: bool) -> Confirm {
+    match (yes, terminal) {
+        (true, _) => Confirm::Go,
+        (false, true) => Confirm::Ask,
+        (false, false) => Confirm::Refuse,
+    }
+}
+
+/// `ck uninstall --all [--purge-data] [--yes]`: the user-level half of
+/// taking CK Dev off this computer (`ck_core::uninstall::user_cleanup`).
+/// Each step runs even when an earlier one failed; any step that did not
+/// finish makes the command exit non-zero after the report.
+#[cfg(feature = "net")]
+pub async fn uninstall_all(paths: &Paths, purge: bool, yes: bool, json: bool) -> Result<()> {
+    use std::io::IsTerminal as _;
+
+    use ck_core::uninstall::{self, REMOVE_PACKAGE_COMMAND};
+
+    if !uninstall::SUPPORTED {
+        return Err(ck_core::Error::Internal(
+            "`ck uninstall --all` is Linux only this round".to_owned(),
+        ));
+    }
+    match confirmation(yes, std::io::stdin().is_terminal()) {
+        Confirm::Go => {}
+        Confirm::Refuse => {
+            return Err(ck_core::Error::Internal(
+                "`ck uninstall --all` asks before it removes anything; pass --yes when it \
+                 does not run on a terminal"
+                    .to_owned(),
+            ));
+        }
+        Confirm::Ask => {
+            if !ask_to_uninstall(paths, purge)? {
+                return Err(ck_core::Error::Internal(
+                    "canceled; nothing was removed".to_owned(),
+                ));
+            }
+        }
+    }
+
+    let done = uninstall::user_cleanup(paths, purge).await?;
+    let unfinished = (!done.problems.is_empty()).then(|| {
+        ck_core::Error::Internal(format!(
+            "{} step(s) did not finish: {}",
+            done.problems.len(),
+            done.problems.join("; ")
+        ))
+    });
+    if json {
+        if let Some(error) = unfinished {
+            return Err(error);
+        }
+        return output::print_ok(UninstallAllBody {
+            engine_stopped: done.engine_stopped,
+            autostart_removed: done.autostart_removed,
+            data_removed: done.data_removed,
+            next: REMOVE_PACKAGE_COMMAND,
+        });
+    }
+    let data = paths.data.display();
+    for line in [
+        format!(
+            "engine: {}",
+            if done.engine_stopped {
+                "stopped"
+            } else {
+                "not running"
+            }
+        ),
+        format!(
+            "start at login: {}",
+            if done.autostart_removed {
+                "removed"
+            } else {
+                "no entry"
+            }
+        ),
+        if done.data_removed {
+            format!("data folder: removed {data}")
+        } else {
+            format!("data folder: kept {data}")
+        },
+    ] {
+        output::print_line(&line)?;
+    }
+    for problem in &done.problems {
+        output::print_line(&format!("not done: {problem}"))?;
+    }
+    output::print_line(&format!(
+        "To finish, run: {REMOVE_PACKAGE_COMMAND} (it stops every user's engine and \
+         removes the hosts lines and the system CA)"
+    ))?;
+    unfinished.map_or(Ok(()), Err)
+}
+
+/// Body of `ck uninstall --all --json`.
+#[cfg(feature = "net")]
+#[derive(serde::Serialize)]
+struct UninstallAllBody {
+    engine_stopped: bool,
+    autostart_removed: bool,
+    data_removed: bool,
+    /// The command that finishes the removal.
+    next: &'static str,
+}
+
+/// Asks on the terminal (the question on stderr, so `--json` output stays
+/// one document); only `y` or `yes` goes ahead.
+#[cfg(feature = "net")]
+fn ask_to_uninstall(paths: &Paths, purge: bool) -> Result<bool> {
+    use std::io::{BufRead as _, Write as _};
+
+    let mut question = String::from(
+        "This stops CK Dev's engine, removes its local CA from your browsers' stores \
+         and removes start at login.\n",
+    );
+    if purge {
+        question.push_str(&format!(
+            "It also deletes {}: every database and installed runtime. Your site \
+             folders are not touched.\n",
+            paths.data.display()
+        ));
+    }
+    question.push_str("Continue? [y/N] ");
+    let mut stderr = std::io::stderr().lock();
+    stderr
+        .write_all(question.as_bytes())
+        .and_then(|()| stderr.flush())
+        .map_err(|e| ck_core::Error::os("write to stderr", e))?;
+    let mut answer = String::new();
+    std::io::stdin()
+        .lock()
+        .read_line(&mut answer)
+        .map_err(|e| ck_core::Error::os("read the answer", e))?;
+    Ok(matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
+}
+
 /// Runs a runtime change, inside `restart::around` when it changes what
 /// the engine runs (`stop`); a supervisor that was not running stays
 /// stopped.
@@ -566,7 +737,7 @@ async fn maintain<T>(
     work: impl FnOnce() -> Result<T>,
 ) -> Result<Around<T>> {
     if stop {
-        restart::around(&mut Live::new(paths), false, work).await
+        restart::around(&mut live(paths), false, work).await
     } else {
         Ok(Around {
             work: work(),

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { Bridge, CatalogListing, CatalogRow } from '../bridge';
+import type { Bridge, CatalogRow } from '../bridge';
 import {
   Banner,
   Button,
@@ -25,6 +25,7 @@ import {
 } from '../operation';
 import { mapError, type MappedError } from '../state/errorMap';
 import { filterCounts, groupRuntimes, type RuntimeFilter } from '../state/runtimeGroups';
+import type { CatalogState } from '../state/useCatalog';
 
 interface ActiveOperation {
   key: string;
@@ -36,66 +37,24 @@ const rowKey = (row: Pick<CatalogRow, 'name' | 'version'>) => `${row.name}@${row
 
 /**
  * Every version the signed catalog carries for this computer, grouped by
- * runtime, with Install / Update / Uninstall on the row. The list paints
- * from the verified cache, then one network refresh at start (D10) and on
- * Refresh; offline, the cached rows stay.
+ * runtime, with Install / Update / Uninstall on the row. The listing is the
+ * App's shared catalog state (cached rows, then the one start-up refresh,
+ * D10); Refresh fetches it again, and offline the cached rows stay.
  */
-export function RuntimesPage({ bridge }: { bridge: Bridge }) {
+export function RuntimesPage({ bridge, catalog }: { bridge: Bridge; catalog: CatalogState }) {
   const toast = useToast();
   const confirm = useConfirm();
-  const [listing, setListing] = useState<CatalogListing | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [refreshing, setRefreshing] = useState(false);
-  const [offline, setOffline] = useState(false);
+  const { listing, loading, refreshing, offline, reload } = catalog;
   const [error, setError] = useState<MappedError | null>(null);
   const [filter, setFilter] = useState<RuntimeFilter | null>(null);
   const [active, setActive] = useState<ActiveOperation | null>(null);
   const [now, setNow] = useState(0);
   const busyRef = useRef(false);
-  const requestRef = useRef(0);
 
-  // Only the newest reply is applied, so a refresh already in flight cannot overwrite the list
-  // an action just changed.
-  const reload = useCallback((): Promise<void> => {
-    const request = ++requestRef.current;
-    return bridge.catalog().then(
-      (found) => {
-        if (requestRef.current === request) setListing(found);
-      },
-      (reason: unknown) => {
-        if (requestRef.current === request) setError(mapError(reason));
-      },
-    );
-  }, [bridge]);
-
-  const refresh = useCallback(
-    async (announce: boolean): Promise<void> => {
-      setRefreshing(true);
-      try {
-        setListing(await bridge.refreshCatalog());
-        setOffline(false);
-        setError(null);
-      } catch (reason: unknown) {
-        setOffline(true);
-        if (announce) setError(mapError(reason));
-      } finally {
-        setRefreshing(false);
-        setLoading(false);
-      }
-    },
-    [bridge],
-  );
-
-  useEffect(() => {
-    // The cached rows first (instant, offline-safe), then the one start-up catalog check.
-    let alive = true;
-    void reload().finally(() => {
-      if (alive) void refresh(false);
-    });
-    return () => {
-      alive = false;
-    };
-  }, [reload, refresh]);
+  const refresh = useCallback(() => {
+    setError(null);
+    catalog.refresh().catch((reason: unknown) => setError(mapError(reason)));
+  }, [catalog]);
 
   // A tick a second while an action runs, so the elapsed time counts up.
   useEffect(() => {
@@ -105,7 +64,12 @@ export function RuntimesPage({ bridge }: { bridge: Bridge }) {
   }, [active]);
 
   const run = useCallback(
-    async (verb: OperationVerb, row: CatalogRow, action: () => Promise<string>): Promise<void> => {
+    async (
+      verb: OperationVerb,
+      row: CatalogRow,
+      action: () => Promise<string>,
+      target = row.version,
+    ): Promise<void> => {
       if (busyRef.current) return;
       busyRef.current = true;
       setError(null);
@@ -113,7 +77,7 @@ export function RuntimesPage({ bridge }: { bridge: Bridge }) {
       setNow(startedAt);
       setActive({
         key: rowKey(row),
-        label: operationLabel(verb, row.name, row.version),
+        label: operationLabel(verb, row.name, target),
         startedAt,
       });
       try {
@@ -122,7 +86,7 @@ export function RuntimesPage({ bridge }: { bridge: Bridge }) {
         setError(mapError(reason));
       } finally {
         // Released only after the reload lands, so no button re-enables against a stale list.
-        await reload();
+        await reload().catch((reason: unknown) => setError(mapError(reason)));
         setActive(null);
         busyRef.current = false;
       }
@@ -147,7 +111,8 @@ export function RuntimesPage({ bridge }: { bridge: Bridge }) {
   const disabled = active !== null || refreshing;
 
   const primaryAction = (row: CatalogRow) => {
-    switch (runtimeRowAction(row, listing?.updates ?? [], listing?.runtimes ?? [])) {
+    const action = runtimeRowAction(row, listing?.updates ?? [], listing?.runtimes ?? []);
+    switch (action?.kind) {
       case 'install':
         return (
           <Button
@@ -174,13 +139,18 @@ export function RuntimesPage({ bridge }: { bridge: Bridge }) {
             icon={Download}
             disabled={disabled}
             onClick={() =>
-              void run('Updating', row, async () => {
-                await bridge.updateRuntime(row.name, row.version);
-                return `${row.name} ${row.version} is now in use.`;
-              })
+              void run(
+                'Updating',
+                row,
+                async () => {
+                  await bridge.updateRuntime(row.name, action.version);
+                  return `${row.name} ${action.version} is now in use.`;
+                },
+                action.version,
+              )
             }
           >
-            Update
+            Update to {action.version}
           </Button>
         );
       default:
@@ -240,7 +210,7 @@ export function RuntimesPage({ bridge }: { bridge: Bridge }) {
             icon={RefreshCw}
             loading={refreshing}
             disabled={active !== null}
-            onClick={() => void refresh(true)}
+            onClick={refresh}
           >
             Refresh
           </Button>
@@ -251,6 +221,9 @@ export function RuntimesPage({ bridge }: { bridge: Bridge }) {
         Dev engine briefly and bring your services back.
       </p>
       {error && <ErrorBanner error={error} onDismiss={() => setError(null)} />}
+      {!error && catalog.error && (
+        <ErrorBanner error={catalog.error} onDismiss={catalog.clearError} />
+      )}
       {offline && (
         <Banner kind="warning" title="The network is unavailable">
           The cached list is shown.

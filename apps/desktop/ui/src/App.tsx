@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import type { AppInfo, Bridge } from './bridge';
-import { Button, ErrorBanner, Sidebar, Switch, useToast, type NavItem } from './components';
+import { Banner, Button, ErrorBanner, Sidebar, Switch, useToast, type NavItem } from './components';
 import {
   Globe,
   LayoutDashboard,
@@ -12,22 +12,43 @@ import {
 } from './components/icons';
 import { pageHref, useRoute, type Route } from './nav';
 import { DashboardPage } from './pages/DashboardPage';
-import { PlaceholderPage } from './pages/PlaceholderPage';
+import { LogsPage } from './pages/LogsPage';
 import { RuntimesPage } from './pages/RuntimesPage';
 import { ServicesPage } from './pages/ServicesPage';
+import { SettingsPage } from './pages/SettingsPage';
 import { SiteDetailsPage } from './pages/SiteDetailsPage';
 import { SitesPage } from './pages/SitesPage';
+import {
+  createAddSiteFlowStore,
+  useAddSiteFlow,
+  type AddSiteFlowStore,
+} from './state/addSiteFlowStore';
 import { mapError } from './state/errorMap';
+import { useCatalog, type CatalogState } from './state/useCatalog';
 import { useStatus } from './state/useStatus';
 
-const NAV: NavItem[] = [
-  { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard, href: pageHref('dashboard') },
-  { id: 'sites', label: 'Sites', icon: Globe, href: pageHref('sites') },
-  { id: 'services', label: 'Services', icon: Server, href: pageHref('services') },
-  { id: 'runtimes', label: 'Runtimes', icon: Package, href: pageHref('runtimes') },
-  { id: 'logs', label: 'Logs', icon: ScrollText, href: pageHref('logs') },
-  { id: 'settings', label: 'Settings', icon: Settings, href: pageHref('settings') },
-];
+/** The sidebar, with the Runtimes item counting the catalog's update notices (none at 0). */
+function navItems(updates: number): NavItem[] {
+  const badge =
+    updates > 0 ? (
+      <>
+        <span className="sidebar-count" aria-hidden="true">
+          {updates}
+        </span>
+        <span className="visually-hidden">
+          , {updates} {updates === 1 ? 'update' : 'updates'} available
+        </span>
+      </>
+    ) : undefined;
+  return [
+    { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard, href: pageHref('dashboard') },
+    { id: 'sites', label: 'Sites', icon: Globe, href: pageHref('sites') },
+    { id: 'services', label: 'Services', icon: Server, href: pageHref('services') },
+    { id: 'runtimes', label: 'Runtimes', icon: Package, href: pageHref('runtimes'), badge },
+    { id: 'logs', label: 'Logs', icon: ScrollText, href: pageHref('logs') },
+    { id: 'settings', label: 'Settings', icon: Settings, href: pageHref('settings') },
+  ];
+}
 
 interface AppProps {
   bridge: Bridge;
@@ -37,7 +58,22 @@ interface AppProps {
 export function App({ bridge, isMock }: AppProps) {
   const route = useRoute();
   const statusState = useStatus(bridge);
-  const { status, run, busy } = statusState;
+  const catalog = useCatalog(bridge);
+  const { revisit } = catalog;
+  // A page change re-reads the cached catalog (never the network), so the rows, the Dashboard
+  // and the badge follow installs made on other pages or outside the window.
+  useEffect(() => revisit(), [route.page, revisit]);
+  const { status, run, busy, refresh } = statusState;
+  // The Add site flow lives here, so leaving the Sites page keeps it running. A finished run
+  // started services and may have installed runtimes, so the status and the cached catalog are
+  // read again, whichever page is open.
+  const [flowStore] = useState(createAddSiteFlowStore);
+  const { runs: flowRuns } = useAddSiteFlow(flowStore);
+  useEffect(() => {
+    if (flowRuns === 0) return;
+    void refresh();
+    revisit();
+  }, [flowRuns, refresh, revisit]);
   const toast = useToast();
   const [info, setInfo] = useState<AppInfo | null>(null);
 
@@ -64,11 +100,23 @@ export function App({ bridge, isMock }: AppProps) {
       toast.show({ kind: 'danger', text: mapError(reason).text }),
     );
   };
+  // After a package upgrade: the engine restarts with the services the user last left running, or
+  // this window hands over to the new app (which then shows the engine banner if needed).
+  const restartEngine = () => {
+    run(() => bridge.restartEngine()).catch((reason: unknown) =>
+      toast.show({ kind: 'danger', text: mapError(reason).text }),
+    );
+  };
+  const reopenApp = () => {
+    run(() => bridge.reopenApp()).catch((reason: unknown) =>
+      toast.show({ kind: 'danger', text: mapError(reason).text }),
+    );
+  };
 
   return (
     <div className="app-shell">
       <Sidebar
-        items={NAV}
+        items={navItems(catalog.listing?.updates.length ?? 0)}
         activeId={route.page}
         brand={info?.name ?? 'CK Dev'}
         top={
@@ -93,6 +141,33 @@ export function App({ bridge, isMock }: AppProps) {
       />
       <main className="app-content">
         <div className="app-content-inner">
+          {status?.upgrade === 'engine' && (
+            <Banner
+              title="CK Dev was updated"
+              actions={
+                <Button size="sm" icon={RotateCw} loading={busy} onClick={restartEngine}>
+                  Restart the engine
+                </Button>
+              }
+            >
+              <p>
+                The engine still runs the previous version. Restart it to use the new one; your
+                services come back.
+              </p>
+            </Banner>
+          )}
+          {status?.upgrade === 'app' && (
+            <Banner
+              title="CK Dev was updated"
+              actions={
+                <Button size="sm" icon={RotateCw} loading={busy} onClick={reopenApp}>
+                  Reopen CK Dev
+                </Button>
+              }
+            >
+              <p>This window still runs the previous version. Your services keep running.</p>
+            </Banner>
+          )}
           {status?.boot_error && (
             <ErrorBanner
               title="Your services could not start"
@@ -104,18 +179,30 @@ export function App({ bridge, isMock }: AppProps) {
               }
             />
           )}
-          {renderPage(route, bridge, statusState)}
+          {renderPage(route, bridge, statusState, catalog, flowStore)}
         </div>
       </main>
     </div>
   );
 }
 
-function renderPage(route: Route, bridge: Bridge, state: ReturnType<typeof useStatus>) {
+function renderPage(
+  route: Route,
+  bridge: Bridge,
+  state: ReturnType<typeof useStatus>,
+  catalog: CatalogState,
+  flowStore: AddSiteFlowStore,
+) {
   const servicesChanged = () => void state.refresh();
   switch (route.page) {
     case 'dashboard':
-      return <DashboardPage bridge={bridge} status={state.status} />;
+      return (
+        <DashboardPage
+          bridge={bridge}
+          status={state.status}
+          updates={catalog.listing?.updates ?? []}
+        />
+      );
     case 'sites':
       return route.site !== null ? (
         <SiteDetailsPage
@@ -125,23 +212,19 @@ function renderPage(route: Route, bridge: Bridge, state: ReturnType<typeof useSt
           onServicesChanged={servicesChanged}
         />
       ) : (
-        <SitesPage bridge={bridge} addRequested={route.add} onServicesChanged={servicesChanged} />
+        <SitesPage bridge={bridge} addRequested={route.add} flowStore={flowStore} />
       );
     case 'services':
       return (
         <ServicesPage bridge={bridge} status={state.status} run={state.run} busy={state.busy} />
       );
     case 'runtimes':
-      return <RuntimesPage bridge={bridge} />;
+      return <RuntimesPage bridge={bridge} catalog={catalog} />;
     case 'logs':
-      return (
-        <PlaceholderPage
-          title="Logs"
-          icon={ScrollText}
-          hint="A viewer for service logs will live here."
-        />
-      );
+      return <LogsPage key={route.log ?? ''} bridge={bridge} initialSource={route.log} />;
     case 'settings':
-      return <PlaceholderPage title="Settings" icon={Settings} hint="Settings will live here." />;
+      return (
+        <SettingsPage bridge={bridge} status={state.status} run={state.run} busy={state.busy} />
+      );
   }
 }

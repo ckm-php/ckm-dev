@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'vitest';
 import type { InstalledInfo, ServiceInfo, SiteInfo } from '../bridge';
 import { createFlow, failedStep, isDone, runFlow, type FlowBridge } from './addSiteFlow';
+import { createAddSiteFlowStore } from './addSiteFlowStore';
 
 const request = {
   slug: 'myapp',
@@ -88,6 +89,7 @@ function fakeBridge(options: { installed?: InstalledInfo[]; failOnce?: string } 
         supervisor: null,
         services: [running('nginx'), running('php-8-4')],
         boot_error: null,
+        upgrade: null,
       };
     },
   };
@@ -159,9 +161,44 @@ describe('the Add site flow', () => {
       supervisor: null,
       services: [running('nginx')],
       boot_error: null,
+      upgrade: null,
     });
     const state = await runFlow(createFlow(request), bridge);
     expect(failedStep(state)?.id).toBe('restart');
     expect(failedStep(state)?.error?.details).toContain('php-8-4 did not start');
+  });
+});
+
+describe('the App-level Add site store', () => {
+  test('runs the flow with no page mounted, keeps its steps and runs one flow at a time', async () => {
+    const { bridge, calls } = fakeBridge({ failOnce: 'systemSetup' });
+    const store = createAddSiteFlowStore();
+    const seen: string[][] = [];
+    const unsubscribe = store.subscribe(() =>
+      seen.push(store.getSnapshot().flow?.steps.map((step) => step.status) ?? []),
+    );
+
+    const running = store.run(createFlow(request), bridge);
+    expect(store.getSnapshot().busy).toBe(true);
+    // A second press while the first runs adds nothing.
+    expect(await store.run(createFlow({ ...request, slug: 'other' }), bridge)).toBeNull();
+    const failed = await running;
+
+    // No page subscribed to it: the store alone carried the flow to its failed step.
+    expect(failedStep(failed!)?.id).toBe('setup');
+    const after = store.getSnapshot();
+    expect(after).toMatchObject({ busy: false, runs: 1 });
+    expect(after.flow).toBe(failed);
+    expect(store.getSnapshot()).toBe(after);
+    expect(seen).toContainEqual(['done', 'running', 'pending', 'pending']);
+    unsubscribe();
+
+    // Retry resumes from the failed step; Close hides the finished flow.
+    const retried = await store.run(after.flow!, bridge);
+    expect(isDone(retried!)).toBe(true);
+    expect(calls.filter((call) => call === 'systemSetup')).toHaveLength(2);
+    expect(store.getSnapshot()).toMatchObject({ busy: false, runs: 2 });
+    store.close();
+    expect(store.getSnapshot().flow).toBeNull();
   });
 });

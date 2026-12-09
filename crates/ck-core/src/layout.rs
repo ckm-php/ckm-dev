@@ -3,14 +3,18 @@
 //! ```text
 //! <data>/run/supervisor.lock       empty; locked for the supervisor's life
 //! <data>/run/ck.sock               Unix socket (see ipc::endpoint)
+//! <data>/run/app.lock              empty; locked by the one open window (app_instance)
 //! <data>/run/services/<id>.json    identity record of each running service
 //! <data>/logs/supervisor.log
 //! <data>/logs/services/<id>.log
+//! <data>/logs/sites/<slug>.access.log  each site's Nginx access log
+//! <data>/logs/sites/<slug>.error.log   each site's Nginx error log
 //! <data>/state/dev-services.json   debug builds in a test profile only
 //! <data>/state/catalog-state.json  sequence and payload SHA-256 of the accepted catalog
 //! <data>/state/catalog.lock        empty; locked while a catalog is accepted
 //! <data>/state/phpmyadmin-secret   phpMyAdmin's cookie key (see the config module)
 //! <data>/state/desired-services.json  the services the user last left running (service::desired)
+//! <data>/state/settings.json       the window's settings (the settings module)
 //! <data>/state/<slot>.active       the selected version of a slot: nginx, mysql or php-<line>
 //! <data>/state/<slot>.pending      an update between its install and its check (runtime)
 //! <data>/catalog/catalog.json      the accepted catalog: its exact signed envelope
@@ -44,6 +48,7 @@ pub const LOG_ROTATE_BYTES: u64 = 5 * 1024 * 1024;
 /// `run/` inside the data folder. The IPC endpoint puts the socket there too.
 pub(crate) const RUN_DIR: &str = "run";
 const SERVICES_DIR: &str = "services";
+const SITES_DIR: &str = "sites";
 const LOGS_DIR: &str = "logs";
 const STATE_DIR: &str = "state";
 const CATALOG_DIR: &str = "catalog";
@@ -76,6 +81,12 @@ impl Paths {
         self.run_dir().join("supervisor.lock")
     }
 
+    /// `<data>/run/app.lock`: held by the one open window
+    /// (`app_instance`), so a second launch shows that window instead.
+    pub fn app_lock_file(&self) -> PathBuf {
+        self.run_dir().join("app.lock")
+    }
+
     /// `<data>/run/services`
     pub fn records_dir(&self) -> PathBuf {
         self.run_dir().join(SERVICES_DIR)
@@ -101,6 +112,21 @@ impl Paths {
         self.service_logs_dir().join(format!("{id}.log"))
     }
 
+    /// `<data>/logs/sites`: each site's own Nginx logs.
+    pub fn site_logs_dir(&self) -> PathBuf {
+        self.logs_dir().join(SITES_DIR)
+    }
+
+    /// `<data>/logs/sites/<slug>.access.log`
+    pub fn site_access_log(&self, slug: &str) -> PathBuf {
+        self.site_logs_dir().join(format!("{slug}.access.log"))
+    }
+
+    /// `<data>/logs/sites/<slug>.error.log`
+    pub fn site_error_log(&self, slug: &str) -> PathBuf {
+        self.site_logs_dir().join(format!("{slug}.error.log"))
+    }
+
     /// `<data>/state`
     pub fn state_dir(&self) -> PathBuf {
         self.data.join(STATE_DIR)
@@ -115,6 +141,11 @@ impl Paths {
     /// left running, written by the supervisor only (round 25).
     pub fn desired_services_file(&self) -> PathBuf {
         self.state_dir().join("desired-services.json")
+    }
+
+    /// `<data>/state/settings.json`: the window's settings (`settings`).
+    pub fn settings_file(&self) -> PathBuf {
+        self.state_dir().join("settings.json")
     }
 
     /// `<data>/state/<slot>.pending`: an update of `slot` (`nginx`, `mysql`
@@ -216,7 +247,7 @@ impl Paths {
     }
 
     /// `<data>/logs/services`
-    fn service_logs_dir(&self) -> PathBuf {
+    pub(crate) fn service_logs_dir(&self) -> PathBuf {
         self.logs_dir().join(SERVICES_DIR)
     }
 
@@ -309,6 +340,7 @@ pub fn ensure(paths: &Paths) -> Result<()> {
         paths.records_dir(),
         paths.logs_dir(),
         paths.service_logs_dir(),
+        paths.site_logs_dir(),
         paths.state_dir(),
         paths.catalog_dir(),
         paths.downloads_dir(),
@@ -399,11 +431,12 @@ pub(crate) fn private_file_options() -> OpenOptions {
     sys::file_options()
 }
 
-/// Renames a full log to `<name>.1`, replacing an older one.
+/// Renames a full log to `<name>.1`, replacing an older one. The config
+/// generation calls it for each site's Nginx logs, which Nginx opens itself.
 ///
 /// Best effort: on Windows another process may still hold the log open, and
 /// a log that cannot rotate must not stop a start; it rotates on a later open.
-fn rotate_if_full(path: &Path) {
+pub(crate) fn rotate_if_full(path: &Path) {
     let full = fs::metadata(path).is_ok_and(|meta| meta.len() >= LOG_ROTATE_BYTES);
     if full {
         let mut rotated = path.as_os_str().to_owned();

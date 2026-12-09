@@ -1,0 +1,108 @@
+/* The Logs page. */
+
+.log-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.log-source {
+  flex: 1 1 220px;
+  max-width: 320px;
+}
+
+.log-search {
+  position: relative;
+  flex: 1 1 160px;
+  display: flex;
+}
+
+.log-search .input {
+  flex: 1;
+  padding-left: 28px;
+}
+
+.log-search-icon {
+  position: absolute;
+  left: var(--space-2);
+  top: 50%;
+  transform: translateY(-50%);
+  color: var(--text-muted);
+  pointer-events: none;
+}
+
+.log-meta {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+}
+
+.log-body {
+  min-height: 240px;
+  max-height: calc(100vh - 260px);
+  overflow: auto;
+  padding: var(--space-2) 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  line-height: var(--leading);
+}
+
+.log-body:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+.log-line {
+  display: grid;
+  grid-template-columns: 44px 1fr;
+  gap: var(--space-2);
+  padding: 0 var(--space-3);
+}
+
+.log-line:hover {
+  background: var(--hover);
+}
+
+.log-line-error {
+  background: var(--danger-subtle);
+}
+
+.log-line-warning {
+  background: var(--warning-subtle);
+}
+
+.log-level {
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-semibold);
+  line-height: calc(var(--text-sm) * var(--leading));
+}
+
+.log-level-error {
+  color: var(--danger);
+}
+
+.log-level-warning {
+  color: var(--warning);
+}
+
+.log-level-info {
+  color: var(--info);
+}
+
+.log-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--text);
+}
+
+.log-empty {
+  margin: 0;
+  padding: var(--space-4) var(--space-3);
+  color: var(--text-muted);
+  font-family: var(--font-sans);
+}

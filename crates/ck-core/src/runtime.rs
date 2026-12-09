@@ -16,14 +16,19 @@
 //!    `state/<slot>.pending`, installs the new version and selects it.
 //! 2. The caller restarts the engine and checks the slot's service, then
 //!    calls [`finish`] (removes the old version and the marker) or
-//!    [`rollback`] (selects the old version again, then removes the new one).
+//!    [`rollback`] (selects the old version again, then removes the new one
+//!    when the update installed it).
 //!
 //! The selection is always written before anything is deleted, so an
 //! interrupted step never leaves a selection naming a missing folder.
 //! [`pending`] lists the markers a crash left, for the next launch to
-//! resolve. [`prune_extras`] removes Nginx and MySQL versions that are not
-//! selected; PHP patches already on disk are left for the user. Windows has
-//! no slots this round (D26): installs there are not refused and pruning
+//! resolve. At launch, Nginx and MySQL keep their newest installed version
+//! (MySQL within its line): [`switch_targets`] names a slot whose newest
+//! allowed version is not the selected one, [`begin_switch`] is the
+//! offline first half of the update to it, and [`prune_extras`] then
+//! removes only versions older than the selection, never a newer one. PHP
+//! patches already on disk are left for the user. Windows has no slots
+//! this round (D26): installs there are not refused and the launch rule
 //! does nothing.
 
 use std::path::PathBuf;
@@ -228,7 +233,9 @@ impl<'a> RuntimeService<'a> {
 
     /// The first half of an update, with the supervisor stopped: installs
     /// `version` and selects it, recording `state/<slot>.pending`. `None`
-    /// when `version` is already the selected one.
+    /// when `version` is already the selected one. A version already on
+    /// disk is used as it is, with no catalog request ([`begin_switch`]
+    /// without the install).
     ///
     /// Refused unless `version` is newer than the selected version of its
     /// slot. PHP and MySQL stay within their line (MySQL 8.4 moves only to
@@ -248,66 +255,10 @@ impl<'a> RuntimeService<'a> {
     where
         F: Fn() -> SystemTime,
     {
-        let name = RuntimeName::new(name)?;
-        let version = RuntimeVersion::new(version)?;
-        let (slot, target) = VersionSlot::new(&name, &version)?;
-        let _lock = maintenance_lock(self.paths, &slot)?;
-        if read_marker(self.paths, &slot)?.is_some() {
-            return Err(Error::Internal(format!(
-                "an earlier update of {name} did not finish; it is resolved the next time \
-                 {} opens, then try again",
-                crate::branding::DISPLAY_NAME
-            )));
-        }
-        let installed = install::installed(self.paths)?;
-        let current = slot.selected(self.paths, &installed)?.ok_or_else(|| {
-            Error::Internal(format!(
-                "{name} is not installed for this version; use `ck install {name} {version}` first"
-            ))
-        })?;
-        if current == version {
-            return Ok(None);
-        }
-        let current_number = version_number(&name, &current)?;
-        if target <= current_number {
-            return Err(Error::Internal(format!(
-                "{name} {version} is not newer than {current}"
-            )));
-        }
-        if !update_allowed(name.as_str(), &current_number, &target) {
-            return Err(Error::Internal(format!(
-                "{name} updates stay within the {} line; {version} is not in it",
-                current_number.line()
-            )));
-        }
-
-        // The old selection is written first, so a profile that relied on
-        // the newest-version default keeps running the old version if this
-        // stops anywhere below.
-        write_selection(self.paths, &slot, &current)?;
-        let update = PendingUpdate {
-            installed_next: install::installed_path(self.paths, &name, &version)?.is_none(),
-            name,
-            previous: current,
-            next: version,
+        let install = |name: &RuntimeName, version: &RuntimeVersion| {
+            self.install_version(name, version, None, &clock).map(drop)
         };
-        write_marker(self.paths, &slot, &update)?;
-        if let Err(error) = self.install_version(&update.name, &update.next, None, clock) {
-            // The install removed its own staging, so the old selection is
-            // all that is left. The marker would only send a later launch
-            // to roll back nothing.
-            let _ = remove_marker(self.paths, &slot);
-            return Err(error);
-        }
-        if let Err(error) = write_selection(self.paths, &slot, &update.next) {
-            // Still the old selection: undo the install while the lock is
-            // held. Best effort; the marker stays if this fails.
-            if undo(self.paths, &slot, &update).is_ok() {
-                let _ = remove_marker(self.paths, &slot);
-            }
-            return Err(error);
-        }
-        Ok(Some(update))
+        begin(self.paths, name, version, Some(&install))
     }
 
     fn refresh<F>(&self, clock: &F) -> Result<Catalog>
@@ -349,7 +300,99 @@ impl<'a> RuntimeService<'a> {
     }
 }
 
-/// Undoes [`RuntimeService::begin_update`] with the supervisor stopped:
+/// [`RuntimeService::begin_update`] for a version already on disk, with no
+/// catalog and no network: the launch's switch to the newest installed
+/// version. The same rules, marker and order; refused before the marker
+/// when `version` is not installed. The update never installed `version`,
+/// so a [`rollback`] leaves it on disk.
+pub fn begin_switch(paths: &Paths, name: &str, version: &str) -> Result<Option<PendingUpdate>> {
+    begin(paths, name, version, None)
+}
+
+/// The installer an update uses for a version not on disk; `None` for a
+/// switch, which refuses one.
+type Fetch<'a> = Option<&'a dyn Fn(&RuntimeName, &RuntimeVersion) -> Result<()>>;
+
+/// The one body of [`RuntimeService::begin_update`] and [`begin_switch`].
+fn begin(
+    paths: &Paths,
+    name: &str,
+    version: &str,
+    fetch: Fetch<'_>,
+) -> Result<Option<PendingUpdate>> {
+    let name = RuntimeName::new(name)?;
+    let version = RuntimeVersion::new(version)?;
+    let (slot, target) = VersionSlot::new(&name, &version)?;
+    let _lock = maintenance_lock(paths, &slot)?;
+    if read_marker(paths, &slot)?.is_some() {
+        return Err(Error::Internal(format!(
+            "an earlier update of {name} did not finish; it is resolved the next time \
+             {} opens, then try again",
+            crate::branding::DISPLAY_NAME
+        )));
+    }
+    let installed = install::installed(paths)?;
+    let current = slot.selected(paths, &installed)?.ok_or_else(|| {
+        Error::Internal(format!(
+            "{name} is not installed for this version; use `ck install {name} {version}` first"
+        ))
+    })?;
+    if current == version {
+        return Ok(None);
+    }
+    let current_number = version_number(&name, &current)?;
+    if target <= current_number {
+        return Err(Error::Internal(format!(
+            "{name} {version} is not newer than {current}"
+        )));
+    }
+    if !update_allowed(name.as_str(), &current_number, &target) {
+        return Err(Error::Internal(format!(
+            "{name} updates stay within the {} line; {version} is not in it",
+            current_number.line()
+        )));
+    }
+    let on_disk = install::installed_path(paths, &name, &version)?.is_some();
+    if !on_disk && fetch.is_none() {
+        return Err(Error::NotInstalled {
+            name: name.to_string(),
+            version: version.to_string(),
+        });
+    }
+
+    // The old selection is written first, so a profile that relied on
+    // the newest-version default keeps running the old version if this
+    // stops anywhere below.
+    write_selection(paths, &slot, &current)?;
+    let update = PendingUpdate {
+        installed_next: !on_disk,
+        name,
+        previous: current,
+        next: version,
+    };
+    write_marker(paths, &slot, &update)?;
+    if let Some(fetch) = fetch
+        && let Err(error) = fetch(&update.name, &update.next)
+    {
+        // The install removed its own staging, so the old selection is
+        // all that is left. The marker would only send a later launch
+        // to roll back nothing.
+        let _ = remove_marker(paths, &slot);
+        return Err(error);
+    }
+    if let Err(error) = write_selection(paths, &slot, &update.next) {
+        // Still the old selection: undo the install while the lock is
+        // held. Best effort; the marker stays if this fails.
+        if undo(paths, &slot, &update).is_ok() {
+            let _ = remove_marker(paths, &slot);
+        }
+        return Err(error);
+    }
+    Ok(Some(update))
+}
+
+/// Undoes [`RuntimeService::begin_update`] or [`begin_switch`] with the
+/// supervisor stopped:
 /// selects `previous` again, then removes `next` when the update installed
 /// it, then removes the marker. Safe to repeat. Refused while the
 /// supervisor runs or the slot's service has a record, and when `previous`
@@ -418,16 +461,20 @@ pub fn pending(paths: &Paths) -> Result<Vec<PendingUpdate>> {
     Ok(found)
 }
 
-/// Removes every installed Nginx and MySQL version that is not the selected
-/// one, and returns what it removed. PHP is never touched: patches already
-/// on disk are the user's (owner decision, round 25). The selected version
-/// is written to its selection file first, and a slot with an unfinished
-/// update is skipped, so its rollback target stays. A slot whose service is
-/// in `active` (running, starting or stopping) is skipped too: it may still
-/// run a version that was selected before, and its folder is not removed
-/// under it. The selection is read again just before each removal, so a
-/// version selected in the meantime stays. Does nothing on Windows, which
-/// has no selection files this round (D26).
+/// Removes the Nginx and MySQL versions older than the selected one, and
+/// returns what it removed. A version newer than the selected one is never
+/// removed, and a slot that still holds a newer version its update rule
+/// allows ([`switch_targets`]) is left whole: the launch switches to that
+/// version first, and a switch whose check failed keeps both. PHP is never
+/// touched: patches already on disk are the user's (owner decision, round
+/// 25). The selected version is written to its selection file first, and
+/// a slot with an unfinished update is skipped, so its rollback target
+/// stays. A slot whose service is in `active` (running, starting or
+/// stopping) is skipped too: it may still run a version that was selected
+/// before, and its folder is not removed under it. The selection is read
+/// again just before each removal, so a version selected in the meantime
+/// stays. A slot without a selection file is left whole. Does nothing on Windows, which has no selection files this round
+/// (D26).
 pub fn prune_extras(paths: &Paths, active: &[ServiceId]) -> Result<Vec<InstalledRuntime>> {
     let mut removed = Vec::new();
     if !cfg!(unix) {
@@ -438,18 +485,33 @@ pub fn prune_extras(paths: &Paths, active: &[ServiceId]) -> Result<Vec<Installed
         if active.contains(&slot.service_id()?) || read_marker(paths, &slot)?.is_some() {
             continue;
         }
+        // Without a selection file nothing chose a version yet, so none is
+        // an extra.
+        if fs::symlink_metadata(slot.selection_path(paths)).is_err() {
+            continue;
+        }
+        if newer_allowed(paths, &slot, &installed)?.is_some() {
+            continue;
+        }
         let Some(selected) = slot.selected(paths, &installed)? else {
             continue;
         };
-        let extras: Vec<&InstalledRuntime> = installed
+        let Some(kept) = PatchVersion::parse(selected.as_str()) else {
+            continue;
+        };
+        let older: Vec<&InstalledRuntime> = installed
             .iter()
-            .filter(|runtime| slot.includes(runtime) && runtime.version != selected)
+            .filter(|runtime| {
+                slot.includes(runtime)
+                    && PatchVersion::parse(runtime.version.as_str())
+                        .is_some_and(|version| version < kept)
+            })
             .collect();
-        if extras.is_empty() {
+        if older.is_empty() {
             continue;
         }
         write_selection(paths, &slot, &selected)?;
-        for extra in extras {
+        for extra in older {
             let now = slot.selected(paths, &install::installed(paths)?)?;
             if now.as_ref() != Some(&selected) || read_marker(paths, &slot)?.is_some() {
                 break;
@@ -459,6 +521,54 @@ pub fn prune_extras(paths: &Paths, active: &[ServiceId]) -> Result<Vec<Installed
         }
     }
     Ok(removed)
+}
+
+/// The launch's switches: for each Nginx and MySQL slot, the newest
+/// installed version the update rule allows from the selected one, when it
+/// is newer (any newer Nginx; MySQL within its line), compared as numbers.
+/// A slot whose service is in `skip` (it is up, so the Update action does
+/// this on request) or that has an unfinished update has none. Reads only;
+/// nothing on Windows (D26).
+pub fn switch_targets(paths: &Paths, skip: &[ServiceId]) -> Result<Vec<InstalledRuntime>> {
+    let mut targets = Vec::new();
+    if !cfg!(unix) {
+        return Ok(targets);
+    }
+    let installed = install::installed(paths)?;
+    for slot in [VersionSlot::Nginx, VersionSlot::Mysql] {
+        if skip.contains(&slot.service_id()?) || read_marker(paths, &slot)?.is_some() {
+            continue;
+        }
+        if let Some(target) = newer_allowed(paths, &slot, &installed)? {
+            targets.push(target.clone());
+        }
+    }
+    Ok(targets)
+}
+
+/// The newest installed version of `slot` the update rule allows from its
+/// selection, when there is one. A folder name that is not a patch version
+/// is never a target.
+fn newer_allowed<'a>(
+    paths: &Paths,
+    slot: &VersionSlot,
+    installed: &'a [InstalledRuntime],
+) -> Result<Option<&'a InstalledRuntime>> {
+    let Some(selected) = slot.selected(paths, installed)? else {
+        return Ok(None);
+    };
+    let Some(current) = PatchVersion::parse(selected.as_str()) else {
+        return Ok(None);
+    };
+    Ok(installed
+        .iter()
+        .filter(|runtime| slot.includes(runtime))
+        .filter_map(|runtime| {
+            PatchVersion::parse(runtime.version.as_str()).map(|version| (version, runtime))
+        })
+        .filter(|(version, runtime)| update_allowed(runtime.name.as_str(), &current, version))
+        .max_by(|(a, _), (b, _)| a.cmp(b))
+        .map(|(_, runtime)| runtime))
 }
 
 /// Whether installing `name` (`version`, or the newest when `None`) would
@@ -921,41 +1031,75 @@ mod tests {
         UNIX_EPOCH + Duration::from_secs(unix_seconds)
     }
 
-    /// Prune removes the Nginx and MySQL versions that are not selected,
-    /// pins the selected ones, skips a slot with an unfinished update or a
-    /// service still up, and
-    /// never removes a PHP patch (owner decision, round 25).
+    /// An isolated profile with these runtime folders planted, nothing in
+    /// them: the slot rules read only the folder names.
     #[cfg(unix)]
-    #[test]
-    fn prune_keeps_the_selected_versions_and_never_touches_php() {
-        let root = TempDir::new("prune");
+    fn planted(name: &str, runtimes: &[(&str, &str)]) -> (TempDir, Paths) {
+        let root = TempDir::new(name);
         let paths = Paths {
             home: root.path().to_path_buf(),
             data: root.path().join("data"),
             profile: Profile::Isolated,
         };
-        // A first launch prunes before the data folder exists: nothing to do.
-        assert!(prune_extras(&paths, &[]).unwrap().is_empty());
         layout::ensure(&paths).unwrap();
-        let plant = |name: &str, version: &str| {
+        for &(name, version) in runtimes {
             let name = RuntimeName::new(name).unwrap();
             let version = RuntimeVersion::new(version).unwrap();
             layout::create_private_dir(&paths.runtime_versions_dir(&name)).unwrap();
             layout::create_private_dir(&paths.runtime_dir(&name, &version)).unwrap();
-        };
-        for (name, version) in [
-            ("nginx", "1.30.8-ck1"),
-            ("nginx", "1.30.8-ck2"),
-            ("mysql", "8.4.13-ck1"),
-            ("mysql", "8.4.14-ck1"),
-            ("php", "8.5.12-ck1"),
-            ("php", "8.5.13-ck1"),
-        ] {
-            plant(name, version);
         }
-        // Nginx selects its older version; MySQL has no selection, so its
-        // newest is the one that runs.
+        (root, paths)
+    }
+
+    #[cfg(unix)]
+    fn versions(paths: &Paths) -> Vec<String> {
+        install::installed(paths)
+            .unwrap()
+            .iter()
+            .map(|runtime| format!("{} {}", runtime.name, runtime.version))
+            .collect()
+    }
+
+    /// Prune keeps the selected Nginx and MySQL versions and removes only
+    /// older ones: a version newer than the selection is never removed,
+    /// and a slot that still has a newer version its update rule allows is
+    /// left whole for the launch's switch. It pins the selection, skips a
+    /// slot with an unfinished update or a service still up, and never
+    /// removes a PHP patch (owner decision, round 25).
+    #[cfg(unix)]
+    #[test]
+    fn prune_keeps_the_selected_versions_and_never_touches_php() {
+        let root = TempDir::new("prune");
+        let fresh = Paths {
+            home: root.path().to_path_buf(),
+            data: root.path().join("data"),
+            profile: Profile::Isolated,
+        };
+        // A first launch prunes before the data folder exists: nothing to do.
+        assert!(prune_extras(&fresh, &[]).unwrap().is_empty());
+
+        let (_root, paths) = planted(
+            "prune",
+            &[
+                ("nginx", "1.30.7-ck1"),
+                ("nginx", "1.30.8-ck1"),
+                ("nginx", "1.30.8-ck2"),
+                ("mysql", "8.0.40-ck1"),
+                ("mysql", "8.4.13-ck1"),
+                ("mysql", "8.4.14-ck1"),
+                ("mysql", "9.1.0-ck1"),
+                ("php", "8.5.12-ck1"),
+                ("php", "8.5.13-ck1"),
+            ],
+        );
+        let all = versions(&paths);
+        // No selection file yet: nothing chose a version, so nothing goes.
+        assert!(prune_extras(&paths, &[]).unwrap().is_empty());
+        assert_eq!(versions(&paths), all);
+        // Nginx selects its older build, and the newer one on disk is the
+        // one to keep.
         fs::write(registry::selection_path(&paths, "nginx"), "1.30.8-ck1\n").unwrap();
+        fs::write(registry::selection_path(&paths, "mysql"), "8.4.13-ck1\n").unwrap();
         let unfinished = PendingUpdate {
             name: RuntimeName::new("mysql").unwrap(),
             previous: RuntimeVersion::new("8.4.13-ck1").unwrap(),
@@ -963,13 +1107,6 @@ mod tests {
             installed_next: true,
         };
         write_marker(&paths, &VersionSlot::Mysql, &unfinished).unwrap();
-        let versions = || -> Vec<String> {
-            install::installed(&paths)
-                .unwrap()
-                .iter()
-                .map(|runtime| format!("{} {}", runtime.name, runtime.version))
-                .collect()
-        };
 
         // A running Nginx may still run a version selected before: skipped.
         let nginx = ServiceId::new("nginx").unwrap();
@@ -978,36 +1115,34 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        assert_eq!(versions().len(), 6);
+        // Nginx still has a newer version than its selection: nothing goes,
+        // and least of all `ck2`. MySQL waits for its update.
+        assert!(prune_extras(&paths, &[]).unwrap().is_empty());
+        assert_eq!(versions(&paths), all);
 
+        // Once the launch switched to `ck2`, the older builds go.
+        fs::write(registry::selection_path(&paths, "nginx"), "1.30.8-ck2\n").unwrap();
         let removed = prune_extras(&paths, &[]).unwrap();
         assert_eq!(
             removed
                 .iter()
                 .map(|runtime| runtime.version.as_str())
                 .collect::<Vec<_>>(),
-            ["1.30.8-ck2"]
-        );
-        assert_eq!(
-            versions(),
-            [
-                "mysql 8.4.13-ck1",
-                "mysql 8.4.14-ck1",
-                "nginx 1.30.8-ck1",
-                "php 8.5.12-ck1",
-                "php 8.5.13-ck1",
-            ]
+            ["1.30.7-ck1", "1.30.8-ck1"]
         );
 
-        // Once the update is resolved, the extra MySQL goes and the one that
-        // ran is pinned; PHP still keeps both patches.
+        // Once the MySQL update is resolved on 8.4.14, the older versions
+        // go; 9.1 is newer than the kept one and outside its line, so it
+        // stays. PHP still keeps both patches.
         remove_marker(&paths, &VersionSlot::Mysql).unwrap();
+        fs::write(registry::selection_path(&paths, "mysql"), "8.4.14-ck1\n").unwrap();
         prune_extras(&paths, &[]).unwrap();
         assert_eq!(
-            versions(),
+            versions(&paths),
             [
                 "mysql 8.4.14-ck1",
-                "nginx 1.30.8-ck1",
+                "mysql 9.1.0-ck1",
+                "nginx 1.30.8-ck2",
                 "php 8.5.12-ck1",
                 "php 8.5.13-ck1",
             ]
@@ -1017,6 +1152,64 @@ mod tests {
             "8.4.14-ck1\n"
         );
         assert!(prune_extras(&paths, &[]).unwrap().is_empty());
+    }
+
+    /// The launch's switch targets: for Nginx and MySQL, the newest
+    /// installed version the update rule allows from the selection,
+    /// compared as numbers (`1.30.10` beats `1.30.9`), MySQL within its
+    /// line. A slot whose service is up or that has an unfinished update
+    /// has none, and PHP never has one.
+    #[cfg(unix)]
+    #[test]
+    fn the_launch_targets_the_newest_version_the_update_rule_allows() {
+        let (_root, paths) = planted(
+            "switch-targets",
+            &[
+                ("nginx", "1.30.8-ck2"),
+                ("nginx", "1.30.9-ck1"),
+                ("nginx", "1.30.10-ck1"),
+                ("mysql", "8.4.13-ck1"),
+                ("mysql", "8.4.14-ck1"),
+                ("mysql", "9.1.0-ck1"),
+                ("php", "8.5.12-ck1"),
+                ("php", "8.5.13-ck1"),
+            ],
+        );
+        fs::write(registry::selection_path(&paths, "nginx"), "1.30.9-ck1\n").unwrap();
+        fs::write(registry::selection_path(&paths, "mysql"), "8.4.13-ck1\n").unwrap();
+        select(&paths, "php", "8.5.12-ck1").unwrap();
+        let targets = |skip: &[ServiceId]| -> Vec<String> {
+            switch_targets(&paths, skip)
+                .unwrap()
+                .iter()
+                .map(|runtime| format!("{} {}", runtime.name, runtime.version))
+                .collect()
+        };
+
+        assert_eq!(targets(&[]), ["nginx 1.30.10-ck1", "mysql 8.4.14-ck1"]);
+        let nginx = ServiceId::new("nginx").unwrap();
+        assert_eq!(targets(std::slice::from_ref(&nginx)), ["mysql 8.4.14-ck1"]);
+        let unfinished = PendingUpdate {
+            name: RuntimeName::new("mysql").unwrap(),
+            previous: RuntimeVersion::new("8.4.13-ck1").unwrap(),
+            next: RuntimeVersion::new("8.4.14-ck1").unwrap(),
+            installed_next: true,
+        };
+        write_marker(&paths, &VersionSlot::Mysql, &unfinished).unwrap();
+        assert_eq!(targets(&[]), ["nginx 1.30.10-ck1"]);
+        // Already on the newest: nothing to switch.
+        fs::write(registry::selection_path(&paths, "nginx"), "1.30.10-ck1\n").unwrap();
+        remove_marker(&paths, &VersionSlot::Mysql).unwrap();
+        fs::write(registry::selection_path(&paths, "mysql"), "8.4.14-ck1\n").unwrap();
+        assert!(targets(&[]).is_empty());
+        // A first launch has nothing on disk.
+        let root = TempDir::new("switch-targets-fresh");
+        let fresh = Paths {
+            home: root.path().to_path_buf(),
+            data: root.path().join("data"),
+            profile: Profile::Isolated,
+        };
+        assert!(switch_targets(&fresh, &[]).unwrap().is_empty());
     }
 
     /// Only an install into an empty slot needs the engine stopped; a

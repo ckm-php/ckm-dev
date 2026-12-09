@@ -130,11 +130,26 @@ enum Command {
         flag: JsonFlag,
     },
     /// Remove an installed PHP, Nginx or MySQL version (Linux and macOS).
-    /// The running services are restarted around it.
+    /// The running services are restarted around it. With `--all`, take CK
+    /// Dev off this computer for you instead (Linux): stop the engine, take
+    /// the local CA out of your browsers' stores and remove start at login;
+    /// then `sudo apt remove ck-dev` removes the rest.
     #[cfg(feature = "net")]
     Uninstall {
-        name: String,
-        version: String,
+        #[arg(required_unless_present = "all")]
+        name: Option<String>,
+        #[arg(required_unless_present = "all")]
+        version: Option<String>,
+        /// Remove CK Dev for this user instead of one runtime version.
+        #[arg(long, conflicts_with_all = ["name", "version"])]
+        all: bool,
+        /// With `--all`, also delete the data folder: every database and
+        /// installed runtime. Site folders are never touched.
+        #[arg(long, conflicts_with_all = ["name", "version"])]
+        purge_data: bool,
+        /// With `--all`, do not ask first (needed when not on a terminal).
+        #[arg(long, conflicts_with_all = ["name", "version"])]
+        yes: bool,
         #[command(flatten)]
         flag: JsonFlag,
     },
@@ -371,8 +386,20 @@ async fn dispatch(command: Command, paths: Paths) -> Result<()> {
         Command::Uninstall {
             name,
             version,
+            all,
+            purge_data,
+            yes,
             flag,
-        } => commands::uninstall(&paths, &name, &version, flag.json).await,
+        } => match (all, name, version) {
+            (true, _, _) => commands::uninstall_all(&paths, purge_data, yes, flag.json).await,
+            (false, Some(name), Some(version)) => {
+                commands::uninstall(&paths, &name, &version, flag.json).await
+            }
+            // clap requires both without `--all`.
+            (false, _, _) => Err(Error::Internal(
+                "name a runtime and its version, or pass --all".to_owned(),
+            )),
+        },
         #[cfg(feature = "net")]
         Command::Installed(flag) => commands::installed(&paths, flag.json),
     }
@@ -383,6 +410,7 @@ mod tests {
     use clap::Parser as _;
 
     use super::{Cli, Command};
+    use crate::commands::{Confirm, confirmation};
 
     #[test]
     fn install_commands_parse_and_report_json() {
@@ -419,5 +447,48 @@ mod tests {
                 .expect("parse PHP maintenance command");
             assert!(cli.command.json());
         }
+    }
+
+    #[test]
+    fn uninstall_all_stands_alone_and_asks_first() {
+        let cli = Cli::try_parse_from(["ck", "uninstall", "--all", "--purge-data", "--yes"])
+            .expect("parse uninstall --all");
+        let Command::Uninstall {
+            name,
+            version,
+            all,
+            purge_data,
+            yes,
+            ..
+        } = cli.command
+        else {
+            panic!("uninstall was not parsed");
+        };
+        assert_eq!(
+            (name, version, all, purge_data, yes),
+            (None, None, true, true, true)
+        );
+
+        // `--all` conflicts with a runtime; the flags need `--all`; a
+        // runtime still needs both its name and version.
+        for args in [
+            &["ck", "uninstall", "--all", "php"][..],
+            &["ck", "uninstall", "--all", "php", "8.5.13-ck1"][..],
+            &["ck", "uninstall", "php", "8.5.13-ck1", "--yes"][..],
+            &["ck", "uninstall", "php", "8.5.13-ck1", "--purge-data"][..],
+            &["ck", "uninstall", "php"][..],
+            &["ck", "uninstall"][..],
+        ] {
+            assert!(
+                Cli::try_parse_from(args.iter().copied()).is_err(),
+                "{args:?} must be refused"
+            );
+        }
+
+        // Without `--yes` it asks on a terminal and refuses anywhere else.
+        assert_eq!(confirmation(true, false), Confirm::Go);
+        assert_eq!(confirmation(true, true), Confirm::Go);
+        assert_eq!(confirmation(false, true), Confirm::Ask);
+        assert_eq!(confirmation(false, false), Confirm::Refuse);
     }
 }
