@@ -147,9 +147,11 @@ jobs:
 
       # A clean container: apt alone must resolve Depends. --init reaps the
       # supervisor the test starts, so "it exited" is not hidden by a zombie.
+      # SYS_PTRACE gives root what it has on a real machine: reading another
+      # user's /proc/<pid>/exe, which the removal's supervisor match needs.
       - name: Container part (install, ck, supervisor, CA, remove, purge)
         run: |
-          docker run --rm --init -e GITHUB_ACTIONS \
+          docker run --rm --init --cap-add SYS_PTRACE -e GITHUB_ACTIONS \
             -v "$GITHUB_WORKSPACE:/mnt/src:ro" -v "$RUNNER_TEMP/deb:/mnt/deb:ro" \
             ubuntu:24.04 \
             bash /mnt/src/build/deb/install-test.sh container "/mnt/deb/$DEB_FILE"

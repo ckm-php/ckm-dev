@@ -33,6 +33,12 @@ CK_RELOCATE_SH_LOADED=1
 # Pins that are build tools or data, not linked libraries.
 readonly CK_RELOCATE_NOT_LIBRARIES="pkgconf patchelf cacert"
 
+# ck_stack_library <name>: true when <name> is a library the PHP stack builds
+# and links, not a build tool, data or another runtime's input.
+ck_stack_library() {
+  ck_stack_builds "$1" && ! ck_in_list "$1" "$CK_RELOCATE_NOT_LIBRARIES"
+}
+
 # The module API of the relocated build, from PHP's extension folder name.
 CK_PHP_MODULE_API=
 
@@ -55,7 +61,7 @@ ck_deps_save_licenses() {
     ck_die "deps licences: run ck_deps_build first"
   fi
   while IFS=$'\t' read -r name version _; do
-    if ck_in_list "$name" "$CK_RELOCATE_NOT_LIBRARIES"; then continue; fi
+    if ! ck_stack_library "$name"; then continue; fi
     dest="$prefix/share/ck-licenses/$name-$version"
     src="$(ck_src_dir "$CK_STACK")/$name-$version"
     if [ ! -d "$src" ]; then
@@ -216,7 +222,7 @@ ck_php_licenses() {
   done <<<"$list"
 
   while IFS=$'\t' read -r name version _; do
-    if ck_in_list "$name" "$CK_RELOCATE_NOT_LIBRARIES"; then continue; fi
+    if ! ck_stack_library "$name"; then continue; fi
     saved="$CK_DEPS_PREFIX/share/ck-licenses/$name-$version"
     [ -d "$saved" ] || ck_die "relocate: no saved licence for $name $version in $saved; rebuild the stack"
     ck_run mkdir -p "$root/licenses/$name"
@@ -304,7 +310,7 @@ ck_php_runtime_json() {
   s_ca_sha=$(ck_json_str "$cacert_sha") || exit 1
   s_ca_license=$(ck_json_str "$CK_PHP_CACERT_LICENSE") || exit 1
   while IFS=$'\t' read -r name version _ sha _ license _ _; do
-    if ck_in_list "$name" "$CK_RELOCATE_NOT_LIBRARIES"; then continue; fi
+    if ! ck_stack_library "$name"; then continue; fi
     s_name=$(ck_json_str "$name") || exit 1
     s_version=$(ck_json_str "$version") || exit 1
     s_license=$(ck_json_str "$license") || exit 1

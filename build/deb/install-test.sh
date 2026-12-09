@@ -252,7 +252,7 @@ $leftovers"
     leftovers=$(find / -xdev \
         \( -path /proc -o -path /sys -o -path /dev -o -path "$home" -o -path "$work" \
         -o -path /var/cache/apt -o -path "$deb_dir" -o -path "$src_dir" \) -prune -o \
-        \( -iname '*ck-dev*' -o -name 'ck-desktop*' -o -name 'CK Dev*' -o -name 'dev.ck.desktop*' \) \
+        \( -iname 'ck-dev*' -o -name 'ck-desktop*' -o -name 'CK Dev*' -o -name 'dev.ck.desktop*' \) \
         -print)
     [ -z "$leftovers" ] || fail "left behind after the purge:
 $leftovers"

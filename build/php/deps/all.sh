@@ -120,6 +120,13 @@ ck_dep_finish() {
 # platform flags (left exported for the PHP stage), loads the stack's pins,
 # then builds every library in dependency order: tools first, then zlib and
 # OpenSSL, which curl and libxml2 link.
+# ck_stack_builds <name>: true when the PHP stack builds the pin <name>
+# (it has a builder here). The lock also pins other runtimes' inputs
+# (nginx, mysql, pcre2, libaio), which `lock export --stack` lists too.
+ck_stack_builds() {
+  [ -f "$CK_REPO_ROOT/build/php/deps/$1.sh" ]
+}
+
 ck_deps_build() {
   local os
   ck_check_stack "${1:-}"

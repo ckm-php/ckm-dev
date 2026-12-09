@@ -102,6 +102,7 @@ ck_php_stack_load() {
       cacert) continue ;;
       patchelf) [ "$os" = linux ] || continue ;;
     esac
+    if ! ck_stack_builds "$name"; then continue; fi
     [ -f "$CK_DEPS_PREFIX/.stamps/$name-$version" ] ||
       ck_die "php: stack $CK_PHP_STACK has no $name $version; run build.sh deps $CK_PHP_STACK first"
   done <<<"$CK_PHP_STACK_PINS"
