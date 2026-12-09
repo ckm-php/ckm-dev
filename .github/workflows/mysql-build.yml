@@ -1,7 +1,13 @@
 name: MySQL build
+run-name: MySQL build ${{ inputs.request }}
 
 on:
   workflow_dispatch:
+    inputs:
+      request:
+        description: Release command nonce (optional)
+        type: string
+        default: ''
 
 permissions:
   contents: read

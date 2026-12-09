@@ -79,7 +79,17 @@ pub async fn stop(paths: &Paths, service: &str, json: bool) -> Result<()> {
     print_service(status, json)
 }
 
-/// The result of `start` or `stop`: the service's state after it.
+/// `ck restart <service> [--json]`: stop, then start, on one connection.
+/// The state printed is the one after the start; a failed start keeps the
+/// service in the ones the app brings back at its next launch.
+pub async fn restart_service(paths: &Paths, service: &str, json: bool) -> Result<()> {
+    let status =
+        ck_core::service::restart::restart_service(&mut live(paths), paths, service).await?;
+    print_service(status, json)
+}
+
+/// The result of `start`, `stop` or `restart`: the service's state after
+/// it.
 fn print_service(service: ServiceStatus, json: bool) -> Result<()> {
     if json {
         output::print_ok(ServiceBody { service })
@@ -221,20 +231,26 @@ pub fn hosts_apply(rendered: &std::path::Path, sites: &std::path::Path) -> Resul
     }
 }
 
-/// `ck site list [--json]`. Every site with its domain, line and web root.
+/// One site as the site commands report it.
+fn site_body(paths: &Paths, site: &ck_core::site::Site) -> output::SiteBody {
+    output::SiteBody {
+        slug: site.slug.clone(),
+        domain: site.domain(),
+        root: site.root.display().to_string(),
+        web_dir: site.web_dir.clone(),
+        php_line: site.php_line.clone(),
+        php_installed: ck_core::site::line_installed(paths, &site.php_line),
+        front_controller: site.front_controller,
+        https: site.https,
+        folder_problem: site.folder_problem(paths).map(str::to_owned),
+    }
+}
+
+/// `ck site list [--json]`. Every site with its domain, line, folders and
+/// HTTPS.
 pub fn site_list(paths: Paths, json: bool) -> Result<()> {
     let sites = ck_core::site::load(&paths)?;
-    let found: Vec<output::SiteBody> = sites
-        .iter()
-        .map(|site| output::SiteBody {
-            slug: site.slug.clone(),
-            domain: site.domain(),
-            root: site.root.display().to_string(),
-            php_line: site.php_line.clone(),
-            php_installed: ck_core::site::line_installed(&paths, &site.php_line),
-            front_controller: site.front_controller,
-        })
-        .collect();
+    let found: Vec<output::SiteBody> = sites.iter().map(|site| site_body(&paths, site)).collect();
     if json {
         return output::print_ok(output::SitesBody { sites: found });
     }
@@ -252,28 +268,46 @@ pub fn site_list(paths: Paths, json: bool) -> Result<()> {
                     site.php_line
                 )
             };
+            let web_dir = if site.web_dir.is_empty() {
+                String::new()
+            } else {
+                format!("  serves {}", site.web_dir)
+            };
             let fallback = if site.front_controller {
                 "  front-controller"
             } else {
                 ""
             };
-            format!("{}  {}  {}{}", site.domain, line, site.root, fallback)
+            let https = if site.https { "" } else { "  http only" };
+            let problem = site
+                .folder_problem
+                .as_ref()
+                .map(|reason| format!("  not served (503): {reason}"))
+                .unwrap_or_default();
+            format!(
+                "{}  {}  {}{}{}{}{}",
+                site.domain, line, site.root, web_dir, fallback, https, problem
+            )
         })
         .collect();
     output::print_line(&lines.join("\n"))
 }
 
+/// What `ck site add` was asked to add.
+pub struct NewSite<'a> {
+    pub slug: &'a str,
+    pub root: &'a std::path::Path,
+    /// `None` defaults to the newest installed line.
+    pub php_line: Option<&'a str>,
+    pub front_controller: bool,
+    pub web_dir: String,
+    pub https: bool,
+}
+
 /// `ck site add`: add one site, `--php` defaulting to the newest installed
 /// line. The site is served at the next supervisor start.
-pub fn site_add(
-    paths: Paths,
-    slug: &str,
-    root: &std::path::Path,
-    php_line: Option<&str>,
-    front_controller: bool,
-    json: bool,
-) -> Result<()> {
-    let line = match php_line {
+pub fn site_add(paths: Paths, new: NewSite<'_>, json: bool) -> Result<()> {
+    let line = match new.php_line {
         Some(line) => line.to_owned(),
         None => ck_core::site::newest_installed_line(&paths).ok_or_else(|| {
             ck_core::Error::Internal(
@@ -285,21 +319,16 @@ pub fn site_add(
     let site = ck_core::site::add(
         &paths,
         ck_core::site::Site {
-            slug: slug.to_owned(),
-            root: root.to_path_buf(),
-            php_line: line.clone(),
-            front_controller,
+            slug: new.slug.to_owned(),
+            root: new.root.to_path_buf(),
+            php_line: line,
+            front_controller: new.front_controller,
+            web_dir: new.web_dir,
+            https: new.https,
         },
     )?;
     if json {
-        return output::print_ok(output::SiteBody {
-            slug: site.slug.clone(),
-            domain: site.domain(),
-            root: site.root.display().to_string(),
-            php_line: site.php_line.clone(),
-            php_installed: ck_core::site::line_installed(&paths, &site.php_line),
-            front_controller: site.front_controller,
-        });
+        return output::print_ok(site_body(&paths, &site));
     }
     output::print_line(&format!(
         "{} added on php {}; it serves at the next supervisor start \
@@ -310,19 +339,51 @@ pub fn site_add(
     ))
 }
 
+/// `ck site dir`: change a site's directory and, when given, its running
+/// directory (the stored one is kept otherwise), served at the next
+/// supervisor start.
+pub fn site_dir(
+    paths: Paths,
+    slug: &str,
+    root: std::path::PathBuf,
+    web_dir: Option<String>,
+    json: bool,
+) -> Result<()> {
+    let site = ck_core::site::set_dirs(&paths, slug, root, web_dir)?;
+    if json {
+        return output::print_ok(site_body(&paths, &site));
+    }
+    output::print_line(&format!(
+        "{} now serves {}; the change serves at the next supervisor start (ck apply)",
+        site.domain(),
+        site.web_root().display()
+    ))
+}
+
+/// `ck site https on|off`: served at the next supervisor start. Off keeps
+/// the local CA and the trust stores as they are.
+pub fn site_https(paths: Paths, slug: &str, https: bool, json: bool) -> Result<()> {
+    let site = ck_core::site::set_https(&paths, slug, https)?;
+    if json {
+        return output::print_ok(site_body(&paths, &site));
+    }
+    let now = if site.https {
+        "answers over HTTPS too"
+    } else {
+        "answers over HTTP only"
+    };
+    output::print_line(&format!(
+        "{} {now} from the next supervisor start (ck apply)",
+        site.domain()
+    ))
+}
+
 /// `ck site line`: change a site's PHP line, served at the next
 /// supervisor start.
 pub fn site_line(paths: Paths, slug: &str, line: &str, json: bool) -> Result<()> {
     let site = ck_core::site::set_line(&paths, slug, line)?;
     if json {
-        return output::print_ok(output::SiteBody {
-            slug: site.slug.clone(),
-            domain: site.domain(),
-            root: site.root.display().to_string(),
-            php_line: site.php_line.clone(),
-            php_installed: ck_core::site::line_installed(&paths, &site.php_line),
-            front_controller: site.front_controller,
-        });
+        return output::print_ok(site_body(&paths, &site));
     }
     output::print_line(&format!(
         "{} now runs php {}; the change serves at the next supervisor start",

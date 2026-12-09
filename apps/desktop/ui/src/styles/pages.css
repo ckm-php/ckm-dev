@@ -88,11 +88,6 @@
   word-break: break-word;
 }
 
-.update-list {
-  margin: 0;
-  padding-left: var(--space-4);
-}
-
 .row-busy {
   display: flex;
   align-items: center;

@@ -3,15 +3,22 @@
 //! ```json
 //! {"schema": 1, "sequence": 7, "expires": 1790000000,
 //!  "runtimes": [{"name": "php", "version": "8.4.3", "license": "PHP-3.01",
+//!    "notes": "Security fixes.",
 //!    "artifacts": [{"os": "linux", "arch": "x86_64",
 //!      "url": "https://github.com/…/php-8.4.3-linux-x86_64.tar.gz",
 //!      "sha256": "<64 lower-case hex>", "size": 31457280, "format": "tar.gz"}]}]}
 //! ```
 //!
-//! Unknown fields are refused at every level. The newtypes and enums check
-//! their own value when they are built or deserialized, so a name or version
-//! that reaches a path is always valid; [`parse`] adds the rules that span
-//! fields.
+//! `notes` is optional; a runtime without notes is written with no `notes`
+//! key.
+//!
+//! Unknown fields inside the payload are ignored, so a later catalog can add
+//! a field without breaking apps already installed. That is safe because the
+//! payload is read only after its signature passes; the envelope around it
+//! still refuses unknown fields, and a breaking change raises `schema`, which
+//! this app refuses. The newtypes and enums check their own value when they
+//! are built or deserialized, so a name or version that reaches a path is
+//! always valid; [`parse`] adds the rules that span fields.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -39,9 +46,17 @@ const MAX_LICENSE_BYTES: usize = 128;
 /// The longest artifact URL, in bytes.
 const MAX_URL_BYTES: usize = 2048;
 
+/// The most characters a runtime's notes may hold.
+pub const MAX_NOTES_CHARS: usize = 500;
+
+/// The most bytes a runtime's notes may hold.
+pub const MAX_NOTES_BYTES: usize = 2048;
+
+/// The most lines a runtime's notes may hold.
+pub const MAX_NOTES_LINES: usize = 8;
+
 /// A whole payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Payload {
     pub schema: u32,
     /// Higher in every catalog published after this one.
@@ -53,18 +68,20 @@ pub struct Payload {
 
 /// One version of one runtime.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Runtime {
     pub name: RuntimeName,
     pub version: RuntimeVersion,
     /// The SPDX licence expression, shown to the user.
     pub license: String,
+    /// What changed in this build, written by the owner and shown as plain
+    /// text before an update; see [`check_notes`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
     pub artifacts: Vec<Artifact>,
 }
 
 /// The file to download for one OS and CPU.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Artifact {
     pub os: Os,
     pub arch: Arch,
@@ -81,6 +98,7 @@ pub struct Artifact {
 ///
 /// - `schema` is [`SCHEMA`];
 /// - every `license` is 1 to 128 bytes with no control characters;
+/// - every `notes` passes [`check_notes`];
 /// - every `url` is at most 2048 bytes and parses as strictly as the
 ///   downloader parses it;
 /// - every `size` is 1 byte to [`MAX_ARTIFACT_BYTES`];
@@ -103,13 +121,89 @@ pub fn parse(payload: &[u8]) -> Result<Payload> {
             payload.schema
         )));
     }
-    check_artifacts(&payload.runtimes)?;
+    check_runtimes(&payload.runtimes)?;
     Ok(payload)
 }
 
-/// Each licence, the URL and size of each artifact, and no two artifacts for
-/// one name, version and platform.
-fn check_artifacts(runtimes: &[Runtime]) -> Result<()> {
+/// Checks a runtime's release notes, for the app's parser and for
+/// `ck-release`, which checks the notes files before it builds a payload:
+///
+/// - 1 to [`MAX_NOTES_CHARS`] characters and at most [`MAX_NOTES_BYTES`]
+///   bytes of UTF-8;
+/// - at most [`MAX_NOTES_LINES`] lines, separated by LF only (no CR);
+/// - no control character other than LF (tab included), no bidirectional
+///   mark, embedding, override or isolate character (U+061C, U+200E,
+///   U+200F, U+202A to U+202E, U+2066 to U+2069), and no line or paragraph
+///   separator (U+2028, U+2029) or invisible character (U+2060, U+FEFF,
+///   the tags U+E0000 to U+E007F), any of which could make the text read
+///   differently from what was signed. The zero-width space and joiners
+///   (U+200B to U+200D) stay allowed: Burmese and other scripts need them;
+/// - the first and last lines are not blank, so the text neither starts nor
+///   ends with a newline.
+///
+/// The error never quotes the notes. A broken rule gives
+/// [`Error::CatalogInvalid`].
+pub fn check_notes(notes: &str) -> Result<()> {
+    match notes_problem(notes) {
+        None => Ok(()),
+        Some(problem) => Err(invalid(format!("the notes {problem}"))),
+    }
+}
+
+/// The first rule `notes` breaks, worded to follow "the notes".
+fn notes_problem(notes: &str) -> Option<String> {
+    // First, so oversized input is refused before it is walked.
+    if notes.len() > MAX_NOTES_BYTES {
+        return Some(format!("are over {MAX_NOTES_BYTES} bytes"));
+    }
+    let chars = notes.chars().count();
+    if chars == 0 {
+        return Some("are empty".to_owned());
+    }
+    if chars > MAX_NOTES_CHARS {
+        return Some(format!("are over {MAX_NOTES_CHARS} characters"));
+    }
+    if notes.contains('\r') {
+        return Some("contain a carriage return; lines end with LF only".to_owned());
+    }
+    if notes.chars().any(|c| c != '\n' && c.is_control()) {
+        return Some("contain a control character".to_owned());
+    }
+    if notes.chars().any(is_bidi_control) {
+        return Some("contain a bidirectional control character".to_owned());
+    }
+    if notes.chars().any(is_separator_or_invisible) {
+        return Some("contain a line separator or an invisible character".to_owned());
+    }
+    let lines: Vec<&str> = notes.split('\n').collect();
+    if lines.len() > MAX_NOTES_LINES {
+        return Some(format!("have more than {MAX_NOTES_LINES} lines"));
+    }
+    let blank = |line: &&str| line.trim().is_empty();
+    if lines.first().is_some_and(blank) || lines.last().is_some_and(blank) {
+        return Some("start or end with a blank line".to_owned());
+    }
+    None
+}
+
+/// A bidirectional mark, embedding, override or isolate.
+fn is_bidi_control(c: char) -> bool {
+    matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}')
+        || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+/// A line or paragraph separator, or a character that shows nothing: the
+/// word joiner, the byte-order mark and the tags.
+fn is_separator_or_invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{2028}' | '\u{2029}' | '\u{2060}' | '\u{FEFF}' | '\u{E0000}'..='\u{E007F}'
+    )
+}
+
+/// Each licence and set of notes, the URL and size of each artifact, and no
+/// two artifacts for one name, version and platform.
+fn check_runtimes(runtimes: &[Runtime]) -> Result<()> {
     let mut seen = HashSet::new();
     for runtime in runtimes {
         let license = &runtime.license;
@@ -120,6 +214,12 @@ fn check_artifacts(runtimes: &[Runtime]) -> Result<()> {
             return Err(invalid(format!(
                 "{} {} has a licence that is not 1 to {MAX_LICENSE_BYTES} bytes without \
                  control characters",
+                runtime.name, runtime.version
+            )));
+        }
+        if let Some(problem) = runtime.notes.as_deref().and_then(notes_problem) {
+            return Err(invalid(format!(
+                "{} {} has notes that {problem}",
                 runtime.name, runtime.version
             )));
         }
@@ -428,5 +528,110 @@ impl From<RuntimeVersion> for String {
 impl From<Sha256Digest> for String {
     fn from(digest: Sha256Digest) -> Self {
         digest.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notes_are_checked_rule_by_rule() {
+        let eight_lines = ["line"; MAX_NOTES_LINES].join("\n");
+        // 500 characters in 1000 bytes.
+        let longest = "é".repeat(MAX_NOTES_CHARS);
+        for notes in [
+            "Security fixes.",
+            "Fixes CVE-2026-0001.\n\nRebuilt against zlib 1.3.2.",
+            eight_lines.as_str(),
+            longest.as_str(),
+            // Burmese needs the zero-width space and joiners.
+            "မြန်\u{200B}မာ\u{200C}စာ\u{200D}",
+        ] {
+            check_notes(notes).unwrap_or_else(|error| panic!("{notes:?}: {error}"));
+        }
+
+        let nine_lines = ["line"; MAX_NOTES_LINES + 1].join("\n");
+        let cases = [
+            (String::new(), "are empty"),
+            ("a".repeat(MAX_NOTES_CHARS + 1), "500 characters"),
+            ("a".repeat(MAX_NOTES_BYTES + 1), "2048 bytes"),
+            ("one\r\ntwo".to_owned(), "carriage return"),
+            ("one\rtwo".to_owned(), "carriage return"),
+            ("one\ttwo".to_owned(), "control character"),
+            ("bell\u{7}".to_owned(), "control character"),
+            ("next line\u{85}".to_owned(), "control character"),
+            ("delete\u{7f}".to_owned(), "control character"),
+            ("a\u{202A}b".to_owned(), "bidirectional"),
+            ("a\u{202E}b".to_owned(), "bidirectional"),
+            ("a\u{2066}b".to_owned(), "bidirectional"),
+            ("a\u{2069}b".to_owned(), "bidirectional"),
+            ("a\u{200E}b".to_owned(), "bidirectional"),
+            ("a\u{200F}b".to_owned(), "bidirectional"),
+            ("a\u{061C}b".to_owned(), "bidirectional"),
+            ("a\u{2028}b".to_owned(), "invisible"),
+            ("a\u{2029}b".to_owned(), "invisible"),
+            ("\u{FEFF}Fixes.".to_owned(), "invisible"),
+            ("a\u{2060}b".to_owned(), "invisible"),
+            ("a\u{E0000}b".to_owned(), "invisible"),
+            ("a\u{E0041}b".to_owned(), "invisible"),
+            ("a\u{E007F}b".to_owned(), "invisible"),
+            (nine_lines, "8 lines"),
+            ("\nFixes.".to_owned(), "blank line"),
+            ("Fixes.\n".to_owned(), "blank line"),
+            ("  \nFixes.".to_owned(), "blank line"),
+            ("Fixes.\n  ".to_owned(), "blank line"),
+            ("   ".to_owned(), "blank line"),
+        ];
+        for (notes, expected) in cases {
+            match check_notes(&notes) {
+                Err(Error::CatalogInvalid { reason }) => {
+                    assert!(reason.contains(expected), "{notes:?}: {reason}");
+                }
+                other => panic!("{notes:?}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_runtime_without_notes_has_no_notes_key() {
+        let digest = Sha256Digest::of(b"php");
+        let mut runtime = Runtime {
+            name: RuntimeName::new("php").unwrap(),
+            version: RuntimeVersion::new("8.5.13-ck1").unwrap(),
+            license: "PHP-3.01".to_owned(),
+            notes: None,
+            artifacts: vec![Artifact {
+                os: Os::Linux,
+                arch: Arch::X86_64,
+                url: "https://github.com/example/php.tar.gz".to_owned(),
+                sha256: digest,
+                size: 1,
+                format: ArchiveFormat::TarGz,
+            }],
+        };
+        let artifacts = format!(
+            "[{{\"os\":\"linux\",\"arch\":\"x86_64\",\
+             \"url\":\"https://github.com/example/php.tar.gz\",\
+             \"sha256\":\"{digest}\",\"size\":1,\"format\":\"tar.gz\"}}]"
+        );
+        assert_eq!(
+            serde_json::to_string(&runtime).unwrap(),
+            format!(
+                "{{\"name\":\"php\",\"version\":\"8.5.13-ck1\",\"license\":\"PHP-3.01\",\
+                 \"artifacts\":{artifacts}}}"
+            )
+        );
+
+        runtime.notes = Some("Security fixes.\nRebuilt.".to_owned());
+        let json = serde_json::to_string(&runtime).unwrap();
+        assert_eq!(
+            json,
+            format!(
+                "{{\"name\":\"php\",\"version\":\"8.5.13-ck1\",\"license\":\"PHP-3.01\",\
+                 \"notes\":\"Security fixes.\\nRebuilt.\",\"artifacts\":{artifacts}}}"
+            )
+        );
+        assert_eq!(serde_json::from_str::<Runtime>(&json).unwrap(), runtime);
     }
 }

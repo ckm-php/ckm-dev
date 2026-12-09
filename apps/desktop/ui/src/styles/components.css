@@ -416,6 +416,88 @@ a.list-row:focus-visible {
   margin-top: var(--space-5);
 }
 
+/* ---------- Modal (a dialog with a header, tabs and a body) ---------- */
+.modal {
+  display: none;
+  flex-direction: column;
+  gap: var(--space-4);
+  max-height: calc(100vh - 2 * var(--space-6));
+}
+.modal[open] {
+  display: flex;
+}
+.modal-md {
+  width: min(520px, calc(100vw - 2 * var(--space-5)));
+}
+.modal-lg {
+  width: min(820px, calc(100vw - 2 * var(--space-5)));
+}
+.modal-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+.modal-heading .dialog-title {
+  margin-bottom: 0;
+}
+.modal-subtitle {
+  margin: var(--space-1) 0 0;
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+}
+.modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-height: 0;
+  overflow: auto;
+}
+.modal .dialog-actions {
+  margin-top: 0;
+}
+
+/* ---------- Tab bar (role=tablist) ---------- */
+.tabbar {
+  display: flex;
+  gap: var(--space-1);
+  border-bottom: 1px solid var(--border);
+}
+.tabbar-tab {
+  height: 32px;
+  padding: 0 var(--space-3);
+  margin-bottom: -1px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
+  cursor: pointer;
+}
+.tabbar-tab:hover {
+  color: var(--text);
+}
+.tabbar-tab.is-selected {
+  border-bottom-color: var(--accent);
+  color: var(--text);
+}
+.tabbar-tab:focus-visible,
+.tabbar-panel:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+.tabbar-panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding-top: var(--space-3);
+}
+/* On a page, the content's own gap already sets the panel apart from its tabs. */
+.app-content-inner > .tabbar-panel {
+  padding-top: 0;
+}
+
 /* ---------- Progress ---------- */
 .progress {
   appearance: none;
@@ -482,6 +564,11 @@ a.list-row:focus-visible {
   align-items: center;
   justify-content: space-between;
   gap: var(--space-4);
+}
+/* A switch as a list row's content: its label on the left, the switch at the row's end. */
+.list-row > .switch-field {
+  flex: 1;
+  min-width: 0;
 }
 .switch-field.is-disabled {
   opacity: 0.55;

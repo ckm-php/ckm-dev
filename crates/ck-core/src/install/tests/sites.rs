@@ -16,10 +16,10 @@ use crate::{layout, logs, site};
 /// line by `Host`, exactly as the generated config spells it. Two small
 /// FastCGI peers stand in for the two installed lines — the routing, not
 /// PHP itself, is what this proves; the PHP build jobs prove the lines.
-/// A site whose line is not installed answers 503, and the default
-/// phpMyAdmin server keeps answering for every host it does not know.
-/// Each request is written to its own site's access log, which the Logs
-/// reader returns by the site's id.
+/// A site whose line is not installed answers 503, phpMyAdmin answers on
+/// `localhost`, and a host nothing serves gets its connection closed by
+/// the default server. Each request is written to its own site's access
+/// log, which the log reader returns by the site's id.
 #[tokio::test]
 #[ignore = "requires a locally built or CI-built Nginx candidate and its descriptor"]
 async fn nginx_routes_each_site_to_its_own_line_by_host() {
@@ -70,18 +70,24 @@ async fn nginx_routes_each_site_to_its_own_line_by_host() {
             root: alpha_root,
             php_line: "8.5".to_owned(),
             front_controller: true,
+            web_dir: String::new(),
+            https: true,
         },
         site::Site {
             slug: "zulu".to_owned(),
             root: zulu_root,
             php_line: "8.4".to_owned(),
             front_controller: false,
+            web_dir: String::new(),
+            https: true,
         },
         site::Site {
             slug: "legacy".to_owned(),
             root: legacy_root,
             php_line: "8.2".to_owned(),
             front_controller: false,
+            web_dir: String::new(),
+            https: true,
         },
     ];
     site::save(paths, &sites).unwrap();
@@ -112,9 +118,10 @@ async fn nginx_routes_each_site_to_its_own_line_by_host() {
         }
     };
     let contents = fs::read_to_string(&conf).unwrap();
+    // The prefix covers the default server's line too.
     let mut rendered = contents.replace(
-        &format!("listen 127.0.0.1:{};", ports::WEB),
-        &format!("listen 127.0.0.1:{web_port};"),
+        &format!("listen 127.0.0.1:{}", ports::WEB),
+        &format!("listen 127.0.0.1:{web_port}"),
     );
     for (line, peer) in [("8.5", alpha_port), ("8.4", zulu_port)] {
         let pinned = format!(
@@ -141,8 +148,13 @@ async fn nginx_routes_each_site_to_its_own_line_by_host() {
         let alpha_page = request_site(web_port, "alpha.test", "/").await?;
         let zulu_page = request_site(web_port, "zulu.test", "/").await?;
         let legacy_page = request_site(web_port, "legacy.test", "/").await?;
-        let unknown_page = request_site(web_port, "other.test", "/").await?;
-        Ok::<_, std::io::Error>((alpha_page, zulu_page, legacy_page, unknown_page))
+        let admin_page = request_site(web_port, "localhost", "/").await?;
+        // The default server answers 444: the connection closes with no
+        // response, which a reset reads as too.
+        let unknown_page = request_site(web_port, "other.test", "/")
+            .await
+            .unwrap_or_default();
+        Ok::<_, std::io::Error>((alpha_page, zulu_page, legacy_page, admin_page, unknown_page))
     })
     .await;
 
@@ -155,7 +167,7 @@ async fn nginx_routes_each_site_to_its_own_line_by_host() {
     );
     assert_eq!(master.unwrap().trim().parse::<u32>().ok(), status.pid);
 
-    let (alpha_page, zulu_page, legacy_page, unknown_page) =
+    let (alpha_page, zulu_page, legacy_page, admin_page, unknown_page) =
         responses.unwrap().expect("every request answered");
     assert!(
         alpha_page.contains("line 8.5"),
@@ -170,12 +182,16 @@ async fn nginx_routes_each_site_to_its_own_line_by_host() {
         "a missing line answers 503, not a wrong line: {legacy_page}"
     );
     assert!(
-        unknown_page.contains("ck-nginx-static"),
-        "an unknown host reaches the phpMyAdmin default server: {unknown_page}"
+        admin_page.contains("ck-nginx-static"),
+        "localhost reaches phpMyAdmin: {admin_page}"
+    );
+    assert!(
+        unknown_page.is_empty(),
+        "an unknown host gets no page: {unknown_page}"
     );
 
     // Each site's request lands in that site's own access log, read back
-    // through the Logs page's reader; the unknown host lands in none.
+    // through the log reader; the unknown host lands in none.
     for (slug, status) in [("alpha", " 200 "), ("zulu", " 200 "), ("legacy", " 503 ")] {
         let id = format!("site:{slug}:access");
         let chunk = logs::tail(paths, &id, logs::MAX_READ_BYTES).unwrap();
@@ -184,19 +200,10 @@ async fn nginx_routes_each_site_to_its_own_line_by_host() {
         assert!(line.contains("\"GET / HTTP/1.1\""), "{slug}: {line}");
         assert!(line.contains(status), "{slug}: {line}");
     }
-    let listed: Vec<String> = logs::sources(paths)
-        .unwrap()
-        .into_iter()
-        .map(|source| source.id)
-        .collect();
     for slug in ["alpha", "legacy", "zulu"] {
-        assert!(
-            listed.contains(&format!("site:{slug}:access")),
-            "{listed:?}"
-        );
-        assert!(listed.contains(&format!("site:{slug}:error")), "{listed:?}");
+        assert!(paths.site_error_log(slug).is_file(), "{slug}");
     }
-    assert!(!listed.iter().any(|id| id.contains("other")), "{listed:?}");
+    assert!(!paths.site_access_log("other").exists());
 
     layout::write_atomic(&conf, contents.as_bytes()).unwrap();
     timeout(Duration::from_secs(5), alpha_peer)

@@ -10,6 +10,7 @@
 # scope in its `build-info` artifact, and php-publish.yml refuses every run
 # whose `build-info` does not say so.
 name: PHP build
+run-name: PHP build ${{ inputs.request }}
 
 on:
   workflow_dispatch:
@@ -26,6 +27,10 @@ on:
         description: Clean candidate for publishing (no caches; requires the full eligible platform set)
         type: boolean
         default: false
+      request:
+        description: Release command nonce (optional)
+        type: string
+        default: ''
 
 permissions:
   contents: read

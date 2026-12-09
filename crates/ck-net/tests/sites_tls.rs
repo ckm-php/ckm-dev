@@ -81,6 +81,8 @@ fn nginx_serves_a_sites_https_block_under_its_own_ca() {
         root: site_root,
         php_line: "8.5".to_owned(),
         front_controller: true,
+        web_dir: String::new(),
+        https: true,
     }];
     site::save(&paths, &sites).unwrap();
 
@@ -106,8 +108,16 @@ fn nginx_serves_a_sites_https_block_under_its_own_ca() {
     drop(web);
     let web_pinned = format!("listen 127.0.0.1:{};", ck_core::ports::WEB);
     assert!(contents.contains(&web_pinned));
+    // Prefixes, so the default servers' lines move with the sites'.
     let rendered = contents
-        .replace(pinned, &format!("listen 127.0.0.1:{tls_port} ssl;"))
+        .replace(
+            "listen 127.0.0.1:8443 ",
+            &format!("listen 127.0.0.1:{tls_port} "),
+        )
+        .replace(
+            &format!("listen 127.0.0.1:{} ", ck_core::ports::WEB),
+            &format!("listen 127.0.0.1:{web_port} "),
+        )
         .replace(&web_pinned, &format!("listen 127.0.0.1:{web_port};"));
     layout::write_atomic(&conf, rendered.as_bytes()).unwrap();
     // Nginx needs the port, so the reservation ends here.

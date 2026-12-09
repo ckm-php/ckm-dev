@@ -41,8 +41,11 @@
 //!   PHP expand `$`, so it is escaped there, while a MySQL option file and
 //!   a single-quoted PHP string do not).
 //! - One ini and one pool per PHP minor line, because each line's `ext/`
-//!   and CA bundle are its own. Enabling a line's default extension set is
-//!   M2d's work (D9); the ini here carries only the relocation contract.
+//!   and CA bundle are its own. The ini loads the build's default
+//!   extensions (D9), sorted, as its `ck-runtime.json` lists them
+//!   (`php_manifest`): `extension=<name>` for each whose `ext/<name>.so`
+//!   exists, and a shared opcache (7.4 to 8.4) as `zend_extension=` by its
+//!   absolute path. Anything missing is skipped with a note, never refused.
 //!
 //! The one input that must not be deterministic is phpMyAdmin's cookie key:
 //! 32 random bytes in `<data>/state/phpmyadmin-secret`, created on first
@@ -64,6 +67,7 @@ use crate::error::{Error, Result, escape_untrusted};
 use crate::install::InstalledRuntime;
 use crate::layout;
 use crate::paths::Paths;
+use crate::php_manifest;
 use crate::ports;
 use crate::service::spec::ServiceId;
 use crate::site::Site;
@@ -74,12 +78,39 @@ use crate::site::Site;
 /// The files name only what this call's inputs spell: the data folder, the
 /// installed runtimes, the site list and phpMyAdmin's stored secret. A line
 /// with no fixed FPM port is an error, never a silently different port
-/// (D15, D20); a site whose line is not installed renders a 503 stub rather
-/// than failing the whole config.
-pub fn generate(paths: &Paths, installed: &[InstalledRuntime], sites: &[Site]) -> Result<()> {
-    let php = php_lines(paths, installed)?;
+/// (D15, D20); a site whose line is not installed, or whose folder is
+/// missing on disk, renders a 503 stub rather than failing the whole
+/// config.
+///
+/// Returns one note for each default PHP extension that is not loaded and
+/// why, for the supervisor's log; a skipped extension never fails the call.
+pub fn generate(
+    paths: &Paths,
+    installed: &[InstalledRuntime],
+    sites: &[Site],
+) -> Result<Vec<String>> {
+    let mut php = php_lines(paths, installed)?;
+    read_extensions(&mut php);
+    let notes = php
+        .iter()
+        .flat_map(|line| {
+            line.extensions
+                .notes
+                .iter()
+                .map(|note| format!("PHP {} ({}): {note}", line.line, line.version))
+        })
+        .collect();
     let secret = phpmyadmin_secret(paths)?;
-    let files = render(paths, &php, &secret, sites)?;
+    // The site folders are checked here, at the start, rather than in
+    // `render`, which only builds strings from what it is given; a site
+    // that fails the check now, for any reason, answers 503 rather than
+    // being served.
+    let missing: Vec<&str> = sites
+        .iter()
+        .filter(|site| !site.folders_ready(paths))
+        .map(|site| site.slug.as_str())
+        .collect();
+    let files = render(paths, &php, &secret, sites, &missing)?;
     // The folders the files land in. Their parents exist ([`layout::ensure`]);
     // a folder that already exists is checked, never repaired.
     for (path, _) in &files {
@@ -102,7 +133,7 @@ pub fn generate(paths: &Paths, installed: &[InstalledRuntime], sites: &[Site]) -
     for (path, contents) in &files {
         layout::write_atomic(path, contents.as_bytes())?;
     }
-    Ok(())
+    Ok(notes)
 }
 
 /// One installed PHP line to serve: its selected installed patch and the
@@ -117,6 +148,18 @@ pub(crate) struct PhpLine {
     pub(crate) version: RuntimeVersion,
     /// `<data>/runtimes/php/<version>`.
     pub(crate) root: PathBuf,
+    /// The default extensions the line's ini loads. Empty from
+    /// [`php_lines`]; [`generate`] reads them from the build's manifest
+    /// before it renders, so that [`render`] stays pure and the other
+    /// callers read no manifest.
+    pub(crate) extensions: php_manifest::Extensions,
+}
+
+/// Reads each line's default extensions from its selected build's manifest.
+fn read_extensions(php: &mut [PhpLine]) {
+    for line in php {
+        line.extensions = php_manifest::extensions(&line.root);
+    }
 }
 
 /// The installed PHP lines, sorted by line. Profiles without an explicit
@@ -156,6 +199,7 @@ pub(crate) fn php_lines(paths: &Paths, installed: &[InstalledRuntime]) -> Result
             line: format!("{major}.{minor}"),
             version,
             root,
+            extensions: php_manifest::Extensions::default(),
         })
         .collect();
     for line in &mut php {
@@ -240,18 +284,18 @@ pub(crate) struct PatchVersion {
 
 impl PatchVersion {
     /// `None` when the version is not 3 to 4 dotted numbers with an
-    /// optional `-ck<N>`: a line id such as `8.5`, or any other folder
-    /// name, gets no config.
+    /// optional `-ck<N>` (N at least 1): a line id such as `8.5`, or any
+    /// other folder name, gets no config. Each number is plain ASCII digits
+    /// with no sign and no leading zero, so one version has one spelling.
     pub(crate) fn parse(text: &str) -> Option<Self> {
         let (dotted, revision) = match text.split_once('-') {
-            Some((dotted, suffix)) => (dotted, suffix.strip_prefix("ck")?.parse().ok()?),
+            Some((dotted, suffix)) => {
+                let revision = number(suffix.strip_prefix("ck")?)?;
+                (dotted, (revision >= 1).then_some(revision)?)
+            }
             None => (text, 0),
         };
-        let numbers: Vec<u32> = dotted
-            .split('.')
-            .map(str::parse)
-            .collect::<Result<_, _>>()
-            .ok()?;
+        let numbers: Vec<u32> = dotted.split('.').map(number).collect::<Option<_>>()?;
         // A line id such as `8.5` is not a runtime version; MySQL's four
         // parts are.
         if !(3..=4).contains(&numbers.len()) {
@@ -264,6 +308,34 @@ impl PatchVersion {
     pub(crate) fn line(&self) -> String {
         format!("{}.{}", self.numbers[0], self.numbers[1])
     }
+
+    /// The upstream version without our build revision: "8.5.13" for
+    /// `8.5.13-ck2`, "8.4.13.1" for `8.4.13.1-ck1`.
+    pub(crate) fn upstream(&self) -> String {
+        self.numbers
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(".")
+    }
+
+    /// The N of `-ck<N>`; `None` for a version with no build revision (an
+    /// official archive), since our builds start at `-ck1`.
+    pub(crate) fn revision(&self) -> Option<u32> {
+        (self.revision > 0).then_some(self.revision)
+    }
+}
+
+/// A canonical decimal number: ASCII digits only, and no leading zero
+/// except `0` itself.
+fn number(text: &str) -> Option<u32> {
+    let canonical = !text.is_empty()
+        && text.bytes().all(|byte| byte.is_ascii_digit())
+        && (text == "0" || !text.starts_with('0'));
+    if !canonical {
+        return None;
+    }
+    text.parse().ok()
 }
 
 /// Every generated file, in write order: (path, contents). Pure: builds
@@ -278,6 +350,7 @@ fn render(
     php: &[PhpLine],
     secret: &[u8; 32],
     sites: &[Site],
+    missing: &[&str],
 ) -> Result<Vec<(PathBuf, String)>> {
     let mut files = Vec::new();
     for line in php {
@@ -287,7 +360,10 @@ fn render(
             render_php_fpm(paths, line)?,
         ));
     }
-    files.push((nginx_conf_path(paths), render_nginx(paths, php, sites)?));
+    files.push((
+        nginx_conf_path(paths),
+        render_nginx(paths, php, sites, missing)?,
+    ));
     files.push((mysql_cnf_path(paths), render_mysql(paths)?));
     files.push((
         paths.config_dir().join("phpmyadmin").join("config.inc.php"),
@@ -674,11 +750,12 @@ fn mysql_log_tail(paths: &Paths) -> String {
 }
 
 /// `<data>/config/php-<line>.ini`: the line's ini, carrying the D24
-/// relocation contract and the one setting a dev machine otherwise varies.
+/// relocation contract, the one setting a dev machine otherwise varies, and
+/// the build's default extensions (D9).
 fn render_php_ini(line: &PhpLine) -> Result<String> {
     let ext = ConfigPath::new(&line.root.join("ext"))?;
     let cafile = ConfigPath::new(&line.root.join("etc").join("ssl").join("cert.pem"))?;
-    Ok(format!(
+    let mut ini = format!(
         r#"; Generated by CK Dev for PHP {line} ({version}). Do not edit: this
 ; file is regenerated from the installed runtimes at every start.
 
@@ -696,7 +773,20 @@ date.timezone = UTC
         version = line.version,
         ext = ext.php(),
         cafile = cafile.php(),
-    ))
+    );
+    if !line.extensions.load.is_empty() {
+        ini.push_str("\n; The build's default extensions (D9), from its ck-runtime.json.\n");
+    }
+    for load in &line.extensions.load {
+        match load {
+            php_manifest::Load::Shared(name) => ini.push_str(&format!("extension={name}\n")),
+            php_manifest::Load::Zend(path) => ini.push_str(&format!(
+                "zend_extension={}\n",
+                ConfigPath::new(path)?.php()
+            )),
+        }
+    }
+    Ok(ini)
 }
 
 /// `<data>/config/php-fpm.d/<line>.conf`: the line's FPM pool. The pid and
@@ -740,8 +830,14 @@ catch_workers_output = yes
 }
 
 /// `<data>/config/nginx.conf`: Nginx serving phpMyAdmin on the web port,
-/// with one upstream per installed PHP line.
-fn render_nginx(paths: &Paths, php: &[PhpLine], sites: &[Site]) -> Result<String> {
+/// with one upstream per installed PHP line. `missing` names the sites
+/// whose folder is missing; each answers 503 "Folder missing".
+fn render_nginx(
+    paths: &Paths,
+    php: &[PhpLine],
+    sites: &[Site],
+    missing: &[&str],
+) -> Result<String> {
     let mut upstreams = php
         .iter()
         .map(|line| {
@@ -757,19 +853,44 @@ fn render_nginx(paths: &Paths, php: &[PhpLine], sites: &[Site]) -> Result<String
     }
     // The sites, in slug order, so the same store always renders the same
     // bytes whatever order the store keeps. Each site answers on the web
-    // port, and, when the provider has issued its certificate pair, on
-    // D15's HTTPS port too; a build without a provider renders no HTTPS
-    // block at all, because no file would exist behind the names.
+    // port, and, when its HTTPS is on and the provider has issued its
+    // certificate pair, on D15's HTTPS port too; a build without a
+    // provider renders no HTTPS block at all, because no file would exist
+    // behind the names. A site with HTTPS off gets no HTTPS block even
+    // when an old pair is still on disk.
     let mut sorted: Vec<&Site> = sites.iter().collect();
     sorted.sort_unstable_by(|a, b| a.slug.cmp(&b.slug));
     let mut site_servers = String::new();
+    let mut any_https = false;
     for site in sorted {
-        site_servers.push_str(&render_site_server(paths, site, php, false)?);
+        let folder_missing = missing.contains(&site.slug.as_str());
+        site_servers.push_str(&render_site_server(
+            paths,
+            site,
+            php,
+            false,
+            folder_missing,
+        )?);
         let has_pair =
             paths.site_cert_file(&site.slug).exists() && paths.site_key_file(&site.slug).exists();
-        if has_pair {
-            site_servers.push_str(&render_site_server(paths, site, php, true)?);
+        if site.https && has_pair {
+            site_servers.push_str(&render_site_server(paths, site, php, true, folder_missing)?);
+            any_https = true;
         }
+    }
+    if any_https {
+        // Nginx 1.19.4 and later: no certificate is needed to refuse.
+        site_servers.push_str(&format!(
+            r#"    # Any other name on the HTTPS port: the handshake is refused, so
+    # no site's certificate answers for a name it does not carry.
+    server {{
+        listen 127.0.0.1:{tls} ssl default_server;
+        ssl_protocols TLSv1.2 TLSv1.3;
+        ssl_reject_handshake on;
+    }}
+"#,
+            tls = ports::HTTPS,
+        ));
     }
     let php_location = match php.last() {
         Some(newest) => format!(
@@ -784,9 +905,9 @@ fn render_nginx(paths: &Paths, php: &[PhpLine], sites: &[Site]) -> Result<String
         .to_owned(),
     };
     let id = ServiceId::new("nginx").expect("\"nginx\" is a valid service id");
-    let pid = ConfigPath::new(&paths.run_dir().join(format!("{id}.pid")))?.nginx();
-    let log = ConfigPath::new(&paths.service_log(&id))?.nginx();
-    let phpmyadmin = ConfigPath::new(&phpmyadmin_web_dir(paths))?.nginx();
+    let pid = ConfigPath::new(&paths.run_dir().join(format!("{id}.pid")))?.nginx()?;
+    let log = ConfigPath::new(&paths.service_log(&id))?.nginx()?;
+    let phpmyadmin = ConfigPath::new(&phpmyadmin_web_dir(paths))?.nginx()?;
     Ok(format!(
         r#"# Generated by CK Dev. Do not edit: this file is regenerated from the
 # installed runtimes at every start. The adapter starts nginx with this file
@@ -825,9 +946,17 @@ http {{
 
     # One upstream per installed PHP line, on its fixed port.
 {upstreams}
+    # Any other name on the web port: the connection is closed, so an
+    # unknown host never reaches phpMyAdmin or a site.
+    server {{
+        listen 127.0.0.1:{web} default_server;
+        server_name _;
+        return 444;
+    }}
+
     server {{
         listen 127.0.0.1:{web};
-        server_name localhost;
+        server_name localhost 127.0.0.1;
         root {phpmyadmin};
         index index.php index.html;
 
@@ -873,39 +1002,53 @@ http {{
 }
 
 /// One site's server block (D11): `<slug>.test` on the web port, or on
-/// D15's HTTPS port when `https` is set, with the site's own folder as the
-/// root and PHP served by the site's line. A site whose PHP line is not
+/// D15's HTTPS port when `https` is set, with the site's running directory
+/// as the root and PHP served by the site's line. A site whose folder is
+/// missing answers 503 "Folder missing", and one whose PHP line is not
 /// installed answers 503 until the line is: the app shows what is
-/// missing, and installing the line heals the site at the next supervisor
-/// start. Dotfiles such as `.env` or `.htaccess` are never served from a
-/// site root.
+/// missing, and fixing it heals the site at the next supervisor start.
+/// Dotfiles such as `.env` or `.htaccess` are never served from a site
+/// root.
 ///
 /// The HTTPS twin renders only when the caller has checked the site's
 /// certificate pair exists, so the `ssl_certificate` lines always name
 /// files that exist; the HTTP block never depends on them.
-fn render_site_server(paths: &Paths, site: &Site, php: &[PhpLine], https: bool) -> Result<String> {
+fn render_site_server(
+    paths: &Paths,
+    site: &Site,
+    php: &[PhpLine],
+    https: bool,
+    folder_missing: bool,
+) -> Result<String> {
     ports::php_fpm(&site.php_line)
         .expect("site validation refused a PHP line with no fixed FPM port");
-    let root = ConfigPath::new(&site.root)?.nginx();
+    // A site that is not served never names its folder: the stub answers
+    // 503 for every path, and the path may be one Nginx cannot read.
+    let root = if folder_missing {
+        String::new()
+    } else {
+        format!(
+            "        root {};\n        index index.php index.html;\n",
+            ConfigPath::new(&site.web_root())?.nginx()?
+        )
+    };
     let served = php.iter().any(|candidate| candidate.line == site.php_line);
-    // The site's own logs, shared by its HTTP and HTTPS blocks; the Logs
-    // page reads them by the site's slug.
+    // The site's own logs, shared by its HTTP and HTTPS blocks; the site's
+    // Logs tab reads them by the site's slug.
     let logs = format!(
         "\n        access_log {access};\n        error_log {error};\n",
-        access = ConfigPath::new(&paths.site_access_log(&site.slug))?.nginx(),
-        error = ConfigPath::new(&paths.site_error_log(&site.slug))?.nginx(),
+        access = ConfigPath::new(&paths.site_access_log(&site.slug))?.nginx()?,
+        error = ConfigPath::new(&paths.site_error_log(&site.slug))?.nginx()?,
     );
     let head = if https {
-        let cert = ConfigPath::new(&paths.site_cert_file(&site.slug))?.nginx();
-        let key = ConfigPath::new(&paths.site_key_file(&site.slug))?.nginx();
+        let cert = ConfigPath::new(&paths.site_cert_file(&site.slug))?.nginx()?;
+        let key = ConfigPath::new(&paths.site_key_file(&site.slug))?.nginx()?;
         format!(
             r#"    # Site {slug}: served on PHP {line}, over HTTPS.
     server {{
         listen 127.0.0.1:{tls} ssl;
         server_name {domain};
-        root {root};
-        index index.php index.html;
-{logs}
+{root}{logs}
         ssl_certificate {cert};
         ssl_certificate_key {key};
         ssl_protocols TLSv1.2 TLSv1.3;
@@ -925,9 +1068,7 @@ fn render_site_server(paths: &Paths, site: &Site, php: &[PhpLine], https: bool) 
     server {{
         listen 127.0.0.1:{web};
         server_name {domain};
-        root {root};
-        index index.php index.html;
-{logs}"#,
+{root}{logs}"#,
             slug = site.slug,
             line = site.php_line,
             web = ports::WEB,
@@ -936,6 +1077,21 @@ fn render_site_server(paths: &Paths, site: &Site, php: &[PhpLine], https: bool) 
             logs = logs,
         )
     };
+    if folder_missing {
+        // A fixed text, never the path: the body is all a visitor sees.
+        return Ok(format!(
+            r#"{head}
+        # The site's folder is missing; every path answers 503 until it is
+        # back or the site points at another folder.
+        location / {{
+            default_type text/plain;
+            return 503 "Folder missing";
+        }}
+    }}
+"#,
+            head = head,
+        ));
+    }
     if !served {
         return Ok(format!(
             r#"{head}
@@ -1159,10 +1315,20 @@ impl ConfigPath {
         Ok(Self(text.replace(std::path::MAIN_SEPARATOR_STR, "/")))
     }
 
-    /// Double-quoted for Nginx, which expands `$variables` inside quoted
-    /// strings: `\`, `"` and `$` are escaped.
-    fn nginx(&self) -> String {
-        self.double_quoted(&['$'])
+    /// Double-quoted for Nginx: `\` and `"` are escaped. Nginx expands
+    /// `$variables` in `root` and the log paths, quoted or not, and has no
+    /// escape for `$`, so a path holding one is refused: a site's folders
+    /// never get here with one (`Site::folders_ready`), and a data folder
+    /// with one fails the start with this error.
+    fn nginx(&self) -> Result<String> {
+        if self.0.contains('$') {
+            return Err(Error::Internal(format!(
+                "the path {} holds a '$', which Nginx would read as a variable; \
+                 CK Dev cannot serve from it",
+                self.0.escape_debug()
+            )));
+        }
+        Ok(self.double_quoted(&[]))
     }
 
     /// Double-quoted for a MySQL option file, which does not expand
@@ -1314,6 +1480,9 @@ mod tests {
             ("7.4.33-ck12", vec![7, 4, 33], 12),
             // MySQL's four-part refresh shape, the same parse.
             ("8.4.13.1-ck1", vec![8, 4, 13, 1], 1),
+            // A zero on its own is a number.
+            ("8.0.0", vec![8, 0, 0], 0),
+            ("1.30.10-ck10", vec![1, 30, 10], 10),
         ];
         for (text, numbers, revision) in cases {
             assert_eq!(
@@ -1330,10 +1499,30 @@ mod tests {
             "8.5.13-ck",
             "x.y.z",
             "",
+            // One spelling per version: no sign, no leading zero, no
+            // non-ASCII digit, and a build revision starts at 1.
+            "+8.5.13",
+            "8.+5.13",
+            "8.5.13-ck+1",
+            "8.05.13",
+            "08.5.13",
+            "8.5.013",
+            "8.5.13-ck01",
+            "8.5.13-ck0",
+            "8.5.\u{0663}",
+            "8..13",
         ] {
             assert_eq!(PatchVersion::parse(other), None, "{other}");
         } // The line is the first two numbers, whatever the length.
         assert_eq!(PatchVersion::parse("8.4.13.1-ck1").unwrap().line(), "8.4");
+        // The window shows the upstream version and the build number apart.
+        let split = |text: &str| {
+            let version = PatchVersion::parse(text).unwrap();
+            (version.upstream(), version.revision())
+        };
+        assert_eq!(split("8.5.13-ck2"), ("8.5.13".to_owned(), Some(2)));
+        assert_eq!(split("8.4.13.1-ck1"), ("8.4.13.1".to_owned(), Some(1)));
+        assert_eq!(split("8.5.13"), ("8.5.13".to_owned(), None));
         // Lexicographic ordering: a four-part refresh outranks its
         // three-part base, and the prefix order keeps ranks sane.
         let base = PatchVersion::parse("8.4.13").unwrap();
@@ -1446,8 +1635,14 @@ esac
     fn quoting_escapes_quotes_backslashes_and_dollars_per_format() {
         // Exercise the quoting helpers with an already-normalized Unix path.
         let path = ConfigPath(r#"/data/a"b\c$d'e"#.into());
-        // Nginx and PHP-FPM/ini expand `$`, so it is escaped, as are `\` and `"`.
-        assert_eq!(path.nginx(), r#""/data/a\"b\\c\$d'e""#);
+        // Nginx has no escape for `$`, so a path with one is refused; `\`
+        // and `"` are escaped.
+        assert!(path.nginx().unwrap_err().to_string().contains('$'));
+        assert_eq!(
+            ConfigPath(r#"/data/a"b\c'e"#.into()).nginx().unwrap(),
+            r#""/data/a\"b\\c'e""#
+        );
+        // PHP-FPM/ini expand `$`, so it is escaped, as are `\` and `"`.
         assert_eq!(path.php(), r#""/data/a\"b\\c\$d'e""#);
         // A MySQL option file does not expand variables and `\$` is not a
         // valid escape there, so `$` is left alone.
@@ -1498,7 +1693,7 @@ esac
         ]
         .concat();
         let php = php_lines(&paths, &installed).unwrap();
-        let rendered = render(&paths, &php, &test_secret(), &[]).unwrap();
+        let rendered = render(&paths, &php, &test_secret(), &[], &[]).unwrap();
 
         let expected: [(&str, &str); 7] = [
             (
@@ -1630,9 +1825,17 @@ http {
         server 127.0.0.1:19085;
     }
 
+    # Any other name on the web port: the connection is closed, so an
+    # unknown host never reaches phpMyAdmin or a site.
+    server {
+        listen 127.0.0.1:8900 default_server;
+        server_name _;
+        return 444;
+    }
+
     server {
         listen 127.0.0.1:8900;
-        server_name localhost;
+        server_name localhost 127.0.0.1;
         root "/ck-fixture/Application Support/web/phpmyadmin";
         index index.php index.html;
 
@@ -1756,7 +1959,7 @@ $cfg['VersionCheck'] = false;
     fn a_data_path_with_spaces_is_quoted_in_every_generated_file() {
         let paths = fixture_paths();
         let php = php_lines(&paths, &installed("php", &["8.5.13-ck1"])).unwrap();
-        let rendered = render(&paths, &php, &test_secret(), &[]).unwrap();
+        let rendered = render(&paths, &php, &test_secret(), &[], &[]).unwrap();
         let by_path = |name: &str| {
             rendered
                 .iter()
@@ -1791,7 +1994,7 @@ $cfg['VersionCheck'] = false;
         ]
         .concat();
         let php = php_lines(&paths, &installed).unwrap();
-        let rendered = render(&paths, &php, &test_secret(), &[]).unwrap();
+        let rendered = render(&paths, &php, &test_secret(), &[], &[]).unwrap();
         let by_path = |name: &str| {
             rendered
                 .iter()
@@ -1851,7 +2054,7 @@ $cfg['VersionCheck'] = false;
         let paths = fixture_paths();
         let php = php_lines(&paths, &installed("node", &["22.11.0"])).unwrap();
         assert!(php.is_empty());
-        let rendered = render(&paths, &php, &test_secret(), &[]).unwrap();
+        let rendered = render(&paths, &php, &test_secret(), &[], &[]).unwrap();
         let (_, nginx) = rendered
             .iter()
             .find(|(path, _)| path.ends_with("nginx.conf"))
@@ -1875,11 +2078,15 @@ $cfg['VersionCheck'] = false;
         let php = php_lines(&paths, &installed).unwrap();
         let sites = vec![
             site("zulu", "/ck-fixture/projects/zulu", "8.5", false),
-            site("alpha", "/ck-fixture/projects/alpha", "8.4", true),
+            // Served from its running directory, not the site directory.
+            Site {
+                web_dir: "public".to_owned(),
+                ..site("alpha", "/ck-fixture/projects/alpha", "8.4", true)
+            },
             // 8.2 has a fixed FPM port but is not installed here.
             site("legacy", "/ck-fixture/projects/legacy", "8.2", true),
         ];
-        let rendered = render(&paths, &php, &test_secret(), &sites).unwrap();
+        let rendered = render(&paths, &php, &test_secret(), &sites, &[]).unwrap();
         let (_, nginx) = rendered
             .iter()
             .find(|(path, _)| path.ends_with("nginx.conf"))
@@ -1895,7 +2102,7 @@ $cfg['VersionCheck'] = false;
         // Each site is served by its own line; phpMyAdmin keeps the newest
         // installed line (8.5), so 8.5's upstream appears twice and 8.4's
         // once.
-        assert!(nginx.contains(r#"root "/ck-fixture/projects/alpha";"#));
+        assert!(nginx.contains(r#"root "/ck-fixture/projects/alpha/public";"#));
         assert_eq!(nginx.matches("fastcgi_pass php_8_5;").count(), 2);
         assert_eq!(nginx.matches("fastcgi_pass php_8_4;").count(), 1);
 
@@ -1990,22 +2197,159 @@ $cfg['VersionCheck'] = false;
         );
     }
 
-    /// A site root is quoted for Nginx, which expands `$variables` inside
-    /// quoted strings: `\`, `"` and `$` are escaped, so a folder named with
-    /// any of them cannot break the config.
+    /// A site root is quoted for Nginx: `\` and `"` are escaped, so a
+    /// folder named with either cannot break the config.
     #[test]
     fn a_site_root_with_spaces_and_quotes_is_escaped() {
         let paths = fixture_paths();
         let php = php_lines(&paths, &installed("php", &["8.5.13-ck1"])).unwrap();
-        let sites = vec![site("quoted", "/ck-fixture/my app$\"site\"", "8.5", false)];
-        let rendered = render(&paths, &php, &test_secret(), &sites).unwrap();
+        let sites = vec![site("quoted", "/ck-fixture/my app\"site\"", "8.5", false)];
+        let rendered = render(&paths, &php, &test_secret(), &sites, &[]).unwrap();
         let (_, nginx) = rendered
             .iter()
             .find(|(path, _)| path.ends_with("nginx.conf"))
             .unwrap();
         assert!(
-            nginx.contains(r#"root "/ck-fixture/my app\$\"site\"";"#),
+            nginx.contains(r#"root "/ck-fixture/my app\"site\"";"#),
             "{nginx}"
+        );
+    }
+
+    /// A site whose running directory is missing answers 503 "Folder
+    /// missing" over HTTP and HTTPS and hands nothing to PHP, while the
+    /// other sites in the same config are served as usual.
+    #[test]
+    fn a_missing_folder_answers_503_and_the_others_still_serve() {
+        let (root, paths) = profile("config-missing");
+        let here = root.path().join("projects").join("here");
+        fs::create_dir_all(&here).unwrap();
+        layout::ensure_private_dir(&paths.ca_dir()).unwrap();
+        layout::ensure_private_dir(&paths.ca_dir().join("sites")).unwrap();
+        fs::write(paths.site_cert_file("gone"), b"cert").unwrap();
+        fs::write(paths.site_key_file("gone"), b"key").unwrap();
+        let installed = installed("php", &["8.5.13-ck1"]);
+        let sites = vec![
+            site("here", here.to_str().unwrap(), "8.5", false),
+            // The site directory exists, its running directory does not.
+            Site {
+                web_dir: "public".to_owned(),
+                ..site("gone", here.to_str().unwrap(), "8.5", false)
+            },
+        ];
+
+        generate(&paths, &installed, &sites).unwrap();
+
+        let nginx = fs::read_to_string(nginx_conf_path(&paths)).unwrap();
+        let gone = &nginx
+            [nginx.find("    # Site gone:").unwrap()..nginx.find("    # Site here:").unwrap()];
+        assert_eq!(
+            gone.matches("return 503 \"Folder missing\";").count(),
+            2,
+            "{gone}"
+        );
+        assert_eq!(
+            gone.matches("default_type text/plain;").count(),
+            2,
+            "{gone}"
+        );
+        assert!(!gone.contains("fastcgi_pass"), "{gone}");
+        let here_block = &nginx[nginx.find("    # Site here:").unwrap()..];
+        assert!(here_block.contains("fastcgi_pass php_8_5;"), "{here_block}");
+        assert!(!here_block.contains("Folder missing"), "{here_block}");
+    }
+
+    /// A stored site whose folders break a rule — a link out of its site
+    /// directory, a folder inside the data folder, or a `$` that Nginx
+    /// would read as a variable — answers
+    /// 503 like a missing folder, its path is never written into the
+    /// config, and the other sites still serve.
+    #[cfg(unix)]
+    #[test]
+    fn a_site_that_breaks_a_folder_rule_answers_503_and_its_path_is_never_written() {
+        let (root, paths) = profile("config-refused");
+        let here = root.path().join("projects").join("here");
+        let dollar = root.path().join("projects").join("my$app");
+        let elsewhere = root.path().join("elsewhere");
+        for folder in [&here, &dollar, &elsewhere] {
+            fs::create_dir_all(folder).unwrap();
+        }
+        std::os::unix::fs::symlink(&elsewhere, here.join("linked")).unwrap();
+        let planted = paths.data.join("planted");
+        fs::create_dir_all(&planted).unwrap();
+        let installed = installed("php", &["8.5.13-ck1"]);
+        let sites = vec![
+            site("here", here.to_str().unwrap(), "8.5", false),
+            site("dollar", dollar.to_str().unwrap(), "8.5", false),
+            Site {
+                web_dir: "linked".to_owned(),
+                ..site("linked", here.to_str().unwrap(), "8.5", false)
+            },
+            site("planted", planted.to_str().unwrap(), "8.5", false),
+        ];
+
+        generate(&paths, &installed, &sites).unwrap();
+
+        let nginx = fs::read_to_string(nginx_conf_path(&paths)).unwrap();
+        assert!(!nginx.contains("my$app"), "{nginx}");
+        assert!(!nginx.contains("my\\$app"), "{nginx}");
+        assert!(!nginx.contains("elsewhere"), "{nginx}");
+        assert!(!nginx.contains(planted.to_str().unwrap()), "{nginx}");
+        for slug in ["dollar", "linked", "planted"] {
+            let start = nginx.find(&format!("    # Site {slug}:")).unwrap();
+            let block = &nginx[start..start + nginx[start..].find("\n    }\n").unwrap()];
+            assert!(block.contains("return 503 \"Folder missing\";"), "{block}");
+            assert!(!block.contains("root "), "{block}");
+            assert!(!block.contains("fastcgi_pass"), "{block}");
+        }
+        let here_block = &nginx[nginx.find("    # Site here:").unwrap()..];
+        assert!(here_block.contains("fastcgi_pass php_8_5;"), "{here_block}");
+    }
+
+    /// A data folder whose path holds a `$` fails the generation with a
+    /// clear error instead of writing a config Nginx would misread.
+    #[test]
+    fn a_data_folder_with_a_dollar_is_refused() {
+        let root = TempDir::new("config-dollar");
+        let paths = Paths {
+            home: root.path().to_path_buf(),
+            data: root.path().join("da$ta"),
+            profile: Profile::Isolated,
+        };
+        layout::ensure(&paths).unwrap();
+
+        let err = generate(&paths, &installed("php", &["8.5.13-ck1"]), &[]).unwrap_err();
+
+        assert!(err.to_string().contains('$'), "{err}");
+        assert!(!nginx_conf_path(&paths).exists());
+    }
+
+    /// Unknown hosts never reach phpMyAdmin or a site: the web port's
+    /// default server closes the connection, and when any site answers
+    /// over HTTPS the HTTPS port's default server refuses the handshake.
+    #[test]
+    fn unknown_hosts_get_the_default_servers() {
+        let paths = fixture_paths();
+        let php = php_lines(&paths, &installed("php", &["8.5.13-ck1"])).unwrap();
+        let rendered = render(&paths, &php, &test_secret(), &[], &[]).unwrap();
+        let (_, nginx) = rendered
+            .iter()
+            .find(|(path, _)| path.ends_with("nginx.conf"))
+            .unwrap();
+        assert_eq!(
+            nginx
+                .matches("listen 127.0.0.1:8900 default_server;")
+                .count(),
+            1,
+            "{nginx}"
+        );
+        assert!(nginx.contains("return 444;"), "{nginx}");
+        assert!(
+            nginx.contains("server_name localhost 127.0.0.1;"),
+            "{nginx}"
+        );
+        assert!(
+            !nginx.contains("8443"),
+            "no HTTPS block, no HTTPS port: {nginx}"
         );
     }
 
@@ -2015,6 +2359,8 @@ $cfg['VersionCheck'] = false;
             root: PathBuf::from(root),
             php_line: line.to_owned(),
             front_controller,
+            web_dir: String::new(),
+            https: true,
         }
     }
 
@@ -2034,7 +2380,7 @@ $cfg['VersionCheck'] = false;
         layout::ensure_private_dir(&paths.data).unwrap();
         layout::ensure_private_dir(&paths.ca_dir()).unwrap();
         layout::ensure_private_dir(&paths.ca_dir().join("sites")).unwrap();
-        for slug in ["myapp", "legacy"] {
+        for slug in ["myapp", "legacy", "plain"] {
             std::fs::write(paths.site_cert_file(slug), b"cert").unwrap();
             std::fs::write(paths.site_key_file(slug), b"key").unwrap();
         }
@@ -2043,10 +2389,15 @@ $cfg['VersionCheck'] = false;
             site("myapp", "/ck-fixture/projects/myapp", "8.5", false),
             // No certificate pair: HTTP only.
             site("zulu", "/ck-fixture/projects/zulu", "8.5", false),
+            // HTTPS off: HTTP only, although its old pair is on disk.
+            Site {
+                https: false,
+                ..site("plain", "/ck-fixture/projects/plain", "8.5", false)
+            },
             // The line is not installed: 503 on both ports.
             site("legacy", "/ck-fixture/projects/legacy", "8.2", false),
         ];
-        let rendered = render(&paths, &php, &test_secret(), &sites).unwrap();
+        let rendered = render(&paths, &php, &test_secret(), &sites, &[]).unwrap();
         let (_, nginx) = rendered
             .iter()
             .find(|(path, _)| path.ends_with("nginx.conf"))
@@ -2054,30 +2405,42 @@ $cfg['VersionCheck'] = false;
 
         assert_eq!(nginx.matches("server_name myapp.test;").count(), 2);
         assert_eq!(nginx.matches("server_name zulu.test;").count(), 1);
+        assert_eq!(nginx.matches("server_name plain.test;").count(), 1);
         assert_eq!(nginx.matches("server_name legacy.test;").count(), 2);
         assert_eq!(nginx.matches("listen 127.0.0.1:8443 ssl;").count(), 2);
+        assert_eq!(
+            nginx
+                .matches("listen 127.0.0.1:8443 ssl default_server;")
+                .count(),
+            1
+        );
+        assert_eq!(nginx.matches("ssl_reject_handshake on;").count(), 1);
 
         // The HTTPS block names exactly the issued pair, quoted the way
         // every generated path is.
         let cert = ConfigPath::new(&paths.site_cert_file("myapp"))
             .unwrap()
-            .nginx();
+            .nginx()
+            .unwrap();
         let key = ConfigPath::new(&paths.site_key_file("myapp"))
             .unwrap()
-            .nginx();
+            .nginx()
+            .unwrap();
         assert!(nginx.contains(&format!("ssl_certificate {cert};")));
         assert!(nginx.contains(&format!("ssl_certificate_key {key};")));
 
         // The served sites hand PHP over both ports where they have both
-        // (myapp), HTTP where they do not (zulu), and phpMyAdmin keeps the
-        // default server: four handoffs to the one installed line.
-        assert_eq!(nginx.matches("fastcgi_pass php_8_5;").count(), 4);
+        // (myapp), HTTP where they do not (zulu, plain), and phpMyAdmin
+        // keeps the default server: five handoffs to the one installed
+        // line.
+        assert_eq!(nginx.matches("fastcgi_pass php_8_5;").count(), 5);
         assert_eq!(nginx.matches("return 503;").count(), 2);
 
         // Both of myapp's blocks write to the same two logs.
         let access = ConfigPath::new(&paths.site_access_log("myapp"))
             .unwrap()
-            .nginx();
+            .nginx()
+            .unwrap();
         assert_eq!(nginx.matches(&format!("access_log {access};")).count(), 2);
     }
 
@@ -2198,6 +2561,121 @@ $cfg['VersionCheck'] = false;
                 .join("8.5.conf")
                 .exists()
         );
+    }
+
+    /// A PHP build installed in `paths`: its folder, `manifest` as its
+    /// `ck-runtime.json` when given, and an `ext/<name>.so` for each name.
+    fn php_build(paths: &Paths, version: &str, manifest: Option<&[u8]>, so: &[&str]) -> PathBuf {
+        let root = paths.runtime_dir(
+            &RuntimeName::new("php").unwrap(),
+            &RuntimeVersion::new(version).unwrap(),
+        );
+        fs::create_dir_all(root.join("ext")).unwrap();
+        if let Some(manifest) = manifest {
+            fs::write(root.join("ck-runtime.json"), manifest).unwrap();
+        }
+        for name in so {
+            fs::write(root.join("ext").join(format!("{name}.so")), b"inert").unwrap();
+        }
+        root
+    }
+
+    /// The ini lines that load an extension, in order.
+    fn load_lines(ini: &str) -> Vec<&str> {
+        ini.lines()
+            .filter(|line| line.starts_with("extension=") || line.starts_with("zend_extension="))
+            .collect()
+    }
+
+    #[test]
+    fn the_default_extensions_of_the_build_manifest_are_loaded_sorted() {
+        let (_root, paths) = profile("config-ext-default");
+        let manifest = br#"{
+            "schema": 1,
+            "extensions": {
+                "builtin": ["pdo", "mysqlnd"],
+                "default": ["sodium", "opcache", "curl", "pdo_mysql", "curl", "Bad-Name", "../x", "intl"],
+                "optional": ["soap"]
+            }
+        }"#;
+        let root = php_build(
+            &paths,
+            "8.4.8",
+            Some(manifest),
+            &["curl", "opcache", "pdo_mysql", "sodium", "soap"],
+        );
+        let mut php = php_lines(&paths, &installed("php", &["8.4.8"])).unwrap();
+        read_extensions(&mut php);
+        let ini = render_php_ini(&php[0]).unwrap();
+
+        // Sorted and once each; opcache, shared before 8.5, loads as a Zend
+        // extension by its absolute path. intl has no file, the bad names
+        // are not names, and soap is optional: none of them is loaded.
+        let opcache = ConfigPath::new(&root.join("ext").join("opcache.so"))
+            .unwrap()
+            .php();
+        assert_eq!(
+            load_lines(&ini),
+            [
+                "extension=curl".to_owned(),
+                format!("zend_extension={opcache}"),
+                "extension=pdo_mysql".to_owned(),
+                "extension=sodium".to_owned(),
+            ]
+        );
+        // Each skip is reported for the supervisor's log.
+        let notes = php[0].extensions.notes.join("\n");
+        for skipped in ["intl", "Bad-Name", "../x"] {
+            assert!(notes.contains(skipped), "{skipped}: {notes}");
+        }
+    }
+
+    #[test]
+    fn a_missing_or_unusable_manifest_loads_no_extension_and_never_fails() {
+        let (_root, paths) = profile("config-ext-none");
+        let mut too_big = br#"{"extensions": {"default": ["curl"]}, "pad": ""#.to_vec();
+        too_big.resize(too_big.len() + 70_000, b' ');
+        too_big.extend_from_slice(b"\"}");
+        let cases: [(&str, Option<&[u8]>); 5] = [
+            ("8.4.1", None),
+            ("8.4.2", Some(b"{}")),
+            ("8.4.3", Some(b"")),
+            ("8.4.4", Some(b"{\"extensions\": {\"default\": \"curl\"}}")),
+            ("8.4.5", Some(&too_big)),
+        ];
+        for (version, manifest) in cases {
+            php_build(&paths, version, manifest, &["curl"]);
+            let mut php = php_lines(&paths, &installed("php", &[version])).unwrap();
+            read_extensions(&mut php);
+            let ini = render_php_ini(&php[0]).unwrap();
+            assert_eq!(load_lines(&ini), Vec::<&str>::new(), "{version}");
+            assert!(ini.ends_with("date.timezone = UTC\n"), "{version}: {ini}");
+            assert_eq!(php[0].extensions.notes.len(), 1, "{version}");
+        }
+        // The notes reach the caller that logs them, naming the line.
+        assert_eq!(
+            generate(&paths, &installed("php", &["8.4.1"]), &[]).unwrap(),
+            ["PHP 8.4 (8.4.1): no default extension is loaded: the build has no ck-runtime.json"]
+        );
+    }
+
+    /// The manifest is never read through a link: a build's own file is a
+    /// regular file, so a link is skipped like a missing manifest.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_manifest_is_not_followed() {
+        let (root, paths) = profile("config-ext-link");
+        let real = root.path().join("elsewhere.json");
+        fs::write(&real, br#"{"extensions": {"default": ["curl"]}}"#).unwrap();
+        let build = php_build(&paths, "8.4.8", None, &["curl"]);
+        std::os::unix::fs::symlink(&real, build.join("ck-runtime.json")).unwrap();
+        let mut php = php_lines(&paths, &installed("php", &["8.4.8"])).unwrap();
+        read_extensions(&mut php);
+        assert_eq!(
+            load_lines(&render_php_ini(&php[0]).unwrap()),
+            Vec::<&str>::new()
+        );
+        assert_eq!(php[0].extensions.notes.len(), 1);
     }
 
     #[test]

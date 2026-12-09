@@ -15,6 +15,10 @@
 //! with the given transport policy; the CLI always passes the release rules
 //! (`TransportPolicy::current(Profile::Standard)`) and
 //! [`release_prefix`](crate::release_prefix).
+//!
+//! With [`PayloadSpec::notes`], each runtime whose notes file
+//! `<name>-<version>.txt` is in that folder carries its note
+//! ([`crate::notes`]). Without it, no runtime carries notes.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File};
@@ -27,13 +31,14 @@ use ck_core::catalog::schema::{
     Sha256Digest,
 };
 use ck_core::download::policy::TransportPolicy;
+use serde::de::IgnoredAny;
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use url::Url;
 
 use crate::{
-    Descriptor, Error, Result, archive_suffix, asset_file_name, check_archive_format, lock,
+    Descriptor, Error, Result, archive_suffix, asset_file_name, check_archive_format, lock, notes,
     to_pretty_json,
 };
 
@@ -50,6 +55,8 @@ pub struct PayloadSpec<'a> {
     pub sequence: u64,
     /// Unix seconds.
     pub expires: u64,
+    /// The notes folder (`--notes`), or `None` for no notes.
+    pub notes: Option<&'a Path>,
 }
 
 /// Measures the release files under `releases` (see the module notes) and
@@ -299,7 +306,7 @@ fn read_sums(path: &Path) -> Result<Vec<(usize, String, Sha256Digest)>> {
 
 /// The entries of `folder` with their own metadata (links are not
 /// followed), sorted by name. Refuses a name that is not UTF-8.
-fn entries(folder: &Path) -> Result<Vec<(String, PathBuf, fs::Metadata)>> {
+pub(crate) fn entries(folder: &Path) -> Result<Vec<(String, PathBuf, fs::Metadata)>> {
     let mut entries = Vec::new();
     for entry in fs::read_dir(folder).map_err(|e| Error::io("list", folder, e))? {
         let entry = entry.map_err(|e| Error::io("list", folder, e))?;
@@ -341,9 +348,9 @@ pub(crate) fn measure(path: &Path) -> Result<(Sha256Digest, u64)> {
 ///
 /// Refuses no descriptors, an expiry that is not in the future, two
 /// descriptors for one name, version (ignoring case, as `ck-core` compares
-/// them), OS and CPU, one name and version with two licences, and any URL
-/// [`artifact_url`] refuses. Runtimes are sorted by name and version, and
-/// artifacts by OS and CPU.
+/// them), OS and CPU, one name and version with two licences, any URL
+/// [`artifact_url`] refuses, and a bad notes file for one of its runtimes.
+/// Runtimes are sorted by name and version, and artifacts by OS and CPU.
 pub fn assemble(
     descriptors: &[Descriptor],
     spec: &PayloadSpec<'_>,
@@ -361,6 +368,16 @@ pub fn assemble(
             spec.expires
         )));
     }
+    let notes = match spec.notes {
+        Some(dir) => {
+            let wanted = descriptors
+                .iter()
+                .map(|descriptor| (descriptor.name.clone(), descriptor.version.clone()))
+                .collect();
+            notes::read_for(dir, &wanted)?
+        }
+        None => BTreeMap::new(),
+    };
 
     let mut runtimes: BTreeMap<(RuntimeName, RuntimeVersion), Runtime> = BTreeMap::new();
     let mut seen = HashSet::new();
@@ -386,14 +403,15 @@ pub fn assemble(
             descriptor.platform(),
             policy,
         )?;
-        let runtime = runtimes
-            .entry((descriptor.name.clone(), descriptor.version.clone()))
-            .or_insert_with(|| Runtime {
-                name: descriptor.name.clone(),
-                version: descriptor.version.clone(),
-                license: descriptor.license.clone(),
-                artifacts: Vec::new(),
-            });
+        let tag = (descriptor.name.clone(), descriptor.version.clone());
+        let note = notes.get(&tag).cloned();
+        let runtime = runtimes.entry(tag).or_insert_with(|| Runtime {
+            name: descriptor.name.clone(),
+            version: descriptor.version.clone(),
+            license: descriptor.license.clone(),
+            notes: note,
+            artifacts: Vec::new(),
+        });
         if runtime.license != descriptor.license {
             return Err(Error::Invalid(format!(
                 "{what} has the licence {:?}, but another descriptor of it has {:?}",
@@ -519,13 +537,16 @@ pub fn write(payload: &Payload, out: &Path) -> Result<()> {
 /// Reads a payload file for `sign` and `assets verify`, and returns its exact
 /// bytes and what they parse to.
 ///
-/// The bytes must parse with `ck_core::catalog::schema::parse` and be in
-/// canonical form: byte for byte what [`write`] writes for them, with one
-/// entry per name and version, runtimes sorted by name and version, and
-/// artifacts by OS and CPU, as [`assemble`] orders them.
+/// The bytes must parse with `ck_core::catalog::schema::parse`, hold no field
+/// this tool does not write ([`check_known_fields`]), and be in canonical
+/// form: byte for byte what [`write`] writes for them, with one entry per
+/// name and version, runtimes sorted by name and version, and artifacts by
+/// OS and CPU, as [`assemble`] orders them.
 pub fn read(path: &Path) -> Result<(Vec<u8>, Payload)> {
     let bytes = fs::read(path).map_err(|e| Error::io("read", path, e))?;
     let payload = schema::parse(&bytes)
+        .map_err(|error| Error::Invalid(format!("{}: {error}", path.display())))?;
+    check_known_fields(&bytes)
         .map_err(|error| Error::Invalid(format!("{}: {error}", path.display())))?;
     let canonical = to_pretty_json(&payload)?;
     let sorted = payload
@@ -544,6 +565,68 @@ pub fn read(path: &Path) -> Result<(Vec<u8>, Payload)> {
         )));
     }
     Ok((bytes, payload))
+}
+
+/// Refuses a payload that holds a field this tool does not write.
+///
+/// The app ignores unknown payload fields, so a field added later can reach
+/// old apps; `sign` must still never sign a field that nobody reviewed. This
+/// mirror of `ck_core::catalog::schema::Payload` lists every field
+/// [`assemble`] writes and refuses the rest at every level, whatever the
+/// app's parser does.
+pub(crate) fn check_known_fields(bytes: &[u8]) -> Result<()> {
+    serde_json::from_slice::<KnownPayload>(bytes)
+        .map(|_| ())
+        .map_err(|error| {
+            Error::Invalid(format!(
+                "the payload holds a field `payload build` never writes: {error}"
+            ))
+        })
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KnownPayload {
+    #[serde(rename = "schema")]
+    _schema: IgnoredAny,
+    #[serde(rename = "sequence")]
+    _sequence: IgnoredAny,
+    #[serde(rename = "expires")]
+    _expires: IgnoredAny,
+    #[serde(rename = "runtimes")]
+    _runtimes: Vec<KnownRuntime>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KnownRuntime {
+    #[serde(rename = "name")]
+    _name: IgnoredAny,
+    #[serde(rename = "version")]
+    _version: IgnoredAny,
+    #[serde(rename = "license")]
+    _license: IgnoredAny,
+    #[serde(rename = "notes", default)]
+    _notes: Option<IgnoredAny>,
+    #[serde(rename = "artifacts")]
+    _artifacts: Vec<KnownArtifact>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KnownArtifact {
+    #[serde(rename = "os")]
+    _os: IgnoredAny,
+    #[serde(rename = "arch")]
+    _arch: IgnoredAny,
+    #[serde(rename = "url")]
+    _url: IgnoredAny,
+    #[serde(rename = "sha256")]
+    _sha256: IgnoredAny,
+    #[serde(rename = "size")]
+    _size: IgnoredAny,
+    #[serde(rename = "format")]
+    _format: IgnoredAny,
 }
 
 /// Shared with `assets`' tests, which read the same release folders.
@@ -584,6 +667,7 @@ pub(crate) mod tests {
             prefix,
             sequence: 3,
             expires: EXPIRES,
+            notes: None,
         }
     }
 
@@ -903,6 +987,72 @@ pub(crate) mod tests {
             "has no descriptor",
             |releases| fs::remove_file(releases.join(tag).join(format!("{linux}.json"))).unwrap(),
         );
+    }
+
+    #[test]
+    fn notes_land_on_their_own_runtime_and_a_bad_notes_file_refuses() {
+        let temp = TempDir::new();
+        let releases = good_releases(&temp.0);
+        let notes = temp.0.join("notes");
+        fs::create_dir(&notes).unwrap();
+        fs::write(notes.join("README.md"), "# Notes\n").unwrap();
+        fs::write(notes.join("php-8.5.12-ck1.txt"), "Fixes.\n").unwrap();
+        // Not in the payload, so never read: its bad body does not matter.
+        fs::write(notes.join("php-9.9.9-ck1.txt"), b"Bell \x07.\r\n").unwrap();
+        let with_notes = PayloadSpec {
+            notes: Some(&notes),
+            ..spec(PREFIX)
+        };
+        let payload = build(&releases, &with_notes, &release()).unwrap();
+        let listed: Vec<(&str, Option<&str>)> = payload
+            .runtimes
+            .iter()
+            .map(|runtime| (runtime.version.as_str(), runtime.notes.as_deref()))
+            .collect();
+        assert_eq!(
+            listed,
+            [("7.4.33-ck1", None), ("8.5.12-ck1", Some("Fixes."))]
+        );
+
+        // Without `--notes`, no runtime carries notes and the bytes hold no
+        // `notes` key.
+        let plain = build(&releases, &spec(PREFIX), &release()).unwrap();
+        assert!(plain.runtimes.iter().all(|runtime| runtime.notes.is_none()));
+        let bytes = String::from_utf8(to_pretty_json(&plain).unwrap()).unwrap();
+        assert!(!bytes.contains("\"notes\""), "{bytes}");
+
+        fs::write(notes.join("php-7.4.33-ck1.txt"), "One.\r\nTwo.\n").unwrap();
+        let result = build(&releases, &with_notes, &release());
+        assert!(
+            matches!(&result, Err(Error::Invalid(message)) if message.contains("php-7.4.33-ck1.txt")),
+            "{result:?}"
+        );
+        fs::remove_file(notes.join("php-7.4.33-ck1.txt")).unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                notes.join("php-8.5.12-ck1.txt"),
+                notes.join("php-7.4.33-ck1.txt"),
+            )
+            .unwrap();
+            let result = build(&releases, &with_notes, &release());
+            assert!(
+                matches!(&result, Err(Error::Invalid(message)) if message.contains("not a regular file")),
+                "{result:?}"
+            );
+        }
+
+        let missing = temp.0.join("no-notes");
+        let result = build(
+            &releases,
+            &PayloadSpec {
+                notes: Some(&missing),
+                ..spec(PREFIX)
+            },
+            &release(),
+        );
+        assert!(matches!(result, Err(Error::Io { .. })), "{result:?}");
     }
 
     #[test]

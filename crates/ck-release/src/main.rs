@@ -20,7 +20,7 @@ use ck_release::lock::{
 use ck_release::pack::{self, PackSpec};
 use ck_release::payload::{self, PayloadSpec};
 use ck_release::sign::{self, Previous, SignRequest};
-use ck_release::{Error, Result, assets, parse_cpu, parse_os, release_prefix};
+use ck_release::{Error, Result, assets, notes, parse_cpu, parse_os, release_prefix};
 use clap::{Args, Parser, Subcommand};
 
 /// Release tool for ck-dev's own runtime builds.
@@ -69,6 +69,11 @@ enum Command {
     Payload {
         #[command(subcommand)]
         command: PayloadCommand,
+    },
+    /// Check the release notes files (catalog/notes).
+    Notes {
+        #[command(subcommand)]
+        command: NotesCommand,
     },
     /// Check a payload against the downloaded release files.
     Assets {
@@ -178,6 +183,20 @@ enum PayloadCommand {
         /// The payload JSON to write.
         #[arg(long)]
         out: PathBuf,
+        /// The notes folder: each runtime whose `<name>-<version>.txt` is
+        /// there carries that note. Files for other runtimes are ignored.
+        #[arg(long)]
+        notes: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum NotesCommand {
+    /// Check every file: README.md, or `<name>-<version>.txt` with a valid
+    /// note. Any other entry is refused.
+    Check {
+        /// The notes folder [default: catalog/notes in this repository].
+        dir: Option<PathBuf>,
     },
 }
 
@@ -283,15 +302,24 @@ fn run(command: Command) -> Result<()> {
                     sequence,
                     expires,
                     out,
+                    notes,
                 },
         } => {
             let spec = PayloadSpec {
                 prefix: release_prefix()?,
                 sequence,
                 expires: payload::parse_expires(&expires)?,
+                notes: notes.as_deref(),
             };
             let policy = TransportPolicy::current(Profile::Standard);
             payload::write(&payload::build(&releases, &spec, &policy)?, &out)
+        }
+        Command::Notes {
+            command: NotesCommand::Check { dir },
+        } => {
+            let dir = dir.unwrap_or_else(notes::default_dir);
+            let count = notes::check_dir(&dir)?;
+            print(&format!("ok: {count} notes files\n"))
         }
         Command::Assets {
             command: AssetsCommand::Verify { payload, releases },

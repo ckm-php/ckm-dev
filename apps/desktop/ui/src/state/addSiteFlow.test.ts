@@ -8,6 +8,8 @@ const request = {
   root: '/code/myapp',
   phpLine: '8.4',
   frontController: true,
+  webDir: 'public',
+  https: true,
   starter: false,
 };
 
@@ -17,9 +19,13 @@ function site(slug: string, root: string): SiteInfo {
     domain: `${slug}.test`,
     url: `https://${slug}.test:8443/`,
     root,
+    web_dir: '',
+    web_root: root,
+    folder_missing: false,
     php_line: '8.4',
     php_installed: true,
     front_controller: true,
+    https: true,
     certificate_expires: null,
   };
 }
@@ -64,7 +70,10 @@ function fakeBridge(options: { installed?: InstalledInfo[]; failOnce?: string } 
       runtimes: ['8.4.9-ck1', '8.4.10-ck1', '8.5.1-ck1'].map((version) => ({
         name: 'php',
         version,
+        upstream: version.replace(/-ck\d+$/, ''),
+        build: 1,
         license: 'PHP-3.01',
+        notes: null,
         installed: false,
         selected: false,
       })),
@@ -111,6 +120,17 @@ describe('the Add site flow', () => {
       'applyRestart',
       'startAll',
     ]);
+  });
+
+  test('saves the running directory and the SSL choice with the site', async () => {
+    const { bridge } = fakeBridge();
+    const seen: unknown[][] = [];
+    bridge.siteAdd = async (...args) => {
+      seen.push(args);
+      return site(args[0], args[1]);
+    };
+    await runFlow(createFlow({ ...request, webDir: 'web', https: false }), bridge);
+    expect(seen).toEqual([['myapp', '/code/myapp', '8.4', true, 'web', false]]);
   });
 
   test('installs nothing when Nginx and the line are already on disk', async () => {

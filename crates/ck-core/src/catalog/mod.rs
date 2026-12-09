@@ -9,8 +9,9 @@
 //! `layout::write_atomic`. The same sequence and payload again leaves the
 //! state alone, and rewrites `catalog.json` only when it is missing,
 //! unreadable, or holds other bytes with a sequence no higher than the
-//! offered one (a higher one is left by a failed state write). A refused catalog leaves both files as they were, so the
-//! cached catalog stays in use while it is not below the floor.
+//! offered one (a higher one is left by a failed state write). A refused
+//! catalog leaves both files as they were, so the cached catalog stays in
+//! use while it is not below the floor.
 //!
 //! Every function here expects `layout::ensure` to have created the data
 //! folders. App code passes [`Trust::release`]; tests pass their own keys.
@@ -317,16 +318,8 @@ mod tests {
             serde_json::from_slice(&test_signing::payload(5, EXPIRES, php())).unwrap();
 
         type BreakRule = fn(&mut Value);
+        // An unknown envelope field is refused in `envelope`'s own tests.
         let cases: &[(&str, BreakRule)] = &[
-            ("an unknown payload field", |p: &mut Value| {
-                p["mirror"] = json!("x");
-            }),
-            ("an unknown runtime field", |p: &mut Value| {
-                p["runtimes"][0]["mirror"] = json!("x");
-            }),
-            ("an unknown artifact field", |p: &mut Value| {
-                p["runtimes"][0]["artifacts"][0]["mirror"] = json!("x");
-            }),
             ("no expiry", |p: &mut Value| {
                 p.as_object_mut().unwrap().remove("expires");
             }),
@@ -375,6 +368,12 @@ mod tests {
             }),
             ("a licence with a control character", |p: &mut Value| {
                 p["runtimes"][0]["license"] = json!("MIT\u{1b}[2J");
+            }),
+            ("notes that are not text", |p: &mut Value| {
+                p["runtimes"][0]["notes"] = json!(["Fixes."]);
+            }),
+            ("notes that break a rule", |p: &mut Value| {
+                p["runtimes"][0]["notes"] = json!("Fixes \u{202E}txt.exe");
             }),
             ("a URL over 2048 bytes", |p: &mut Value| {
                 let long = format!("{URL}?{}", "a".repeat(2048));
@@ -440,6 +439,31 @@ mod tests {
         let bytes = signed(&key, &serde_json::to_vec(&two_versions).unwrap());
         let catalog = accept(&paths, &trust, &bytes, at(NOW)).unwrap();
         assert_eq!(catalog.runtimes().len(), 2);
+    }
+
+    #[test]
+    fn unknown_payload_fields_are_ignored_and_notes_are_kept() {
+        let root = TempDir::new("catalog");
+        let paths = ensured(&root);
+        let key = TestKey::generate();
+        let trust = trusting(&[&key], 0);
+        let mut payload: Value =
+            serde_json::from_slice(&test_signing::payload(5, EXPIRES, php())).unwrap();
+        payload["mirror"] = json!("x");
+        payload["runtimes"][0]["mirror"] = json!({"nested": [1, 2]});
+        payload["runtimes"][0]["artifacts"][0]["mirror"] = json!(null);
+        payload["runtimes"][0]["notes"] = json!("Security fixes.\n\nRebuilt.");
+
+        let bytes = signed(&key, &serde_json::to_vec(&payload).unwrap());
+        let catalog = accept(&paths, &trust, &bytes, at(NOW)).unwrap();
+        assert_eq!(
+            catalog.runtimes()[0].notes.as_deref(),
+            Some("Security fixes.\n\nRebuilt.")
+        );
+        // The cached copy reads back the same way.
+        let catalog = cached(&paths, &trust).unwrap().unwrap();
+        assert_eq!(catalog.sequence(), 5);
+        assert!(catalog.runtimes()[0].notes.is_some());
     }
 
     #[test]

@@ -556,6 +556,8 @@ mod tests {
             root: paths.home.join("projects").join("myapp"),
             php_line: "8.5".to_owned(),
             front_controller: true,
+            web_dir: String::new(),
+            https: true,
         }
     }
 
@@ -882,6 +884,36 @@ mod tests {
         );
         // And the hosts file was not touched.
         assert_eq!(fs::read_to_string(&hosts).unwrap(), hosts_fixture());
+    }
+
+    /// The elevated helper parses a store that carries a running directory
+    /// and HTTPS off, with no disk read: the hosts block is the same.
+    #[test]
+    fn the_plan_accepts_a_store_with_a_running_directory_and_https_off() {
+        let (dir, paths) = profile();
+        let site = Site {
+            web_dir: "public".to_owned(),
+            https: false,
+            ..one_site(&paths)
+        };
+        let store = serde_json::to_vec(std::slice::from_ref(&site)).unwrap();
+        let block = render_block(std::slice::from_ref(&site));
+        let named = dir.path().join("named-only");
+
+        let planned = plan(
+            block.as_bytes(),
+            &named,
+            &store,
+            &named,
+            hosts_fixture().as_bytes(),
+            &named,
+        )
+        .unwrap();
+
+        let HostsPlan::Write(merged) = planned else {
+            panic!("the block was not merged");
+        };
+        assert!(merged.contains("127.0.0.1 myapp.test"), "{merged}");
     }
 
     #[test]

@@ -17,6 +17,7 @@ pub mod ipc;
 pub mod layout;
 pub mod logs;
 pub mod paths;
+mod php_manifest;
 pub mod portcheck;
 pub mod ports;
 pub mod runtime;

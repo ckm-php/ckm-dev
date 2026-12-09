@@ -223,10 +223,11 @@ mod imp {
         Ok(None)
     }
 
-    /// A site root inside the data folder, which adding a site refuses but
-    /// a hand-edited list could hold. The list is parsed without the
-    /// on-disk checks, so a site whose folder is gone does not block the
-    /// purge; a list that cannot be read does.
+    /// A site folder (the site directory or its running directory) inside
+    /// the data folder, which adding a site refuses but a hand-edited list
+    /// could hold. The list is parsed without the on-disk checks, so a site
+    /// whose folder is gone does not block the purge; a list that cannot be
+    /// read does.
     fn site_inside(paths: &Paths) -> Result<Option<PathBuf>> {
         let store = site::store_path(paths);
         let bytes = match fs::read(&store) {
@@ -237,9 +238,11 @@ mod imp {
         let data =
             fs::canonicalize(&paths.data).map_err(|e| Error::io("resolve", &paths.data, e))?;
         for entry in site::parse(&bytes, &store)? {
-            let resolved = fs::canonicalize(&entry.root).unwrap_or_else(|_| entry.root.clone());
-            if entry.root.starts_with(&paths.data) || resolved.starts_with(&data) {
-                return Ok(Some(entry.root));
+            for folder in [entry.root.clone(), entry.web_root()] {
+                let resolved = fs::canonicalize(&folder).unwrap_or_else(|_| folder.clone());
+                if folder.starts_with(&paths.data) || resolved.starts_with(&data) {
+                    return Ok(Some(folder));
+                }
             }
         }
         Ok(None)
@@ -505,6 +508,47 @@ mod imp {
                 "the site folder is untouched"
             );
             assert!(!paths.autostart_file().unwrap().exists());
+        }
+
+        /// A store with the running-directory and HTTPS fields parses, and a
+        /// running directory that resolves into the data folder keeps it.
+        #[tokio::test]
+        async fn a_running_directory_inside_the_data_folder_blocks_the_purge() {
+            let dir = TempDir::new("uninstall-web-dir");
+            let paths = profile(&dir);
+            with_entry_and_data(&paths);
+            let site = paths.home.join("projects").join("myapp");
+            fs::create_dir_all(&site).unwrap();
+            let inner = paths.data.join("state").join("inner");
+            fs::create_dir(&inner).unwrap();
+            fs::write(inner.join("index.php"), "<?php").unwrap();
+            symlink(&inner, site.join("public")).unwrap();
+            let store = crate::site::Site {
+                slug: "myapp".to_owned(),
+                root: site.clone(),
+                php_line: "8.5".to_owned(),
+                front_controller: false,
+                web_dir: "public".to_owned(),
+                https: false,
+            };
+            fs::write(
+                crate::site::store_path(&paths),
+                serde_json::to_vec(&[store]).unwrap(),
+            )
+            .unwrap();
+            let called = std::cell::Cell::new(false);
+
+            let done = user_cleanup(&paths, true, fake_stores(&called)).await;
+
+            assert!(!done.data_removed);
+            assert!(
+                done.problems
+                    .iter()
+                    .any(|problem| problem.contains("is inside it")),
+                "{:?}",
+                done.problems
+            );
+            assert!(inner.join("index.php").exists());
         }
 
         #[tokio::test]

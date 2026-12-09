@@ -108,7 +108,8 @@ impl Summary {
 /// Signs the payload into an envelope at `request.out`, and returns its
 /// summary. In order, and nothing is written unless every step passes:
 ///
-/// 1. The payload: read with `payload::read` (canonical form), every URL
+/// 1. The payload: read with `payload::read` (canonical form, and no field
+///    `payload build` never writes, though the app would ignore one), every URL
 ///    exactly where `payload::check_urls` puts it under
 ///    `crate::release_prefix()` with the release transport policy, and its
 ///    expiry between [`MIN_LIFETIME`] and [`MAX_LIFETIME`] after `now`.
@@ -212,7 +213,9 @@ pub fn sign(
 
 /// Checks the envelope file `envelope` with `trust`: its signature, then its
 /// payload with `ck_core::catalog::schema::parse`, and refuses one that is
-/// expired at `now`, as the app does. With `payload`, the signed bytes must
+/// expired at `now`, as the app does. Unlike the app, it also refuses a
+/// payload field `payload build` never writes
+/// (`payload::check_known_fields`). With `payload`, the signed bytes must
 /// equal that file's bytes exactly. Returns its summary.
 pub fn verify(
     envelope: &Path,
@@ -223,6 +226,7 @@ pub fn verify(
     let bytes = fs::read(envelope).map_err(|e| Error::io("read", envelope, e))?;
     let signed = envelope::verify(&bytes, trust.keys())?;
     let parsed = schema::parse(&signed)?;
+    payload::check_known_fields(&signed)?;
     // The app's rule: a catalog is refused at or after its expiry.
     let now = now
         .duration_since(UNIX_EPOCH)
@@ -327,6 +331,16 @@ mod tests {
     /// Writes the canonical payload of one PHP build, with its URL under
     /// `prefix`, to `dir/payload-<sequence>.json`.
     fn write_payload(dir: &Path, sequence: u64, prefix: &str) -> PathBuf {
+        write_payload_with_notes(dir, sequence, prefix, None)
+    }
+
+    /// [`write_payload`], reading notes from `notes`.
+    fn write_payload_with_notes(
+        dir: &Path,
+        sequence: u64,
+        prefix: &str,
+        notes: Option<&Path>,
+    ) -> PathBuf {
         let name = RuntimeName::new("php").unwrap();
         let version = RuntimeVersion::new("8.5.12-ck1").unwrap();
         let platform = Platform {
@@ -349,6 +363,7 @@ mod tests {
             prefix,
             sequence,
             expires: EXPIRES,
+            notes,
         };
         let built = payload::assemble(
             &[descriptor],
@@ -606,6 +621,85 @@ mod tests {
     }
 
     #[test]
+    fn a_payload_with_notes_signs_verifies_and_reaches_the_app_byte_for_byte() {
+        let temp = TempDir::new();
+        let key = new_key();
+        let trust = trusting(&key);
+        let now = days_before_expiry(90);
+        let notes = temp.0.join("notes");
+        fs::create_dir(&notes).unwrap();
+        // An inner line feed and non-ASCII text, so JSON escaping is covered.
+        let note = "Security fixes.\nCurl 8.18 \u{2014} na\u{ef}ve \u{201c}quotes\u{201d}.";
+        fs::write(notes.join("php-8.5.12-ck1.txt"), format!("{note}\n")).unwrap();
+        let payload = write_payload_with_notes(&temp.0, 1, release_prefix().unwrap(), Some(&notes));
+        let (_, read_back) = payload::read(&payload).unwrap();
+        assert_eq!(read_back.runtimes[0].notes.as_deref(), Some(note));
+
+        let out = temp.0.join("catalog-v1.json");
+        let request = SignRequest {
+            payload: &payload,
+            out: &out,
+            previous: Previous::First,
+        };
+        sign(&request, &key, &trust, now).unwrap();
+        verify(&out, Some(payload.as_path()), &trust, now).unwrap();
+        let catalog = accept(&TempDir::new(), &trust, &fs::read(&out).unwrap(), now).unwrap();
+        assert_eq!(catalog.runtimes()[0].notes.as_deref(), Some(note));
+    }
+
+    #[test]
+    fn sign_and_verify_refuse_a_field_payload_build_never_writes() {
+        let temp = TempDir::new();
+        let key = new_key();
+        let trust = trusting(&key);
+        let now = days_before_expiry(90);
+        let canonical = write_payload(&temp.0, 1, release_prefix().unwrap());
+        let value: serde_json::Value =
+            serde_json::from_slice(&fs::read(&canonical).unwrap()).unwrap();
+        let out = temp.0.join("catalog-v1.json");
+        for at in ["", "/runtimes/0", "/runtimes/0/artifacts/0"] {
+            let mut extended = value.clone();
+            extended
+                .pointer_mut(at)
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .insert("mirror".to_owned(), serde_json::Value::Bool(true));
+            let bytes = to_pretty_json(&extended).unwrap();
+            let path = temp.0.join("extended.json");
+            fs::write(&path, &bytes).unwrap();
+            let request = SignRequest {
+                payload: &path,
+                out: &out,
+                previous: Previous::First,
+            };
+            let error = sign(&request, &key, &trust, now).unwrap_err().to_string();
+            assert!(
+                error.contains("never writes") && error.contains("mirror"),
+                "{at:?}: {error}"
+            );
+            assert!(fs::symlink_metadata(&out).is_err(), "{at:?}");
+
+            // Signed by hand, `verify` refuses it too.
+            let signature = key
+                .sign(&[SIGNING_CONTEXT, bytes.as_slice()].concat())
+                .unwrap();
+            let id = key_id(&key.verifying_key());
+            let envelope = to_pretty_json(&EnvelopeOut {
+                format: FORMAT,
+                key_id: &id,
+                payload: STANDARD.encode(&bytes),
+                signature: STANDARD.encode(signature.to_bytes()),
+            })
+            .unwrap();
+            let signed = temp.0.join("extended-envelope.json");
+            fs::write(&signed, envelope).unwrap();
+            let error = verify(&signed, None, &trust, now).unwrap_err().to_string();
+            assert!(error.contains("never writes"), "{at:?}: {error}");
+        }
+    }
+
+    #[test]
     fn a_summary_counts_the_payload_and_prints_the_expiry_in_rfc_3339() {
         let artifact = |os, arch| Artifact {
             os,
@@ -619,6 +713,7 @@ mod tests {
             name: RuntimeName::new("php").unwrap(),
             version: RuntimeVersion::new(version).unwrap(),
             license: "PHP-3.01".to_owned(),
+            notes: None,
             artifacts,
         };
         let payload = Payload {

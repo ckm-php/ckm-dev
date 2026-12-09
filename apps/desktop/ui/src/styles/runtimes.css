@@ -1,0 +1,92 @@
+/* The Runtimes store, its dialog and the update notes. */
+
+/*
+ * Fixed columns, so the versions line up whatever each row offers; in a narrow window the
+ * columns wrap under the name instead of cutting its description short.
+ */
+.runtime-list .list-row {
+  flex-wrap: wrap;
+}
+
+.runtime-list .list-row-text {
+  flex: 1 1 200px;
+}
+
+.runtime-list .list-row-subtitle {
+  white-space: normal;
+}
+
+.runtime-list .list-row-trailing {
+  margin-left: auto;
+}
+
+.runtime-status {
+  display: flex;
+  min-width: 88px;
+}
+
+.runtime-row-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--space-2);
+  min-width: 232px;
+}
+
+.runtime-version {
+  min-width: 72px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+}
+
+.runtime-facts {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: var(--space-2) var(--space-4);
+  margin: 0;
+}
+
+.runtime-facts dt {
+  color: var(--text-muted);
+}
+
+.runtime-facts dd {
+  margin: 0;
+}
+
+.runtime-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.runtime-section-title {
+  margin: 0 0 var(--space-2);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-semibold);
+}
+
+.runtime-leftovers {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.runtime-leftovers li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-1) 0;
+}
+
+/* The notes are plain text from the signed catalog: line breaks kept, never markup. */
+.runtime-notes-text {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.modal-lg .log-body {
+  max-height: 50vh;
+}

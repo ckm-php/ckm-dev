@@ -1,35 +1,43 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Bridge, SiteInfo, TrustInfo } from '../bridge';
 import {
+  Banner,
   Button,
   Card,
   EmptyState,
   ErrorBanner,
   ListRow,
+  LogViewer,
   PageHeader,
   StatusPill,
+  Switch,
+  TabBar,
+  TabPanel,
+  Tabs,
   useConfirm,
   useToast,
 } from '../components';
 import {
   ChevronLeft,
-  RotateCw,
   Code,
   Copy,
   ExternalLink,
+  Folder,
   FolderOpen,
   Globe,
   Lock,
-  ScrollText,
+  Pause,
+  Play,
+  RotateCw,
   Terminal,
   Trash,
 } from '../components/icons';
-import { logHref, pageHref } from '../nav';
-import { certificateExpiryText } from '../operation';
+import { pageHref, phpSlot, runtimeHref, siteHref, useRoute, type SiteTab } from '../nav';
 import { mapError, type MappedError } from '../state/errorMap';
-import { phpLogId, siteLogId } from '../state/logView';
-import { phpLineOf } from '../state/siteForm';
-import { RepairCard } from './RepairCard';
+import { siteLogId } from '../state/logView';
+import { certificateText, trustDetails, trustLine } from '../state/repairText';
+import { parentSuggestion, phpLineOf, runningDirChoices } from '../state/siteForm';
+import { useLogFollow } from '../state/useLogFollow';
 
 interface SiteDetailsPageProps {
   bridge: Bridge;
@@ -38,15 +46,26 @@ interface SiteDetailsPageProps {
   onServicesChanged: () => void;
 }
 
-/** One site: its address, folder, PHP line and HTTPS, its actions, and the Repair syncs. */
+const TABS: { value: SiteTab; label: string }[] = [
+  { value: 'overview', label: 'Overview' },
+  { value: 'directories', label: 'Directories' },
+  { value: 'ssl', label: 'SSL' },
+  { value: 'logs', label: 'Logs' },
+];
+
+/** What a tab needs to change the site: the save, then a restart so it is served. */
+type SaveAndRestart = (save: () => Promise<unknown>, done: string) => void;
+
+/** One site, in tabs: Overview, Directories, SSL and Logs. */
 export function SiteDetailsPage({ bridge, slug, onServicesChanged }: SiteDetailsPageProps) {
   const toast = useToast();
   const confirm = useConfirm();
+  const route = useRoute();
+  const tab = route.siteTab ?? 'overview';
   const [site, setSite] = useState<SiteInfo | null | undefined>(undefined);
   const [lines, setLines] = useState<string[]>([]);
-  const [trust, setTrust] = useState<TrustInfo | null>(null);
   const [error, setError] = useState<MappedError | null>(null);
-  // Set only when a restart failed after the line was saved.
+  // Set only when a restart failed after the change was saved.
   const [retry, setRetry] = useState<(() => void) | null>(null);
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false);
@@ -54,18 +73,6 @@ export function SiteDetailsPage({ bridge, slug, onServicesChanged }: SiteDetails
 
   const refresh = useCallback((): Promise<void> => {
     const request = ++requestRef.current;
-    // The trust read can take seconds (it runs certutil on every browser
-    // store), so it loads on its own and never holds up the page.
-    void bridge.trustStatus().then(
-      (trustInfo) => {
-        if (requestRef.current === request) setTrust(trustInfo);
-      },
-      (reason: unknown) => {
-        if (requestRef.current !== request) return;
-        setError(mapError(reason));
-        setRetry(null);
-      },
-    );
     return Promise.all([bridge.sites(), bridge.installed()]).then(
       ([sites, installed]) => {
         if (requestRef.current !== request) return;
@@ -144,35 +151,35 @@ export function SiteDetailsPage({ bridge, slug, onServicesChanged }: SiteDetails
     }
   };
 
-  // A new line serves only after a restart, so the change restarts and brings the services back,
-  // starting the new line's PHP when anything was running.
-  const changeLine = (next: string) => {
+  // A saved change serves only after a restart, so each one restarts and brings the services
+  // back, starting what the sites need (a new PHP line) when anything was running.
+  const saveAndRestart: SaveAndRestart = (save, done) => {
     let saved = false;
     void run(
       async () => {
-        await bridge.siteLine(site.slug, next);
+        await save();
         saved = true;
         const applied = await bridge.applyRestart();
         if (applied.restarted.length > 0) await bridge.startAll();
         onServicesChanged();
-        return `${site.domain} now runs PHP ${next}.`;
+        return done;
       },
-      () => (saved ? () => retryRestart(next) : null),
+      () => (saved ? () => retryRestart(done) : null),
     );
   };
 
-  // The line is saved, but the restart left services down. A second Apply would remember only
+  // The change is saved, but the restart left services down. A second Apply would remember only
   // what runs now, so Retry restarts the engine with the services the user last left running,
-  // then starts what the sites need, the new line's PHP included.
-  const retryRestart = (next: string) =>
+  // then starts what the sites need.
+  const retryRestart = (done: string) =>
     void run(
       async () => {
         await bridge.restartEngine();
         await bridge.startAll();
         onServicesChanged();
-        return `${site.domain} now runs PHP ${next}.`;
+        return done;
       },
-      () => () => retryRestart(next),
+      () => () => retryRestart(done),
     );
 
   const remove = async () => {
@@ -190,25 +197,11 @@ export function SiteDetailsPage({ bridge, slug, onServicesChanged }: SiteDetails
     });
   };
 
-  const hasCertificate = site.certificate_expires !== null;
-  const trusted = trust?.status === 'current';
-  const https = !hasCertificate
-    ? {
-        status: 'stopped' as const,
-        label: 'Not yet',
-        text: 'The certificate is made at the next start.',
-      }
-    : trusted
-      ? {
-          status: 'running' as const,
-          label: 'Trusted',
-          text: capitalized(certificateExpiryText(site.certificate_expires)),
-        }
-      : {
-          status: 'starting' as const,
-          label: 'Not trusted',
-          text: `${capitalized(certificateExpiryText(site.certificate_expires))}. Trust the local CA below.`,
-        };
+  const open = (action: () => Promise<void>) =>
+    void run(async () => {
+      await action();
+      return null;
+    });
 
   return (
     <>
@@ -250,137 +243,425 @@ export function SiteDetailsPage({ bridge, slug, onServicesChanged }: SiteDetails
           }}
         />
       )}
+      {site.folder_missing && (
+        <Banner
+          kind="warning"
+          title="Folder missing"
+          actions={
+            tab !== 'directories' && (
+              <a className="btn btn-secondary btn-sm" href={siteHref(site.slug, 'directories')}>
+                Directories
+              </a>
+            )
+          }
+        >
+          <span className="mono">{site.web_root}</span> is gone, so the site answers 503.
+        </Banner>
+      )}
 
-      <Card title="Site" aria-label="Site" flush>
-        <ul className="list">
-          <ListRow
-            icon={FolderOpen}
-            title="Folder"
-            subtitle={<span className="mono">{site.root}</span>}
-            trailing={
-              <>
-                <Button
-                  size="sm"
+      <TabBar
+        tabs={TABS}
+        value={tab}
+        onChange={(next) => {
+          window.location.hash = siteHref(site.slug, next);
+        }}
+        label={site.domain}
+        idPrefix="site"
+      />
+      <TabPanel idPrefix="site" value={tab}>
+        {tab === 'overview' && (
+          <>
+            <Card title="Site" aria-label="Site" flush>
+              <ul className="list">
+                <ListRow
                   icon={FolderOpen}
-                  disabled={busy}
-                  onClick={() =>
-                    void run(async () => {
-                      await bridge.siteOpenFolder(site.slug);
-                      return null;
-                    })
+                  title="Site directory"
+                  subtitle={<span className="mono">{site.root}</span>}
+                  trailing={
+                    <>
+                      <Button
+                        size="sm"
+                        icon={FolderOpen}
+                        disabled={busy}
+                        onClick={() => open(() => bridge.siteOpenFolder(site.slug))}
+                      >
+                        Open folder
+                      </Button>
+                      <Button
+                        size="sm"
+                        icon={Terminal}
+                        disabled={busy}
+                        onClick={() => open(() => bridge.siteOpenTerminal(site.slug))}
+                      >
+                        Open terminal
+                      </Button>
+                    </>
                   }
-                >
-                  Open folder
-                </Button>
-                <Button
-                  size="sm"
-                  icon={Terminal}
-                  disabled={busy}
-                  onClick={() =>
-                    void run(async () => {
-                      await bridge.siteOpenTerminal(site.slug);
-                      return null;
-                    })
+                />
+                <ListRow
+                  icon={Code}
+                  title="PHP version"
+                  subtitle={
+                    site.php_installed
+                      ? site.front_controller
+                        ? 'All requests go to index.php.'
+                        : 'Files are served as they are; .php files run in PHP.'
+                      : `PHP ${site.php_line} is not installed, so the site answers 503.`
                   }
-                >
-                  Open terminal
-                </Button>
-              </>
-            }
+                  trailing={
+                    <select
+                      className="input input-sm"
+                      aria-label="PHP version"
+                      value={lines.includes(site.php_line) ? site.php_line : ''}
+                      disabled={busy}
+                      onChange={(event) => {
+                        const next = event.target.value;
+                        saveAndRestart(
+                          () => bridge.siteLine(site.slug, next),
+                          `${site.domain} now runs PHP ${next}.`,
+                        );
+                      }}
+                    >
+                      {!lines.includes(site.php_line) && (
+                        <option value="">PHP {site.php_line} (not installed)</option>
+                      )}
+                      {lines.map((option) => (
+                        <option key={option} value={option}>
+                          PHP {option}
+                        </option>
+                      ))}
+                    </select>
+                  }
+                />
+              </ul>
+            </Card>
+            <Card aria-label="Remove" flush>
+              <ul className="list">
+                <ListRow
+                  title="Remove this site"
+                  subtitle="CK Dev stops serving it. Its folder and files are kept."
+                  trailing={
+                    <Button
+                      size="sm"
+                      variant="danger"
+                      icon={Trash}
+                      disabled={busy}
+                      onClick={() => void remove()}
+                    >
+                      Remove site
+                    </Button>
+                  }
+                />
+              </ul>
+            </Card>
+          </>
+        )}
+        {tab === 'directories' && (
+          <DirectoriesTab
+            key={`${site.root}\n${site.web_dir}`}
+            bridge={bridge}
+            site={site}
+            busy={busy}
+            onSave={saveAndRestart}
+            onError={(reason) => setError(mapError(reason))}
           />
-          <ListRow
-            icon={Code}
-            title="PHP version"
-            subtitle={
-              site.php_installed
-                ? site.front_controller
-                  ? 'All requests go to index.php.'
-                  : 'Files are served as they are; .php files run in PHP.'
-                : `PHP ${site.php_line} is not installed, so the site answers 503. Pick an installed version.`
-            }
-            trailing={
+        )}
+        {tab === 'ssl' && (
+          <SslTab bridge={bridge} site={site} busy={busy} onSave={saveAndRestart} />
+        )}
+        {tab === 'logs' && <LogsTab bridge={bridge} site={site} />}
+      </TabPanel>
+    </>
+  );
+}
+
+interface DirectoriesTabProps {
+  bridge: Bridge;
+  site: SiteInfo;
+  busy: boolean;
+  onSave: SaveAndRestart;
+  onError: (reason: unknown) => void;
+}
+
+/**
+ * The site directory (what Open folder and Open terminal use) and the running directory inside
+ * it (what Nginx serves). Mounted again after each save, so the draft starts from the store.
+ */
+function DirectoriesTab({ bridge, site, busy, onSave, onError }: DirectoriesTabProps) {
+  const [root, setRoot] = useState(site.root);
+  const [webDir, setWebDir] = useState(site.web_dir);
+  const [subfolders, setSubfolders] = useState<string[]>([]);
+  const detectRef = useRef(0);
+
+  // Read-only; a folder that cannot be read (a missing one) just offers no subfolders.
+  const detect = useCallback(
+    (folder: string, preselect: boolean) => {
+      const request = ++detectRef.current;
+      bridge.siteDetect(folder).then(
+        (found) => {
+          if (detectRef.current !== request) return;
+          setSubfolders(found.subfolders);
+          if (preselect) setWebDir(found.web_dir ?? '');
+        },
+        () => {
+          if (detectRef.current === request) setSubfolders([]);
+        },
+      );
+    },
+    [bridge],
+  );
+
+  useEffect(() => {
+    detect(site.root, false);
+  }, [detect, site.root]);
+
+  const browse = async () => {
+    try {
+      const picked = await bridge.pickFolder();
+      if (picked === null) return;
+      setRoot(picked);
+      setWebDir('');
+      setSubfolders([]);
+      detect(picked, true);
+    } catch (reason: unknown) {
+      onError(reason);
+    }
+  };
+
+  const changed = root.trim() !== site.root || webDir !== site.web_dir;
+  const suggestion = parentSuggestion(site.root, site.web_dir);
+  const save = (nextRoot: string, nextWebDir: string) =>
+    onSave(
+      () => bridge.siteSetDirs(site.slug, nextRoot, nextWebDir),
+      `${site.domain} now serves ${nextWebDir === '' ? nextRoot : `${nextRoot}, folder ${nextWebDir}`}.`,
+    );
+
+  return (
+    <>
+      {suggestion && (
+        <Banner
+          kind="info"
+          title={`Use the parent folder as site directory and ${suggestion.webDir} as running directory`}
+          actions={
+            <Button
+              size="sm"
+              variant="primary"
+              disabled={busy}
+              onClick={() => save(suggestion.root, suggestion.webDir)}
+            >
+              Use it
+            </Button>
+          }
+        >
+          The site directory then holds the whole project, and Nginx serves only {suggestion.webDir}
+          .
+        </Banner>
+      )}
+      <Card title="Directories" aria-label="Directories">
+        <form
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (changed && !busy) save(root.trim(), webDir);
+          }}
+        >
+          <div className="form-grid">
+            <label className="field field-wide">
+              Site directory
+              <span className="input-with-button">
+                <input
+                  className="input"
+                  value={root}
+                  onChange={(event) => {
+                    setRoot(event.target.value);
+                    setSubfolders([]);
+                  }}
+                  onBlur={() => {
+                    if (root.trim() !== '') detect(root.trim(), false);
+                  }}
+                  autoComplete="off"
+                  spellCheck={false}
+                />
+                <Button icon={Folder} disabled={busy} onClick={() => void browse()}>
+                  Browse…
+                </Button>
+              </span>
+              <span className="field-hint">
+                The project folder; Open folder and Open terminal use it.
+              </span>
+            </label>
+            <label className="field">
+              Running directory
               <select
-                className="input input-sm"
-                aria-label="PHP version"
-                value={lines.includes(site.php_line) ? site.php_line : ''}
-                disabled={busy}
-                onChange={(event) => changeLine(event.target.value)}
+                className="input"
+                value={webDir}
+                onChange={(event) => setWebDir(event.target.value)}
               >
-                {!lines.includes(site.php_line) && (
-                  <option value="">PHP {site.php_line} (not installed)</option>
-                )}
-                {lines.map((option) => (
-                  <option key={option} value={option}>
-                    PHP {option}
+                {runningDirChoices(subfolders, webDir).map((choice) => (
+                  <option key={choice.value} value={choice.value}>
+                    {choice.label}
                   </option>
                 ))}
               </select>
-            }
-          />
-          <ListRow
-            icon={Lock}
-            title={
-              <>
-                HTTPS <StatusPill status={https.status} label={https.label} />
-              </>
-            }
-            subtitle={https.text}
-          />
-          <ListRow
-            icon={ScrollText}
-            title="Logs"
-            subtitle={
-              site.php_installed
-                ? `Requests and errors for ${site.domain}. PHP's own errors are in the PHP ${site.php_line} log.`
-                : `Requests and errors for ${site.domain}.`
-            }
-            trailing={
-              <>
-                <a
-                  className="btn btn-secondary btn-sm"
-                  href={logHref(siteLogId(site.slug, 'access'))}
-                >
-                  Requests
-                </a>
-                <a
-                  className="btn btn-secondary btn-sm"
-                  href={logHref(siteLogId(site.slug, 'error'))}
-                >
-                  Errors
-                </a>
-                {site.php_installed && (
-                  <a className="btn btn-secondary btn-sm" href={logHref(phpLogId(site.php_line))}>
-                    PHP log
-                  </a>
-                )}
-              </>
-            }
-          />
-        </ul>
-      </Card>
-
-      <RepairCard bridge={bridge} title="Repair" />
-
-      <Card aria-label="Remove" flush>
-        <ul className="list">
-          <ListRow
-            title="Remove this site"
-            subtitle="CK Dev stops serving it. Its folder and files are kept."
-            trailing={
-              <Button
-                size="sm"
-                variant="danger"
-                icon={Trash}
-                disabled={busy}
-                onClick={() => void remove()}
-              >
-                Remove site
-              </Button>
-            }
-          />
-        </ul>
+              <span className="field-hint">The folder the site serves.</span>
+            </label>
+          </div>
+          <div className="form-actions">
+            <Button
+              type="submit"
+              variant="primary"
+              disabled={!changed || busy || root.trim() === ''}
+            >
+              Save
+            </Button>
+          </div>
+          <p className="form-note">Save restarts the services for a few seconds.</p>
+        </form>
       </Card>
     </>
+  );
+}
+
+interface SslTabProps {
+  bridge: Bridge;
+  site: SiteInfo;
+  busy: boolean;
+  onSave: SaveAndRestart;
+}
+
+/** HTTPS on or off, the certificate's expiry and one trust line with each store behind Details. */
+function SslTab({ bridge, site, busy, onSave }: SslTabProps) {
+  const [trust, setTrust] = useState<TrustInfo | null>(null);
+
+  // The trust read can take seconds (certutil on every browser store), so it loads here only.
+  useEffect(() => {
+    let live = true;
+    bridge.trustStatus().then(
+      (found) => {
+        if (live) setTrust(found);
+      },
+      (reason: unknown) => console.error('trust_status failed', reason),
+    );
+    return () => {
+      live = false;
+    };
+  }, [bridge]);
+
+  const trusted = trust?.status === 'current';
+
+  return (
+    <Card title="SSL" aria-label="SSL" className="list-wrap" flush>
+      <ul className="list">
+        <li className="list-row">
+          <Switch
+            label="HTTPS"
+            description={
+              site.https
+                ? 'The site also answers over HTTPS with a local certificate.'
+                : 'The site answers over HTTP only.'
+            }
+            checked={site.https}
+            disabled={busy}
+            onChange={(https) =>
+              onSave(
+                () => bridge.siteSetHttps(site.slug, https),
+                https ? `HTTPS is on for ${site.domain}.` : `HTTPS is off for ${site.domain}.`,
+              )
+            }
+          />
+        </li>
+        {site.https && (
+          <>
+            <ListRow
+              icon={Lock}
+              title="Certificate"
+              subtitle={certificateText(site.certificate_expires)}
+            />
+            <ListRow
+              icon={Lock}
+              title={
+                <>
+                  Local CA{' '}
+                  {trust && (
+                    <StatusPill
+                      status={trusted ? 'running' : 'starting'}
+                      label={trusted ? 'Trusted' : 'Needs repair'}
+                    />
+                  )}
+                </>
+              }
+              subtitle={
+                <>
+                  {trustLine(trust)}
+                  {trust && (
+                    <details className="error-details store-details">
+                      <summary>Details</summary>
+                      <ul>
+                        {trustDetails(trust).map((line) => (
+                          <li key={line}>{line}</li>
+                        ))}
+                      </ul>
+                    </details>
+                  )}
+                </>
+              }
+              trailing={
+                trust &&
+                !trusted && (
+                  <a className="btn btn-secondary btn-sm" href={pageHref('settings')}>
+                    Open Settings
+                  </a>
+                )
+              }
+            />
+          </>
+        )}
+      </ul>
+    </Card>
+  );
+}
+
+type SiteLog = 'access' | 'error';
+
+const SITE_LOGS: { value: SiteLog; label: string }[] = [
+  { value: 'access', label: 'Requests' },
+  { value: 'error', label: 'Errors' },
+];
+
+/** The site's own Nginx logs, with Follow, and a link to its PHP line's log. */
+function LogsTab({ bridge, site }: { bridge: Bridge; site: SiteInfo }) {
+  const [which, setWhich] = useState<SiteLog>('access');
+  const { view, loading, error, clearError, following, setFollowing } = useLogFollow(
+    bridge,
+    siteLogId(site.slug, which),
+  );
+
+  return (
+    <div className="site-logs">
+      {error && <ErrorBanner error={error} onDismiss={clearError} />}
+      <div className="log-toolbar">
+        <Tabs label="Log" options={SITE_LOGS} value={which} onChange={setWhich} />
+        <Button
+          size="sm"
+          icon={following ? Pause : Play}
+          aria-pressed={following}
+          onClick={() => setFollowing(!following)}
+        >
+          {following ? 'Pause' : 'Follow'}
+        </Button>
+        {site.php_installed && (
+          <a className="btn btn-ghost btn-sm" href={runtimeHref(phpSlot(site.php_line), 'logs')}>
+            PHP {site.php_line} log
+          </a>
+        )}
+      </div>
+      <LogViewer
+        lines={view?.lines ?? []}
+        loading={loading}
+        follow={following}
+        label={`${site.domain} ${which === 'access' ? 'requests' : 'errors'}`}
+        emptyText={which === 'access' ? 'No requests yet.' : 'No errors.'}
+      />
+    </div>
   );
 }
 
@@ -391,8 +672,4 @@ function BackLink() {
       Sites
     </a>
   );
-}
-
-function capitalized(text: string): string {
-  return text.charAt(0).toUpperCase() + text.slice(1);
 }

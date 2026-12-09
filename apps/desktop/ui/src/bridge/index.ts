@@ -69,21 +69,59 @@ export interface SiteInfo {
   domain: string;
   /** The address Open uses: HTTPS once the site's certificate exists, HTTP before. */
   url: string;
+  /** The site directory. */
   root: string;
+  /** The running directory inside `root`, `/`-separated; empty serves `root` itself. */
+  web_dir: string;
+  /** The folder that is served: `root` joined with `web_dir`. */
+  web_root: string;
+  /** The served folder is gone, so the site answers 503 ("Folder missing"). */
+  folder_missing: boolean;
   php_line: string;
   php_installed: boolean;
   front_controller: boolean;
-  /** Unix seconds, or null before the first engine start issues it. */
+  /** The site gets a certificate and answers over HTTPS too. */
+  https: boolean;
+  /** Unix seconds; null with HTTPS off, or before the first engine start issues it. */
   certificate_expires: number | null;
+}
+
+/** What `siteDetect` finds in a picked folder, to prefill the Add site form. */
+export interface SiteDetect {
+  /** The folder's first-level subfolders, sorted: the running-directory choices. */
+  subfolders: string[];
+  /** The suggested running directory; null for the folder itself. */
+  web_dir: string | null;
+  /** The project looks like it needs the front-controller fallback. */
+  front_controller: boolean;
 }
 
 /** One version the signed catalog offers this computer. */
 export interface CatalogRow {
   name: string;
+  /** The full version, `8.5.13-ck1`: what the bridge's runtime actions take. */
   version: string;
+  /** The version without `-ck<N>`, the one the window shows: `8.5.13`. */
+  upstream: string;
+  /** The N of `-ck<N>`; null when the version has none. */
+  build: number | null;
   license: string;
+  /** Plain text from the signed catalog; never rendered as markup. */
+  notes: string | null;
   installed: boolean;
   selected: boolean;
+}
+
+/** A new upstream version, or the same one rebuilt (`-ck1` to `-ck2`). */
+export type UpdateKind = 'upstream' | 'rebuild';
+
+/** One catalog version an update moves past. */
+export interface CatalogChange {
+  version: string;
+  upstream: string;
+  build: number | null;
+  /** Plain text; null when the catalog has no notes for this version. */
+  notes: string | null;
 }
 
 /** A selected installed runtime with a newer catalog version. */
@@ -93,6 +131,9 @@ export interface CatalogUpdate {
   newest: string;
   /** `newest` is already on disk, so the action only selects it. */
   newest_installed: boolean;
+  kind: UpdateKind;
+  /** Every version the update moves past, newest first, so skipped notes show too. */
+  changes: CatalogChange[];
 }
 
 /** The Runtimes panel in one read. */
@@ -165,21 +206,6 @@ export interface SyncInfo {
 /** `ck trust status`: the summary word plus every store on its own. */
 export interface TrustInfo extends SyncInfo {
   stores: TrustStores;
-}
-
-/** What a log belongs to. */
-export type LogKind = 'engine' | 'service' | 'site_access' | 'site_error';
-
-/** One log the Logs page can show; the page sends its `id`, never a path. */
-export interface LogSource {
-  /** `engine`, `service:<id>`, `site:<slug>:access` or `site:<slug>:error`. */
-  id: string;
-  label: string;
-  kind: LogKind;
-  /** The service id or the site slug; null for the engine. */
-  owner: string | null;
-  /** Bytes, when listed. */
-  size: number;
 }
 
 /** A level guessed from a line's text. */
@@ -272,6 +298,8 @@ export interface Bridge {
   stopAll(): Promise<StatusInfo>;
   startService(id: string): Promise<ServiceInfo>;
   stopService(id: string): Promise<ServiceInfo>;
+  /** Stop then start, as one engine action. */
+  restartService(id: string): Promise<ServiceInfo>;
   installed(): Promise<InstalledInfo[]>;
   /** The catalog's list from the verified cache only; null before the first fetch. */
   catalog(): Promise<CatalogListing | null>;
@@ -288,11 +316,14 @@ export interface Bridge {
   /** Restarts the engine and puts back the running services (`ck apply`). */
   applyRestart(): Promise<ApplyResult>;
   sites(): Promise<SiteInfo[]>;
+  /** `webDir` defaults to `''` (the folder itself) and `https` to true. */
   siteAdd(
     slug: string,
     root: string,
     php: string | null,
     frontController: boolean,
+    webDir?: string,
+    https?: boolean,
   ): Promise<SiteInfo>;
   /** Creates the folder and a starter index.php, then adds the site. */
   siteScaffold(
@@ -300,6 +331,8 @@ export interface Bridge {
     root: string,
     php: string | null,
     frontController: boolean,
+    webDir?: string,
+    https?: boolean,
   ): Promise<SiteInfo>;
   /** Opens the site's URL in the default browser and returns it. */
   siteOpen(slug: string): Promise<string>;
@@ -308,24 +341,27 @@ export interface Bridge {
   /** Opens the user's terminal in the site's folder (Linux). */
   siteOpenTerminal(slug: string): Promise<void>;
   siteLine(slug: string, line: string): Promise<SiteInfo>;
+  /** Changes the site directory and the running directory; served at the next engine start. */
+  siteSetDirs(slug: string, root: string, webDir: string): Promise<SiteInfo>;
+  /** Turns HTTPS on or off; served at the next engine start. Off never removes the CA. */
+  siteSetHttps(slug: string, https: boolean): Promise<SiteInfo>;
+  /** Reads a picked folder: its subfolders and the suggested running directory. Read-only. */
+  siteDetect(root: string): Promise<SiteDetect>;
   siteRemove(slug: string): Promise<SyncInfo>;
   /** The GTK folder picker; null when the user cancels. */
   pickFolder(): Promise<string | null>;
   hostsStatus(): Promise<SyncInfo>;
-  hostsSync(): Promise<SyncInfo>;
   trustStatus(): Promise<TrustInfo>;
-  trustSync(): Promise<SyncInfo>;
   trustRemove(): Promise<SyncInfo>;
   /** The hosts block and the CA together, behind at most one system prompt (Linux). */
   systemSetup(): Promise<SetupResult>;
-  /** The logs that exist now: the engine, each service, each site's access and error log. */
-  logSources(): Promise<LogSource[]>;
-  /** The end of a log; null asks for the reader's cap (256 KiB). */
+  /**
+   * The end of a log, by id (`engine`, `service:<id>`, `site:<slug>:access` or
+   * `site:<slug>:error`, never a path); null asks for the reader's cap (256 KiB).
+   */
   logTail(id: string, maxBytes: number | null): Promise<LogChunk>;
   /** The whole lines after `offset` (Follow's poll). */
   logRead(id: string, offset: number): Promise<LogChunk>;
-  /** Opens the logs folder in the file manager. */
-  openLogFolder(): Promise<void>;
   settings(): Promise<SettingsInfo>;
   /** Stores the settings and returns them as stored. */
   saveSettings(settings: Settings): Promise<Settings>;

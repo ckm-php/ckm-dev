@@ -5,7 +5,7 @@ import { phpLineOf } from './siteForm';
 
 /**
  * The one-click Add site flow: save the site, install what it lacks, set up
- * the hosts file and HTTPS (at most one password prompt), restart and start
+ * the hosts file and the local CA (at most one password prompt), restart and start
  * the services, then Open. Each step re-reads the app's state before acting,
  * so running it again is safe; a failed step keeps the ones before it done,
  * and Retry resumes from the step that failed.
@@ -31,6 +31,10 @@ export interface AddSiteRequest {
   root: string;
   phpLine: string;
   frontController: boolean;
+  /** The running directory inside `root`, `/`-separated; `''` serves `root` itself. */
+  webDir: string;
+  /** The site gets a certificate and answers over HTTPS too. */
+  https: boolean;
   /** Creates the folder and a starter page instead of adding an existing project. */
   starter: boolean;
 }
@@ -81,7 +85,7 @@ export function stepLabel(id: StepId, request: AddSiteRequest): string {
     case 'install':
       return `Install Nginx and PHP ${request.phpLine} if needed`;
     case 'setup':
-      return 'Set up the hosts file and HTTPS';
+      return 'Set up the hosts file and local certificate authority';
     case 'restart':
       return 'Start the services';
   }
@@ -148,10 +152,10 @@ async function save(request: AddSiteRequest, bridge: FlowBridge): Promise<StepRe
     }
     return { note: 'Already in your sites.', site: existing };
   }
-  const { slug, root, phpLine, frontController } = request;
+  const { slug, root, phpLine, frontController, webDir, https } = request;
   const site = request.starter
-    ? await bridge.siteScaffold(slug, root, phpLine, frontController)
-    : await bridge.siteAdd(slug, root, phpLine, frontController);
+    ? await bridge.siteScaffold(slug, root, phpLine, frontController, webDir, https)
+    : await bridge.siteAdd(slug, root, phpLine, frontController, webDir, https);
   return {
     note: request.starter ? 'Saved, with a starter page.' : 'Saved to your sites.',
     site,
@@ -201,7 +205,7 @@ async function restart(request: AddSiteRequest, bridge: FlowBridge): Promise<Ste
     (id) => !status.services.some((service) => service.id === id && service.state === 'running'),
   );
   if (notRunning.length > 0) {
-    throw new Error(`${notRunning.join(' and ')} did not start; see Services for the reason`);
+    throw new Error(`${notRunning.join(' and ')} did not start; its log under Runtimes says why`);
   }
   return { note: `Nginx and PHP ${request.phpLine} are running.` };
 }

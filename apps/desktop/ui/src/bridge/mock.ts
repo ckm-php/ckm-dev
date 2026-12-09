@@ -1,15 +1,17 @@
 import type {
   AppUpdate,
   Bridge,
+  CatalogChange,
   CatalogListing,
+  CatalogUpdate,
   InstalledInfo,
   InstallResult,
   LogChunk,
   LogLine,
-  LogSource,
   PortInfo,
   ServiceInfo,
   Settings,
+  SiteDetect,
   SiteInfo,
   StatusInfo,
   TrustInfo,
@@ -34,8 +36,9 @@ import type {
  * banners), `?mock-app-update=1` (the app's update notice),
  * `?mock-port-conflict=1` (another program on MySQL's port),
  * `?mock-slow=<ms>` (each runtime install and the site setup take that long,
- * at most 10 s, so a journey can leave the Add site flow mid-way) and
- * `?mock-setup-fails=1` (the first site setup fails, so Retry can resume).
+ * at most 10 s, so a journey can leave the Add site flow mid-way),
+ * `?mock-setup-fails=1` (the first site setup fails, so Retry can resume) and
+ * `?mock-folder-missing=<slug>` (that site's folder is gone when it is added).
  */
 
 interface MockService extends ServiceInfo {
@@ -46,6 +49,7 @@ interface CatalogVersion {
   name: string;
   version: string;
   license: string;
+  notes: string | null;
 }
 
 const services: MockService[] = [
@@ -74,10 +78,18 @@ const installed: InstalledInfo[] = [
 
 /** The signed catalog's versions, newest first per name. */
 const catalogVersions: CatalogVersion[] = [
-  { name: 'nginx', version: '1.30.8-ck2', license: 'BSD-2-Clause' },
-  { name: 'nginx', version: '1.30.8-ck1', license: 'BSD-2-Clause' },
-  { name: 'php', version: '8.5.13-ck1', license: 'PHP-3.01' },
-  { name: 'mysql', version: '8.4.13.1-ck1', license: 'GPL-2.0-only' },
+  // A rebuild with no notes, so the update dialog's "no notes" text has a case.
+  { name: 'nginx', version: '1.30.8-ck2', license: 'BSD-2-Clause', notes: null },
+  { name: 'nginx', version: '1.30.8-ck1', license: 'BSD-2-Clause', notes: null },
+  {
+    name: 'php',
+    version: '8.5.14-ck1',
+    license: 'PHP-3.01',
+    notes:
+      'PHP 8.5.14: a security release.\n\n- Fixes a heap overflow in the multipart parser.\n- Fixes a crash in mb_convert_encoding with an invalid charset.',
+  },
+  { name: 'php', version: '8.5.13-ck1', license: 'PHP-3.01', notes: null },
+  { name: 'mysql', version: '8.4.13.1-ck1', license: 'GPL-2.0-only', notes: null },
 ];
 
 const supervisor = { pid: 4242, version: '0.0.0-mock' };
@@ -208,25 +220,6 @@ function logChunk(id: string, lines: LogLine[], offset: number): LogChunk {
   return { id, lines, offset, reset: false, truncated: false };
 }
 
-function logSourcesView(): LogSource[] {
-  const source = (
-    id: string,
-    label: string,
-    kind: LogSource['kind'],
-    owner: string | null,
-  ): LogSource => ({ id, label, kind, owner, size: byteLength(logLines(id) ?? []) });
-  return [
-    source('engine', 'CK Dev engine', 'engine', null),
-    ...services.map((entry) => source(`service:${entry.id}`, entry.id, 'service', entry.id)),
-    ...[...sites]
-      .sort((a, b) => a.slug.localeCompare(b.slug))
-      .flatMap((site) => [
-        source(`site:${site.slug}:access`, `${site.domain} access`, 'site_access', site.slug),
-        source(`site:${site.slug}:error`, `${site.domain} errors`, 'site_error', site.slug),
-      ]),
-  ];
-}
-
 function portsView(): PortInfo[] {
   const nginxRunning = services.some((entry) => entry.id === 'nginx' && entry.state === 'running');
   const web = (label: string, port: number): PortInfo =>
@@ -277,23 +270,46 @@ function compareVersions(a: string, b: string): number {
   return Number(revisionA) - Number(revisionB);
 }
 
+/** `8.5.13-ck2` is upstream `8.5.13`, build 2, as the core splits it. */
+function splitVersion(version: string): { upstream: string; build: number | null } {
+  const match = /^(.*)-ck(\d+)$/.exec(version);
+  return match
+    ? { upstream: match[1], build: Number(match[2]) }
+    : { upstream: version, build: null };
+}
+
 /** The catalog's list, with the installed and selected marks read fresh. */
 function catalogView(): CatalogListing {
   const runtimes = catalogVersions.map((version) => {
     const found = installed.find(
       (row) => row.name === version.name && row.version === version.version,
     );
-    return { ...version, installed: Boolean(found), selected: found?.selected ?? false };
+    return {
+      ...version,
+      ...splitVersion(version.version),
+      installed: Boolean(found),
+      selected: found?.selected ?? false,
+    };
   });
   const updates = installed
     .filter((row) => row.selected)
-    .flatMap((row) => {
-      const newest = catalogVersions.find(
-        (version) => version.name === row.name && compareVersions(version.version, row.version) > 0,
+    .flatMap((row): CatalogUpdate[] => {
+      // Newest first; an update stays in its slot (a PHP line, MySQL 8.4.x), like the core's.
+      const newer = catalogVersions.filter(
+        (version) =>
+          version.name === row.name &&
+          slotOf(version.name, version.version) === slotOf(row.name, row.version) &&
+          compareVersions(version.version, row.version) > 0,
       );
+      const newest = newer[0];
       if (!newest) {
         return [];
       }
+      const changes: CatalogChange[] = newer.map((version) => ({
+        version: version.version,
+        ...splitVersion(version.version),
+        notes: version.notes,
+      }));
       return [
         {
           name: row.name,
@@ -305,6 +321,11 @@ function catalogView(): CatalogListing {
               runtime.version === newest.version &&
               runtime.installed,
           ),
+          kind:
+            splitVersion(newest.version).upstream === splitVersion(row.version).upstream
+              ? 'rebuild'
+              : 'upstream',
+          changes,
         },
       ];
     });
@@ -381,11 +402,31 @@ function ensureSupervisor(): void {
   }
 }
 
+/** The served folder: the site directory joined with the running directory. */
+function webRoot(root: string, webDir: string): string {
+  return webDir === '' ? root : `${root.replace(/\/+$/, '')}/${webDir}`;
+}
+
+/** HTTPS once the site has it on (the mock's certificate always exists), HTTP otherwise. */
+function siteUrl(slug: string, https: boolean): string {
+  return https ? `https://${slug}.test:8443/` : `http://${slug}.test:8900/`;
+}
+
+function findSite(slug: string): SiteInfo {
+  const found = sites.find((row) => row.slug === slug);
+  if (!found) {
+    throw new Error(`site ${slug}: is not in the site list`);
+  }
+  return found;
+}
+
 function addSite(
   slug: string,
   root: string,
   php: string | null,
   frontController: boolean,
+  webDir = '',
+  https = true,
 ): SiteInfo {
   if (sites.some((row) => row.slug === slug)) {
     throw new Error(`site ${slug}: already exists; remove it first`);
@@ -397,14 +438,19 @@ function addSite(
   const site: SiteInfo = {
     slug,
     domain: `${slug}.test`,
-    url: `https://${slug}.test:8443/`,
+    url: siteUrl(slug, https),
     root,
+    web_dir: webDir,
+    web_root: webRoot(root, webDir),
+    // `?mock-folder-missing=<slug>` shows the "Folder missing" state for that site.
+    folder_missing: mockSwitch('mock-folder-missing') === slug,
     php_line: line,
     php_installed: installed.some(
       (row) => row.name === 'php' && row.version.startsWith(`${line}.`),
     ),
     front_controller: frontController,
-    certificate_expires: MOCK_CERTIFICATE_EXPIRES,
+    https,
+    certificate_expires: https ? MOCK_CERTIFICATE_EXPIRES : null,
   };
   sites.push(site);
   hostsCurrent = false;
@@ -450,6 +496,13 @@ export const mockBridge: Bridge = {
   stopService: (id) => {
     const target = service(id);
     setRunning(target, false);
+    return Promise.resolve({ ...target });
+  },
+  restartService: (id) => {
+    ensureSupervisor();
+    const target = service(id);
+    setRunning(target, false);
+    setRunning(target, true);
     return Promise.resolve({ ...target });
   },
   installed: () => Promise.resolve(installed.map((row) => ({ ...row }))),
@@ -533,9 +586,10 @@ export const mockBridge: Bridge = {
     });
   },
   sites: () => Promise.resolve(sites.map((site) => ({ ...site }))),
-  siteAdd: async (slug, root, php, frontController) => addSite(slug, root, php, frontController),
-  siteScaffold: async (slug, root, php, frontController) =>
-    addSite(slug, root, php, frontController),
+  siteAdd: async (slug, root, php, frontController, webDir, https) =>
+    addSite(slug, root, php, frontController, webDir, https),
+  siteScaffold: async (slug, root, php, frontController, webDir, https) =>
+    addSite(slug, root, php, frontController, webDir, https),
   siteOpen: async (slug) => {
     const found = sites.find((row) => row.slug === slug);
     if (!found) {
@@ -564,6 +618,33 @@ export const mockBridge: Bridge = {
     );
     return { ...found };
   },
+  siteSetDirs: async (slug, root, webDir) => {
+    const found = findSite(slug);
+    // The core's shape rule, in short: relative, with no empty, `.` or `..` part.
+    if (webDir !== '' && webDir.split('/').some((part) => ['', '.', '..'].includes(part))) {
+      throw new Error(`site ${slug}: the running directory must be a folder inside the site`);
+    }
+    found.root = root;
+    found.web_dir = webDir;
+    found.web_root = webRoot(root, webDir);
+    return { ...found };
+  },
+  siteSetHttps: async (slug, https) => {
+    const found = findSite(slug);
+    found.https = https;
+    found.url = siteUrl(slug, https);
+    found.certificate_expires = https ? MOCK_CERTIFICATE_EXPIRES : null;
+    return { ...found };
+  },
+  siteDetect: async (root): Promise<SiteDetect> =>
+    // A folder named `empty` has nothing to suggest; any other looks like a Laravel project.
+    root.replace(/\/+$/, '').endsWith('/empty')
+      ? { subfolders: [], web_dir: null, front_controller: false }
+      : {
+          subfolders: ['app', 'bootstrap', 'config', 'public', 'resources', 'routes', 'vendor'],
+          web_dir: 'public',
+          front_controller: true,
+        },
   siteRemove: async (slug) => {
     const index = sites.findIndex((row) => row.slug === slug);
     if (index === -1) {
@@ -576,19 +657,11 @@ export const mockBridge: Bridge = {
   pickFolder: () => Promise.resolve('/mock-home/code/myapp'),
   hostsStatus: () =>
     Promise.resolve({ status: sites.length === 0 || hostsCurrent ? 'current' : 'needs_sync' }),
-  hostsSync: () => {
-    hostsCurrent = true;
-    return Promise.resolve({ status: sites.length === 0 ? 'current' : 'synced' });
-  },
   trustStatus: (): Promise<TrustInfo> =>
     Promise.resolve({
       status: trustInstalled ? 'current' : 'not_installed',
       stores: trustStores(),
     }),
-  trustSync: () => {
-    trustInstalled = true;
-    return Promise.resolve({ status: 'synced' });
-  },
   trustRemove: () => {
     trustInstalled = false;
     return Promise.resolve({ status: 'removed' });
@@ -613,7 +686,6 @@ export const mockBridge: Bridge = {
       failed: [],
     };
   },
-  logSources: () => Promise.resolve(logSourcesView()),
   logTail: async (id, maxBytes) => {
     const lines = logLines(id);
     if (lines === null) {
@@ -648,7 +720,6 @@ export const mockBridge: Bridge = {
     }
     return logChunk(id, lines.slice(index), size);
   },
-  openLogFolder: () => Promise.resolve(),
   settings: () =>
     Promise.resolve({
       settings: { ...storedSettings },

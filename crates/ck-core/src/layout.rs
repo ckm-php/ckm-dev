@@ -367,6 +367,28 @@ pub fn open_log(path: &Path) -> Result<File> {
         .map_err(|e| Error::io("open", path, e))
 }
 
+/// Opens the regular file at `path` for reading without following a link,
+/// with its length; `None` when there is no such file. A link, or anything
+/// that is not a regular file, is refused.
+pub(crate) fn open_regular_no_follow(path: &Path) -> Result<Option<(File, u64)>> {
+    let refuse = |why: &str| Error::Internal(format!("{} is refused: {why}", path.display()));
+    let file = match sys::open_no_follow(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                return Err(refuse("it is a symbolic link"));
+            }
+            return Err(Error::io("open", path, e));
+        }
+    };
+    let meta = file.metadata().map_err(|e| Error::io("inspect", path, e))?;
+    if !meta.is_file() {
+        return Err(refuse("it is not a regular file"));
+    }
+    Ok(Some((file, meta.len())))
+}
+
 /// Replaces `path` atomically: writes a 0600 temporary file in the same
 /// folder, then renames it over `path`.
 pub fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
@@ -502,6 +524,12 @@ mod unix {
         options
     }
 
+    /// `O_NOFOLLOW | O_NONBLOCK`: a link at the path fails, and a FIFO
+    /// planted there does not block the open (the caller then refuses it).
+    pub(super) fn open_no_follow(path: &Path) -> io::Result<fs::File> {
+        ck_sys::unix::open_no_follow(path)
+    }
+
     /// Refuses a data folder that another uid owns, then sets it to 0700, at
     /// every call whether or not it was just created.
     ///
@@ -581,6 +609,18 @@ mod windows {
 
     pub(super) fn file_options() -> OpenOptions {
         OpenOptions::new()
+    }
+
+    /// Windows has no `O_NOFOLLOW`, so a link or reparse point at the path
+    /// is refused before the open. The data folder's DACL admits only this
+    /// user, SYSTEM and Administrators, so nobody else can swap the file in
+    /// between.
+    pub(super) fn open_no_follow(path: &Path) -> io::Result<std::fs::File> {
+        let meta = std::fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() || ck_sys::windows::is_reparse_point(&meta) {
+            return Err(io::Error::other("it is a link or a reparse point"));
+        }
+        std::fs::File::open(path)
     }
 
     /// Existing ancestors outside the data tree may be regular system

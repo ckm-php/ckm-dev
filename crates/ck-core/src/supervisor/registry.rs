@@ -154,7 +154,8 @@ fn check_ca(paths: &Paths, validate: Option<CaValidator>) -> Result<()> {
 /// 1. [`install::installed`] lists `runtimes/` directly: no catalog and no
 ///    network, so an expired or missing catalog never stops an installed
 ///    runtime from running, and nothing is fetched here.
-/// 2. [`config::generate`] writes the configs those services run with.
+/// 2. [`config::generate`] writes the configs those services run with,
+///    and its notes on skipped PHP extensions go to the log.
 /// 3. One adapter builds each spec: the newest installed `nginx` and
 ///    `mysql` ([`newest`]), and one `php-<line>` per installed PHP line on
 ///    Unix — PHP-FPM is not built on Windows, so no PHP service is
@@ -170,7 +171,9 @@ fn real(paths: &Paths) -> Result<Vec<ServiceSpec>> {
     // A corrupt or invalid site store refuses the start (fail closed), the
     // same way the catalog state does; a missing store is simply no sites.
     let sites = site::load(paths)?;
-    config::generate(paths, &installed, &sites)?;
+    for note in config::generate(paths, &installed, &sites)? {
+        super::log::warn(note);
+    }
     let mysql = selected(paths, &installed, "mysql")?;
     if mysql.is_some() && config::mysql_init_pending(paths) {
         // The block below is the only slow part of a first start; say so,

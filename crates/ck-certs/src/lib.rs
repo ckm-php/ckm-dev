@@ -56,8 +56,10 @@ pub struct RcgenProvider;
 
 impl CertProvider for RcgenProvider {
     fn ensure_certs(&self, paths: &Paths, sites: &[Site]) -> Result<()> {
+        // The CA is kept whatever the sites say: turning a site's HTTPS
+        // off never takes the trust anchor away (D35).
         ensure_ca(paths)?;
-        for site in sites {
+        for site in sites.iter().filter(|site| site.https) {
             ensure_site_cert(paths, site)?;
         }
         Ok(())
@@ -506,6 +508,8 @@ mod tests {
             root: paths.home.join("projects").join("myapp"),
             php_line: "8.5".to_owned(),
             front_controller: true,
+            web_dir: String::new(),
+            https: true,
         }
     }
 
@@ -584,6 +588,23 @@ mod tests {
         let year = 365 * 86_400;
         assert!(not_after - now > year, "the certificate lives over a year");
         assert!(not_after - now < 3 * year, "but under three");
+    }
+
+    /// A site with HTTPS off gets no certificate, and the CA is still
+    /// issued.
+    #[test]
+    fn a_site_with_https_off_gets_no_certificate() {
+        let (_dir, paths) = profile();
+        let site = Site {
+            https: false,
+            ..one_site(&paths)
+        };
+        RcgenProvider
+            .ensure_certs(&paths, std::slice::from_ref(&site))
+            .unwrap();
+        assert!(paths.ca_cert_file().exists());
+        assert!(!paths.site_cert_file(&site.slug).exists());
+        assert!(!paths.site_key_file(&site.slug).exists());
     }
 
     #[test]

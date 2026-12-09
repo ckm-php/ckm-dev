@@ -1,4 +1,5 @@
 name: MySQL publish
+run-name: MySQL publish ${{ inputs.request }}
 
 on:
   workflow_dispatch:
@@ -11,6 +12,10 @@ on:
         description: Full commit of the candidate and this workflow on main
         required: true
         type: string
+      request:
+        description: Release command nonce (optional)
+        type: string
+        default: ''
 
 permissions: {}
 

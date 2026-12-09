@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { LogChunk, LogLine } from '../bridge';
-import { MAX_LINES, appendChunk, filterLines, viewFromTail } from './logView';
+import { MAX_LINES, appendChunk, viewFromTail } from './logView';
 
 const line = (text: string, level: LogLine['level'] = null): LogLine => ({ text, level });
 
@@ -36,38 +36,5 @@ describe('appendChunk', () => {
     expect(rotated.offset).toBe(4);
     // New keys, so React never reuses an old row for a new line.
     expect(rotated.lines[0]?.key).toBe(2);
-  });
-});
-
-describe('filterLines', () => {
-  const view = viewFromTail(
-    chunk(
-      [
-        line('started', 'info'),
-        line('slow answer', 'warning'),
-        line('Port 13306 is already in use', 'error'),
-        line('GET /login 200'),
-      ],
-      80,
-    ),
-  );
-
-  it('filters by level, unlevelled lines showing only under All', () => {
-    expect(filterLines(view.lines, 'all', '')).toHaveLength(4);
-    expect(filterLines(view.lines, 'warning', '').map((l) => l.text)).toEqual([
-      'slow answer',
-      'Port 13306 is already in use',
-    ]);
-    expect(filterLines(view.lines, 'error', '').map((l) => l.text)).toEqual([
-      'Port 13306 is already in use',
-    ]);
-  });
-
-  it('searches in any case, together with the level', () => {
-    expect(filterLines(view.lines, 'all', '  LOGIN ').map((l) => l.text)).toEqual([
-      'GET /login 200',
-    ]);
-    expect(filterLines(view.lines, 'error', 'port')).toHaveLength(1);
-    expect(filterLines(view.lines, 'warning', 'login')).toHaveLength(0);
   });
 });

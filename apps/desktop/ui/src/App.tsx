@@ -1,20 +1,10 @@
 import { useEffect, useState } from 'react';
 import type { AppInfo, Bridge } from './bridge';
 import { Banner, Button, ErrorBanner, Sidebar, Switch, useToast, type NavItem } from './components';
-import {
-  Globe,
-  LayoutDashboard,
-  Package,
-  RotateCw,
-  ScrollText,
-  Server,
-  Settings,
-} from './components/icons';
+import { Globe, LayoutDashboard, Package, RotateCw, Settings } from './components/icons';
 import { pageHref, useRoute, type Route } from './nav';
 import { DashboardPage } from './pages/DashboardPage';
-import { LogsPage } from './pages/LogsPage';
 import { RuntimesPage } from './pages/RuntimesPage';
-import { ServicesPage } from './pages/ServicesPage';
 import { SettingsPage } from './pages/SettingsPage';
 import { SiteDetailsPage } from './pages/SiteDetailsPage';
 import { SitesPage } from './pages/SitesPage';
@@ -25,7 +15,7 @@ import {
 } from './state/addSiteFlowStore';
 import { mapError } from './state/errorMap';
 import { useCatalog, type CatalogState } from './state/useCatalog';
-import { useStatus } from './state/useStatus';
+import { useStatus, type StatusState } from './state/useStatus';
 
 /** The sidebar, with the Runtimes item counting the catalog's update notices (none at 0). */
 function navItems(updates: number): NavItem[] {
@@ -43,9 +33,7 @@ function navItems(updates: number): NavItem[] {
   return [
     { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard, href: pageHref('dashboard') },
     { id: 'sites', label: 'Sites', icon: Globe, href: pageHref('sites') },
-    { id: 'services', label: 'Services', icon: Server, href: pageHref('services') },
     { id: 'runtimes', label: 'Runtimes', icon: Package, href: pageHref('runtimes'), badge },
-    { id: 'logs', label: 'Logs', icon: ScrollText, href: pageHref('logs') },
     { id: 'settings', label: 'Settings', icon: Settings, href: pageHref('settings') },
   ];
 }
@@ -189,7 +177,7 @@ export function App({ bridge, isMock }: AppProps) {
 function renderPage(
   route: Route,
   bridge: Bridge,
-  state: ReturnType<typeof useStatus>,
+  state: StatusState,
   catalog: CatalogState,
   flowStore: AddSiteFlowStore,
 ) {
@@ -214,14 +202,8 @@ function renderPage(
       ) : (
         <SitesPage bridge={bridge} addRequested={route.add} flowStore={flowStore} />
       );
-    case 'services':
-      return (
-        <ServicesPage bridge={bridge} status={state.status} run={state.run} busy={state.busy} />
-      );
     case 'runtimes':
-      return <RuntimesPage bridge={bridge} catalog={catalog} />;
-    case 'logs':
-      return <LogsPage key={route.log ?? ''} bridge={bridge} initialSource={route.log} />;
+      return <RuntimesPage bridge={bridge} catalog={catalog} statusState={state} />;
     case 'settings':
       return (
         <SettingsPage bridge={bridge} status={state.status} run={state.run} busy={state.busy} />

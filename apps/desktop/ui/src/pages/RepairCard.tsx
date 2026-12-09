@@ -9,30 +9,28 @@ import {
   useConfirm,
   useToast,
 } from '../components';
-import { FileText, ShieldCheck, Trash } from '../components/icons';
-import {
-  syncStatusLine,
-  trustRemovable,
-  trustResultText,
-  trustStoreText,
-  trustSummaryText,
-} from '../operation';
+import { ShieldCheck, Trash, Wrench } from '../components/icons';
 import { mapError, type MappedError } from '../state/errorMap';
+import {
+  hostsDetail,
+  integrationLine,
+  integrationPill,
+  integrationState,
+  repairResultText,
+  trustDetails,
+  trustRemovable,
+  trustRemovedText,
+} from '../state/repairText';
 
 interface RepairCardProps {
   bridge: Bridge;
-  title: string;
-  /** Bumped by the page after a change that can move the hosts status (a site added or removed). */
-  reloadKey?: number;
 }
 
 /**
- * The hosts file and the local CA, each with its status and its own sync:
- * the Repair actions for when the one-click setup did not cover something
- * (a browser opened later, a hosts file edited by hand). Remove CA appears
- * only when some store holds the CA.
+ * "System integration": the hosts file and the local CA as one status, each store behind
+ * Details, one Repair (the site setup: at most one system prompt) and Remove CA.
  */
-export function RepairCard({ bridge, title, reloadKey = 0 }: RepairCardProps) {
+export function RepairCard({ bridge }: RepairCardProps) {
   const toast = useToast();
   const confirm = useConfirm();
   const [hosts, setHosts] = useState<string | null>(null);
@@ -58,7 +56,7 @@ export function RepairCard({ bridge, title, reloadKey = 0 }: RepairCardProps) {
 
   useEffect(() => {
     void load();
-  }, [load, reloadKey]);
+  }, [load]);
 
   const run = async (action: () => Promise<string>) => {
     if (busyRef.current) return;
@@ -80,17 +78,21 @@ export function RepairCard({ bridge, title, reloadKey = 0 }: RepairCardProps) {
     const ok = await confirm({
       title: 'Remove the local CA?',
       message:
-        'It is taken out of the system store and every browser store. HTTPS on .test sites stops being trusted until you trust it again.',
+        'It leaves the system store and every browser store, after one system prompt. HTTPS on .test sites stops being trusted until you repair it.',
       confirmLabel: 'Remove CA',
       destructive: true,
     });
-    if (ok) await run(async () => trustResultText(await bridge.trustRemove()));
+    if (ok) await run(async () => trustRemovedText(await bridge.trustRemove()));
   };
 
-  const trusted = trust?.status === 'current';
+  const state = integrationState(hosts, trust);
+  const details = [
+    ...(hosts !== null ? [hostsDetail(hosts)] : []),
+    ...(trust !== null ? trustDetails(trust) : []),
+  ];
 
   return (
-    <Card title={title} aria-label={title} className="list-wrap" flush>
+    <Card title="System integration" aria-label="System integration" className="list-wrap" flush>
       {error && (
         <div className="card-banner">
           <ErrorBanner error={error} onDismiss={() => setError(null)} />
@@ -98,61 +100,26 @@ export function RepairCard({ bridge, title, reloadKey = 0 }: RepairCardProps) {
       )}
       <ul className="list">
         <ListRow
-          icon={FileText}
-          title={
-            <>
-              Hosts file{' '}
-              {hosts !== null && (
-                <StatusPill
-                  status={
-                    hosts === 'current' ? 'running' : hosts === 'needs_sync' ? 'starting' : 'failed'
-                  }
-                  label={
-                    hosts === 'current'
-                      ? 'Current'
-                      : hosts === 'needs_sync'
-                        ? 'Needs a sync'
-                        : 'Broken'
-                  }
-                />
-              )}
-            </>
-          }
-          subtitle={hosts === null ? 'Checking…' : syncStatusLine('hosts', hosts)}
-          trailing={
-            <Button
-              size="sm"
-              disabled={busy || hosts === null || hosts === 'current'}
-              onClick={() =>
-                void run(async () => syncStatusLine('hosts', (await bridge.hostsSync()).status))
-              }
-            >
-              Sync hosts file
-            </Button>
-          }
-        />
-        <ListRow
           icon={ShieldCheck}
           title={
             <>
-              Local certificate authority{' '}
-              {trust && (
-                <StatusPill
-                  status={trusted ? 'running' : 'stopped'}
-                  label={trusted ? 'Trusted' : 'Not fully trusted'}
-                />
-              )}
+              Hosts file and HTTPS <StatusPill {...integrationPill(state)} />
             </>
           }
           subtitle={
-            trust ? (
-              <>
-                {trustSummaryText(trust.stores)}
-                <span className="list-row-detail">{trustStoreText(trust.stores)}</span>
-              </>
-            ) : (
-              'Checking…'
-            )
+            <>
+              {integrationLine(state)}
+              {details.length > 0 && (
+                <details className="error-details store-details">
+                  <summary>Details</summary>
+                  <ul>
+                    {details.map((line) => (
+                      <li key={line}>{line}</li>
+                    ))}
+                  </ul>
+                </details>
+              )}
+            </>
           }
           trailing={
             <>
@@ -169,12 +136,16 @@ export function RepairCard({ bridge, title, reloadKey = 0 }: RepairCardProps) {
               )}
               <Button
                 size="sm"
-                variant={trusted ? 'secondary' : 'primary'}
-                icon={ShieldCheck}
-                disabled={busy || trust === null}
-                onClick={() => void run(async () => trustResultText(await bridge.trustSync()))}
+                variant={state === 'needs_repair' ? 'primary' : 'secondary'}
+                icon={Wrench}
+                disabled={busy || state === 'checking'}
+                loading={busy}
+                onClick={() => {
+                  const neededRepair = state === 'needs_repair';
+                  void run(async () => repairResultText(await bridge.systemSetup(), neededRepair));
+                }}
               >
-                {trust?.status === 'not_installed' ? 'Trust the local CA' : 'Re-sync the CA'}
+                Repair
               </Button>
             </>
           }

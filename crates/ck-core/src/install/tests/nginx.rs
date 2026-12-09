@@ -148,7 +148,11 @@ async fn run_candidate(
     let contents = fs::read_to_string(conf).unwrap();
     let original = format!("listen 127.0.0.1:{};", ports::WEB);
     assert!(contents.contains(&original));
-    let mut rendered = contents.replace(&original, &format!("listen 127.0.0.1:{port};"));
+    // The prefix covers the default server's line too.
+    let mut rendered = contents.replace(
+        &format!("listen 127.0.0.1:{}", ports::WEB),
+        &format!("listen 127.0.0.1:{port}"),
+    );
     if let Some(backend) = backend {
         let upstream = format!("server 127.0.0.1:{};", ports::php_fpm("8.5").unwrap());
         assert!(rendered.contains(&upstream));

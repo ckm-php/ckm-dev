@@ -19,3 +19,20 @@
 .settings-path {
   overflow-wrap: anywhere;
 }
+
+/* Each store on its own line, behind Details (System integration and a site's SSL tab). */
+.store-details ul {
+  margin: var(--space-1) 0 0;
+  padding-left: var(--space-4);
+  font-size: var(--text-sm);
+}
+
+/* The engine log under Settings' Engine card. */
+.engine-log {
+  padding: 0 var(--space-3) var(--space-3);
+}
+
+.engine-log .log-toolbar,
+.site-logs .log-toolbar {
+  margin-bottom: var(--space-2);
+}

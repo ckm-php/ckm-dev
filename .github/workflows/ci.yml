@@ -40,6 +40,8 @@ jobs:
       - name: shellcheck and bash -n
         run: |
           mapfile -d '' files < <(find build/php build/nginx build/mysql build/notices build/deb catalog -type f -name '*.sh' -print0 | sort -z)
+          # The release command lives at the repository root.
+          files+=(release.sh)
           if [ "${#files[@]}" -eq 0 ]; then
             echo "::error::no build scripts found"
             exit 1
@@ -122,6 +124,10 @@ jobs:
       # requests plain HTTP (D6).
       - name: Release catalog-trust test
         run: cargo test -p ck-core --release --locked --test release_trust
+
+      # The release notes in catalog/notes follow the signed-catalog rules.
+      - name: Release notes check
+        run: cargo run -p ck-release --locked -- notes check
 
       - name: UI checks
         run: pnpm check

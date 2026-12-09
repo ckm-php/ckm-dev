@@ -168,7 +168,8 @@ ck-release pack <root> --out <file.tar.gz> --descriptor <file.json>
                 --name <name> --version <version> --os <linux|macos>
                 --cpu <x86_64|aarch64> --license <spdx>
 ck-release payload build --releases <dir> --sequence <n> --expires <rfc3339>
-                         --out <file.json>
+                         --out <file.json> [--notes <dir>]
+ck-release notes check [<dir>]
 ck-release assets verify --payload <file.json> --releases <dir>
 ck-release sign --payload <file.json> --key <file|-> --out <file.json>
                 (--previous <envelope.json> | --first)

@@ -307,6 +307,22 @@ async fn service_stop(
     connection.stop(&service).await.map_err(|e| body(&e))
 }
 
+/// Restarts a service: stop, then start, under one hold of the gate so no
+/// other engine action runs between them. Starts the engine first if
+/// needed; a failed start keeps the service in the ones brought back at
+/// the next launch.
+#[tauri::command]
+async fn service_restart(
+    engine: tauri::State<'_, Engine>,
+    service: String,
+) -> Result<ServiceStatus, ErrorBody> {
+    let _gate = engine.gate.lock().await;
+    let paths = current_paths()?;
+    restart::restart_service(&mut live(&paths), &paths, &service)
+        .await
+        .map_err(|e| body(&e))
+}
+
 /// Starts the engine when needed, then each of `listed` it registers, or
 /// what the sites need when `listed` is `None`, in the registry's order.
 /// A service already running is left alone. A failed start is recorded and
@@ -678,7 +694,12 @@ fn catalog_url() -> Result<&'static str, Error> {
 struct ListingRow {
     name: String,
     version: String,
+    /// The version without `-ck<N>`, the one the window shows.
+    upstream: String,
+    build: Option<u32>,
     license: String,
+    /// Plain text from the signed catalog; never rendered as markup.
+    notes: Option<String>,
     installed: bool,
     selected: bool,
 }
@@ -690,6 +711,19 @@ struct UpdateInfo {
     installed: String,
     newest: String,
     newest_installed: bool,
+    /// "upstream" or "rebuild".
+    kind: &'static str,
+    /// Every version the update moves past, newest first.
+    changes: Vec<ChangeInfo>,
+}
+
+/// One catalog version an update moves past (`listing::Change`).
+#[derive(Debug, Serialize)]
+struct ChangeInfo {
+    version: String,
+    upstream: String,
+    build: Option<u32>,
+    notes: Option<String>,
 }
 
 /// The whole Runtimes panel in one read.
@@ -716,7 +750,10 @@ impl From<Listing> for ListingInfo {
                 .map(|row| ListingRow {
                     name: row.name.as_str().to_owned(),
                     version: row.version.as_str().to_owned(),
+                    upstream: row.upstream,
+                    build: row.build,
                     license: row.license,
+                    notes: row.notes,
                     installed: row.installed,
                     selected: row.selected,
                 })
@@ -729,6 +766,17 @@ impl From<Listing> for ListingInfo {
                     installed: update.installed.as_str().to_owned(),
                     newest: update.newest.as_str().to_owned(),
                     newest_installed: update.newest_installed,
+                    kind: update.kind.as_str(),
+                    changes: update
+                        .changes
+                        .into_iter()
+                        .map(|change| ChangeInfo {
+                            version: change.version.as_str().to_owned(),
+                            upstream: change.upstream,
+                            build: change.build,
+                            notes: change.notes,
+                        })
+                        .collect(),
                 })
                 .collect(),
         }
@@ -817,35 +865,60 @@ struct SiteInfo {
     domain: String,
     /// The address [`site_open`] opens, from [`site_url`].
     url: String,
+    /// The site directory.
     root: String,
+    /// The running directory inside `root`; empty serves `root` itself.
+    web_dir: String,
+    /// The folder that is served: `root` joined with `web_dir`.
+    web_root: String,
+    /// The site's folders are missing or break a folder rule, so it
+    /// answers 503 (D35; `Site::folders_ready`, the rule Nginx is rendered
+    /// by).
+    folder_missing: bool,
     php_line: String,
     php_installed: bool,
     front_controller: bool,
-    /// The site certificate's expiry as Unix seconds; `None` before the
-    /// first engine start issues one.
+    https: bool,
+    /// The site certificate's expiry as Unix seconds; `None` with HTTPS
+    /// off, and before the first engine start issues one.
     certificate_expires: Option<u64>,
 }
 
 fn site_info(paths: &Paths, site: &ck_core::site::Site) -> SiteInfo {
-    let certificate_expires = ck_certs::site_certificate_expiry(paths, &site.slug);
+    let certificate_expires = site_certificate(paths, site);
     SiteInfo {
         slug: site.slug.clone(),
         domain: site.domain(),
         url: site_url(site, certificate_expires.is_some()),
         root: site.root.display().to_string(),
+        web_dir: site.web_dir.clone(),
+        web_root: site.web_root().display().to_string(),
+        folder_missing: !site.folders_ready(paths),
         php_line: site.php_line.clone(),
         php_installed: ck_core::site::line_installed(paths, &site.php_line),
         front_controller: site.front_controller,
+        https: site.https,
         certificate_expires,
     }
 }
 
+/// The site certificate's expiry, only while the site has HTTPS on: a
+/// pair left on disk after HTTPS was turned off is not served.
+fn site_certificate(paths: &Paths, site: &ck_core::site::Site) -> Option<u64> {
+    if site.https {
+        ck_certs::site_certificate_expiry(paths, &site.slug)
+    } else {
+        None
+    }
+}
+
 /// A site's address, built from the store's own domain, never from UI
-/// text: HTTPS on D15's port once the site's certificate exists (the engine
-/// issues it at its next start), plain HTTP on the web port before that, so
-/// a new site never opens onto a port with no server block for it.
+/// text: HTTPS on D15's port once the site has HTTPS on and its certificate
+/// exists (the engine issues it at its next start), plain HTTP on the web
+/// port otherwise, so a site never opens onto a port with no server block
+/// for it.
 fn site_url(site: &ck_core::site::Site, has_certificate: bool) -> String {
-    if has_certificate {
+    if site.https && has_certificate {
         format!("https://{}:{}/", site.domain(), ck_core::ports::HTTPS)
     } else {
         format!("http://{}:{}/", site.domain(), ck_core::ports::WEB)
@@ -903,6 +976,8 @@ fn site_add(
     root: String,
     php: Option<String>,
     front_controller: bool,
+    web_dir: Option<String>,
+    https: Option<bool>,
 ) -> Result<SiteInfo, ErrorBody> {
     let paths = current_paths()?;
     let site = ck_core::site::add(
@@ -912,6 +987,8 @@ fn site_add(
             root: root.into(),
             php_line: site_php_line(&paths, php)?,
             front_controller,
+            web_dir: web_dir.unwrap_or_default(),
+            https: https.unwrap_or(true),
         },
     )
     .map_err(|error| body(&error))?;
@@ -941,6 +1018,8 @@ fn site_scaffold(
     root: String,
     php: Option<String>,
     front_controller: bool,
+    web_dir: Option<String>,
+    https: Option<bool>,
 ) -> Result<SiteInfo, ErrorBody> {
     let paths = current_paths()?;
     let site = ck_core::site::scaffold(
@@ -950,6 +1029,8 @@ fn site_scaffold(
             root: root.into(),
             php_line: site_php_line(&paths, php)?,
             front_controller,
+            web_dir: web_dir.unwrap_or_default(),
+            https: https.unwrap_or(true),
         },
     )
     .map_err(|error| body(&error))?;
@@ -962,8 +1043,7 @@ fn site_scaffold(
 fn site_open(app: tauri::AppHandle, slug: String) -> Result<String, ErrorBody> {
     let paths = current_paths()?;
     let site = find_site(&paths, &slug)?;
-    let has_certificate = ck_certs::site_certificate_expiry(&paths, &site.slug).is_some();
-    let url = site_url(&site, has_certificate);
+    let url = site_url(&site, site_certificate(&paths, &site).is_some());
     app.opener()
         .open_url(&url, None::<&str>)
         .map_err(|error| body(&Error::Internal(format!("cannot open {url}: {error}"))))?;
@@ -1095,6 +1175,31 @@ fn site_line(slug: String, line: String) -> Result<SiteInfo, ErrorBody> {
     Ok(site_info(&paths, &site))
 }
 
+/// Changes a site's directory and running directory (`ck site dir`).
+#[tauri::command]
+fn site_set_dirs(slug: String, root: String, web_dir: String) -> Result<SiteInfo, ErrorBody> {
+    let paths = current_paths()?;
+    let site = ck_core::site::set_dirs(&paths, &slug, root.into(), Some(web_dir))
+        .map_err(|error| body(&error))?;
+    Ok(site_info(&paths, &site))
+}
+
+/// Turns a site's HTTPS on or off (`ck site https`); served at the next
+/// engine start. Off never removes the CA.
+#[tauri::command]
+fn site_set_https(slug: String, https: bool) -> Result<SiteInfo, ErrorBody> {
+    let paths = current_paths()?;
+    let site = ck_core::site::set_https(&paths, &slug, https).map_err(|error| body(&error))?;
+    Ok(site_info(&paths, &site))
+}
+
+/// Suggests a picked folder's running directory and front-controller
+/// setting, and lists its subfolders. Read-only.
+#[tauri::command]
+async fn site_detect(root: String) -> Result<ck_core::site::Detect, ErrorBody> {
+    run_blocking(move || ck_core::site::detect(Path::new(&root))).await
+}
+
 /// Removes a site from the list (`ck site remove`).
 #[tauri::command]
 fn site_remove(slug: String) -> Result<SyncInfo, ErrorBody> {
@@ -1213,23 +1318,6 @@ fn hosts_status() -> Result<SyncInfo, ErrorBody> {
     Ok(SyncInfo { status })
 }
 
-/// Syncs the sites' hosts block (`ck hosts sync`). Elevated, and the
-/// system's prompt may wait for the user, so it runs off the async
-/// workers like every maintenance action.
-#[cfg(target_os = "linux")]
-#[tauri::command]
-async fn hosts_sync(engine: tauri::State<'_, Engine>) -> Result<SyncInfo, ErrorBody> {
-    let _gate = engine.gate.lock().await;
-    let paths = current_paths()?;
-    let sync =
-        move || ck_core::hosts::sync(&paths, std::path::Path::new(ck_core::hosts::HOSTS_FILE));
-    let status = match run_blocking(sync).await? {
-        ck_core::hosts::SyncSummary::AlreadyCurrent => "current",
-        ck_core::hosts::SyncSummary::Elevated => "synced",
-    };
-    Ok(SyncInfo { status })
-}
-
 /// Every store that reads this profile's CA, each on its own (`ck trust
 /// status`): the panel says *"trusted in your browsers, missing from the
 /// system store"* instead of one word for three stores.
@@ -1254,9 +1342,9 @@ async fn trust_status() -> Result<TrustInfo, ErrorBody> {
     })
 }
 
-/// What a trust sync or removal did: `synced` or `removed`, and each user
-/// store that could not be changed. Every store is best-effort, so one
-/// failed sandbox never blocks the others or the system store.
+/// What a trust removal did: `removed`, and each user store that could
+/// not be changed. Every store is best-effort, so one failed sandbox never
+/// blocks the others or the system store.
 #[cfg(target_os = "linux")]
 #[derive(Debug, Serialize)]
 struct TrustSyncInfo {
@@ -1270,40 +1358,6 @@ fn trust_status() -> Result<SyncInfo, ErrorBody> {
     Err(body(&Error::Internal(
         "the trust stores are Linux only this round (D26)".to_owned(),
     )))
-}
-
-/// Installs the profile's local CA into every store (`ck trust sync`):
-/// the user's own NSS database and Firefox profiles first (no elevation),
-/// then the system store through the elevated helper. Runs off the async
-/// workers because the system's prompt may wait for the user, and it
-/// needs the CA to exist: the first supervisor start creates it.
-#[cfg(target_os = "linux")]
-#[tauri::command]
-async fn trust_sync(engine: tauri::State<'_, Engine>) -> Result<TrustSyncInfo, ErrorBody> {
-    let _gate = engine.gate.lock().await;
-    let paths = current_paths()?;
-    let ca = paths.ca_cert_file();
-    if !ca.exists() {
-        return Err(body(&Error::Internal(format!(
-            "{} does not exist yet; the local CA is created at the first \
-             supervisor start, so start a service first",
-            ca.display()
-        ))));
-    }
-    let sync = move || {
-        // The user's stores first: a canceled polkit prompt still leaves
-        // the browsers trusting the CA.
-        let synced = ck_core::trust::sync_user_stores(&paths, &ca);
-        let exe = ck_core::hosts::program_path()?;
-        let ca_text = ca.display().to_string();
-        ck_core::hosts::launch_as(&exe, &["trust-apply", "--ca", &ca_text], "the trust sync")?;
-        Ok(synced.failed)
-    };
-    let failed = run_blocking(sync).await?;
-    Ok(TrustSyncInfo {
-        status: "synced",
-        failed,
-    })
 }
 
 /// Takes the profile's CA back out of every store (`ck trust remove`).
@@ -1324,7 +1378,7 @@ async fn trust_remove(engine: tauri::State<'_, Engine>) -> Result<TrustSyncInfo,
     })
 }
 
-// The four sync commands above are Linux only (D26), but they exist on
+// The hosts and trust commands above are Linux only (D26), but they exist on
 // every platform: one unconditional `generate_handler` list names them,
 // and a window opened on another OS answers "Linux only" instead of
 // failing to compile. The deb — the only package this round ships — is
@@ -1347,10 +1401,6 @@ linux_only!(
     hosts_status,
     "Whether the system hosts file holds the sites' current block."
 );
-#[cfg(not(target_os = "linux"))]
-linux_only!(hosts_sync, "Syncs the sites' hosts block.");
-#[cfg(not(target_os = "linux"))]
-linux_only!(trust_sync, "Installs the profile's local CA.");
 #[cfg(not(target_os = "linux"))]
 linux_only!(
     trust_remove,
@@ -1726,6 +1776,7 @@ pub fn run() -> tauri::Result<()> {
             services_stop_all,
             service_start,
             service_stop,
+            service_restart,
             apply_restart,
             runtime_installed,
             runtime_install,
@@ -1740,18 +1791,17 @@ pub fn run() -> tauri::Result<()> {
             site_open_folder,
             site_open_terminal,
             site_line,
+            site_set_dirs,
+            site_set_https,
+            site_detect,
             site_remove,
             hosts_status,
-            hosts_sync,
             trust_status,
-            trust_sync,
             trust_remove,
             system_setup,
             app_quit,
-            logs::logs_sources,
             logs::logs_tail,
             logs::logs_read,
-            logs::logs_open_folder,
             settings::settings_get,
             settings::settings_set,
             settings::autostart_set,

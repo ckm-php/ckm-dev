@@ -1,12 +1,9 @@
-import type { LogChunk, LogLevel, LogLine, LogSource } from '../bridge';
+import type { LogChunk, LogLine } from '../bridge';
 
-/** The most lines the page keeps; older ones drop off the top. */
+/** The most lines a log view keeps; older ones drop off the top. */
 export const MAX_LINES = 2000;
-/** How often Follow asks for new lines while the page is visible. */
+/** How often Follow asks for new lines while the view is visible. */
 export const FOLLOW_MS = 2000;
-
-/** The level filter: every line, warnings and errors, or errors only. */
-export type LevelFilter = 'all' | 'warning' | 'error';
 
 /** A line with a key that stays the same while it is shown. */
 export interface ShownLine extends LogLine {
@@ -64,61 +61,7 @@ export function appendChunk(view: LogView, chunk: LogChunk): LogView {
   });
 }
 
-function matchesLevel(level: LogLevel | null, filter: LevelFilter): boolean {
-  switch (filter) {
-    case 'all':
-      return true;
-    case 'warning':
-      return level === 'error' || level === 'warning';
-    case 'error':
-      return level === 'error';
-  }
-}
-
-/** The lines the filter and the search (any case) let through. */
-export function filterLines(lines: ShownLine[], level: LevelFilter, search: string): ShownLine[] {
-  const needle = search.trim().toLowerCase();
-  if (level === 'all' && needle === '') return lines;
-  return lines.filter(
-    (line) =>
-      matchesLevel(line.level, level) &&
-      (needle === '' || line.text.toLowerCase().includes(needle)),
-  );
-}
-
-export interface SourceGroup {
-  label: string;
-  sources: LogSource[];
-}
-
-/** The list's groups in the reader's order: the engine and services, then the sites. */
-export function groupSources(sources: LogSource[]): SourceGroup[] {
-  const groups: SourceGroup[] = [
-    {
-      label: 'Engine and services',
-      sources: sources.filter((s) => s.kind === 'engine' || s.kind === 'service'),
-    },
-    {
-      label: 'Sites',
-      sources: sources.filter((s) => s.kind === 'site_access' || s.kind === 'site_error'),
-    },
-  ];
-  return groups.filter((group) => group.sources.length > 0);
-}
-
 /** A site's access or error log id. */
 export function siteLogId(slug: string, which: 'access' | 'error'): string {
   return `site:${slug}:${which}`;
-}
-
-/** The log of a PHP line's FPM service (`8.5` → `service:php-8-5`), where PHP's own errors go. */
-export function phpLogId(line: string): string {
-  return `service:php-${line.split('.').join('-')}`;
-}
-
-/** A file size for the list: `512 B`, `1.5 KB`, `2.3 MB`. */
-export function formatSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }

@@ -7,6 +7,9 @@
 //!   and writes its [`Descriptor`].
 //! - [`payload`]: measures the downloaded release files and turns them into
 //!   the unsigned catalog payload, and reads a payload file back.
+//! - [`notes`]: the release notes files, `catalog/notes/<name>-<version>.txt`,
+//!   that `payload build --notes` puts into the payload and `notes check`
+//!   checks.
 //! - [`assets`]: checks a payload against the downloaded release files.
 //! - [`key`]: reads the owner's signing key (Linux and macOS only, never in
 //!   CI) and reports what it is.
@@ -29,6 +32,7 @@ use serde::{Deserialize, Serialize};
 pub mod assets;
 pub mod key;
 pub mod lock;
+pub mod notes;
 pub mod pack;
 pub mod payload;
 pub mod sign;

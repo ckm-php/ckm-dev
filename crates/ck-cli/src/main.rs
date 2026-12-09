@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use ck_core::{Error, Paths, Result, branding, supervisor};
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 
 mod commands;
 mod output;
@@ -36,6 +36,13 @@ enum Command {
     },
     /// Stop a service, starting the supervisor first if needed.
     Stop {
+        service: String,
+        #[command(flatten)]
+        flag: JsonFlag,
+    },
+    /// Stop a service, then start it again, starting the supervisor first
+    /// if needed.
+    Restart {
         service: String,
         #[command(flatten)]
         flag: JsonFlag,
@@ -180,13 +187,13 @@ struct JsonFlag {
 
 #[derive(Subcommand)]
 enum SiteCommand {
-    /// List the sites, each with its domain, line and web root.
+    /// List the sites, each with its domain, line, folders and HTTPS.
     List(JsonFlag),
     /// Add a site. `--php` defaults to the newest installed PHP line.
     /// Everything it needs is rendered at the next supervisor start.
     Add {
         slug: String,
-        /// The site's web root: an existing folder outside CK Dev's own
+        /// The site directory: an existing folder outside CK Dev's own
         /// data folder.
         root: PathBuf,
         /// The PHP minor line the site is served on ("8.5").
@@ -196,6 +203,33 @@ enum SiteCommand {
         /// (Laravel/Symfony style).
         #[arg(long)]
         front_controller: bool,
+        /// The running directory: the folder inside the site directory
+        /// that is served ("public"). Default: the site directory itself.
+        #[arg(long)]
+        web_dir: Option<String>,
+        /// Serve the site over HTTP only, with no certificate.
+        #[arg(long)]
+        no_https: bool,
+        #[command(flatten)]
+        flag: JsonFlag,
+    },
+    /// Change a site's directory and, with --web-dir, its running directory;
+    /// both must exist.
+    Dir {
+        slug: String,
+        /// The site directory.
+        root: PathBuf,
+        /// The running directory inside it. Default: the one the site
+        /// already has; `--web-dir ''` serves the site directory itself.
+        #[arg(long)]
+        web_dir: Option<String>,
+        #[command(flatten)]
+        flag: JsonFlag,
+    },
+    /// Turn a site's HTTPS on or off. Off never removes the local CA.
+    Https {
+        slug: String,
+        state: Switch,
         #[command(flatten)]
         flag: JsonFlag,
     },
@@ -212,6 +246,13 @@ enum SiteCommand {
         #[command(flatten)]
         flag: JsonFlag,
     },
+}
+
+/// `on` or `off`, for `ck site https`.
+#[derive(Clone, Copy, ValueEnum)]
+enum Switch {
+    On,
+    Off,
 }
 
 #[derive(Subcommand)]
@@ -237,7 +278,9 @@ impl Command {
     fn json(&self) -> bool {
         match self {
             Self::Status(flag) | Self::Paths(flag) | Self::Apply(flag) => flag.json,
-            Self::Start { flag, .. } | Self::Stop { flag, .. } => flag.json,
+            Self::Start { flag, .. } | Self::Stop { flag, .. } | Self::Restart { flag, .. } => {
+                flag.json
+            }
             Self::Supervisor { command } => match command {
                 SupervisorCommand::Stop(flag) => flag.json,
                 SupervisorCommand::Run { .. } => false,
@@ -245,6 +288,8 @@ impl Command {
             Self::Site { command } => match command {
                 SiteCommand::List(flag)
                 | SiteCommand::Add { flag, .. }
+                | SiteCommand::Dir { flag, .. }
+                | SiteCommand::Https { flag, .. }
                 | SiteCommand::Line { flag, .. }
                 | SiteCommand::Remove { flag, .. } => flag.json,
             },
@@ -313,6 +358,9 @@ async fn dispatch(command: Command, paths: Paths) -> Result<()> {
         Command::Apply(flag) => commands::apply(&paths, flag.json).await,
         Command::Start { service, flag } => commands::start(&paths, &service, flag.json).await,
         Command::Stop { service, flag } => commands::stop(&paths, &service, flag.json).await,
+        Command::Restart { service, flag } => {
+            commands::restart_service(&paths, &service, flag.json).await
+        }
         Command::Supervisor { command } => match command {
             SupervisorCommand::Stop(flag) => commands::supervisor_stop(&paths, flag.json).await,
             SupervisorCommand::Run { .. } => commands::supervisor_run(paths).await,
@@ -325,15 +373,30 @@ async fn dispatch(command: Command, paths: Paths) -> Result<()> {
                 root,
                 php,
                 front_controller,
+                web_dir,
+                no_https,
                 flag,
             } => commands::site_add(
                 paths,
-                &slug,
-                &root,
-                php.as_deref(),
-                front_controller,
+                commands::NewSite {
+                    slug: &slug,
+                    root: &root,
+                    php_line: php.as_deref(),
+                    front_controller,
+                    web_dir: web_dir.unwrap_or_default(),
+                    https: !no_https,
+                },
                 flag.json,
             ),
+            SiteCommand::Dir {
+                slug,
+                root,
+                web_dir,
+                flag,
+            } => commands::site_dir(paths, &slug, root, web_dir, flag.json),
+            SiteCommand::Https { slug, state, flag } => {
+                commands::site_https(paths, &slug, matches!(state, Switch::On), flag.json)
+            }
             SiteCommand::Line { slug, line, flag } => {
                 commands::site_line(paths, &slug, &line, flag.json)
             }
@@ -409,7 +472,7 @@ async fn dispatch(command: Command, paths: Paths) -> Result<()> {
 mod tests {
     use clap::Parser as _;
 
-    use super::{Cli, Command};
+    use super::{Cli, Command, SiteCommand, Switch};
     use crate::commands::{Confirm, confirmation};
 
     #[test]
@@ -447,6 +510,65 @@ mod tests {
                 .expect("parse PHP maintenance command");
             assert!(cli.command.json());
         }
+    }
+
+    #[test]
+    fn site_folder_https_and_restart_commands_parse() {
+        let cli = Cli::try_parse_from([
+            "ck",
+            "site",
+            "add",
+            "myapp",
+            "/srv/myapp",
+            "--web-dir",
+            "public",
+            "--no-https",
+        ])
+        .expect("parse site add");
+        let Command::Site {
+            command: SiteCommand::Add {
+                web_dir, no_https, ..
+            },
+        } = cli.command
+        else {
+            panic!("site add was not parsed");
+        };
+        assert_eq!((web_dir.as_deref(), no_https), (Some("public"), true));
+
+        let cli = Cli::try_parse_from(["ck", "site", "https", "myapp", "off", "--json"])
+            .expect("parse site https");
+        assert!(cli.command.json());
+        assert!(matches!(
+            cli.command,
+            Command::Site {
+                command: SiteCommand::Https {
+                    state: Switch::Off,
+                    ..
+                }
+            }
+        ));
+        assert!(Cli::try_parse_from(["ck", "site", "https", "myapp", "maybe"]).is_err());
+
+        let cli = Cli::try_parse_from(["ck", "site", "dir", "myapp", "/srv/myapp"])
+            .expect("parse site dir");
+        assert!(matches!(
+            cli.command,
+            Command::Site {
+                command: SiteCommand::Dir { web_dir: None, .. }
+            }
+        ));
+        let cli =
+            Cli::try_parse_from(["ck", "site", "dir", "myapp", "/srv/myapp", "--web-dir", ""])
+                .expect("parse site dir with an empty running directory");
+        assert!(matches!(
+            cli.command,
+            Command::Site {
+                command: SiteCommand::Dir { web_dir: Some(ref dir), .. }
+            } if dir.is_empty()
+        ));
+
+        let cli = Cli::try_parse_from(["ck", "restart", "nginx"]).expect("parse restart");
+        assert!(matches!(cli.command, Command::Restart { .. }));
     }
 
     #[test]

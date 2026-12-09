@@ -219,6 +219,41 @@ where
     Ok(Around { work, restart })
 }
 
+/// Restarts one service: stop, then start (`ck restart <service>`, the
+/// runtime dialog's Restart). The supervisor records the stop as the
+/// user's, so a start that then fails would drop the service from the ones
+/// to bring back at the next launch; in that case the list is put back
+/// exactly as it was. A restart that runs keeps the supervisor's record.
+pub async fn restart_service<S>(
+    session: &mut S,
+    paths: &Paths,
+    service: &str,
+) -> Result<ServiceStatus>
+where
+    S: Session + ?Sized,
+{
+    let before = desired::snapshot(paths)?;
+    let outcome = match session.stop_service(service).await {
+        Ok(_) => session.start_service(service).await,
+        Err(error) => Err(error),
+    };
+    if matches!(&outcome, Ok(status) if status.state == ServiceState::Running) {
+        return outcome;
+    }
+    match desired::restore(paths, before) {
+        Ok(()) => outcome,
+        Err(error) => {
+            let problem = format!(
+                "the services to bring back at the next launch could not be put back: {error}"
+            );
+            Err(Error::Internal(match outcome {
+                Ok(_) => problem,
+                Err(work) => format!("{work}; {problem}"),
+            }))
+        }
+    }
+}
+
 /// Updates `name` to `version` in place, keeping the new version only when
 /// the slot's service reaches `Running` on it.
 ///
@@ -1785,6 +1820,45 @@ mod tests {
                 std::fs::read(profile.paths.desired_services_file()).unwrap(),
                 desired,
                 "the update put the services to bring back back exactly"
+            );
+        });
+    }
+
+    /// A restart whose start fails keeps the service in the list to bring
+    /// back at the next launch; a restart that runs leaves the list as the
+    /// supervisor wrote it.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_restart_keeps_the_service_to_bring_back() {
+        block_on(async {
+            let profile = Profile::new();
+            crate::layout::ensure(&profile.paths).unwrap();
+            let desired = b"{\"version\":1,\"running\":[\"nginx\"]}\n";
+            std::fs::write(profile.paths.desired_services_file(), desired).unwrap();
+            let mut fake = Fake::new(&["nginx", "php-8-5"])
+                .running(&["nginx"])
+                .failing(&["nginx"])
+                .recording(&profile.paths);
+
+            let err = restart_service(&mut fake, &profile.paths, "nginx")
+                .await
+                .unwrap_err();
+            assert!(matches!(err, Error::StartFailed { .. }), "{err:?}");
+            assert_eq!(
+                std::fs::read(profile.paths.desired_services_file()).unwrap(),
+                desired
+            );
+
+            let status = restart_service(&mut fake, &profile.paths, "php-8-5")
+                .await
+                .unwrap();
+            assert_eq!(status.state, ServiceState::Running);
+            assert_eq!(
+                desired::load(&profile.paths).unwrap().unwrap(),
+                [
+                    ServiceId::new("nginx").unwrap(),
+                    ServiceId::new("php-8-5").unwrap()
+                ]
             );
         });
     }

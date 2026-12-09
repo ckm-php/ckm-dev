@@ -13,8 +13,9 @@ const SIZES = [
   { name: '800', width: 800, height: 560 },
 ] as const;
 
-// A long project path, to see how rows wrap or truncate.
-const LONG_ROOT = '/home/you/code/clients/acme-corporation/projects/customer-portal-v2/public';
+// A long site directory, to see how rows wrap or truncate.
+const LONG_ROOT = '/home/you/code/clients/acme-corporation/projects/customer-portal-v2';
+const LONG_SITE = 'customer-portal-v2';
 
 async function dismissToasts(page: Page) {
   const region = page.getByRole('region', { name: 'Notifications' });
@@ -24,32 +25,56 @@ async function dismissToasts(page: Page) {
 }
 
 async function startEngine(page: Page) {
-  await page.goto('/#/services');
-  await page.getByRole('button', { name: 'Start all services' }).click();
-  await expect(page.getByRole('region', { name: 'nginx' })).toContainText('Running');
+  await page.goto('/#/dashboard');
+  await page.getByRole('switch', { name: /CK Dev engine/ }).click();
+  await expect(page.getByText('Port 8900')).toBeVisible();
 }
 
 /** Runs the Add site flow on a long folder path and waits for its Open button. */
 async function runAddSite(page: Page) {
   await page.goto('/#/sites?add');
   const form = page.getByRole('region', { name: 'Add a site' });
-  await form.getByLabel('Project folder').fill(LONG_ROOT);
-  await expect(form.getByLabel('Name')).toHaveValue('customer-portal-v2');
+  await form.getByRole('textbox', { name: /^Site directory/ }).fill(LONG_ROOT);
+  await expect(form.getByLabel('Name')).toHaveValue(LONG_SITE);
   await form.getByRole('button', { name: 'Add site' }).click();
   await expect(
     page
       .getByRole('region', { name: 'Add site progress' })
-      .getByRole('button', { name: 'Open customer-portal-v2.test' }),
+      .getByRole('button', { name: `Open ${LONG_SITE}.test` }),
   ).toBeVisible();
 }
 
 async function addSite(page: Page) {
   await runAddSite(page);
   await page.getByRole('button', { name: 'Done' }).click();
-  await expect(page.getByRole('region', { name: 'Your sites' })).toContainText(
-    'customer-portal-v2.test',
-  );
+  await expect(page.getByRole('region', { name: 'Your sites' })).toContainText(`${LONG_SITE}.test`);
   await dismissToasts(page);
+}
+
+/** A site's details on one tab, after adding it. */
+function siteTab(tab: string, ready: (page: Page) => Promise<void>) {
+  return async (page: Page) => {
+    await addSite(page);
+    await page.goto(`/#/sites/${LONG_SITE}?tab=${tab}`);
+    await expect(page.getByRole('heading', { level: 1, name: `${LONG_SITE}.test` })).toBeVisible();
+    await ready(page);
+  };
+}
+
+/** The runtime dialog of `slot` on one tab, with the engine running. */
+function runtimeTab(
+  slot: string,
+  title: string,
+  tab: string,
+  ready: (page: Page) => Promise<void>,
+) {
+  return async (page: Page) => {
+    await startEngine(page);
+    await page.goto(`/#/runtimes/${slot}?tab=${tab}`);
+    const dialog = page.getByRole('dialog', { name: title });
+    await expect(dialog.getByRole('tab', { selected: true })).toBeVisible();
+    await ready(page);
+  };
 }
 
 /** Each state: how to reach it, and an optional second shot scrolled to the bottom. */
@@ -67,11 +92,6 @@ const STATES: { name: string; scrolled?: boolean; setup: (page: Page) => Promise
     setup: async (page) => {
       await startEngine(page);
       await dismissToasts(page);
-      await page
-        .getByRole('navigation', { name: 'Main' })
-        .getByRole('link', { name: 'Dashboard' })
-        .click();
-      await expect(page.getByText('Port 8900')).toBeVisible();
       // Keyboard focus on the Sites row, to see its focus ring.
       await page.getByRole('link', { name: /^Sites Projects/ }).focus();
       await page.keyboard.press('Shift+Tab');
@@ -87,6 +107,17 @@ const STATES: { name: string; scrolled?: boolean; setup: (page: Page) => Promise
     },
   },
   {
+    name: 'add-site-form',
+    scrolled: true,
+    setup: async (page) => {
+      await page.goto('/#/sites?add');
+      const form = page.getByRole('region', { name: 'Add a site' });
+      await form.getByRole('textbox', { name: /^Site directory/ }).fill(LONG_ROOT);
+      await form.getByRole('textbox', { name: /^Site directory/ }).blur();
+      await expect(form.getByLabel('Running directory')).toHaveValue('public');
+    },
+  },
+  {
     name: 'add-site-flow',
     setup: async (page) => {
       await runAddSite(page);
@@ -95,30 +126,31 @@ const STATES: { name: string; scrolled?: boolean; setup: (page: Page) => Promise
   },
   { name: 'sites-one', scrolled: true, setup: addSite },
   {
-    name: 'site-details',
+    name: 'site-overview',
     scrolled: true,
-    setup: async (page) => {
-      await addSite(page);
-      await page.getByRole('link', { name: 'customer-portal-v2.test' }).click();
-      await expect(
-        page.getByRole('heading', { level: 1, name: 'customer-portal-v2.test' }),
-      ).toBeVisible();
-      await expect(page.getByRole('region', { name: 'Repair' })).toContainText('Trusted');
-    },
+    setup: siteTab('overview', async (page) => {
+      await expect(page.getByRole('region', { name: 'Site' })).toBeVisible();
+    }),
   },
   {
-    name: 'services',
-    setup: async (page) => {
-      await startEngine(page);
-      await dismissToasts(page);
-    },
+    name: 'site-directories',
+    setup: siteTab('directories', async (page) => {
+      await expect(page.getByRole('region', { name: 'Directories' })).toBeVisible();
+    }),
   },
   {
-    name: 'services-stopped',
-    setup: async (page) => {
-      await page.goto('/#/services');
-      await expect(page.getByRole('button', { name: 'Start all services' })).toBeVisible();
-    },
+    name: 'site-ssl',
+    setup: siteTab('ssl', async (page) => {
+      await expect(page.getByRole('region', { name: 'SSL' })).toContainText('Trusted');
+    }),
+  },
+  {
+    name: 'site-logs',
+    setup: siteTab('logs', async (page) => {
+      await expect(page.getByRole('log', { name: `${LONG_SITE}.test requests` })).toContainText(
+        'GET',
+      );
+    }),
   },
   {
     name: 'runtimes-installed',
@@ -133,14 +165,56 @@ const STATES: { name: string; scrolled?: boolean; setup: (page: Page) => Promise
     setup: async (page) => {
       await page.goto('/#/runtimes');
       await page.getByRole('radio', { name: /All/ }).click();
-      await expect(page.getByRole('region', { name: 'mysql' })).toBeVisible();
+      await expect(
+        page.getByRole('region', { name: 'Runtimes' }).getByRole('listitem').filter({
+          hasText: 'MySQL',
+        }),
+      ).toBeVisible();
     },
   },
   {
-    name: 'logs',
+    name: 'runtime-service',
+    setup: runtimeTab('nginx', 'Nginx', 'service', async (page) => {
+      await expect(page.getByRole('dialog', { name: 'Nginx' })).toContainText('Running');
+    }),
+  },
+  {
+    name: 'runtime-logs',
+    setup: runtimeTab('nginx', 'Nginx', 'logs', async (page) => {
+      await expect(page.getByRole('log', { name: 'service:nginx log lines' })).toContainText(
+        'start worker processes',
+      );
+    }),
+  },
+  {
+    name: 'runtime-about',
+    setup: runtimeTab('php-8-5', 'PHP 8.5', 'about', async (page) => {
+      await expect(
+        page.getByRole('dialog', { name: 'PHP 8.5' }).getByRole('button', { name: 'Uninstall' }),
+      ).toBeVisible();
+    }),
+  },
+  {
+    name: 'update-notes',
     setup: async (page) => {
-      await page.goto('/#/logs');
-      await expect(page.getByRole('heading', { level: 1, name: 'Logs' })).toBeVisible();
+      await page.goto('/#/runtimes');
+      await page.getByRole('button', { name: 'Update to 8.5.14' }).click();
+      await expect(
+        page.getByRole('dialog', { name: 'Update to 8.5.14?' }).getByRole('heading', {
+          name: '8.5.14',
+          exact: true,
+        }),
+      ).toBeVisible();
+    },
+  },
+  {
+    name: 'update-no-notes',
+    setup: async (page) => {
+      await page.goto('/#/runtimes');
+      await page.getByRole('button', { name: 'Update (rebuild 2)' }).click();
+      await expect(page.getByRole('dialog', { name: 'Update (rebuild 2)?' })).toContainText(
+        'No change notes for this update.',
+      );
     },
   },
   {
@@ -149,6 +223,9 @@ const STATES: { name: string; scrolled?: boolean; setup: (page: Page) => Promise
     setup: async (page) => {
       await page.goto('/#/settings');
       await expect(page.getByRole('heading', { level: 1, name: 'Settings' })).toBeVisible();
+      await expect(page.getByRole('region', { name: 'System integration' })).toContainText(
+        /Ready|Needs repair/,
+      );
     },
   },
   {
@@ -175,19 +252,27 @@ const STATES: { name: string; scrolled?: boolean; setup: (page: Page) => Promise
   {
     name: 'dialog',
     setup: async (page) => {
-      await page.goto('/#/runtimes');
+      await page.goto('/#/runtimes/nginx?tab=about');
       await page
-        .getByRole('region', { name: 'nginx' })
+        .getByRole('dialog', { name: 'Nginx' })
         .getByRole('button', { name: 'Uninstall' })
         .click();
-      await expect(page.getByRole('dialog', { name: /^Uninstall nginx/ })).toBeVisible();
+      await expect(page.getByRole('dialog', { name: /^Uninstall Nginx/ })).toBeVisible();
     },
   },
   {
     name: 'toast',
     setup: async (page) => {
-      await startEngine(page);
-      await expect(page.getByRole('status').filter({ hasText: 'Services started.' })).toBeVisible();
+      await page.goto('/#/runtimes/nginx');
+      await page
+        .getByRole('dialog', { name: 'Nginx' })
+        .getByRole('button', { name: 'Start', exact: true })
+        .click();
+      await page
+        .getByRole('dialog', { name: 'Nginx' })
+        .getByRole('button', { name: 'Close' })
+        .click();
+      await expect(page.getByRole('status').filter({ hasText: 'Nginx started.' })).toBeVisible();
     },
   },
 ];

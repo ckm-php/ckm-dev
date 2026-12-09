@@ -11,15 +11,16 @@ use crate::Result;
 use crate::paths::Paths;
 use crate::site::Site;
 
-/// Issues the local CA and every site's certificate.
+/// Issues the local CA and the certificates of the sites that serve HTTPS.
 ///
 /// The provider runs once per supervisor start, on the start path only:
 /// never on a client command, never in the background. A failure refuses
 /// the start (fail closed) — a supervisor that serves HTTPS blocks naming
 /// missing files is worse than no supervisor.
 pub trait CertProvider: Send + Sync {
-    /// Ensures `<data>/ca/` holds the CA, and every site in `sites` holds a
-    /// current certificate in `<data>/ca/sites/`, issuing what is missing
+    /// Ensures `<data>/ca/` holds the CA, and every site in `sites` with
+    /// `https` on holds a current certificate in `<data>/ca/sites/` (a site
+    /// with `https` off is skipped), issuing what is missing
     /// and reissuing what is within thirty days of expiry. A corrupt site
     /// certificate is healed by reissuing it; a corrupt CA is an error,
     /// because a trust anchor must never rotate silently.

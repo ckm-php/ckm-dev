@@ -115,17 +115,18 @@ describe('the mock bridge sites and syncs', () => {
   });
 
   test('the hosts status follows the site list, not the lines', async () => {
-    await mockBridge.hostsSync();
+    await mockBridge.systemSetup();
     // A line change leaves the domains alone, so the block stays current.
     await mockBridge.siteLine('alpha', '8.5');
     expect((await mockBridge.hostsStatus()).status).toBe('current');
     // A new domain is a new hosts line: the block is out of date.
     await mockBridge.siteAdd('beta', '/mock/beta', '8.5', false);
     expect((await mockBridge.hostsStatus()).status).toBe('needs_sync');
-    expect((await mockBridge.hostsSync()).status).toBe('synced');
+    expect((await mockBridge.systemSetup()).hosts).toBe('synced');
     await mockBridge.siteRemove('beta');
     expect((await mockBridge.hostsStatus()).status).toBe('needs_sync');
-    await mockBridge.hostsSync();
+    await mockBridge.systemSetup();
+    await mockBridge.trustRemove();
   });
 
   test('a line without an installed runtime shows it', async () => {
@@ -144,9 +145,9 @@ describe('the mock bridge sites and syncs', () => {
     expect((await mockBridge.hostsStatus()).status).toBe('current');
     expect((await mockBridge.trustStatus()).status).toBe('current');
     expect((await mockBridge.systemSetup()).elevated).toBe(false);
-    await mockBridge.trustRemove();
     await mockBridge.siteRemove('gamma');
-    await mockBridge.hostsSync();
+    await mockBridge.systemSetup();
+    await mockBridge.trustRemove();
   });
 
   test('Start all starts the PHP line a site needs', async () => {
@@ -156,9 +157,9 @@ describe('the mock bridge sites and syncs', () => {
     await mockBridge.stopAll();
   });
 
-  test('removal takes the site out and the trust sync round-trips', async () => {
+  test('removal takes the site out and the trust setup round-trips', async () => {
     expect((await mockBridge.trustStatus()).status).toBe('not_installed');
-    expect((await mockBridge.trustSync()).status).toBe('synced');
+    expect((await mockBridge.systemSetup()).trust).toBe('synced');
     expect((await mockBridge.trustStatus()).status).toBe('current');
     expect((await mockBridge.trustRemove()).status).toBe('removed');
     expect((await mockBridge.trustStatus()).status).toBe('not_installed');
@@ -169,7 +170,7 @@ describe('the mock bridge sites and syncs', () => {
 });
 
 describe('the mock catalog and one-click actions', () => {
-  test('the catalog marks what is installed and selected, and names the nginx update', async () => {
+  test('the catalog marks what is installed and selected, and names each update', async () => {
     const listing = await mockBridge.catalog();
     expect(listing).not.toBeNull();
     const rows = listing!.runtimes;
@@ -181,9 +182,29 @@ describe('the mock catalog and one-click actions', () => {
       installed: true,
       selected: true,
     });
-    expect(listing!.updates).toEqual([
-      { name: 'nginx', installed: '1.30.8-ck1', newest: '1.30.8-ck2', newest_installed: false },
+    expect(rows.find((row) => row.version === '1.30.8-ck2')).toMatchObject({
+      upstream: '1.30.8',
+      build: 2,
+    });
+    expect(listing!.updates).toMatchObject([
+      {
+        name: 'php',
+        installed: '8.5.13-ck1',
+        newest: '8.5.14-ck1',
+        newest_installed: false,
+        kind: 'upstream',
+        changes: [{ version: '8.5.14-ck1', upstream: '8.5.14', build: 1 }],
+      },
+      {
+        name: 'nginx',
+        installed: '1.30.8-ck1',
+        newest: '1.30.8-ck2',
+        newest_installed: false,
+        kind: 'rebuild',
+        changes: [{ version: '1.30.8-ck2', notes: null }],
+      },
     ]);
+    expect(listing!.updates[0].changes[0].notes).toContain('security release');
   });
 
   test('apply restart brings back exactly the running services', async () => {

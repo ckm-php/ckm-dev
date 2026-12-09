@@ -12,6 +12,7 @@
 #
 #   gh workflow run "PHP publish" -R <owner>/<repo> -f run_id=<id> -f commit=<40 hex>
 name: PHP publish
+run-name: PHP publish ${{ inputs.request }}
 
 on:
   workflow_dispatch:
@@ -24,6 +25,10 @@ on:
         description: Its commit (40 hex); must be this workflow's own commit on main
         required: true
         type: string
+      request:
+        description: Release command nonce (optional)
+        type: string
+        default: ''
 
 permissions: {}
 

@@ -53,13 +53,12 @@ CK Dev for Linux x86_64 (Ubuntu 24.04 and other Debian-based systems).
 App releases are tagged `v<version>` (plain semver, Q1). The workflow builds, checks, install-tests, attests and creates a **draft**. It never publishes. Publishing is your click.
 
 1. In the release commit, bump the workspace version in `Cargo.toml` (for example to `1.0.0`). Then run `cargo update --workspace` so `Cargo.lock` carries the new version, because every build step runs with `--locked`. Commit both files and push to `main`.
-2. Dispatch the build: `gh workflow run "Desktop build" -R ckm-php/ckm-dev --ref main -f release=true`.
-   - With `release=false` (the default), the run builds and install-tests only.
+2. Run `./release.sh desktop --release` from a clean `main` checkout (D34). It dispatches Desktop build with `release=true`, waits, and checks the draft `v<version>`. `./release.sh desktop` alone is the test mode (`release=false`: build and install test only), and `./release.sh status` shows where the job is. Run `./release.sh desktop --release` once more right before you publish: it checks the draft again, so a changed asset is caught (only while `main` is still at the build commit).
    - The `release` job runs only on `main`. It refuses when a release, draft or tag `v<version>` already exists. It needs the `release` environment to hold `RELEASE_GATE=armed`, the same as the runtime publish jobs.
-3. Read the `install-test` job, then approve the `release` job in the `release` environment.
-4. Check the draft in GitHub Releases:
+3. The `release` environment has no required reviewer (D27), so the `release` job follows the install test by itself. Read the `install-test` job's result.
+4. The command has already checked the draft; check it yourself in GitHub Releases too:
    - It holds exactly `ck-dev_<version>_amd64.deb` and `SHA256SUMS`.
    - `sha256sum --check SHA256SUMS` passes.
    - `gh attestation verify ck-dev_<version>_amd64.deb --repo ckm-php/ckm-dev --signer-workflow ckm-php/ckm-dev/.github/workflows/desktop-build.yml` passes.
-5. Edit the draft, tick **Set as the latest release**, then publish it. Publishing creates the tag. The app's update notice reads the latest-release address, so a release that is not marked latest is never announced.
-6. If a run fails after creating the draft, its summary names the draft. Delete that draft by hand, but only while GitHub still labels it Draft, then dispatch again. Never delete a published release. A bad release gets a new version.
+5. Only you publish: edit the draft, tick **Set as the latest release**, then publish it. Publishing creates the tag. The app's update notice reads the latest-release address, so a release that is not marked latest is never announced.
+6. If a run fails after creating the draft, its summary names the draft. Delete that draft by hand, but only while GitHub still labels it Draft, then run the command again with `--retry`. Never delete a published release. A bad release gets a new version.

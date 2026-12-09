@@ -185,10 +185,20 @@ pub struct InstalledBody {
 pub struct SiteBody {
     pub slug: String,
     pub domain: String,
+    /// The site directory.
     pub root: String,
+    /// The running directory inside it, empty for the site directory
+    /// itself.
+    pub web_dir: String,
     pub php_line: String,
     pub php_installed: bool,
     pub front_controller: bool,
+    /// Whether the site answers over HTTPS too.
+    pub https: bool,
+    /// Why the site answers 503 "Folder missing" instead of being served;
+    /// absent when it is served.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folder_problem: Option<String>,
 }
 
 /// Body of `ck site list --json`.

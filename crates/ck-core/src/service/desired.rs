@@ -4,10 +4,11 @@
 //! - **Who writes it:** the supervisor. A start that reaches `Running`
 //!   adds the service; a stop that succeeds removes it. Shutdown's stop of
 //!   every service, Apply & restart and runtime actions never touch it, so
-//!   the file survives them and a reboot. The one other writer is an
-//!   update's check (`restart::update_in_place`), which puts back the exact
-//!   bytes it found ([`snapshot`], [`restore`]), because the check's start
-//!   and stop are not the user's.
+//!   the file survives them and a reboot. Two callers put back the exact
+//!   bytes they found ([`snapshot`], [`restore`]): an update's check
+//!   (`restart::update_in_place`), because the check's start and stop are
+//!   not the user's, and a restart whose start failed
+//!   (`restart::restart_service`), because the user still wants it.
 //! - **What it means:** a missing file is a first run (`None`); an empty
 //!   list is a user who stopped everything (`Some(empty)`). The app starts
 //!   the list at launch, or what the sites need when there is no file.

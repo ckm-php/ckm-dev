@@ -9,6 +9,7 @@
 # The weekly run also fails when fewer than 21 days of the catalog's lifetime
 # are left (CK_PUBLISHED_MIN_DAYS).
 name: Catalog check
+run-name: Catalog check ${{ inputs.request }}
 
 on:
   workflow_dispatch:
@@ -18,6 +19,10 @@ on:
         type: choice
         options: [probe, fetch, run]
         default: probe
+      request:
+        description: Release command nonce (optional)
+        type: string
+        default: ''
   schedule:
     - cron: '17 6 * * 1'
 

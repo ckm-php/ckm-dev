@@ -5,8 +5,10 @@
 //! - T3 packs a small fixture tree. Nothing installed is run.
 //! - T4 (`#[ignore]`, CI only) installs a real PHP build, named by
 //!   `CK_PHP_ARCHIVE` and `CK_PHP_DESCRIPTOR`, into a path with a space, then
-//!   runs it from there with a cleared environment (`support/php.rs`). It
-//!   refuses to run unless `CI` or `GITHUB_ACTIONS` is set.
+//!   runs it from there with a cleared environment (`support/php.rs`). Then
+//!   it generates the profile's configs through ck-core and checks that
+//!   `php -c <the generated ini> -m` lists the build's default extensions.
+//!   It refuses to run unless `CI` or `GITHUB_ACTIONS` is set.
 //!
 //! Debug builds on Linux and macOS only: the policy of a release build
 //! refuses plain HTTP to loopback, and `pack` runs on Unix only.
@@ -23,15 +25,16 @@ use std::env;
 use std::fs::{self, DirBuilder, Permissions};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process;
+use std::process::{self, Command};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ck_core::catalog::refresh;
 use ck_core::catalog::schema::{Platform, RuntimeName, RuntimeVersion};
 use ck_core::catalog::trust::{SIGNING_CONTEXT, Trust};
+use ck_core::config;
 use ck_core::download::policy::TransportPolicy;
-use ck_core::install::{InstallOutcome, install};
+use ck_core::install::{self, InstallOutcome, install};
 use ck_core::layout;
 use ck_core::paths::{Paths, Profile};
 use ck_net::HttpTransport;
@@ -127,6 +130,67 @@ fn a_real_php_archive_installs_into_a_path_with_a_space_and_runs_there() {
 
     let patch = descriptor.version.as_str().split('-').next().unwrap();
     php::check_installed(&dir, patch, env::var_os("CK_PHP_SMOKE").as_deref());
+
+    // The ini the app's PHP-FPM starts with loads the default set alone.
+    let paths = profile(root.path());
+    let installed = install::installed(&paths).unwrap();
+    config::generate(&paths, &installed, &[]).unwrap();
+    let line: Vec<&str> = patch.splitn(3, '.').take(2).collect();
+    let ini = paths
+        .config_dir()
+        .join(format!("php-{}.ini", line.join(".")));
+    check_default_extensions(&dir, &ini);
+}
+
+/// Runs `bin/php -c <ini> -m` from `root` with an empty environment except
+/// `PATH`, and checks that it starts cleanly and lists every default
+/// extension the build's `ck-runtime.json` names.
+fn check_default_extensions(root: &Path, ini: &Path) {
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join("ck-runtime.json")).unwrap()).unwrap();
+    let defaults: Vec<&str> = manifest["extensions"]["default"]
+        .as_array()
+        .expect("the manifest lists the default extensions")
+        .iter()
+        .map(|name| name.as_str().unwrap())
+        .collect();
+    assert!(
+        !defaults.is_empty(),
+        "the manifest lists no default extension"
+    );
+
+    let output = Command::new(root.join("bin").join("php"))
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .current_dir(root)
+        .arg("-c")
+        .arg(ini)
+        .arg("-m")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && !format!("{stdout}{stderr}").contains("PHP Startup"),
+        "php -c {} -m: {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        ini.display(),
+        output.status
+    );
+    // As the smoke test reads `-m`: lower case, opcache by its module name.
+    let listed: Vec<String> = stdout
+        .lines()
+        .map(|line| match line {
+            "Zend OPcache" => "opcache".to_owned(),
+            line => line.to_lowercase(),
+        })
+        .collect();
+    for name in defaults {
+        assert!(
+            listed.iter().any(|listed| listed == name),
+            "{name} is not loaded by {}:\n{stdout}",
+            ini.display()
+        );
+    }
 }
 
 /// Builds a payload from `descriptor` under a loopback release prefix, signs
@@ -134,11 +198,7 @@ fn a_real_php_archive_installs_into_a_path_with_a_space_and_runs_there() {
 /// refreshes and installs in an isolated profile under `root`. Returns the
 /// version's folder and how long the install took.
 fn install_packed(root: &Path, archive: &Path, descriptor: &Descriptor) -> (PathBuf, Duration) {
-    let paths = Paths {
-        home: root.to_path_buf(),
-        data: root.join("data"),
-        profile: Profile::Isolated,
-    };
+    let paths = profile(root);
     layout::ensure(&paths).unwrap();
     // `refresh`, `install` and the payload's URL check share this policy.
     let policy = TransportPolicy::current(paths.profile);
@@ -154,6 +214,7 @@ fn install_packed(root: &Path, archive: &Path, descriptor: &Descriptor) -> (Path
         prefix: &prefix,
         sequence: 1,
         expires,
+        notes: None,
     };
     let payload_path = root.join("payload.json");
     payload::write(
@@ -196,6 +257,15 @@ fn install_packed(root: &Path, archive: &Path, descriptor: &Descriptor) -> (Path
     let took = started.elapsed();
     assert_eq!(outcome, InstallOutcome::Installed(dir.clone()));
     (dir, took)
+}
+
+/// The isolated profile under `root` that [`install_packed`] installs into.
+fn profile(root: &Path) -> Paths {
+    Paths {
+        home: root.to_path_buf(),
+        data: root.join("data"),
+        profile: Profile::Isolated,
+    }
 }
 
 fn required_path(name: &str) -> PathBuf {

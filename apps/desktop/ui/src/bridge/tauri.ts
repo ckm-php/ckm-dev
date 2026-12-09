@@ -8,7 +8,6 @@ import type {
   CatalogListing,
   InstallResult,
   LogChunk,
-  LogSource,
   PathsInfo,
   PortInfo,
   RuntimeChange,
@@ -16,6 +15,7 @@ import type {
   SettingsInfo,
   Settings,
   SetupResult,
+  SiteDetect,
   SiteInfo,
   StatusInfo,
   SyncInfo,
@@ -32,6 +32,7 @@ export const tauriBridge: Bridge = {
   stopAll: () => invoke<StatusInfo>('services_stop_all'),
   startService: (id) => invoke<ServiceInfo>('service_start', { service: id }),
   stopService: (id) => invoke<ServiceInfo>('service_stop', { service: id }),
+  restartService: (id) => invoke<ServiceInfo>('service_restart', { service: id }),
   installed: () => invoke<InstalledInfo[]>('runtime_installed'),
   catalog: () => invoke<CatalogListing | null>('catalog_available'),
   refreshCatalog: () => invoke<CatalogListing>('catalog_refresh'),
@@ -41,14 +42,17 @@ export const tauriBridge: Bridge = {
     invoke<RuntimeChange>('runtime_uninstall', { name, version }),
   applyRestart: () => invoke<ApplyResult>('apply_restart'),
   sites: () => invoke<SiteInfo[]>('sites_list'),
-  siteAdd: (slug, root, php, frontController) =>
-    invoke<SiteInfo>('site_add', { slug, root, php, frontController }),
-  siteScaffold: (slug, root, php, frontController) =>
-    invoke<SiteInfo>('site_scaffold', { slug, root, php, frontController }),
+  siteAdd: (slug, root, php, frontController, webDir = '', https = true) =>
+    invoke<SiteInfo>('site_add', { slug, root, php, frontController, webDir, https }),
+  siteScaffold: (slug, root, php, frontController, webDir = '', https = true) =>
+    invoke<SiteInfo>('site_scaffold', { slug, root, php, frontController, webDir, https }),
   siteOpen: (slug) => invoke<string>('site_open', { slug }),
   siteOpenFolder: (slug) => invoke<void>('site_open_folder', { slug }),
   siteOpenTerminal: (slug) => invoke<void>('site_open_terminal', { slug }),
   siteLine: (slug, line) => invoke<SiteInfo>('site_line', { slug, line }),
+  siteSetDirs: (slug, root, webDir) => invoke<SiteInfo>('site_set_dirs', { slug, root, webDir }),
+  siteSetHttps: (slug, https) => invoke<SiteInfo>('site_set_https', { slug, https }),
+  siteDetect: (root) => invoke<SiteDetect>('site_detect', { root }),
   siteRemove: (slug) => invoke<SyncInfo>('site_remove', { slug }),
   pickFolder: async () => {
     const picked = await open({
@@ -59,15 +63,11 @@ export const tauriBridge: Bridge = {
     return typeof picked === 'string' ? picked : null;
   },
   hostsStatus: () => invoke<SyncInfo>('hosts_status'),
-  hostsSync: () => invoke<SyncInfo>('hosts_sync'),
   trustStatus: () => invoke<TrustInfo>('trust_status'),
-  trustSync: () => invoke<SyncInfo>('trust_sync'),
   trustRemove: () => invoke<SyncInfo>('trust_remove'),
   systemSetup: () => invoke<SetupResult>('system_setup'),
-  logSources: () => invoke<LogSource[]>('logs_sources'),
   logTail: (id, maxBytes) => invoke<LogChunk>('logs_tail', { id, maxBytes }),
   logRead: (id, offset) => invoke<LogChunk>('logs_read', { id, offset }),
-  openLogFolder: () => invoke<void>('logs_open_folder'),
   settings: () => invoke<SettingsInfo>('settings_get'),
   saveSettings: (settings) => invoke<Settings>('settings_set', { settings }),
   setStartAtLogin: (enabled) => invoke<boolean>('autostart_set', { enabled }),

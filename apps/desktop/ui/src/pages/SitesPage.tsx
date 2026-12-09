@@ -1,18 +1,20 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { Bridge, InstalledInfo, SiteInfo } from '../bridge';
+import type { Bridge, InstalledInfo, SiteDetect, SiteInfo } from '../bridge';
 import {
+  Banner,
   Button,
   Card,
   EmptyState,
   ErrorBanner,
   ListRow,
   PageHeader,
+  StatusPill,
   StepList,
+  Switch,
   useToast,
 } from '../components';
 import { ChevronRight, ExternalLink, Folder, Globe, Plus, RotateCw } from '../components/icons';
-import { siteHref } from '../nav';
-import { siteLineText } from '../operation';
+import { pageHref, siteHref } from '../nav';
 import {
   createFlow,
   failedStep,
@@ -23,19 +25,21 @@ import {
 } from '../state/addSiteFlow';
 import { useAddSiteFlow, type AddSiteFlowStore } from '../state/addSiteFlowStore';
 import { mapError, type MappedError } from '../state/errorMap';
+import { integrationState, siteLineText } from '../state/repairText';
 import {
   defaultPhpLine,
+  detectedChoice,
   phpChoices,
   phpLineOf,
+  runningDirChoices,
   slugFromFolder,
   slugProblem,
   type PhpChoice,
 } from '../state/siteForm';
-import { RepairCard } from './RepairCard';
 
 interface SitesPageProps {
   bridge: Bridge;
-  /** `#/sites?add`: open the form and put focus on Choose folder. */
+  /** `#/sites?add`: open the form and put focus on Browse. */
   addRequested: boolean;
   /** The Add site flow, held by App so it outlives this page. */
   flowStore: AddSiteFlowStore;
@@ -50,9 +54,11 @@ function installedLines(installed: InstalledInfo[]): string[] {
 
 /**
  * The sites this profile serves, each linking to its details, and the
- * one-click Add site: choose a folder, press Add, and the flow saves the
- * site, installs what it lacks, sets up hosts and HTTPS and starts the
- * services, ending on an Open button.
+ * one-click Add site: choose a site directory (its running directory and
+ * routing are suggested), press Add, and the flow saves the site, installs
+ * what it lacks, sets up hosts and HTTPS and starts the services, ending on
+ * an Open button. A small banner points to Settings when the hosts file or
+ * the local CA needs repair.
  */
 export function SitesPage({ bridge, addRequested, flowStore }: SitesPageProps) {
   const toast = useToast();
@@ -65,8 +71,14 @@ export function SitesPage({ bridge, addRequested, flowStore }: SitesPageProps) {
   const [slugEdited, setSlugEdited] = useState(false);
   const [line, setLine] = useState('');
   const [frontController, setFrontController] = useState(false);
+  const [webDir, setWebDir] = useState('');
+  const [https, setHttps] = useState(true);
+  // The detect of the folder in the field; null until one answers for it.
+  const [detect, setDetect] = useState<SiteDetect | null>(null);
+  const [repair, setRepair] = useState(false);
   const { flow, busy: flowBusy, runs } = useAddSiteFlow(flowStore);
   const requestRef = useRef(0);
+  const detectRef = useRef(0);
   const chooseRef = useRef<HTMLButtonElement>(null);
 
   // Only the newest reply is applied, so a refresh already in flight cannot overwrite the list
@@ -102,8 +114,25 @@ export function SitesPage({ bridge, addRequested, flowStore }: SitesPageProps) {
     void refresh();
   }, [refresh, runs]);
 
+  // The trust read can take seconds, so the banner loads on its own and shows only once both
+  // reads have answered; a failed read shows nothing here (Settings has the full card).
+  useEffect(() => {
+    let live = true;
+    Promise.all([bridge.hostsStatus(), bridge.trustStatus()]).then(
+      ([hosts, trust]) => {
+        if (live) setRepair(integrationState(hosts.status, trust) === 'needs_repair');
+      },
+      () => {
+        if (live) setRepair(false);
+      },
+    );
+    return () => {
+      live = false;
+    };
+  }, [bridge, runs]);
+
   // `#/sites?add` opens the form (adjusted while rendering, not in an effect), then focus moves
-  // to Choose folder.
+  // to Browse.
   const [addSeen, setAddSeen] = useState(false);
   if (addRequested !== addSeen) {
     setAddSeen(addRequested);
@@ -116,16 +145,41 @@ export function SitesPage({ bridge, addRequested, flowStore }: SitesPageProps) {
     chooseRef.current?.focus();
   }, [addRequested, flowStore]);
 
+  // A new folder drops the last detect; its own answer, when it comes, preselects the running
+  // directory and the routing.
   const changeRoot = (value: string) => {
+    detectRef.current += 1;
     setRoot(value);
+    setDetect(null);
+    setWebDir('');
     if (!slugEdited) setSlug(slugFromFolder(value));
+  };
+
+  // Read-only, and only a hint: a folder that cannot be read leaves the form as it is.
+  const detectFolder = (folder: string) => {
+    const path = folder.trim();
+    if (path === '') return;
+    const request = ++detectRef.current;
+    bridge.siteDetect(path).then(
+      (found) => {
+        if (detectRef.current !== request) return;
+        const choice = detectedChoice(found);
+        setDetect(found);
+        setWebDir(choice.webDir);
+        setFrontController(choice.frontController);
+      },
+      () => {},
+    );
   };
 
   // The native dialog only chooses; validation stays in `ck_core::site`.
   const chooseFolder = async () => {
     try {
       const picked = await bridge.pickFolder();
-      if (picked !== null) changeRoot(picked);
+      if (picked !== null) {
+        changeRoot(picked);
+        detectFolder(picked);
+      }
     } catch (reason: unknown) {
       setError(mapError(reason));
     }
@@ -136,6 +190,10 @@ export function SitesPage({ bridge, addRequested, flowStore }: SitesPageProps) {
     setSlug('');
     setSlugEdited(false);
     setFrontController(false);
+    setWebDir('');
+    setHttps(true);
+    setDetect(null);
+    detectRef.current += 1;
   };
 
   // Started from the click only (never an effect); the store runs one flow at a time, so one
@@ -148,7 +206,15 @@ export function SitesPage({ bridge, addRequested, flowStore }: SitesPageProps) {
 
   const submit = (starter: boolean) => {
     runFrom(
-      createFlow({ slug: slug.trim(), root: root.trim(), phpLine: line, frontController, starter }),
+      createFlow({
+        slug: slug.trim(),
+        root: root.trim(),
+        phpLine: line,
+        frontController,
+        webDir,
+        https,
+        starter,
+      }),
     );
   };
 
@@ -176,7 +242,7 @@ export function SitesPage({ bridge, addRequested, flowStore }: SitesPageProps) {
     <>
       <PageHeader
         title="Sites"
-        subtitle="Each site answers at name.test, over HTTP and HTTPS."
+        subtitle="Each site answers at name.test."
         actions={
           !showForm &&
           flow === null && (
@@ -187,6 +253,17 @@ export function SitesPage({ bridge, addRequested, flowStore }: SitesPageProps) {
         }
       />
       {error && <ErrorBanner error={error} onDismiss={() => setError(null)} />}
+      {repair && sites !== null && sites.length > 0 && (
+        <Banner
+          kind="warning"
+          title="The hosts file or HTTPS needs repair"
+          actions={
+            <a className="btn btn-secondary btn-sm" href={pageHref('settings')}>
+              Open Settings
+            </a>
+          }
+        />
+      )}
 
       {flow && (
         <FlowCard
@@ -208,20 +285,38 @@ export function SitesPage({ bridge, addRequested, flowStore }: SitesPageProps) {
           >
             <div className="form-grid">
               <label className="field field-wide">
-                Project folder
+                Site directory
                 <span className="input-with-button">
                   <input
                     className="input"
                     value={root}
                     onChange={(event) => changeRoot(event.target.value)}
+                    onBlur={() => {
+                      if (detect === null) detectFolder(root);
+                    }}
                     placeholder="/home/you/code/myapp"
                     autoComplete="off"
                     spellCheck={false}
                   />
                   <Button ref={chooseRef} icon={Folder} onClick={() => void chooseFolder()}>
-                    Choose folder…
+                    Browse…
                   </Button>
                 </span>
+              </label>
+              <label className="field">
+                Running directory
+                <select
+                  className="input"
+                  value={webDir}
+                  onChange={(event) => setWebDir(event.target.value)}
+                >
+                  {runningDirChoices(detect?.subfolders ?? [], webDir).map((choice) => (
+                    <option key={choice.value} value={choice.value}>
+                      {choice.label}
+                    </option>
+                  ))}
+                </select>
+                <span className="field-hint">The folder the site serves, such as public.</span>
               </label>
               <label className="field">
                 Name
@@ -278,6 +373,14 @@ export function SitesPage({ bridge, addRequested, flowStore }: SitesPageProps) {
                 />
                 Route all requests to index.php (Laravel, Symfony)
               </label>
+              <div className="field-wide">
+                <Switch
+                  label="SSL"
+                  description="Also serve the site over HTTPS with a local certificate."
+                  checked={https}
+                  onChange={setHttps}
+                />
+              </div>
             </div>
             <div className="form-actions">
               <Button type="submit" variant="primary" icon={Plus} disabled={!canAdd}>
@@ -293,9 +396,8 @@ export function SitesPage({ bridge, addRequested, flowStore }: SitesPageProps) {
               )}
             </div>
             <p className="form-note">
-              Add installs what the site needs, sets up the hosts file and HTTPS (your password may
-              be asked for once) and starts the services. Create starter site also makes the folder
-              with a starter page.
+              Add installs what the site needs and starts it; your password may be asked for once.
+              Create starter site also makes the folder with a starter page.
             </p>
           </form>
         </Card>
@@ -309,13 +411,21 @@ export function SitesPage({ bridge, addRequested, flowStore }: SitesPageProps) {
                 key={site.slug}
                 icon={Globe}
                 title={
-                  <a className="row-link" href={siteHref(site.slug)}>
-                    {site.domain}
-                  </a>
+                  <>
+                    <a className="row-link" href={siteHref(site.slug)}>
+                      {site.domain}
+                    </a>
+                    {site.folder_missing && (
+                      <>
+                        {' '}
+                        <StatusPill status="failed" label="Folder missing" />
+                      </>
+                    )}
+                  </>
                 }
                 subtitle={
                   <>
-                    <span className="mono">{site.root}</span> · {siteLineText(site)}
+                    <span className="mono">{site.web_root}</span> · {siteLineText(site)}
                   </>
                 }
                 trailing={
@@ -341,7 +451,7 @@ export function SitesPage({ bridge, addRequested, flowStore }: SitesPageProps) {
         <EmptyState
           icon={Globe}
           title="No sites yet"
-          hint="Add a project folder and CK Dev serves it at name.test."
+          hint="Add a site directory and CK Dev serves it at name.test."
           action={
             <Button variant="primary" icon={Plus} onClick={() => setFormOpen(true)}>
               Add site
@@ -349,8 +459,6 @@ export function SitesPage({ bridge, addRequested, flowStore }: SitesPageProps) {
           }
         />
       )}
-
-      <RepairCard bridge={bridge} title="Hosts file and HTTPS" reloadKey={runs} />
     </>
   );
 }

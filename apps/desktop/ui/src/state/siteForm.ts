@@ -1,6 +1,8 @@
+import type { SiteDetect } from '../bridge';
+
 /**
- * The Add-site form's helpers: a site name from the chosen folder, the
- * name check, and the PHP choices. The name rule mirrors
+ * The site forms' helpers: a site name from the chosen folder, the name
+ * check, the running-directory choices and the PHP choices. The name rule mirrors
  * `ck_core::site::validate_slug`, which stays the authority: the window
  * only checks early so the user sees the problem before pressing Add.
  */
@@ -8,7 +10,7 @@
 const MAX_SLUG = 63;
 
 /** Folder names that are a project's web root, not its name (`myapp/public` is `myapp`). */
-const WEB_ROOT_NAMES = new Set(['public', 'public_html', 'web', 'www', 'htdocs']);
+const WEB_ROOT_NAMES = new Set(['public', 'public_html', 'web', 'www', 'htdocs', 'webroot']);
 
 /** Why a name is refused, or null when the core would accept it. */
 export function slugProblem(slug: string): string | null {
@@ -93,4 +95,58 @@ export function phpChoices(installedLines: string[], catalogLines: string[]): Ph
 /** The choice the form starts on: the newest installed line, else the newest offered. */
 export function defaultPhpLine(choices: PhpChoice[]): string {
   return (choices.find((choice) => choice.installed) ?? choices[0])?.line ?? '';
+}
+
+export interface RunningDirChoice {
+  /** The running directory, `/`-separated; `''` is the site directory itself. */
+  value: string;
+  label: string;
+}
+
+/**
+ * The running-directory select: the site directory itself, then its first-level subfolders.
+ * `current` is always offered, so a nested or missing running directory is never lost on Save.
+ */
+export function runningDirChoices(
+  subfolders: readonly string[],
+  current: string,
+): RunningDirChoice[] {
+  const values = [...subfolders];
+  if (current !== '' && !values.includes(current)) values.push(current);
+  return [
+    { value: '', label: '(site directory itself)' },
+    ...values.map((value) => ({ value, label: value })),
+  ];
+}
+
+/** What the Add site form preselects from a detect: the suggested running directory and routing. */
+export function detectedChoice(detect: SiteDetect | null): {
+  webDir: string;
+  frontController: boolean;
+} {
+  return detect === null
+    ? { webDir: '', frontController: false }
+    : { webDir: detect.web_dir ?? '', frontController: detect.front_controller };
+}
+
+/**
+ * The one-click fix for a site directory that is itself a web root (`myapp/public` served as
+ * is): its parent as the site directory and its name as the running directory. Null when the
+ * site already has a running directory, the folder has another name, or it has no parent.
+ */
+export function parentSuggestion(
+  root: string,
+  webDir: string,
+): { root: string; webDir: string } | null {
+  if (webDir !== '') return null;
+  const trimmed = root.replace(/[/\\]+$/, '');
+  const cut = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
+  if (cut < 0) return null;
+  const name = trimmed.slice(cut + 1);
+  const parent = trimmed.slice(0, cut);
+  // `/public` and `C:\public` have no parent folder to move up to.
+  if (!WEB_ROOT_NAMES.has(name.toLowerCase()) || parent === '' || /^[A-Za-z]:$/.test(parent)) {
+    return null;
+  }
+  return { root: parent, webDir: name };
 }

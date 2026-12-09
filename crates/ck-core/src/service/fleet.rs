@@ -48,6 +48,8 @@ mod tests {
             root: PathBuf::from("/srv").join(slug),
             php_line: line.to_owned(),
             front_controller: false,
+            web_dir: String::new(),
+            https: true,
         }
     }
 

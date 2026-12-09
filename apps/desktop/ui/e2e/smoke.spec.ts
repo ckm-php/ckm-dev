@@ -1,4 +1,27 @@
-import { expect, test } from '@playwright/test';
+import { expect, test, type Page } from '@playwright/test';
+
+function runtimeRow(page: Page, title: string) {
+  return page
+    .getByRole('region', { name: 'Runtimes' })
+    .getByRole('listitem')
+    .filter({ hasText: title });
+}
+
+/** Runs Add site on the mock's picked folder and waits for its Open button. */
+async function addMyapp(page: Page) {
+  await page.goto('/#/sites?add');
+  const form = page.getByRole('region', { name: 'Add a site' });
+  await form.getByRole('button', { name: 'Browse…' }).click();
+  await expect(form.getByRole('textbox', { name: /^Site directory/ })).toHaveValue(
+    '/mock-home/code/myapp',
+  );
+  await form.getByRole('button', { name: 'Add site' }).click();
+  await expect(
+    page.getByRole('region', { name: 'Add site progress' }).getByRole('button', {
+      name: 'Open myapp.test',
+    }),
+  ).toBeVisible();
+}
 
 test('the shell shows the brand, the nav, the mock version and the mock label', async ({
   page,
@@ -6,106 +29,102 @@ test('the shell shows the brand, the nav, the mock version and the mock label', 
   await page.goto('/');
 
   const nav = page.getByRole('navigation', { name: 'Main' });
-  for (const name of ['Dashboard', 'Sites', 'Services', 'Runtimes', 'Logs', 'Settings']) {
+  for (const name of ['Dashboard', 'Sites', 'Runtimes', 'Settings']) {
     await expect(nav.getByRole('link', { name })).toBeVisible();
   }
+  await expect(nav.getByRole('link')).toHaveCount(4);
   await expect(page.getByText('Version 0.0.0-mock')).toBeVisible();
   await expect(page.getByText('Mock data')).toBeVisible();
 
-  await nav.getByRole('link', { name: 'Runtimes' }).click();
+  await nav.getByRole('link', { name: /^Runtimes/ }).click();
   await expect(page.getByRole('heading', { level: 1, name: 'Runtimes' })).toBeVisible();
-  await expect(nav.getByRole('link', { name: 'Runtimes' })).toHaveAttribute('aria-current', 'page');
+  await expect(nav.getByRole('link', { name: /^Runtimes/ })).toHaveAttribute(
+    'aria-current',
+    'page',
+  );
+
+  // The folded pages' old links land where their controls are now.
+  await page.goto('/#/logs?source=engine');
+  await expect(page).toHaveURL(/#\/settings$/);
+  await expect(page.getByRole('heading', { level: 1, name: 'Settings' })).toBeVisible();
+  await page.goto('/#/services');
+  await expect(page).toHaveURL(/#\/runtimes$/);
 });
 
-test('Start all starts what the sites need, and a service stops after a confirmation', async ({
+test('the engine switch starts services, and the runtime dialog stops, starts and restarts one', async ({
   page,
 }) => {
-  await page.goto('/#/services');
+  await page.goto('/#/runtimes');
+  const engine = page.getByRole('switch', { name: /CK Dev engine/ });
+  await engine.click();
+  await expect(engine).toBeChecked();
 
-  await page.getByRole('button', { name: 'Start all services' }).click();
-  const card = page.getByRole('region', { name: 'nginx' });
-  await expect(card).toContainText('Running');
+  await runtimeRow(page, 'Nginx').getByRole('link', { name: 'Settings' }).click();
+  await expect(page).toHaveURL(/#\/runtimes\/nginx$/);
+  const dialog = page.getByRole('dialog', { name: 'Nginx' });
+  await expect(dialog.getByRole('tab', { name: 'Service' })).toHaveAttribute(
+    'aria-selected',
+    'true',
+  );
+  await expect(dialog).toContainText('Running');
 
-  await card.getByRole('button', { name: 'Stop' }).click();
-  const dialog = page.getByRole('dialog', { name: 'Stop nginx?' });
   await dialog.getByRole('button', { name: 'Stop' }).click();
-  await expect(dialog).toBeHidden();
-  await expect(card).toContainText('Stopped');
+  const confirm = page.getByRole('dialog', { name: 'Stop Nginx?' });
+  await confirm.getByRole('button', { name: 'Stop' }).click();
+  await expect(confirm).toBeHidden();
+  await expect(dialog).toContainText('Stopped');
 
-  await card.getByRole('button', { name: 'Start' }).click();
-  await expect(card).toContainText('Running');
+  await dialog.getByRole('button', { name: 'Start', exact: true }).click();
+  await expect(dialog).toContainText('Running');
+  await dialog.getByRole('button', { name: 'Restart' }).click();
+  await expect(page.getByRole('status').filter({ hasText: 'Nginx restarted.' })).toBeVisible();
+
+  await dialog.getByRole('tab', { name: 'Logs' }).click();
+  await expect(page).toHaveURL(/#\/runtimes\/nginx\?tab=logs$/);
+  await expect(dialog.getByRole('log', { name: 'service:nginx log lines' })).toContainText(
+    'start worker processes',
+  );
 });
 
-test('a runtime installs from its row and uninstalls after a confirmation', async ({ page }) => {
+test('a runtime installs from its row and uninstalls from its dialog', async ({ page }) => {
   await page.goto('/#/runtimes');
 
   await page.getByRole('radio', { name: /All/ }).click();
-  const row = page
-    .getByRole('region', { name: 'mysql' })
-    .getByRole('listitem')
-    .filter({ hasText: '8.4.13.1-ck1' });
+  const row = runtimeRow(page, 'MySQL');
   await row.getByRole('button', { name: 'Install' }).click();
-  await expect(row).toContainText('In use');
-  // One version per slot: there is nothing to switch to.
-  await expect(row.getByRole('button', { name: 'Use' })).toHaveCount(0);
+  await expect(row.getByRole('link', { name: 'Settings' })).toBeVisible();
+  // The window hides our build tag.
+  await expect(row).toContainText('8.4.13.1');
+  await expect(row).not.toContainText('-ck1');
 
-  await row.getByRole('button', { name: 'Uninstall' }).click();
-  const dialog = page.getByRole('dialog', { name: 'Uninstall mysql 8.4.13.1-ck1?' });
+  await row.getByRole('link', { name: 'Settings' }).click();
+  const dialog = page.getByRole('dialog', { name: 'MySQL' });
+  await dialog.getByRole('tab', { name: 'About' }).click();
   await dialog.getByRole('button', { name: 'Uninstall' }).click();
+  const confirm = page.getByRole('dialog', { name: 'Uninstall MySQL 8.4.13.1?' });
+  await confirm.getByRole('button', { name: 'Uninstall' }).click();
+  await expect(page).toHaveURL(/#\/runtimes$/);
   await expect(row.getByRole('button', { name: 'Install' })).toBeVisible();
 });
 
-test('an update shows as a sidebar badge and on the installed row, and clears', async ({
-  page,
-}) => {
+test('an update shows its notes first, then updates and clears its badge', async ({ page }) => {
   await page.goto('/#/runtimes');
+  const nav = page.getByRole('navigation', { name: 'Main' });
+  await expect(nav.getByRole('link', { name: /^Runtimes\W*2 updates available$/ })).toBeVisible();
 
-  const runtimesLink = page
-    .getByRole('navigation', { name: 'Main' })
-    .getByRole('link', { name: /^Runtimes\W*1 update available$/ });
-  await expect(runtimesLink).toBeVisible();
+  await runtimeRow(page, 'PHP 8.5').getByRole('button', { name: 'Update to 8.5.14' }).click();
+  const php = page.getByRole('dialog', { name: 'Update to 8.5.14?' });
+  await expect(php.getByRole('heading', { name: '8.5.14', exact: true })).toBeVisible();
+  await php.getByRole('button', { name: 'Cancel' }).click();
+  await expect(php).toBeHidden();
 
-  // The default Installed filter shows the version in use, with the update on its row.
-  await expect(page.getByRole('radio', { name: /Installed/ })).toBeChecked();
-  const installed = page
-    .getByRole('region', { name: 'nginx' })
-    .getByRole('listitem')
-    .filter({ hasText: '1.30.8-ck1' });
-  await installed.getByRole('button', { name: 'Update to 1.30.8-ck2' }).click();
+  await runtimeRow(page, 'Nginx').getByRole('button', { name: 'Update (rebuild 2)' }).click();
+  const nginx = page.getByRole('dialog', { name: 'Update (rebuild 2)?' });
+  await expect(nginx).toContainText('No change notes for this update.');
+  await nginx.getByRole('button', { name: 'Update', exact: true }).click();
 
-  await expect(
-    page
-      .getByRole('region', { name: 'nginx' })
-      .getByRole('listitem')
-      .filter({ has: page.getByText('1.30.8-ck2', { exact: true }) }),
-  ).toContainText('In use');
-  await expect(runtimesLink).toHaveCount(0);
-  await expect(
-    page
-      .getByRole('navigation', { name: 'Main' })
-      .getByRole('link', { name: 'Runtimes', exact: true }),
-  ).toBeVisible();
-});
-
-test('an update replaces the version in use, leaving no older version to install', async ({
-  page,
-}) => {
-  await page.goto('/#/runtimes');
-
-  await page.getByRole('radio', { name: /All/ }).click();
-  const nginx = page.getByRole('region', { name: 'nginx' });
-  // By the exact version title: the older row's own Update button also names the newer version.
-  const newer = nginx
-    .getByRole('listitem')
-    .filter({ has: page.getByText('1.30.8-ck2', { exact: true }) });
-  const older = nginx.getByRole('listitem').filter({ hasText: '1.30.8-ck1' });
-  await newer.getByRole('button', { name: 'Update' }).click();
-
-  await expect(newer).toContainText('In use');
-  await expect(older).not.toContainText('In use');
-  // The slot is taken by a newer version, so the old one offers no action at all.
-  await expect(older.getByRole('button')).toHaveCount(0);
-  await expect(page.getByRole('status').filter({ hasText: 'Updates available' })).toHaveCount(0);
+  await expect(nav.getByRole('link', { name: /^Runtimes\W*1 update available$/ })).toBeVisible();
+  await expect(runtimeRow(page, 'Nginx').getByRole('button', { name: /^Update/ })).toHaveCount(0);
 });
 
 test('Add site takes a folder to a running site in one press', async ({ page }) => {
@@ -114,8 +133,10 @@ test('Add site takes a folder to a running site in one press', async ({ page }) 
   await expect(page).toHaveURL(/#\/sites\?add$/);
 
   const form = page.getByRole('region', { name: 'Add a site' });
-  await form.getByRole('button', { name: 'Choose folder…' }).click();
-  await expect(form.getByLabel('Project folder')).toHaveValue('/mock-home/code/myapp');
+  await form.getByRole('button', { name: 'Browse…' }).click();
+  await expect(form.getByRole('textbox', { name: /^Site directory/ })).toHaveValue(
+    '/mock-home/code/myapp',
+  );
   await expect(form.getByLabel('Name')).toHaveValue('myapp');
   await form.getByLabel('Route all requests to index.php (Laravel, Symfony)').check();
   await form.getByRole('button', { name: 'Add site' }).click();
@@ -136,38 +157,27 @@ test('Add site takes a folder to a running site in one press', async ({ page }) 
   await expect(page.getByText('All requests go to index.php.')).toBeVisible();
 });
 
-test('Logs shows the chosen log, and the search filters its lines', async ({ page }) => {
-  await page.goto('/#/logs');
-  await expect(page.getByRole('heading', { level: 1, name: 'Logs' })).toBeVisible();
+test('a site shows its requests and errors on its Logs tab', async ({ page }) => {
+  await addMyapp(page);
+  await page.goto('/#/sites/myapp?tab=logs');
 
-  await page.getByLabel('Log', { exact: true }).selectOption('service:nginx');
-  await expect(page).toHaveURL(/#\/logs\?source=service(:|%3A)nginx$/);
-  const lines = page.getByRole('log', { name: 'nginx lines' });
-  await expect(lines).toContainText('start worker processes');
-  await expect(page.getByText('Showing 3 of 3 lines.')).toBeVisible();
+  const tabs = page.getByRole('tablist', { name: 'myapp.test' });
+  await expect(tabs.getByRole('tab', { name: 'Logs' })).toHaveAttribute('aria-selected', 'true');
+  await expect(page.getByRole('log', { name: 'myapp.test requests' })).toContainText('GET /login');
 
-  await page.getByLabel('Search this log').fill('conflicting');
-  await expect(page.getByText('Showing 1 of 3 lines.')).toBeVisible();
-  await expect(lines).toContainText('conflicting server name');
-  await expect(lines).not.toContainText('start worker processes');
-
-  await page.getByLabel('Search this log').fill('nothing like this');
-  await expect(lines).toContainText('No lines match.');
+  await page.getByRole('radio', { name: 'Errors' }).click();
+  await expect(page.getByRole('log', { name: 'myapp.test errors' })).toBeVisible();
+  await expect(page.getByRole('link', { name: 'PHP 8.5 log' })).toHaveAttribute(
+    'href',
+    '#/runtimes/php-8-5?tab=logs',
+  );
 });
 
 test('Settings saves a switch, sets the theme and asks before removing the CA', async ({
   page,
 }) => {
   // Adding a site trusts the local CA, so Settings has one to remove.
-  await page.goto('/#/sites?add');
-  const form = page.getByRole('region', { name: 'Add a site' });
-  await form.getByRole('button', { name: 'Choose folder…' }).click();
-  await form.getByRole('button', { name: 'Add site' }).click();
-  await expect(
-    page.getByRole('region', { name: 'Add site progress' }).getByRole('button', {
-      name: 'Open myapp.test',
-    }),
-  ).toBeVisible();
+  await addMyapp(page);
 
   await page
     .getByRole('navigation', { name: 'Main' })
@@ -197,20 +207,20 @@ test('Settings saves a switch, sets the theme and asks before removing the CA', 
     .click();
   await expect(html).not.toHaveAttribute('data-theme');
 
-  const ca = page.getByRole('region', { name: 'Local certificate authority' });
-  await expect(ca).toContainText('Trusted');
-  await ca.getByRole('button', { name: 'Remove CA from all stores' }).click();
-  const dialog = page.getByRole('dialog', { name: 'Remove the local CA from all stores?' });
+  const system = page.getByRole('region', { name: 'System integration' });
+  await expect(system).toContainText('Ready');
+  await system.getByRole('button', { name: 'Remove CA' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Remove the local CA?' });
   await dialog.getByRole('button', { name: 'Remove CA' }).click();
   await expect(dialog).toBeHidden();
-  await expect(ca).toContainText('Not installed');
-  await expect(ca.getByRole('button', { name: 'Remove CA from all stores' })).toBeDisabled();
+  await expect(system).toContainText('Needs repair');
+  await expect(system.getByRole('button', { name: 'Remove CA' })).toHaveCount(0);
 });
 
 test('Add site left mid-way keeps running, and its steps are there on return', async ({ page }) => {
   await page.goto('/?mock-slow=1500#/sites?add');
   const form = page.getByRole('region', { name: 'Add a site' });
-  await form.getByRole('button', { name: 'Choose folder…' }).click();
+  await form.getByRole('button', { name: 'Browse…' }).click();
   await form.getByRole('button', { name: 'Add site' }).click();
 
   const progress = page.getByRole('region', { name: 'Add site progress' });

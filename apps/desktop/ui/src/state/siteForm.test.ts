@@ -1,5 +1,13 @@
 import { describe, expect, test } from 'vitest';
-import { defaultPhpLine, phpChoices, slugFromFolder, slugProblem } from './siteForm';
+import {
+  defaultPhpLine,
+  detectedChoice,
+  parentSuggestion,
+  phpChoices,
+  runningDirChoices,
+  slugFromFolder,
+  slugProblem,
+} from './siteForm';
 
 describe('slugFromFolder', () => {
   test('names the site after the folder, as the core accepts it', () => {
@@ -54,5 +62,47 @@ describe('phpChoices', () => {
   test('defaults to the newest offered line when none is installed', () => {
     expect(defaultPhpLine(phpChoices([], ['8.4', '8.5']))).toBe('8.5');
     expect(defaultPhpLine(phpChoices([], []))).toBe('');
+  });
+});
+
+describe('the running directory', () => {
+  test('preselects what detect suggests, and nothing without a detect', () => {
+    expect(
+      detectedChoice({ subfolders: ['app', 'public'], web_dir: 'public', front_controller: true }),
+    ).toEqual({ webDir: 'public', frontController: true });
+    expect(detectedChoice({ subfolders: ['src'], web_dir: null, front_controller: false })).toEqual(
+      { webDir: '', frontController: false },
+    );
+    expect(detectedChoice(null)).toEqual({ webDir: '', frontController: false });
+  });
+
+  test('offers the folder itself, its subfolders and always the current choice', () => {
+    expect(runningDirChoices(['app', 'public'], 'public').map((choice) => choice.value)).toEqual([
+      '',
+      'app',
+      'public',
+    ]);
+    expect(runningDirChoices([], 'web/public').map((choice) => choice.value)).toEqual([
+      '',
+      'web/public',
+    ]);
+  });
+
+  test('suggests the parent folder only for a site directory named like a web root', () => {
+    expect(parentSuggestion('/code/shop/public', '')).toEqual({
+      root: '/code/shop',
+      webDir: 'public',
+    });
+    expect(parentSuggestion('/code/shop/webroot/', '')).toEqual({
+      root: '/code/shop',
+      webDir: 'webroot',
+    });
+    expect(parentSuggestion('C:\\code\\shop\\www', '')).toEqual({
+      root: 'C:\\code\\shop',
+      webDir: 'www',
+    });
+    expect(parentSuggestion('/code/shop/public', 'dist')).toBeNull();
+    expect(parentSuggestion('/code/shop', '')).toBeNull();
+    expect(parentSuggestion('/public', '')).toBeNull();
   });
 });

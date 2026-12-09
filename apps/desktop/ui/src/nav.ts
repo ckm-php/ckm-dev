@@ -1,16 +1,22 @@
 import { useEffect, useState } from 'react';
 
 /** The app's pages. Each one is a hash route: `#/<page>`. */
-export type Page = 'dashboard' | 'sites' | 'services' | 'runtimes' | 'logs' | 'settings';
+export type Page = 'dashboard' | 'sites' | 'runtimes' | 'settings';
 
-export const PAGES: readonly Page[] = [
-  'dashboard',
-  'sites',
-  'services',
-  'runtimes',
-  'logs',
-  'settings',
-];
+export const PAGES: readonly Page[] = ['dashboard', 'sites', 'runtimes', 'settings'];
+
+/**
+ * Pages that were folded into others: each service's controls and log are in its runtime
+ * dialog, the engine log in Settings. An old link lands on the page that holds them now.
+ */
+const MOVED: Readonly<Record<string, Page>> = { services: 'runtimes', logs: 'settings' };
+
+/** The hash an old page's link now goes to (`#/logs?source=x` → `#/settings`); null otherwise. */
+export function movedHash(hash: string): string | null {
+  const name = hash.replace(/^#\/?/, '').split(/[/?]/)[0];
+  const page = Object.hasOwn(MOVED, name) ? MOVED[name] : undefined;
+  return page ? pageHref(page) : null;
+}
 
 export const DEFAULT_PAGE: Page = 'dashboard';
 
@@ -18,63 +24,111 @@ export function pageHref(page: Page): string {
   return `#/${page}`;
 }
 
+/** The site details tabs, in the order they show; the first is the default. */
+export const SITE_TABS = ['overview', 'directories', 'ssl', 'logs'] as const;
+export type SiteTab = (typeof SITE_TABS)[number];
+
+/** The runtime dialog's tabs, in the order they show; the first is the default. */
+export const RUNTIME_TABS = ['service', 'logs', 'about'] as const;
+export type RuntimeTab = (typeof RUNTIME_TABS)[number];
+
 /**
- * Where the window is: a page, an optional site (`#/sites/<slug>`), the add request and the
- * log to open (`#/logs?source=<id>`).
+ * Where the window is: a page, an optional site (`#/sites/<slug>?tab=<tab>`), the add request
+ * and the runtime dialog (`#/runtimes/<slot>?tab=<tab>`).
  */
 export interface Route {
   page: Page;
   /** The site of `#/sites/<slug>`; null on every other route. */
   site: string | null;
+  /** The site's tab; null without a site, or when the hash names no known tab. */
+  siteTab: SiteTab | null;
   /** `#/sites?add`: open the Add site form. */
   add: boolean;
-  /** The log id of `#/logs?source=<id>`; null on every other route. */
-  log: string | null;
+  /** The slot whose dialog is open (`#/runtimes/<slot>`); null on every other route. */
+  runtime: string | null;
+  /** The dialog's tab; null without a slot, or when the hash names no known tab. */
+  runtimeTab: RuntimeTab | null;
 }
 
-export function siteHref(slug: string): string {
-  return `#/sites/${encodeURIComponent(slug)}`;
+/** A site's details, on its first tab or on `tab`. */
+export function siteHref(slug: string, tab?: SiteTab): string {
+  const base = `#/sites/${encodeURIComponent(slug)}`;
+  return tab ? `${base}?tab=${tab}` : base;
+}
+
+/**
+ * A runtime slot is the id of the one service it runs: `php-8-5` for a PHP line, `nginx`,
+ * `mysql`. The dialog's Service and Logs tabs use it as is (`service:<slot>` is its log).
+ */
+export function phpSlot(line: string): string {
+  return `php-${line.replace('.', '-')}`;
+}
+
+/** The runtime dialog of `slot`, on its first tab or on `tab`. */
+export function runtimeHref(slot: string, tab?: RuntimeTab): string {
+  const base = `#/runtimes/${encodeURIComponent(slot)}`;
+  return tab ? `${base}?tab=${tab}` : base;
 }
 
 export const ADD_SITE_HREF = '#/sites?add';
 
-/** The Logs page opened on one log (an id from the bridge's `logSources`). */
-export function logHref(id: string): string {
-  return `#/logs?source=${encodeURIComponent(id)}`;
+function decoded(segment: string | undefined): string | null {
+  if (!segment) return null;
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    return null;
+  }
 }
 
-/** Reads a hash such as `#/sites` or `#/sites/myapp`; an unknown page is the dashboard. */
+function knownTab<T extends string>(tabs: readonly T[], value: string | null): T | null {
+  return tabs.find((tab) => tab === value) ?? null;
+}
+
+/**
+ * Reads a hash such as `#/sites`, `#/sites/myapp?tab=ssl` or `#/runtimes/nginx?tab=logs`; an
+ * unknown page is the dashboard, and an unknown tab is null (the first tab).
+ */
 export function routeFromHash(hash: string): Route {
   const [path, query = ''] = hash.replace(/^#\/?/, '').split('?');
   const [name, rest] = path.split('/');
   const page = (PAGES as readonly string[]).includes(name) ? (name as Page) : DEFAULT_PAGE;
-  let site: string | null = null;
-  if (page === 'sites' && rest) {
-    try {
-      site = decodeURIComponent(rest);
-    } catch {
-      site = null;
-    }
-  }
-  const add = page === 'sites' && site === null && query.split('&').includes('add');
-  const log = page === 'logs' ? new URLSearchParams(query).get('source') : null;
-  return { page, site, add, log };
+  const params = new URLSearchParams(query);
+  const site = page === 'sites' ? decoded(rest) : null;
+  const runtime = page === 'runtimes' ? decoded(rest) : null;
+  return {
+    page,
+    site,
+    siteTab: site !== null ? knownTab(SITE_TABS, params.get('tab')) : null,
+    add: page === 'sites' && site === null && query.split('&').includes('add'),
+    runtime,
+    runtimeTab: runtime !== null ? knownTab(RUNTIME_TABS, params.get('tab')) : null,
+  };
 }
 
-/** The current route, kept in step with the location hash. */
+function sameRoute(a: Route, b: Route): boolean {
+  return (Object.keys(a) as (keyof Route)[]).every((key) => a[key] === b[key]);
+}
+
+/** The current route, kept in step with the location hash; an old page's link is replaced. */
 export function useRoute(): Route {
-  const [route, setRoute] = useState<Route>(() => routeFromHash(window.location.hash));
+  const [route, setRoute] = useState<Route>(() =>
+    routeFromHash(movedHash(window.location.hash) ?? window.location.hash),
+  );
   useEffect(() => {
-    const onChange = () =>
+    const onChange = () => {
+      const moved = movedHash(window.location.hash);
+      // Replaced, not pushed, so Back does not return to the old link; the replace fires
+      // hashchange again with the new hash.
+      if (moved !== null) {
+        window.location.replace(moved);
+        return;
+      }
       setRoute((current) => {
         const next = routeFromHash(window.location.hash);
-        return next.page === current.page &&
-          next.site === current.site &&
-          next.add === current.add &&
-          next.log === current.log
-          ? current
-          : next;
+        return sameRoute(next, current) ? current : next;
       });
+    };
     window.addEventListener('hashchange', onChange);
     onChange();
     return () => window.removeEventListener('hashchange', onChange);

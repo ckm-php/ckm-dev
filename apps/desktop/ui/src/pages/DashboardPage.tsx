@@ -21,7 +21,16 @@ import {
 } from '../components/icons';
 import { ADD_SITE_HREF, pageHref } from '../nav';
 import { mapError } from '../state/errorMap';
+import { productOf } from '../state/runtimeGroups';
 import { toStatus } from '../state/serviceStatus';
+import { updateLabel, versionText } from '../state/versionText';
+
+/** `PHP 8.5.12 → 8.5.13`, or `Nginx 1.30.8: Update (rebuild 2)` when only our build changed. */
+function updateLine(update: CatalogUpdate): string {
+  return update.kind === 'rebuild'
+    ? `${productOf(update.name)} ${versionText(update.installed)}: ${updateLabel(update)}`
+    : `${productOf(update.name)} ${versionText(update.installed)} → ${versionText(update.newest)}`;
+}
 
 function go(href: string) {
   window.location.hash = href;
@@ -122,7 +131,7 @@ export function DashboardPage({ bridge, status, updates }: DashboardProps) {
         <EmptyState
           icon={Globe}
           title="Add your first site"
-          hint="Choose a project folder. CK Dev installs PHP and Nginx for it and serves it at name.test."
+          hint="Pick a site directory. CK Dev installs what it needs and serves it at name.test."
           action={
             <Button variant="primary" icon={Plus} onClick={() => go(ADD_SITE_HREF)}>
               Add site
@@ -137,7 +146,7 @@ export function DashboardPage({ bridge, status, updates }: DashboardProps) {
     <>
       {header}
       {noticeBanner}
-      <Card title="Services" actions={<a href={pageHref('services')}>Manage</a>} flush>
+      <Card title="Services" actions={<a href={pageHref('runtimes')}>Manage</a>} flush>
         <ul className="list">
           {status === null && <ListRow title="Loading…" />}
           {status && status.services.length === 0 && (
@@ -188,7 +197,7 @@ export function DashboardPage({ bridge, status, updates }: DashboardProps) {
               <span className="list-row-subtitle">
                 {updates.length === 0
                   ? 'Everything is up to date.'
-                  : updates.map((u) => `${u.name} ${u.installed} → ${u.newest}`).join(', ')}
+                  : updates.map(updateLine).join(', ')}
               </span>
             </span>
             {updates.length > 0 && (

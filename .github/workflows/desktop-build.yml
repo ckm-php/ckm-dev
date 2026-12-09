@@ -1,7 +1,8 @@
 name: Desktop build
+run-name: Desktop build ${{ inputs.request }}
 
-# Dispatch only: the Linux deb (D29, D33). The owner dispatches it after a
-# push; agents do not.
+# Dispatch only: the Linux deb (D29, D33). Agents may dispatch test mode
+# (release=false: build and install test only); release mode is the owner's.
 #
 #   deb           builds the deb and checks the packaging contract (read-only)
 #   install-test  installs and removes that very file in a clean ubuntu:24.04
@@ -11,7 +12,7 @@ name: Desktop build
 #                 SHA256SUMS. It never publishes: that, and ticking "Set as the
 #                 latest release", is the owner's click (build/deb/README.md).
 #
-#   gh workflow run "Desktop build" -R <owner>/<repo> --ref main [-f release=true]
+#   gh workflow run "Desktop build" -R <owner>/<repo> --ref main [-f release=true] [-f request=<nonce>]
 on:
   workflow_dispatch:
     inputs:
@@ -19,6 +20,10 @@ on:
         description: Create a draft release v<version> from this run (main only; you publish it)
         type: boolean
         default: false
+      request:
+        description: Release command nonce (optional)
+        type: string
+        default: ''
 
 permissions: {}
 
@@ -161,7 +166,8 @@ jobs:
     if: ${{ inputs.release && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    # The owner approves this job in the GitHub web page (D27).
+    # The `release` environment has no required reviewer (D27): this job runs
+    # when RELEASE_GATE=armed and only creates a draft; the owner publishes it.
     environment: release
     permissions:
       contents: write

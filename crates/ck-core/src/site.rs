@@ -1,4 +1,5 @@
-//! The user's sites: a web root and a PHP line each (D11).
+//! The user's sites: a site directory, the running directory inside it
+//! that is served, and a PHP line each (D11, D35).
 //!
 //! A site is explicit state in `<data>/state/sites.json`, written atomically
 //! like every other state file. Nothing here starts services or touches the
@@ -6,10 +7,18 @@
 //! by, and the hosts block (round 23) renders from this same list.
 //!
 //! Validation fails closed. A site that breaks any rule is refused with its
-//! slug in the message; a store that cannot be parsed or validated is
-//! refused with its path, because a corrupt `sites.json` refusing the
-//! supervisor start is better than a silently missing site. A missing store
-//! is simply no sites.
+//! slug in the message; a store that cannot be parsed, or whose entries
+//! break a shape rule, is refused with its path, because a corrupt
+//! `sites.json` refusing the supervisor start is better than a silently
+//! missing site. A missing store is simply no sites.
+//!
+//! What the disk says about a stored site's folders never refuses the
+//! store: a folder that is missing, a running directory that leads out of
+//! its site directory through a link, a folder at or inside CK Dev's data
+//! folder, or a path holding a `$` makes that one site answer 503 "Folder
+//! missing" while every other site keeps serving, and the site can still
+//! be changed or removed. Adding a site, or changing its folders, requires
+//! the folders to exist and pass every rule.
 
 use std::{fs, io, io::Write as _, path::Path, path::PathBuf};
 
@@ -20,18 +29,21 @@ use crate::layout;
 use crate::paths::Paths;
 use crate::ports;
 
-/// One site: a slug, an existing web root anywhere on disk, the PHP minor
-/// line it is served on, and whether unknown paths fall back to `index.php`
-/// (the Laravel/Symfony front-controller convention).
+/// One site: a slug, a site directory anywhere on disk, the running
+/// directory inside it that is served, the PHP minor line it is served on,
+/// whether unknown paths fall back to `index.php` (the Laravel/Symfony
+/// front-controller convention), and whether it answers over HTTPS too.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Site {
     /// The domain label: the site answers at `<slug>.test`.
     pub slug: String,
-    /// The web root: an existing folder the user chose. It is never CK
-    /// Dev's own data folder, at it, inside it or around it: the data
-    /// folder holds private files (the catalog state, the certificate
-    /// key) that must not become web-readable by pointing a site there.
+    /// The site directory: a folder the user chose. Neither it nor the
+    /// running directory is ever served from CK Dev's own data folder, at
+    /// it, inside it or around it: the data folder holds private files (the
+    /// catalog state, the certificate key) that must not become
+    /// web-readable by pointing a site there. Such a site is refused when
+    /// added and not served when stored.
     pub root: PathBuf,
     /// The PHP minor line, pinned by the site's owner (D11): `"8.5"`. A
     /// line that is not installed yet answers 503 until it is, because a
@@ -39,6 +51,34 @@ pub struct Site {
     pub php_line: String,
     /// Whether unknown paths fall back to `index.php?$query_string`.
     #[serde(default)]
+    pub front_controller: bool,
+    /// The running directory: the folder inside `root` that is served,
+    /// relative and `/`-separated (`"public"`). Empty serves `root` itself,
+    /// which is what a store written before the field existed means.
+    #[serde(default)]
+    pub web_dir: String,
+    /// Whether the site gets a certificate and answers over HTTPS too.
+    #[serde(default = "https_default")]
+    pub https: bool,
+}
+
+/// A store written before the `https` field existed served every site
+/// over HTTPS, so a missing field keeps that.
+const fn https_default() -> bool {
+    true
+}
+
+/// What [`detect`] finds in a project folder, to prefill the Add-site
+/// form.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Detect {
+    /// The folder's first-level subfolders, sorted by name: the choices
+    /// for the running directory.
+    pub subfolders: Vec<String>,
+    /// The suggested running directory, `None` for the folder itself.
+    pub web_dir: Option<String>,
+    /// Whether the project looks like it needs the front-controller
+    /// fallback.
     pub front_controller: bool,
 }
 
@@ -48,26 +88,45 @@ impl Site {
         format!("{}.test", self.slug)
     }
 
+    /// The folder that is served: `root` joined with each `/`-separated
+    /// part of `web_dir`, or `root` itself when `web_dir` is empty (a
+    /// plain `join("")` would add a trailing separator to the rendered
+    /// path).
+    pub fn web_root(&self) -> PathBuf {
+        let mut path = self.root.clone();
+        if !self.web_dir.is_empty() {
+            for part in self.web_dir.split('/') {
+                path.push(part);
+            }
+        }
+        path
+    }
+
     /// Validates this site's shape: every rule the pure renderers and the
     /// elevated hosts helper rely on, with no disk reads. [`validate`]
-    /// adds the web-root checks that need this profile's own folders.
+    /// adds the folder checks that need the disk and this profile's own
+    /// folders.
     pub fn validate_shape(&self) -> Result<()> {
         validate_slug(&self.slug)?;
         if !self.root.is_absolute() {
-            return Err(invalid(&self.slug, "the web root is not an absolute path"));
+            return Err(invalid(
+                &self.slug,
+                "the site directory is not an absolute path",
+            ));
         }
         let text = self.root.to_str().ok_or_else(|| {
             invalid(
                 &self.slug,
-                "the web root is not valid UTF-8 and cannot be written into a config",
+                "the site directory is not valid UTF-8 and cannot be written into a config",
             )
         })?;
         if text.chars().any(char::is_control) {
             return Err(invalid(
                 &self.slug,
-                "the web root holds a control character and cannot be written into a config",
+                "the site directory holds a control character and cannot be written into a config",
             ));
         }
+        validate_web_dir(&self.slug, &self.web_dir)?;
         if ports::php_fpm(&self.php_line).is_none() {
             return Err(invalid(
                 &self.slug,
@@ -80,35 +139,156 @@ impl Site {
         Ok(())
     }
 
-    /// Validates this site against every rule.
+    /// Validates this site against every rule, with both folders required
+    /// to exist: the check for adding a site or changing its folders, so a
+    /// typo is caught while the user is still looking at it. Only the site
+    /// being written is checked this way; the others in the store keep
+    /// their shape check, so one broken site never blocks the rest.
     ///
-    /// The web-root containment check is best-effort: the root is
-    /// canonicalized when it exists, the data folder when it does, and a
-    /// data folder that does not exist yet is compared as configured. The
-    /// check blocks the accidental pointing of a site at CK Dev's own
-    /// state, which is the accident worth blocking; it is not a security
-    /// boundary against a user who deliberately routes symlinks.
+    /// The containment checks are best-effort: the folders are
+    /// canonicalized, and so is the data folder when it exists (one that
+    /// does not exist yet is compared as configured). They block the
+    /// accidental pointing of a site at CK Dev's own state, or a running
+    /// directory that leads out of its site directory through a link; they
+    /// are not a security boundary against a user who deliberately swaps
+    /// links after the check.
     pub fn validate(&self, paths: &Paths) -> Result<()> {
-        self.validate_shape()?;
-        let root = fs::canonicalize(&self.root).map_err(|_| {
-            invalid(
-                &self.slug,
-                "the web root does not exist (or cannot be read)",
-            )
-        })?;
-        if !root.is_dir() {
-            return Err(invalid(&self.slug, "the web root is not a folder"));
+        self.validate_servable()?;
+        match self.folder_problem(paths) {
+            None => Ok(()),
+            Some(reason) => Err(invalid(&self.slug, reason)),
         }
-        let data = fs::canonicalize(&paths.data).unwrap_or_else(|_| paths.data.clone());
-        if root == data || root.starts_with(&data) || data.starts_with(&root) {
-            return Err(invalid(
-                &self.slug,
-                "the web root is CK Dev's own data folder, at it, inside it or around it; \
-                 a site is served from a project folder outside it",
+    }
+
+    /// The shape check plus the `$` rule, with no disk reads: what a site
+    /// must pass before CK Dev creates or chooses its folders.
+    fn validate_servable(&self) -> Result<()> {
+        self.validate_shape()?;
+        match self.dollar_problem() {
+            None => Ok(()),
+            Some(reason) => Err(invalid(&self.slug, reason)),
+        }
+    }
+
+    /// Whether the site is served right now: both folders exist, are
+    /// folders and pass every folder rule. Otherwise it answers 503
+    /// "Folder missing" ([`folder_problem`](Self::folder_problem) says
+    /// why), and every other site still serves.
+    pub fn folders_ready(&self, paths: &Paths) -> bool {
+        self.folder_problem(paths).is_none()
+    }
+
+    /// Why the site is not served, `None` when it is: a folder that is
+    /// missing or not a folder, a path with a `$`, a running directory
+    /// that leads out of the site directory through a link, or a folder at
+    /// or inside CK Dev's data folder. The site directory is checked
+    /// against the data folder as configured even when it is missing, so a
+    /// folder created there later never slips past.
+    pub fn folder_problem(&self, paths: &Paths) -> Option<&'static str> {
+        if let Some(reason) = self.dollar_problem() {
+            return Some(reason);
+        }
+        let Ok(root) = fs::canonicalize(&self.root) else {
+            if !outside_data(&self.root, paths) {
+                return Some(DATA_FOLDER);
+            }
+            return Some("the site directory does not exist (or cannot be read)");
+        };
+        if !outside_data(&root, paths) {
+            return Some(DATA_FOLDER);
+        }
+        if !root.is_dir() {
+            return Some("the site directory is not a folder");
+        }
+        let Ok(web) = fs::canonicalize(self.web_root()) else {
+            return Some("the running directory does not exist (or cannot be read)");
+        };
+        if !web.starts_with(&root) {
+            return Some("the running directory leads outside the site directory (through a link)");
+        }
+        if !outside_data(&web, paths) {
+            return Some(DATA_FOLDER);
+        }
+        if !web.is_dir() {
+            return Some("the running directory is not a folder");
+        }
+        None
+    }
+
+    /// Nginx reads `$` in a `root` as a variable and has no escape for it,
+    /// so a site whose served path holds one is never written into the
+    /// config.
+    fn dollar_problem(&self) -> Option<&'static str> {
+        if self.root.to_string_lossy().contains('$') {
+            return Some(
+                "the site directory's path holds a '$', which Nginx would read as a variable; \
+                 choose a folder without one",
+            );
+        }
+        if self.web_dir.contains('$') {
+            return Some(
+                "the running directory holds a '$', which Nginx would read as a variable; \
+                 choose a folder without one",
+            );
+        }
+        None
+    }
+}
+
+/// Why a folder at, inside or around the data folder is not served.
+const DATA_FOLDER: &str = "the site's folder is CK Dev's own data folder, at it, inside it or \
+                           around it; a site is served from a project folder outside it";
+
+/// The data-folder rule for one of a site's folders: never the data
+/// folder, inside it or around it. Compared with the data folder both
+/// canonicalized and as configured, so a missing site folder named by its
+/// configured path is caught too.
+fn outside_data(folder: &Path, paths: &Paths) -> bool {
+    let canonical = fs::canonicalize(&paths.data).unwrap_or_else(|_| paths.data.clone());
+    [&canonical, &paths.data]
+        .iter()
+        .all(|data| !folder.starts_with(data) && !data.starts_with(folder))
+}
+
+/// The running directory's shape (D35): empty, or relative `/`-separated
+/// folder names. Nothing that could leave the site directory or change
+/// meaning on another OS: no absolute path, no empty, `.` or `..` part
+/// (so no leading, trailing or doubled `/`), no backslash, no control
+/// character, and each part must be one plain path component on this OS
+/// (a Windows drive prefix such as `C:` would replace the whole path when
+/// joined, and is refused there; on Unix a `:` is an ordinary character).
+fn validate_web_dir(slug: &str, web_dir: &str) -> Result<()> {
+    if web_dir.is_empty() {
+        return Ok(());
+    }
+    let reason = |what: &str| invalid(slug, format!("the running directory {what}"));
+    if web_dir.chars().any(char::is_control) {
+        return Err(reason("holds a control character"));
+    }
+    if web_dir.contains('\\') {
+        return Err(reason("holds a backslash; separate folders with '/'"));
+    }
+    if web_dir.starts_with('/') || Path::new(web_dir).is_absolute() {
+        return Err(reason(
+            "is an absolute path; it is a folder inside the site directory",
+        ));
+    }
+    for part in web_dir.split('/') {
+        if part.is_empty() || part == "." || part == ".." {
+            return Err(reason(
+                "has an empty, '.' or '..' part; name folders inside the site directory",
             ));
         }
-        Ok(())
+        let mut components = Path::new(part).components();
+        let plain = matches!(
+            (components.next(), components.next()),
+            (Some(std::path::Component::Normal(name)), None) if name == part
+        );
+        if !plain {
+            return Err(reason("has a part that is not a plain folder name"));
+        }
     }
+    Ok(())
 }
 
 /// `<data>/state/sites.json`.
@@ -117,10 +297,9 @@ pub fn store_path(paths: &Paths) -> PathBuf {
 }
 
 /// Parses the store's bytes and validates every entry's shape, without
-/// touching the disk. [`load`] uses this and then adds the web-root checks;
-/// the elevated hosts helper uses it on its own, because it runs where the
-/// web roots are not its to inspect and only the domains ever reach the
-/// hosts file.
+/// touching the disk. [`load`] reads the store through it; the elevated
+/// hosts helper uses it on its own, because it runs where the site folders
+/// are not its to inspect and only the domains ever reach the hosts file.
 pub fn parse(bytes: &[u8], path: &Path) -> Result<Vec<Site>> {
     let sites: Vec<Site> = serde_json::from_slice(bytes).map_err(|e| {
         // The parse error can quote the file's own bytes; the message
@@ -152,9 +331,12 @@ fn store_error(path: &Path) -> impl Fn(Error) -> Error + '_ {
 }
 
 /// The sites, in the store's order. A missing store is no sites at all; a
-/// store that cannot be parsed, or that holds an invalid site, is an error
-/// naming the file (fail closed: a corrupt `sites.json` refuses the
-/// supervisor start, never a silently missing site).
+/// store that cannot be parsed, or whose entries break a shape rule, is an
+/// error naming the file (fail closed: a corrupt `sites.json` refuses the
+/// supervisor start, never a silently missing site). The disk is not
+/// read: a site whose folders are missing or break a folder rule loads,
+/// answers 503 "Folder missing" ([`Site::folders_ready`]) and never stops
+/// the other sites from serving or being changed.
 pub fn load(paths: &Paths) -> Result<Vec<Site>> {
     let path = store_path(paths);
     let bytes = match fs::read(&path) {
@@ -162,20 +344,21 @@ pub fn load(paths: &Paths) -> Result<Vec<Site>> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(Error::io("read", &path, e)),
     };
-    let sites = parse(&bytes, &path)?;
-    for site in &sites {
-        site.validate(paths).map_err(store_error(&path))?;
-    }
-    Ok(sites)
+    parse(&bytes, &path)
 }
 
-/// Writes the sites atomically, after validating every entry and the
-/// list's uniqueness, so the store can only ever hold what [`load`]
+/// Writes the sites atomically, after validating every entry's shape and
+/// the list's uniqueness, so the store can only ever hold what [`load`]
 /// accepts. The data folder is created if this is the profile's first
 /// write, so a site can be added before any supervisor start.
+///
+/// The folders are not checked here, so a site whose project was moved
+/// away, or that broke a folder rule, can still be changed or removed;
+/// [`add`], [`scaffold`] and [`set_dirs`] check the folders of the site
+/// they write with [`Site::validate`].
 pub fn save(paths: &Paths, sites: &[Site]) -> Result<()> {
     for site in sites {
-        site.validate(paths)?;
+        site.validate_shape()?;
     }
     reject_duplicate(sites)?;
     layout::ensure_private_dir(&paths.data)?;
@@ -203,19 +386,23 @@ pub fn add(paths: &Paths, site: Site) -> Result<Site> {
     Ok(site)
 }
 
-/// Adds a site whose web root CK Dev creates, writing a starter
-/// `index.php` greeting into it (the window's "Create starter site").
+/// Adds a site whose folders CK Dev creates, writing a starter `index.php`
+/// greeting into its running directory (the window's "Create starter
+/// site").
 ///
-/// Nothing is ever overwritten: a folder that already holds an
+/// Nothing is ever overwritten: a running directory that already holds an
 /// `index.php` is refused before any write, and the file itself is opened
-/// with `create_new`, so even a race cannot clobber one. A folder that is
-/// missing is created only after its resolved path is proved to be outside
-/// this profile's data folder — the data folder holds private state that
-/// must never become web-readable. If anything fails after the page was
-/// written, the page is taken back out, and so is the folder when this
-/// call created it (L9).
+/// with `create_new`, so even a race cannot clobber one. A site directory
+/// that is missing is created only after its resolved path is proved to be
+/// outside this profile's data folder — the data folder holds private
+/// state that must never become web-readable. The running directory's
+/// missing parts are created one at a time, never through a link, and the
+/// page is written only after the whole site passes [`Site::validate`], so
+/// it can never land outside the site directory. If anything fails, the
+/// page is taken back out, and so is every folder this call created
+/// (L9).
 pub fn scaffold(paths: &Paths, site: Site) -> Result<Site> {
-    site.validate_shape()?;
+    site.validate_servable()?;
     if load(paths)?
         .iter()
         .any(|existing| existing.slug == site.slug)
@@ -225,7 +412,7 @@ pub fn scaffold(paths: &Paths, site: Site) -> Result<Site> {
             "already exists; remove it first if you mean to replace it",
         ));
     }
-    let index = site.root.join("index.php");
+    let index = site.web_root().join("index.php");
     match fs::symlink_metadata(&index) {
         Ok(_) => return Err(overwrite_refused(&site.slug)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -234,45 +421,76 @@ pub fn scaffold(paths: &Paths, site: Site) -> Result<Site> {
     // Resolve the folder, or the would-be folder, before creating
     // anything: a path inside the data folder must not even get a folder.
     let resolved = if site.root.exists() {
-        site.validate(paths)?;
         fs::canonicalize(&site.root).map_err(|e| Error::io("read", &site.root, e))?
     } else {
         let parent = site
             .root
             .parent()
-            .ok_or_else(|| invalid(&site.slug, "the web root has no parent folder"))?;
+            .ok_or_else(|| invalid(&site.slug, "the site directory has no parent folder"))?;
         let parent = fs::canonicalize(parent).map_err(|_| {
             invalid(
                 &site.slug,
-                "the web root's parent folder does not exist (or cannot be read)",
+                "the site directory's parent folder does not exist (or cannot be read)",
             )
         })?;
         let name = site
             .root
             .file_name()
-            .ok_or_else(|| invalid(&site.slug, "the web root has no folder name"))?;
+            .ok_or_else(|| invalid(&site.slug, "the site directory has no folder name"))?;
         parent.join(name)
     };
-    let data = fs::canonicalize(&paths.data).unwrap_or_else(|_| paths.data.clone());
-    if resolved == data || resolved.starts_with(&data) || data.starts_with(&resolved) {
-        return Err(invalid(
-            &site.slug,
-            "the web root is CK Dev's own data folder, at it, inside it or around it; \
-             a site is served from a project folder outside it",
-        ));
+    if !outside_data(&resolved, paths) {
+        return Err(invalid(&site.slug, DATA_FOLDER));
     }
-    // Only the folder itself is ever taken back, and only while empty:
-    // parents `create_dir_all` made along the way are left alone.
-    let created_root = matches!(
-        fs::symlink_metadata(&site.root),
-        Err(e) if e.kind() == io::ErrorKind::NotFound
+    // Only folders this call made are ever taken back, deepest first, and
+    // only while empty.
+    let mut created: Vec<PathBuf> = Vec::new();
+    let mut folder = site.root.clone();
+    let parts = std::iter::once(None).chain(
+        site.web_dir
+            .split('/')
+            .filter(|part| !part.is_empty())
+            .map(Some),
     );
-    let undo_root = |created: bool| {
-        if created {
-            let _ = fs::remove_dir(&site.root);
+    for part in parts {
+        if let Some(part) = part {
+            folder.push(part);
         }
-    };
-    fs::create_dir_all(&site.root).map_err(|e| Error::io("create", &site.root, e))?;
+        match fs::symlink_metadata(&folder) {
+            // A link inside the running directory may point anywhere
+            // within the site directory, but nothing is created beneath
+            // one that leads out of it.
+            Ok(meta) if meta.file_type().is_symlink() && part.is_some() => {
+                let inside = match (fs::canonicalize(&folder), fs::canonicalize(&site.root)) {
+                    (Ok(target), Ok(root)) => target.starts_with(&root),
+                    _ => false,
+                };
+                if !inside {
+                    take_back(&created);
+                    return Err(invalid(
+                        &site.slug,
+                        "the running directory leads outside the site directory (through a link)",
+                    ));
+                }
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if let Err(e) = fs::create_dir(&folder) {
+                    take_back(&created);
+                    return Err(Error::io("create", &folder, e));
+                }
+                created.push(folder.clone());
+            }
+            Err(e) => {
+                take_back(&created);
+                return Err(Error::io("inspect", &folder, e));
+            }
+        }
+    }
+    if let Err(e) = site.validate(paths) {
+        take_back(&created);
+        return Err(e);
+    }
     let page = starter_page(&site);
     let mut file = match fs::OpenOptions::new()
         .write(true)
@@ -281,32 +499,38 @@ pub fn scaffold(paths: &Paths, site: Site) -> Result<Site> {
     {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            take_back(&created);
             return Err(overwrite_refused(&site.slug));
         }
         Err(e) => {
-            undo_root(created_root);
+            take_back(&created);
             return Err(Error::io("create", &index, e));
         }
     };
     if let Err(e) = file.write_all(page.as_bytes()) {
         drop(file);
         let _ = fs::remove_file(&index);
-        undo_root(created_root);
+        take_back(&created);
         return Err(Error::io("write", &index, e));
     }
     drop(file);
-    let root = site.root.clone();
     match add(paths, site) {
         Ok(site) => Ok(site),
         Err(e) => {
             // The store kept nothing, so the page goes too: a folder with
             // a greeting and no site would only confuse.
             let _ = fs::remove_file(&index);
-            if created_root {
-                let _ = fs::remove_dir(&root);
-            }
+            take_back(&created);
             Err(e)
         }
+    }
+}
+
+/// Removes the folders a scaffold created, deepest first. `remove_dir`
+/// removes only an empty folder, so nothing the user put there goes.
+fn take_back(created: &[PathBuf]) {
+    for folder in created.iter().rev() {
+        let _ = fs::remove_dir(folder);
     }
 }
 
@@ -314,7 +538,7 @@ pub fn scaffold(paths: &Paths, site: Site) -> Result<Site> {
 fn overwrite_refused(slug: &str) -> Error {
     invalid(
         slug,
-        "the web root already holds an index.php; CK Dev never overwrites one — \
+        "the running directory already holds an index.php; CK Dev never overwrites one — \
          add the site as it is, or choose another folder",
     )
 }
@@ -355,6 +579,121 @@ pub fn set_line(paths: &Paths, slug: &str, php_line: &str) -> Result<Site> {
     let changed = site.clone();
     save(paths, &sites)?;
     Ok(changed)
+}
+
+/// Changes a site's directory and, when given, its running directory
+/// (`None` keeps the stored one). Both must exist and pass every rule, as
+/// when the site is added; `save` checks the whole list's shape again.
+pub fn set_dirs(paths: &Paths, slug: &str, root: PathBuf, web_dir: Option<String>) -> Result<Site> {
+    let mut sites = load(paths)?;
+    let site = sites
+        .iter_mut()
+        .find(|site| site.slug == slug)
+        .ok_or_else(|| invalid(slug, "is not in the site list"))?;
+    site.root = root;
+    if let Some(web_dir) = web_dir {
+        site.web_dir = web_dir;
+    }
+    let changed = site.clone();
+    changed.validate(paths)?;
+    save(paths, &sites)?;
+    Ok(changed)
+}
+
+/// Turns a site's HTTPS on or off. Off never removes the CA (D35); the
+/// change is served at the next engine start.
+pub fn set_https(paths: &Paths, slug: &str, https: bool) -> Result<Site> {
+    let mut sites = load(paths)?;
+    let site = sites
+        .iter_mut()
+        .find(|site| site.slug == slug)
+        .ok_or_else(|| invalid(slug, "is not in the site list"))?;
+    site.https = https;
+    let changed = site.clone();
+    save(paths, &sites)?;
+    Ok(changed)
+}
+
+/// The running directories [`detect`] suggests, in order: the first that
+/// holds an `index.php` wins. The same names the Directories tab suggests
+/// (D35).
+const WEB_DIR_CANDIDATES: [&str; 6] = ["public", "web", "www", "htdocs", "public_html", "webroot"];
+/// At most this many entries of the picked folder are read, so a huge
+/// folder cannot stall the form.
+const DETECT_SCAN_LIMIT: usize = 4096;
+/// At most this many subfolders are offered as running directories.
+const DETECT_LIST_LIMIT: usize = 200;
+
+/// Reads a project folder the user picked, to suggest its running
+/// directory and front-controller setting. Read-only and bounded: one
+/// listing of the folder itself (links never followed, hidden folders,
+/// names the running-directory rule would refuse and names with a `$`
+/// left out) and a few `symlink_metadata` calls.
+///
+/// - The running directory is the first of `public`, `web`, `www`,
+///   `htdocs`, `public_html` and `webroot` that is a real folder holding a
+///   regular `index.php`; `None` serves the folder itself.
+/// - The front-controller fallback is suggested when the served folder
+///   has an `index.php` and the project is a Composer, Laravel (`artisan`)
+///   or Symfony (`symfony.lock`, `bin/console`) project: those route
+///   unknown paths through `index.php`. A plain `index.php` site without
+///   them is left alone, because the fallback would hide its 404s.
+pub fn detect(root: &Path) -> Result<Detect> {
+    if !root.is_absolute() {
+        return Err(Error::Internal(format!(
+            "{} is not an absolute path",
+            escape_untrusted(&root.display().to_string())
+        )));
+    }
+    let mut subfolders = Vec::new();
+    let entries = fs::read_dir(root).map_err(|e| Error::io("read", root, e))?;
+    for entry in entries.take(DETECT_SCAN_LIMIT) {
+        let entry = entry.map_err(|e| Error::io("read", root, e))?;
+        // `DirEntry::file_type` does not follow links.
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if !kind.is_dir() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if name.starts_with('.') || name.contains('$') || validate_web_dir("detect", &name).is_err()
+        {
+            continue;
+        }
+        subfolders.push(name);
+    }
+    subfolders.sort_unstable();
+    subfolders.truncate(DETECT_LIST_LIMIT);
+
+    // Links are never followed: a linked `public` or `index.php` is no
+    // suggestion.
+    fn is_file(path: &Path) -> bool {
+        fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file())
+    }
+    fn is_dir(path: &Path) -> bool {
+        fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
+    }
+    let web_dir = WEB_DIR_CANDIDATES
+        .iter()
+        .find(|name| is_dir(&root.join(name)) && is_file(&root.join(name).join("index.php")))
+        .map(|name| (*name).to_owned());
+    let served = match &web_dir {
+        Some(name) => root.join(name),
+        None => root.to_path_buf(),
+    };
+    let framework = ["composer.json", "artisan", "symfony.lock"]
+        .iter()
+        .any(|marker| is_file(&root.join(marker)))
+        || is_file(&root.join("bin").join("console"));
+    let front_controller = framework && is_file(&served.join("index.php"));
+    Ok(Detect {
+        subfolders,
+        web_dir,
+        front_controller,
+    })
 }
 
 /// Removes a site from the store. Its certificate pair stays on disk
@@ -485,6 +824,8 @@ mod tests {
             root: paths.home.join("projects").join("myapp"),
             php_line: line.to_owned(),
             front_controller: true,
+            web_dir: String::new(),
+            https: true,
         }
     }
 
@@ -569,6 +910,30 @@ mod tests {
         write_raw(&paths, serde_json::to_string(&[entry]).unwrap().as_bytes());
         let sites = load(&paths).unwrap();
         assert!(!sites[0].front_controller);
+    }
+
+    /// A store written before `web_dir` and `https` existed loads, serves
+    /// the site directory itself and keeps HTTPS on.
+    #[test]
+    fn an_old_store_loads_with_the_folder_itself_and_https_on() {
+        let (_dir, paths) = profile();
+        let root = paths.home.join("projects").join("myapp");
+        let old = format!(
+            r#"[{{"slug":"myapp","root":{},"php_line":"8.5","front_controller":true}}]"#,
+            serde_json::to_string(&root).unwrap()
+        );
+        write_raw(&paths, old.as_bytes());
+
+        let sites = load(&paths).unwrap();
+
+        assert_eq!(sites[0].web_dir, "");
+        assert!(sites[0].https);
+        assert_eq!(sites[0].web_root().to_str(), root.to_str());
+        let public = Site {
+            web_dir: "public".to_owned(),
+            ..sites[0].clone()
+        };
+        assert_eq!(public.web_root(), root.join("public"));
     }
 
     #[test]
@@ -799,5 +1164,282 @@ mod tests {
             matches!(&err, Error::InvalidSite { reason, .. } if reason.contains("not in the site list")),
             "{err:?}"
         );
+    }
+
+    /// Every running-directory shape that could leave the site directory,
+    /// or mean something else on another OS, is refused before any disk
+    /// read; the elevated hosts helper relies on the same check.
+    #[test]
+    fn running_directories_that_break_a_rule_are_refused() {
+        let (_dir, paths) = profile();
+        for bad in [
+            "/public",
+            "public/",
+            "public//app",
+            "..",
+            "../elsewhere",
+            "public/..",
+            ".",
+            "./public",
+            "public/./app",
+            "public\\app",
+            "pub\nlic",
+            "pub\u{7}lic",
+        ] {
+            let entry = Site {
+                web_dir: bad.to_owned(),
+                ..site(&paths, "myapp", "8.5")
+            };
+            let err = entry.validate_shape().unwrap_err();
+            assert!(
+                matches!(&err, Error::InvalidSite { reason, .. } if reason.contains("running directory")),
+                "{bad:?}: {err:?}"
+            );
+        }
+        for good in ["", "public", "web/app", "a..b"] {
+            let entry = Site {
+                web_dir: good.to_owned(),
+                ..site(&paths, "myapp", "8.5")
+            };
+            entry.validate_shape().unwrap();
+        }
+    }
+
+    /// A running directory that is a link out of the site directory is
+    /// refused when it is added or chosen. Once in the store it never
+    /// locks the store: it loads, is not served, and it and every other
+    /// site can still be changed or removed.
+    #[cfg(unix)]
+    #[test]
+    fn a_running_directory_linked_outside_the_site_directory_is_refused() {
+        let (dir, paths) = profile();
+        let elsewhere = dir.path().join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        let root = paths.home.join("projects").join("myapp");
+        std::os::unix::fs::symlink(&elsewhere, root.join("public")).unwrap();
+        let entry = Site {
+            web_dir: "public".to_owned(),
+            ..site(&paths, "myapp", "8.5")
+        };
+
+        let err = entry.validate(&paths).unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidSite { reason, .. } if reason.contains("outside the site directory")),
+            "{err:?}"
+        );
+        let other = site(&paths, "other", "8.5");
+        write_raw(
+            &paths,
+            serde_json::to_string(&[entry.clone(), other])
+                .unwrap()
+                .as_bytes(),
+        );
+        let loaded = load(&paths).unwrap();
+        assert_eq!(loaded[0], entry);
+        assert!(!loaded[0].folders_ready(&paths));
+        assert!(loaded[1].folders_ready(&paths));
+        set_line(&paths, "other", "8.4").unwrap();
+        set_https(&paths, "myapp", false).unwrap();
+        remove(&paths, "myapp").unwrap();
+        assert_eq!(load(&paths).unwrap().len(), 1);
+
+        // A link that stays inside the site directory is fine.
+        fs::create_dir_all(root.join("dist")).unwrap();
+        std::os::unix::fs::symlink(root.join("dist"), root.join("served")).unwrap();
+        Site {
+            web_dir: "served".to_owned(),
+            ..site(&paths, "myapp", "8.5")
+        }
+        .validate(&paths)
+        .unwrap();
+    }
+
+    /// A stored site whose folder ended up inside CK Dev's data folder is
+    /// not served, and never locks the store.
+    #[test]
+    fn a_stored_site_inside_the_data_folder_is_not_served_and_can_be_removed() {
+        let (_dir, paths) = profile();
+        let inside = paths.data.join("planted");
+        fs::create_dir_all(&inside).unwrap();
+        let sneaky = Site {
+            root: inside,
+            ..site(&paths, "sneaky", "8.5")
+        };
+        assert!(matches!(
+            sneaky.validate(&paths).unwrap_err(),
+            Error::InvalidSite { .. }
+        ));
+        write_raw(
+            &paths,
+            serde_json::to_string(&[sneaky, site(&paths, "myapp", "8.5")])
+                .unwrap()
+                .as_bytes(),
+        );
+
+        let loaded = load(&paths).unwrap();
+        assert!(!loaded[0].folders_ready(&paths));
+        assert!(loaded[1].folders_ready(&paths));
+        set_https(&paths, "myapp", false).unwrap();
+        remove(&paths, "sneaky").unwrap();
+        assert_eq!(load(&paths).unwrap().len(), 1);
+    }
+
+    /// Nginx has no escape for `$` in a path it may expand, so a folder
+    /// whose path holds one is refused when added or chosen, never
+    /// suggested, and a stored one is not served.
+    #[test]
+    fn a_folder_path_with_a_dollar_is_refused_and_never_served() {
+        let (_dir, paths) = profile();
+        let root = paths.home.join("projects").join("myapp");
+        fs::create_dir_all(root.join("pub$lic")).unwrap();
+        let dollar_dir = Site {
+            web_dir: "pub$lic".to_owned(),
+            ..site(&paths, "dollar", "8.5")
+        };
+        let err = add(&paths, dollar_dir.clone()).unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidSite { reason, .. } if reason.contains('$')),
+            "{err:?}"
+        );
+        let dollar_root = paths.home.join("projects").join("my$app");
+        fs::create_dir_all(&dollar_root).unwrap();
+        let err = add(
+            &paths,
+            Site {
+                root: dollar_root.clone(),
+                ..site(&paths, "rooted", "8.5")
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidSite { reason, .. } if reason.contains('$')),
+            "{err:?}"
+        );
+        add(&paths, site(&paths, "myapp", "8.5")).unwrap();
+        let err = set_dirs(&paths, "myapp", dollar_root, None).unwrap_err();
+        assert!(matches!(err, Error::InvalidSite { .. }), "{err:?}");
+
+        // Already in the store: it loads and is not served.
+        write_raw(
+            &paths,
+            serde_json::to_string(&[dollar_dir]).unwrap().as_bytes(),
+        );
+        let loaded = load(&paths).unwrap();
+        assert!(!loaded[0].folders_ready(&paths));
+
+        assert!(detect(&root).unwrap().subfolders.is_empty());
+    }
+
+    /// A site whose folder went missing still loads and can still be
+    /// changed or removed (it answers 503 until the folder is back), but a
+    /// site cannot be added, or pointed, at a folder that does not exist.
+    #[test]
+    fn a_missing_folder_loads_but_is_refused_when_added_or_chosen() {
+        let (_dir, paths) = profile();
+        let gone = Site {
+            root: paths.home.join("projects").join("moved-away"),
+            ..site(&paths, "gone", "8.5")
+        };
+        write_raw(
+            &paths,
+            serde_json::to_string(std::slice::from_ref(&gone))
+                .unwrap()
+                .as_bytes(),
+        );
+
+        let loaded = load(&paths).unwrap();
+        assert_eq!(loaded, [gone]);
+        assert!(!loaded[0].folders_ready(&paths));
+        set_https(&paths, "gone", false).unwrap();
+
+        let err = add(
+            &paths,
+            Site {
+                root: paths.home.join("projects").join("absent"),
+                ..site(&paths, "other", "8.5")
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidSite { reason, .. } if reason.contains("does not exist")),
+            "{err:?}"
+        );
+        let err = set_dirs(
+            &paths,
+            "gone",
+            paths.home.join("projects").join("myapp"),
+            Some("public".to_owned()),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidSite { reason, .. } if reason.contains("running directory does not exist")),
+            "{err:?}"
+        );
+
+        // Pointing it back at a real folder heals it.
+        let healed = set_dirs(
+            &paths,
+            "gone",
+            paths.home.join("projects").join("myapp"),
+            Some(String::new()),
+        )
+        .unwrap();
+        assert!(healed.folders_ready(&paths));
+        assert!(!healed.https, "the other fields are kept");
+
+        // No running directory given keeps the stored one.
+        let myapp = paths.home.join("projects").join("myapp");
+        fs::create_dir_all(myapp.join("public")).unwrap();
+        set_dirs(&paths, "gone", myapp.clone(), Some("public".to_owned())).unwrap();
+        let kept = set_dirs(&paths, "gone", myapp, None).unwrap();
+        assert_eq!(kept.web_dir, "public");
+        remove(&paths, "gone").unwrap();
+        assert!(load(&paths).unwrap().is_empty());
+    }
+
+    #[test]
+    fn detect_suggests_public_and_the_fallback_for_a_laravel_tree() {
+        let (_dir, paths) = profile();
+        let root = paths.home.join("projects").join("myapp");
+        for folder in ["app", "public", "vendor", ".git", "web"] {
+            fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        fs::write(root.join("public").join("index.php"), "<?php").unwrap();
+        // `web` is a candidate too, but it holds no index.php.
+        fs::write(root.join("artisan"), "#!/usr/bin/env php").unwrap();
+        fs::write(root.join("composer.json"), "{}").unwrap();
+        fs::write(root.join("README.md"), "").unwrap();
+
+        let found = detect(&root).unwrap();
+
+        assert_eq!(found.subfolders, ["app", "public", "vendor", "web"]);
+        assert_eq!(found.web_dir.as_deref(), Some("public"));
+        assert!(found.front_controller);
+    }
+
+    #[test]
+    fn detect_suggests_nothing_for_an_empty_folder() {
+        let (_dir, paths) = profile();
+        let found = detect(&paths.home.join("projects").join("myapp")).unwrap();
+        assert_eq!(found, Detect::default());
+    }
+
+    /// The starter page lands in the running directory, which the scaffold
+    /// creates inside the site directory.
+    #[test]
+    fn a_scaffold_writes_the_page_into_the_running_directory() {
+        let (_dir, paths) = profile();
+        let root = paths.home.join("projects").join("fresh");
+        let entry = Site {
+            root: root.clone(),
+            web_dir: "public".to_owned(),
+            ..site(&paths, "fresh", "8.5")
+        };
+
+        let added = scaffold(&paths, entry).unwrap();
+
+        assert!(root.join("public").join("index.php").is_file());
+        assert!(!root.join("index.php").exists());
+        assert_eq!(added.web_dir, "public");
     }
 }

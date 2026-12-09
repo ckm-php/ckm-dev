@@ -6,7 +6,6 @@ import type {
   SettingsInfo,
   StatusInfo,
   Theme,
-  TrustInfo,
   UninstallResult,
 } from '../bridge';
 import {
@@ -15,6 +14,7 @@ import {
   Card,
   ErrorBanner,
   ListRow,
+  LogViewer,
   PageHeader,
   StatusPill,
   Switch,
@@ -23,11 +23,24 @@ import {
   useToast,
   type Status,
 } from '../components';
-import { FolderOpen, Info, Plug, Power, RefreshCw, ShieldCheck, Trash } from '../components/icons';
-import { trustRemovable, trustResultText, trustSummaryText } from '../operation';
+import {
+  FolderOpen,
+  Info,
+  Pause,
+  Play,
+  Plug,
+  Power,
+  RefreshCw,
+  RotateCw,
+  Server,
+  Trash,
+} from '../components/icons';
 import { mapError, type MappedError } from '../state/errorMap';
+import { restartLines } from '../state/repairText';
 import { applyTheme } from '../state/theme';
+import { useLogFollow } from '../state/useLogFollow';
 import type { StatusState } from '../state/useStatus';
+import { RepairCard } from './RepairCard';
 
 export interface SettingsPageProps {
   bridge: Bridge;
@@ -65,20 +78,18 @@ function portLine(port: PortInfo): string {
 }
 
 /**
- * Start at login, close to tray, bring services back at login, the theme, the ports, the data
- * folder, the local CA, the version and "Remove CK Dev from this computer".
+ * Start at login, close to tray, bring services back at login, the theme, the engine with its
+ * log, the ports, the data folder, the hosts file and local CA (System integration), the
+ * version and "Remove CK Dev from this computer".
  */
-export function SettingsPage({ bridge, status }: SettingsPageProps) {
+export function SettingsPage({ bridge, status, run, busy }: SettingsPageProps) {
   const toast = useToast();
-  const confirm = useConfirm();
   const [info, setInfo] = useState<SettingsInfo | null>(null);
   const [error, setError] = useState<MappedError | null>(null);
   const [saving, setSaving] = useState(false);
   const [ports, setPorts] = useState<PortInfo[] | null>(null);
   const [dataFolder, setDataFolder] = useState<string | null>(null);
   const [version, setVersion] = useState<string | null>(null);
-  const [trust, setTrust] = useState<TrustInfo | null>(null);
-  const [trustBusy, setTrustBusy] = useState(false);
   const portsRequest = useRef(0);
 
   const fail = useCallback(
@@ -104,18 +115,6 @@ export function SettingsPage({ bridge, status }: SettingsPageProps) {
       active = false;
     };
   }, [bridge]);
-
-  const loadTrust = useCallback(
-    () =>
-      bridge.trustStatus().then(setTrust, (reason: unknown) => {
-        setTrust(null);
-        console.error('trust_status failed', reason);
-      }),
-    [bridge],
-  );
-  useEffect(() => {
-    void loadTrust();
-  }, [loadTrust]);
 
   const checkPorts = useCallback(() => {
     const request = ++portsRequest.current;
@@ -151,33 +150,12 @@ export function SettingsPage({ bridge, status }: SettingsPageProps) {
       .finally(() => setSaving(false));
   };
 
-  const removeCa = async () => {
-    const ok = await confirm({
-      title: 'Remove the local CA from all stores?',
-      message:
-        'It is taken out of the system store and every browser store, after one system prompt. HTTPS on .test sites stops being trusted until you trust it again.',
-      confirmLabel: 'Remove CA',
-      destructive: true,
-    });
-    if (!ok) return;
-    setTrustBusy(true);
-    try {
-      toast.show({ kind: 'success', text: trustResultText(await bridge.trustRemove()) });
-    } catch (reason: unknown) {
-      fail(reason);
-    } finally {
-      await loadTrust();
-      setTrustBusy(false);
-    }
-  };
-
   const openFolder = () => {
     bridge.openDataFolder().catch(fail);
   };
 
   const stored = info?.settings;
   const supported = info?.start_at_login_supported ?? false;
-  const trusted = trust?.status === 'current';
 
   return (
     <>
@@ -230,6 +208,8 @@ export function SettingsPage({ bridge, status }: SettingsPageProps) {
         </div>
       </Card>
 
+      <EngineCard bridge={bridge} status={status} run={run} busy={busy} />
+
       <Card
         title="Ports"
         aria-label="Ports"
@@ -277,48 +257,7 @@ export function SettingsPage({ bridge, status }: SettingsPageProps) {
         </ul>
       </Card>
 
-      <Card
-        title="Local certificate authority"
-        aria-label="Local certificate authority"
-        className="list-wrap"
-        flush
-      >
-        <ul className="list">
-          <ListRow
-            icon={ShieldCheck}
-            title={
-              <>
-                HTTPS for .test sites{' '}
-                {trust && (
-                  <StatusPill
-                    status={trusted ? 'running' : 'stopped'}
-                    label={
-                      trusted
-                        ? 'Trusted'
-                        : trust.status === 'not_installed'
-                          ? 'Not installed'
-                          : 'Not fully trusted'
-                    }
-                  />
-                )}
-              </>
-            }
-            subtitle={trust ? trustSummaryText(trust.stores) : 'Checking…'}
-            trailing={
-              <Button
-                size="sm"
-                variant="danger"
-                icon={Trash}
-                disabled={trustBusy || !trustRemovable(trust)}
-                loading={trustBusy}
-                onClick={() => void removeCa()}
-              >
-                Remove CA from all stores
-              </Button>
-            }
-          />
-        </ul>
-      </Card>
+      <RepairCard bridge={bridge} />
 
       <Card title="About" aria-label="About" className="list-wrap" flush>
         <ul className="list">
@@ -332,6 +271,120 @@ export function SettingsPage({ bridge, status }: SettingsPageProps) {
 
       <RemoveFromComputer bridge={bridge} />
     </>
+  );
+}
+
+interface EngineCardProps {
+  bridge: Bridge;
+  status: StatusInfo | null;
+  run: StatusState['run'];
+  busy: boolean;
+}
+
+/**
+ * The engine: its state, Restart everything (`ck apply`: back come exactly the services that
+ * were running) and its log, read only while Show log is open.
+ */
+function EngineCard({ bridge, status, run, busy }: EngineCardProps) {
+  const toast = useToast();
+  // Retry restarts the engine with the services the user last left running: a second Apply
+  // would remember only what runs now.
+  const [failure, setFailure] = useState<MappedError | null>(null);
+  const [logOpen, setLogOpen] = useState(false);
+
+  const retryRestart = () => {
+    setFailure(null);
+    run(() => bridge.restartEngine()).then(
+      () => toast.show({ kind: 'success', text: 'Engine restarted.' }),
+      (reason: unknown) => setFailure(mapError(reason)),
+    );
+  };
+
+  const restartAll = () => {
+    setFailure(null);
+    let lines: string[] = [];
+    run(async () => {
+      lines = restartLines(await bridge.applyRestart());
+    }).then(
+      () => {
+        const [headline, ...failed] = lines;
+        if (headline) toast.show({ kind: 'success', text: headline });
+        if (failed.length > 0) setFailure({ text: failed.join('; '), details: failed.join('\n') });
+      },
+      (reason: unknown) => setFailure(mapError(reason)),
+    );
+  };
+
+  const engine = status?.supervisor;
+
+  return (
+    <Card title="Engine" aria-label="Engine" className="list-wrap" flush>
+      {failure && (
+        <div className="card-banner">
+          <ErrorBanner
+            error={failure}
+            actions={
+              <Button size="sm" icon={RotateCw} disabled={busy} onClick={retryRestart}>
+                Retry
+              </Button>
+            }
+            onDismiss={() => setFailure(null)}
+          />
+        </div>
+      )}
+      <ul className="list">
+        <ListRow
+          icon={Server}
+          title={
+            <>
+              CK Dev engine{' '}
+              {status !== null && <StatusPill status={engine ? 'running' : 'stopped'} />}
+            </>
+          }
+          subtitle="Runs your services in the background; closing the window keeps it running."
+          trailing={
+            <>
+              <Button size="sm" variant="ghost" onClick={() => setLogOpen((open) => !open)}>
+                {logOpen ? 'Hide log' : 'Show log'}
+              </Button>
+              <Button size="sm" icon={RotateCw} disabled={busy} onClick={restartAll}>
+                Restart everything
+              </Button>
+            </>
+          }
+        />
+      </ul>
+      {logOpen && <EngineLog bridge={bridge} />}
+    </Card>
+  );
+}
+
+/** The engine's log with Follow; mounted only while shown, so it reads nothing otherwise. */
+function EngineLog({ bridge }: { bridge: Bridge }) {
+  const { view, loading, error, clearError, following, setFollowing } = useLogFollow(
+    bridge,
+    'engine',
+  );
+  return (
+    <div className="engine-log">
+      {error && <ErrorBanner error={error} onDismiss={clearError} />}
+      <div className="log-toolbar">
+        <Button
+          size="sm"
+          icon={following ? Pause : Play}
+          aria-pressed={following}
+          onClick={() => setFollowing(!following)}
+        >
+          {following ? 'Pause' : 'Follow'}
+        </Button>
+      </div>
+      <LogViewer
+        lines={view?.lines ?? []}
+        loading={loading}
+        follow={following}
+        label="Engine log lines"
+      />
+    </div>
   );
 }
 

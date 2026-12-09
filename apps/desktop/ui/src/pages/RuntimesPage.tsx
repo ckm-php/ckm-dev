@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { Bridge, CatalogRow } from '../bridge';
+import type { Bridge, CatalogRow, CatalogUpdate } from '../bridge';
 import {
   Banner,
   Button,
@@ -7,6 +7,7 @@ import {
   EmptyState,
   ErrorBanner,
   ListRow,
+  Modal,
   PageHeader,
   Progress,
   StatusPill,
@@ -14,40 +15,82 @@ import {
   useConfirm,
   useToast,
 } from '../components';
-import { Download, Package, RefreshCw, Trash } from '../components/icons';
 import {
-  catalogAgeText,
-  formatElapsed,
-  operationLabel,
-  runtimeRowAction,
-  updateNotice,
-  type OperationVerb,
-} from '../operation';
+  CircleArrowUp,
+  Code,
+  Database,
+  Download,
+  Globe,
+  Package,
+  RefreshCw,
+  Settings,
+  type IconType,
+} from '../components/icons';
+import { pageHref, runtimeHref, useRoute, type RuntimeTab } from '../nav';
+import { catalogAgeText, formatElapsed, operationLabel, type OperationVerb } from '../operation';
 import { mapError, type MappedError } from '../state/errorMap';
-import { filterCounts, groupRuntimes, type RuntimeFilter } from '../state/runtimeGroups';
+import {
+  filterCounts,
+  filterSlots,
+  runtimeSlots,
+  type RuntimeFilter,
+  type RuntimeSlot,
+} from '../state/runtimeGroups';
+import { toStatus } from '../state/serviceStatus';
 import type { CatalogState } from '../state/useCatalog';
+import type { StatusState } from '../state/useStatus';
+import {
+  NO_CHANGE_NOTES,
+  buildText,
+  changeHeading,
+  changesWithNotes,
+  updateLabel,
+  versionText,
+} from '../state/versionText';
+import { RuntimeDialog } from './RuntimeDialog';
+import '../styles/runtimes.css';
 
 interface ActiveOperation {
-  key: string;
+  slot: string;
   label: string;
   startedAt: number;
 }
 
-const rowKey = (row: Pick<CatalogRow, 'name' | 'version'>) => `${row.name}@${row.version}`;
+/** The update whose notes are open, waiting for Confirm. */
+interface PendingUpdate {
+  slot: RuntimeSlot;
+  update: CatalogUpdate;
+}
+
+const ICONS: Record<string, IconType> = { php: Code, nginx: Globe, mysql: Database };
+
+const closeDialog = () => {
+  window.location.hash = pageHref('runtimes');
+};
 
 /**
- * Every version the signed catalog carries for this computer, grouped by
- * runtime, with Install / Update / Uninstall on the row. The listing is the
- * App's shared catalog state (cached rows, then the one start-up refresh,
- * D10); Refresh fetches it again, and offline the cached rows stay.
+ * The runtimes as a store: one row per slot (each PHP line, Nginx, MySQL) with its version, its
+ * service's state and Install, Update or Settings. Settings opens the runtime dialog on its route
+ * (`#/runtimes/<slot>`). The listing is the App's shared catalog state (cached rows, then the one
+ * start-up refresh, D10); Refresh fetches it again, and offline the cached rows stay.
  */
-export function RuntimesPage({ bridge, catalog }: { bridge: Bridge; catalog: CatalogState }) {
+interface RuntimesPageProps {
+  bridge: Bridge;
+  catalog: CatalogState;
+  /** The App's one status poller, for the rows' states and the dialog's Service tab. */
+  statusState: StatusState;
+}
+
+export function RuntimesPage({ bridge, catalog, statusState }: RuntimesPageProps) {
   const toast = useToast();
   const confirm = useConfirm();
+  const route = useRoute();
+  const { refresh: refreshStatus } = statusState;
   const { listing, loading, refreshing, offline, reload } = catalog;
   const [error, setError] = useState<MappedError | null>(null);
   const [filter, setFilter] = useState<RuntimeFilter | null>(null);
   const [active, setActive] = useState<ActiveOperation | null>(null);
+  const [pending, setPending] = useState<PendingUpdate | null>(null);
   const [now, setNow] = useState(0);
   const busyRef = useRef(false);
 
@@ -66,9 +109,9 @@ export function RuntimesPage({ bridge, catalog }: { bridge: Bridge; catalog: Cat
   const run = useCallback(
     async (
       verb: OperationVerb,
-      row: CatalogRow,
+      slot: RuntimeSlot,
+      version: string,
       action: () => Promise<string>,
-      target = row.version,
     ): Promise<void> => {
       if (busyRef.current) return;
       busyRef.current = true;
@@ -76,8 +119,8 @@ export function RuntimesPage({ bridge, catalog }: { bridge: Bridge; catalog: Cat
       const startedAt = Date.now();
       setNow(startedAt);
       setActive({
-        key: rowKey(row),
-        label: operationLabel(verb, row.name, target),
+        slot: slot.slot,
+        label: operationLabel(verb, slot.product, versionText(version)),
         startedAt,
       });
       try {
@@ -87,79 +130,62 @@ export function RuntimesPage({ bridge, catalog }: { bridge: Bridge; catalog: Cat
       } finally {
         // Released only after the reload lands, so no button re-enables against a stale list.
         await reload().catch((reason: unknown) => setError(mapError(reason)));
+        void refreshStatus();
         setActive(null);
         busyRef.current = false;
       }
     },
-    [reload, toast],
+    [reload, toast, refreshStatus],
   );
 
-  const uninstall = async (row: CatalogRow) => {
+  const rows = listing?.runtimes ?? [];
+  const slots = runtimeSlots(rows, listing?.updates ?? []);
+  const open = route.runtime !== null ? slots.find((slot) => slot.slot === route.runtime) : null;
+
+  // The dialog is for an installed slot only: an unknown slot, or one just uninstalled, goes back
+  // to the list once the catalog has loaded and no action is running.
+  const stale = route.runtime !== null && listing !== null && !open?.current && active === null;
+  useEffect(() => {
+    if (stale) closeDialog();
+  }, [stale]);
+
+  const install = (slot: RuntimeSlot, version: string) =>
+    void run('Installing', slot, version, async () => {
+      await bridge.installRuntime(slot.name, version);
+      return `${slot.product} ${versionText(version)} is installed.`;
+    });
+
+  const confirmUpdate = () => {
+    if (!pending) return;
+    const { slot, update } = pending;
+    setPending(null);
+    void run('Updating', slot, update.newest, async () => {
+      await bridge.updateRuntime(slot.name, update.newest);
+      return `${slot.product} ${versionText(update.newest)} is now in use.`;
+    });
+  };
+
+  const uninstall = async (slot: RuntimeSlot, row: CatalogRow) => {
+    const shown = `${slot.product} ${slot.leftovers.includes(row) ? buildText(row) : versionText(row.version)}`;
     const ok = await confirm({
-      title: `Uninstall ${row.name} ${row.version}?`,
+      title: `Uninstall ${shown}?`,
       message: 'Its files are removed from this computer. You can install it again later.',
       confirmLabel: 'Uninstall',
       destructive: true,
     });
     if (!ok) return;
-    await run('Removing', row, async () => {
+    // Back to the list, where the row shows the progress and the page any failure.
+    closeDialog();
+    await run('Removing', slot, row.version, async () => {
       await bridge.uninstallRuntime(row.name, row.version);
-      return `${row.name} ${row.version} removed.`;
+      return `${shown} removed.`;
     });
   };
 
   const disabled = active !== null || refreshing;
 
-  const primaryAction = (row: CatalogRow) => {
-    const action = runtimeRowAction(row, listing?.updates ?? [], listing?.runtimes ?? []);
-    switch (action?.kind) {
-      case 'install':
-        return (
-          <Button
-            size="sm"
-            variant="primary"
-            icon={Download}
-            disabled={disabled}
-            onClick={() =>
-              void run('Installing', row, async () => {
-                const result = await bridge.installRuntime(row.name, row.version);
-                return `${result.name} ${result.version}: ${result.outcome}.`;
-              })
-            }
-          >
-            Install
-          </Button>
-        );
-      // One version per slot (round 25): an update replaces the version in use.
-      case 'update':
-        return (
-          <Button
-            size="sm"
-            variant="primary"
-            icon={Download}
-            disabled={disabled}
-            onClick={() =>
-              void run(
-                'Updating',
-                row,
-                async () => {
-                  await bridge.updateRuntime(row.name, action.version);
-                  return `${row.name} ${action.version} is now in use.`;
-                },
-                action.version,
-              )
-            }
-          >
-            Update to {action.version}
-          </Button>
-        );
-      default:
-        return null;
-    }
-  };
-
-  const trailing = (row: CatalogRow) => {
-    if (active?.key === rowKey(row)) {
+  const actions = (slot: RuntimeSlot) => {
+    if (active?.slot === slot.slot) {
       return (
         <div className="row-busy" role="status">
           <Progress label={active.label} />
@@ -169,30 +195,55 @@ export function RuntimesPage({ bridge, catalog }: { bridge: Bridge; catalog: Cat
         </div>
       );
     }
+    const action = slot.action;
     return (
       <>
-        {row.selected && <StatusPill status="running" label="In use" />}
-        {primaryAction(row)}
-        {row.installed && (
+        {action?.kind === 'install' && (
           <Button
             size="sm"
-            variant="ghost"
-            icon={Trash}
+            variant="primary"
+            icon={Download}
             disabled={disabled}
-            onClick={() => void uninstall(row)}
+            onClick={() => install(slot, action.version)}
           >
-            Uninstall
+            Install
           </Button>
+        )}
+        {action?.kind === 'update' && (
+          <Button
+            size="sm"
+            variant="primary"
+            icon={CircleArrowUp}
+            disabled={disabled}
+            onClick={() => setPending({ slot, update: action.update })}
+          >
+            {updateLabel(action.update)}
+          </Button>
+        )}
+        {slot.current && (
+          <a className="btn btn-secondary btn-sm" href={runtimeHref(slot.slot)}>
+            <Settings size={14} aria-hidden="true" />
+            Settings
+          </a>
         )}
       </>
     );
   };
 
-  const rows = listing?.runtimes ?? [];
-  const counts = filterCounts(rows);
+  const statusOf = (slot: RuntimeSlot) => {
+    if (!slot.current) return null;
+    const status = statusState.status;
+    const service = status?.services.find((item) => item.id === slot.slot);
+    return (
+      <StatusPill status={status === null ? 'unknown' : toStatus(service?.state ?? 'stopped')} />
+    );
+  };
+
+  const counts = filterCounts(slots);
   // Installed by default once something is on disk; a fresh computer starts on All.
   const shown: RuntimeFilter = filter ?? (counts.installed > 0 ? 'installed' : 'all');
-  const groups = groupRuntimes(rows, shown);
+  const visible = filterSlots(slots, shown);
+  const notes = pending ? changesWithNotes(pending.update.changes) : [];
 
   return (
     <>
@@ -217,8 +268,8 @@ export function RuntimesPage({ bridge, catalog }: { bridge: Bridge; catalog: Cat
         }
       />
       <p className="page-intro">
-        One version of each runtime (one per PHP line). Install, Update and Uninstall stop the CK
-        Dev engine briefly and bring your services back.
+        One version of each runtime (one per PHP line). Install and Update stop your services
+        briefly and bring them back.
       </p>
       {error && <ErrorBanner error={error} onDismiss={() => setError(null)} />}
       {!error && catalog.error && (
@@ -234,16 +285,7 @@ export function RuntimesPage({ bridge, catalog }: { bridge: Bridge; catalog: Cat
           Installs are refused until a refresh succeeds.
         </Banner>
       )}
-      {listing && listing.updates.length > 0 && (
-        <Banner kind="info" title="Updates available">
-          <ul className="update-list" aria-label="Updates available">
-            {listing.updates.map((update) => (
-              <li key={`${update.name}-${update.newest}`}>{updateNotice(update)}</li>
-            ))}
-          </ul>
-        </Banner>
-      )}
-      {rows.length > 0 && (
+      {slots.length > 0 && (
         <Tabs
           label="Show runtimes"
           value={shown}
@@ -254,36 +296,89 @@ export function RuntimesPage({ bridge, catalog }: { bridge: Bridge; catalog: Cat
           ]}
         />
       )}
-      {groups.map((group) => (
-        <Card key={group.name} aria-label={group.name} title={group.name} flush>
-          <ul className="list">
-            {group.rows.map((row) => (
+      {visible.length > 0 && (
+        <Card flush aria-label="Runtimes">
+          <ul className="list runtime-list">
+            {visible.map((slot) => (
               <ListRow
-                key={rowKey(row)}
-                icon={Package}
-                title={row.version}
-                subtitle={row.license}
-                trailing={trailing(row)}
+                key={slot.slot}
+                icon={ICONS[slot.name] ?? Package}
+                title={slot.title}
+                subtitle={slot.description}
+                trailing={
+                  <>
+                    <span className="runtime-version">
+                      {versionText((slot.current ?? slot.newest).version)}
+                    </span>
+                    <span className="runtime-status">{statusOf(slot)}</span>
+                    <span className="runtime-row-actions">{actions(slot)}</span>
+                  </>
+                }
               />
             ))}
           </ul>
         </Card>
-      ))}
-      {!loading && rows.length > 0 && groups.length === 0 && (
+      )}
+      {!loading && slots.length > 0 && visible.length === 0 && (
         <EmptyState
           icon={Package}
           title="Nothing installed yet"
-          hint="Pick a version under All to install it."
+          hint="Pick a runtime under All to install it."
           action={<Button onClick={() => setFilter('all')}>Show all</Button>}
         />
       )}
-      {!loading && rows.length === 0 && (
+      {!loading && slots.length === 0 && (
         <EmptyState
           icon={Package}
           title="Nothing to show yet"
-          hint="Refresh the catalog to see the versions for this computer."
+          hint="Refresh the catalog to see the runtimes for this computer."
         />
       )}
+      {open?.current && (
+        <RuntimeDialog
+          key={open.slot}
+          bridge={bridge}
+          slot={open}
+          tab={route.runtimeTab ?? 'service'}
+          onTab={(tab: RuntimeTab) => {
+            window.location.hash = runtimeHref(open.slot, tab);
+          }}
+          onClose={closeDialog}
+          status={statusState.status}
+          run={statusState.run}
+          busy={statusState.busy || disabled}
+          onUninstall={(row) => void uninstall(open, row)}
+        />
+      )}
+      <Modal
+        open={pending !== null}
+        title={pending ? `${updateLabel(pending.update)}?` : ''}
+        subtitle={
+          pending
+            ? `${pending.slot.product} ${versionText(pending.update.installed)} is replaced. Your services stop briefly and come back.`
+            : undefined
+        }
+        onClose={() => setPending(null)}
+        footer={
+          <>
+            <Button onClick={() => setPending(null)}>Cancel</Button>
+            <Button variant="primary" icon={CircleArrowUp} onClick={confirmUpdate}>
+              Update
+            </Button>
+          </>
+        }
+      >
+        {notes.length === 0 ? (
+          <p className="muted">{NO_CHANGE_NOTES}</p>
+        ) : (
+          notes.map((change) => (
+            <section key={change.version} aria-label={changeHeading(change)}>
+              <h3 className="runtime-section-title">{changeHeading(change)}</h3>
+              <p className="runtime-notes-text">{change.notes}</p>
+            </section>
+          ))
+        )}
+      </Modal>
     </>
   );
 }

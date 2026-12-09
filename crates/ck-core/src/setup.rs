@@ -222,6 +222,8 @@ mod tests {
             root: home.join("projects").join("myapp"),
             php_line: "8.5".to_owned(),
             front_controller: true,
+            web_dir: String::new(),
+            https: true,
         };
         site::save(&paths, std::slice::from_ref(&app)).unwrap();
         let block = render_block(&[app]);
@@ -318,6 +320,8 @@ mod tests {
             root: PathBuf::from("/unused"),
             php_line: "8.5".to_owned(),
             front_controller: true,
+            web_dir: String::new(),
+            https: true,
         }]);
         let current = format!("{FOREIGN}{block}");
         let fixture = fixture(&current);
