@@ -24,7 +24,7 @@ pub const RELEASE_KEYS: &[[u8; 32]] = &[
 
 /// The lowest catalog sequence this app accepts, even on first use. Raised at
 /// each app release, so a new install cannot be handed an older catalog.
-pub const MIN_SEQUENCE: u64 = 0;
+pub const MIN_SEQUENCE: u64 = 5;
 
 /// Where the app fetches `catalog-v1.json`: an asset of the fixed release
 /// `catalog-v1` (D25), never a `latest` URL.
