@@ -728,7 +728,7 @@ fetch_releases() { # <tag>...
     counted=0
     for f in "$dir/$t"/*.tar.gz; do
       [[ -f $f ]] || die "release $t holds no archives"
-      gh attestation verify "$f" --repo "$REPO" --signer-workflow "$REPO/.github/workflows/$signer" >&2 ||
+      gh attestation verify "$f" --repo "$REPO" --signer-workflow "$REPO/.github/workflows/$signer" --source-ref refs/heads/main >&2 ||
         die "the attestation of ${f##*/} does not verify against $signer"
       counted=$((counted + 1))
     done
@@ -1609,7 +1609,7 @@ check_desktop_draft() {
   sums=$(cat -- "$dir/SHA256SUMS") || die "cannot read the SHA256SUMS of draft $id"
   [[ $sums == "$hash  $deb" ]] || die "the SHA256SUMS on draft $id does not match its deb"
   [[ $hash == "$want" ]] || die "the deb on draft $id differs from the build artifact ($hash, not $want)"
-  gh attestation verify "$dir/$deb" --repo "$REPO" --signer-workflow "$REPO/.github/workflows/$DESKTOP_WORKFLOW" >&2 ||
+  gh attestation verify "$dir/$deb" --repo "$REPO" --signer-workflow "$REPO/.github/workflows/$DESKTOP_WORKFLOW" --source-ref refs/heads/main >&2 ||
     die "the attestation of $deb on draft $id does not verify against $DESKTOP_WORKFLOW"
   set_fields draft_id "$id" draft_url "$url"
   DRAFT_CHECKED=true

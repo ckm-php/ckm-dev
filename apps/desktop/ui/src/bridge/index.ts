@@ -75,8 +75,10 @@ export interface SiteInfo {
   web_dir: string;
   /** The folder that is served: `root` joined with `web_dir`. */
   web_root: string;
-  /** The served folder is gone, so the site answers 503 ("Folder missing"). */
+  /** The site's folders break a folder rule, so it answers 503. */
   folder_missing: boolean;
+  /** Which folder rule, while `folder_missing`; absent or null from an older app core. */
+  folder_reason?: FolderReason | null;
   php_line: string;
   php_installed: boolean;
   front_controller: boolean;
@@ -85,6 +87,13 @@ export interface SiteInfo {
   /** Unix seconds; null with HTTPS off, or before the first engine start issues it. */
   certificate_expires: number | null;
 }
+
+/**
+ * Why a site's folder is not served: missing (or not a folder), a running directory that links
+ * outside the site directory, a folder at, inside or around CK Dev's data folder, or a path
+ * holding a `$` (the core's `FolderProblem`).
+ */
+export type FolderReason = 'missing' | 'links_outside' | 'inside_data' | 'dollar';
 
 /** What `siteDetect` finds in a picked folder, to prefill the Add site form. */
 export interface SiteDetect {
@@ -283,6 +292,125 @@ export interface UninstallResult {
   problems: string[];
 }
 
+/** `error_reporting`: `E_ALL`, `E_ALL & ~E_DEPRECATED`, or the fatal errors only. */
+export type PhpErrorReporting = 'all' | 'no_deprecated' | 'errors_only';
+
+/**
+ * The php.ini form. Every field is optional: a field left out keeps PHP's built-in value (only
+ * what the user set is stored and rendered). Units are in the names; times are seconds.
+ */
+export interface PhpIniSettings {
+  /** -1 (no limit) or 16–65536. */
+  memory_limit_mb?: number;
+  /** 1–65536, at most the effective `post_max_size_mb`. */
+  upload_max_filesize_mb?: number;
+  /** 1–65536, at least the effective `upload_max_filesize_mb`. */
+  post_max_size_mb?: number;
+  /** 0–86400 (0: no limit). */
+  max_execution_time?: number;
+  /** 0–86400. */
+  max_input_time?: number;
+  /** 1–1000000. */
+  max_input_vars?: number;
+  display_errors?: boolean;
+  short_open_tag?: boolean;
+  /** `opcache.enable`. */
+  opcache_enable?: boolean;
+  error_reporting?: PhpErrorReporting;
+  /** `date.timezone`, such as `Asia/Yangon`. */
+  date_timezone?: string;
+}
+
+export type FpmMode = 'static' | 'dynamic' | 'ondemand';
+
+/** The FPM pool form; for `dynamic`, min spare ≤ start ≤ max spare ≤ max children. */
+export interface FpmSettings {
+  pm?: FpmMode;
+  /** 1–1024 each. */
+  max_children?: number;
+  start_servers?: number;
+  min_spare_servers?: number;
+  max_spare_servers?: number;
+  /** 0–86400 s (0: no limit). */
+  request_terminate_timeout?: number;
+}
+
+/** Extensions turned on or off against the build's defaults: (default ∪ enable) − disable. */
+export interface ExtensionChoices {
+  enable?: string[];
+  disable?: string[];
+}
+
+/** One PHP line's settings: only what the user set. */
+export interface PhpSettings {
+  ini?: PhpIniSettings;
+  fpm?: FpmSettings;
+  extensions?: ExtensionChoices;
+  /** Extra `key = value` lines: at most 8 KiB, no sections, no `extension=` lines. */
+  directives?: string;
+}
+
+/** `builtin` is always on; `default` is on unless disabled; `optional` only when enabled. */
+export type ExtensionClass = 'builtin' | 'default' | 'optional';
+
+export interface PhpExtensionInfo {
+  name: string;
+  class: ExtensionClass;
+  /** The line's ini loads it. */
+  enabled: boolean;
+}
+
+/** One PHP line's settings form in one read. */
+export interface PhpSettingsInfo {
+  line: string;
+  settings: PhpSettings;
+  /** What each unset field means (`max_input_time` has none: PHP's -1 follows the execution time). */
+  defaults: { ini: PhpIniSettings; fpm: FpmSettings };
+  extensions: PhpExtensionInfo[];
+}
+
+/** Nginx's basics; a field left out keeps the generated config's value. */
+export interface NginxSettings {
+  /** 1–65536. */
+  client_max_body_size_mb?: number;
+  /** 0–3600 s (0 turns keep-alive off). */
+  keepalive_timeout?: number;
+}
+
+/** MySQL's basics; a field left out keeps MySQL's own value. Address, port and paths are fixed. */
+export interface MysqlSettings {
+  /** 1–100000. */
+  max_connections?: number;
+  /** 16–65536. */
+  innodb_buffer_pool_size_mb?: number;
+  /** 1–1024. */
+  max_allowed_packet_mb?: number;
+}
+
+/** A service with a basics form. */
+export type ServiceSettingsName = 'nginx' | 'mysql';
+
+/** One service's settings, as saved. */
+export type ServiceSettings =
+  { name: 'nginx'; settings: NginxSettings } | { name: 'mysql'; settings: MysqlSettings };
+
+/** One service's settings form in one read: what the user set and the defaults. */
+export type ServiceSettingsInfo =
+  | { name: 'nginx'; settings: NginxSettings; defaults: NginxSettings }
+  | { name: 'mysql'; settings: MysqlSettings; defaults: MysqlSettings };
+
+/**
+ * A config the viewer shows: `php-ini:<line>`, `php-fpm:<line>`, `nginx` or `mysql`. Never a
+ * path, and never phpMyAdmin's config.
+ */
+export type ConfigId = `php-ini:${string}` | `php-fpm:${string}` | 'nginx' | 'mysql';
+
+export interface ConfigText {
+  id: string;
+  /** Null until the engine has started with the runtime installed. */
+  text: string | null;
+}
+
 /**
  * Everything the UI can ask the app core to do. Every method forwards to
  * the same supervisor and runtime layer the `ck` CLI uses; the mock exists
@@ -362,6 +490,15 @@ export interface Bridge {
   logTail(id: string, maxBytes: number | null): Promise<LogChunk>;
   /** The whole lines after `offset` (Follow's poll). */
   logRead(id: string, offset: number): Promise<LogChunk>;
+  /** One PHP line's settings form (Linux only this round). */
+  phpSettings(line: string): Promise<PhpSettingsInfo>;
+  /** Saves one PHP line's settings and restarts the engine; kept only when the check passes, otherwise it rejects with the previous settings back. */
+  savePhpSettings(line: string, settings: PhpSettings): Promise<PhpSettingsInfo>;
+  serviceSettings(name: ServiceSettingsName): Promise<ServiceSettingsInfo>;
+  /** Saves a service's basics and restarts the engine; kept only when the service comes back, otherwise it rejects with the previous settings back. */
+  saveServiceSettings(settings: ServiceSettings): Promise<ServiceSettingsInfo>;
+  /** One generated config, read-only. */
+  configView(id: ConfigId): Promise<ConfigText>;
   settings(): Promise<SettingsInfo>;
   /** Stores the settings and returns them as stored. */
   saveSettings(settings: Settings): Promise<Settings>;

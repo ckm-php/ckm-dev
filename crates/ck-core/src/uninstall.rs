@@ -227,7 +227,9 @@ mod imp {
     /// the data folder, which adding a site refuses but a hand-edited list
     /// could hold. The list is parsed without the on-disk checks, so a site
     /// whose folder is gone does not block the purge; a list that cannot be
-    /// read does.
+    /// read does. A site folder around the data folder is not checked: the
+    /// purge removes only the data folder, so no file of such a site's own
+    /// is touched.
     fn site_inside(paths: &Paths) -> Result<Option<PathBuf>> {
         let store = site::store_path(paths);
         let bytes = match fs::read(&store) {

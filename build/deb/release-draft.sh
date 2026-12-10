@@ -146,7 +146,7 @@ create() {
         echo
         echo "- SHA256 of \`$deb_name\`: \`$sha\`"
         echo "- Attestation: $ATTESTATION_URL"
-        echo "- \`gh attestation verify $deb_name --repo $GITHUB_REPOSITORY --signer-workflow $GITHUB_REPOSITORY/.github/workflows/desktop-build.yml\`"
+        echo "- \`gh attestation verify $deb_name --repo $GITHUB_REPOSITORY --signer-workflow $GITHUB_REPOSITORY/.github/workflows/desktop-build.yml --source-ref refs/heads/main\`"
         echo "- Build run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
         echo "- Commit: $COMMIT"
         echo

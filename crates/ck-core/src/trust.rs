@@ -1172,20 +1172,47 @@ impl Anchor {
         Ok(())
     }
 
-    /// An error while a Firefox runs on this profile: Firefox keeps a
-    /// `lock` symlink in the profile folder while it runs and removes it on
-    /// a clean exit. (`.parentlock` stays after Firefox exits, so it says
-    /// nothing.) A crash leaves the link behind; opening and closing Firefox
-    /// once clears it.
+    /// An error while a Firefox runs on this profile: Firefox holds a POSIX
+    /// record lock on the profile's `.parentlock` while it has the profile
+    /// open, and the kernel drops it when Firefox exits, even after a crash.
+    /// The lock is asked about, never taken; record locks are kernel-wide,
+    /// so a Firefox inside the snap or flatpak sandbox is seen too. (The
+    /// `lock` link says nothing: snap Firefox leaves it behind after a
+    /// normal quit.) No `.parentlock` means Firefox never opened the
+    /// profile. One that is not a plain file of this user, or cannot be
+    /// opened or asked, refuses the profile: Firefox may be running.
     fn no_running_firefox(&self) -> Result<()> {
-        match fs::symlink_metadata(self.entry("lock")) {
-            Ok(_) => Err(Error::Internal(format!(
-                "Firefox is open — close it and sync again (if it is closed, open and close it \
-                 once to clear the lock it left in {})",
-                self.path.display()
-            ))),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(Error::io("inspect", self.shown("lock"), e)),
+        const PARENT_LOCK: &str = ".parentlock";
+        let shown = self.shown(PARENT_LOCK);
+        let entry = self.entry(PARENT_LOCK);
+        let unchecked = |error: Error| {
+            Error::Internal(format!(
+                "could not check whether Firefox is open ({error}); close Firefox and try again"
+            ))
+        };
+        let file = match ck_sys::unix::open_no_follow(&entry) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                return Err(match open_refused(&entry, &shown, false, e) {
+                    error @ Error::Io { .. } => unchecked(error),
+                    refusal => refusal,
+                });
+            }
+        };
+        let meta = file
+            .metadata()
+            .map_err(|e| unchecked(Error::io("inspect", &shown, e)))?;
+        if let Some(reason) = not_own(&meta, ck_sys::unix::effective_uid(), false) {
+            return Err(refused(&shown, reason));
+        }
+        match ck_sys::unix::record_lock_holder(&file) {
+            Ok(None) => Ok(()),
+            // The failure's label already names the profile.
+            Ok(Some(_)) => Err(Error::Internal(
+                "Firefox is open — close it and try again".to_owned(),
+            )),
+            Err(e) => Err(unchecked(Error::io("query the lock on", &shown, e))),
         }
     }
 
@@ -3230,22 +3257,77 @@ CK Dev Local CA                                              ,,
         );
     }
 
+    /// Another process holding the POSIX write lock on a file, the way a
+    /// running Firefox holds its profile's `.parentlock` (a lock this test
+    /// process took would not show to its own query). Python's `lockf` is
+    /// an `fcntl` record lock, which `flock(1)` and std's `File::lock` are
+    /// not. `None` when `python3` is not installed: the test then skips.
+    struct LockHolder(std::process::Child);
+
+    impl LockHolder {
+        fn hold(file: &Path) -> Option<Self> {
+            use std::io::BufRead as _;
+
+            const SCRIPT: &str = "import fcntl, sys\n\
+                f = open(sys.argv[1], 'r+')\n\
+                fcntl.lockf(f, fcntl.LOCK_EX)\n\
+                print('locked', flush=True)\n\
+                sys.stdin.read()\n";
+            let child = match Command::new("python3")
+                .args(["-I", "-c", SCRIPT])
+                .arg(file)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+            {
+                Ok(child) => child,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    eprintln!("skipped: python3 is not installed to hold a record lock");
+                    return None;
+                }
+                Err(e) => panic!("python3: {e}"),
+            };
+            let mut holder = Self(child);
+            let mut line = String::new();
+            std::io::BufReader::new(holder.0.stdout.as_mut().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            assert_eq!(line.trim(), "locked", "the lock holder did not start");
+            Some(holder)
+        }
+    }
+
+    impl Drop for LockHolder {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// A snap Firefox profile folder with a database and a `.parentlock`.
+    fn snap_firefox_profile(paths: &Paths, name: &str) -> PathBuf {
+        let profile = paths
+            .home
+            .join("snap/firefox/common/.mozilla/firefox")
+            .join(name);
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::write(profile.join("cert9.db"), b"certs").unwrap();
+        std::fs::write(profile.join("key4.db"), b"keys").unwrap();
+        // Every profile keeps its `.parentlock`, running or not.
+        std::fs::write(profile.join(".parentlock"), b"").unwrap();
+        profile
+    }
+
     #[test]
     fn a_sandbox_firefox_profile_is_not_written_while_firefox_runs() {
+        let _spawns = crate::test_support::spawn_guard();
         let root = TempDir::new("trust-firefox-lock");
         let (paths, ca) = profile(&root);
-        let firefox = paths.home.join("snap/firefox/common/.mozilla/firefox");
-        let open = firefox.join("aaaa.default");
-        let closed = firefox.join("bbbb.default-release");
-        for profile in [&open, &closed] {
-            std::fs::create_dir_all(profile).unwrap();
-            std::fs::write(profile.join("cert9.db"), b"certs").unwrap();
-            std::fs::write(profile.join("key4.db"), b"keys").unwrap();
-            // Every profile keeps its `.parentlock`, running or not.
-            std::fs::write(profile.join(".parentlock"), b"").unwrap();
-        }
-        // A running Firefox's lock: a link to "<address>:+<pid>".
-        symlink("127.0.1.1:+4242", open.join("lock")).unwrap();
+        let open = snap_firefox_profile(&paths, "aaaa.default");
+        let closed = snap_firefox_profile(&paths, "bbbb.default-release");
+        let Some(firefox) = LockHolder::hold(&open.join(".parentlock")) else {
+            return;
+        };
         let fake = Fake::new(0);
 
         // Reading stays allowed.
@@ -3257,22 +3339,103 @@ CK Dev Local CA                                              ,,
         assert_eq!(synced.firefox_profiles, 1, "the closed profile still syncs");
         assert_eq!(synced.failed.len(), 1, "{:?}", synced.failed);
         assert_eq!(synced.failed[0].store, "snap:firefox (aaaa.default)");
-        assert!(
-            synced.failed[0]
-                .reason
-                .contains("Firefox is open — close it and sync again"),
-            "{}",
-            synced.failed[0].reason
+        assert_eq!(
+            synced.failed[0].reason,
+            "Firefox is open — close it and try again"
         );
         assert_eq!(std::fs::read(open.join("cert9.db")).unwrap(), b"certs");
         assert_eq!(std::fs::read(open.join("key4.db")).unwrap(), b"keys");
         assert_eq!(std::fs::read(closed.join("key4.db")).unwrap(), b"keys+sig");
 
         // Once Firefox is closed, the profile syncs.
-        std::fs::remove_file(open.join("lock")).unwrap();
+        drop(firefox);
         let synced = super::sync_with(&fake, &paths, &ca);
         assert!(synced.failed.is_empty(), "{:?}", synced.failed);
         assert_eq!(std::fs::read(open.join("key4.db")).unwrap(), b"keys+sig");
+    }
+
+    #[test]
+    fn a_lock_link_firefox_left_behind_does_not_block_the_sync() {
+        let root = TempDir::new("trust-firefox-stale");
+        let (paths, ca) = profile(&root);
+        // Snap Firefox leaves its `lock` link even after a normal quit,
+        // pointing at a pid that is gone.
+        let stale = snap_firefox_profile(&paths, "aaaa.default");
+        symlink("127.0.1.1:+31213", stale.join("lock")).unwrap();
+        // A profile Firefox never opened has no `.parentlock` at all.
+        let fresh = snap_firefox_profile(&paths, "bbbb.default-release");
+        std::fs::remove_file(fresh.join(".parentlock")).unwrap();
+
+        let synced = super::sync_with(&Fake::new(0), &paths, &ca);
+        assert!(synced.failed.is_empty(), "{:?}", synced.failed);
+        assert_eq!(synced.firefox_profiles, 2);
+        assert_eq!(std::fs::read(stale.join("key4.db")).unwrap(), b"keys+sig");
+        assert_eq!(std::fs::read(fresh.join("key4.db")).unwrap(), b"keys+sig");
+    }
+
+    #[test]
+    fn a_firefox_parentlock_that_cannot_be_checked_refuses_the_profile() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = TempDir::new("trust-firefox-parentlock");
+        let (paths, ca) = profile(&root);
+        // A planted link, even to a plain unlocked file.
+        let linked = snap_firefox_profile(&paths, "aaaa.linked");
+        std::fs::remove_file(linked.join(".parentlock")).unwrap();
+        std::fs::write(linked.join("elsewhere"), b"").unwrap();
+        symlink("elsewhere", linked.join(".parentlock")).unwrap();
+        // Not a file.
+        let folder = snap_firefox_profile(&paths, "bbbb.folder");
+        std::fs::remove_file(folder.join(".parentlock")).unwrap();
+        std::fs::create_dir(folder.join(".parentlock")).unwrap();
+        // A file that cannot be opened: the query cannot run, so it fails
+        // closed (root reads it anyway, so that case only runs as a user).
+        let unreadable = snap_firefox_profile(&paths, "cccc.unreadable");
+        let as_user = ck_sys::unix::effective_uid() != 0;
+        if as_user {
+            std::fs::set_permissions(
+                unreadable.join(".parentlock"),
+                std::fs::Permissions::from_mode(0o000),
+            )
+            .unwrap();
+        }
+
+        let synced = super::sync_with(&Fake::new(0), &paths, &ca);
+        let failed: Vec<(&str, &str)> = synced
+            .failed
+            .iter()
+            .map(|failure| (failure.store.as_str(), failure.reason.as_str()))
+            .collect();
+        assert_eq!(failed.len(), if as_user { 3 } else { 2 }, "{failed:?}");
+        assert_eq!(failed[0].0, "snap:firefox (aaaa.linked)");
+        assert!(
+            failed[0].1.contains("it is a symbolic link"),
+            "{}",
+            failed[0].1
+        );
+        assert_eq!(failed[1].0, "snap:firefox (bbbb.folder)");
+        assert!(
+            failed[1].1.contains("not a regular file"),
+            "{}",
+            failed[1].1
+        );
+        if as_user {
+            assert_eq!(failed[2].0, "snap:firefox (cccc.unreadable)");
+            assert!(
+                failed[2]
+                    .1
+                    .contains("could not check whether Firefox is open"),
+                "{}",
+                failed[2].1
+            );
+            assert!(failed[2].1.contains(".parentlock"), "{}", failed[2].1);
+        }
+        for profile in [&linked, &folder] {
+            assert_eq!(std::fs::read(profile.join("key4.db")).unwrap(), b"keys");
+        }
+        if as_user {
+            assert_eq!(std::fs::read(unreadable.join("key4.db")).unwrap(), b"keys");
+        }
     }
 
     #[test]

@@ -12,6 +12,8 @@
 //! - [`keep_newest`] is the launch's rule for Nginx and MySQL: a slot
 //!   switches to its newest installed version through the same check, and
 //!   older versions are removed.
+//! - [`apply_settings`] saves a runtime's settings and keeps them only
+//!   when its check passes; otherwise the previous store comes back.
 //!
 //! Each is written against [`Session`], so tests drive it with an in-memory
 //! supervisor instead of processes. [`Live`] is the real session over the
@@ -32,18 +34,21 @@
 //! named in its source, so the caller can say exactly what to retry.
 
 use std::future::Future;
+use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
 use crate::error::{Error, ErrorCode, Result};
 use crate::ipc::protocol::ServiceStatus;
 use crate::paths::Paths;
+use crate::php_settings::{self, PhpCheckTarget, PhpSettings};
 use crate::runtime::{self, PendingUpdate, RuntimeService};
 use crate::service::desired;
 use crate::service::spec::ServiceId;
 use crate::service::state::ServiceState;
+use crate::service_settings::{self, ServiceSettings};
 use crate::supervisor::lock::InstanceLock;
 use crate::supervisor::registry::{self, CaValidator};
-use crate::{client, client::Client};
+use crate::{branding, client, client::Client, config, layout, logs};
 
 /// What a restart did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -222,8 +227,10 @@ where
 /// Restarts one service: stop, then start (`ck restart <service>`, the
 /// runtime dialog's Restart). The supervisor records the stop as the
 /// user's, so a start that then fails would drop the service from the ones
-/// to bring back at the next launch; in that case the list is put back
-/// exactly as it was. A restart that runs keeps the supervisor's record.
+/// to bring back at the next launch; in that case only this service's
+/// entry is put back as it was ([`desired::put_back`]), so a change
+/// another client made meanwhile is kept. A restart that runs keeps the
+/// supervisor's record.
 pub async fn restart_service<S>(
     session: &mut S,
     paths: &Paths,
@@ -232,7 +239,9 @@ pub async fn restart_service<S>(
 where
     S: Session + ?Sized,
 {
-    let before = desired::snapshot(paths)?;
+    // Read now, judged only if the restart fails: an unreadable list never
+    // stops a restart that runs.
+    let before = desired::load(paths);
     let outcome = match session.stop_service(service).await {
         Ok(_) => session.start_service(service).await,
         Err(error) => Err(error),
@@ -240,7 +249,13 @@ where
     if matches!(&outcome, Ok(status) if status.state == ServiceState::Running) {
         return outcome;
     }
-    match desired::restore(paths, before) {
+    // An id the supervisor cannot know has no entry; the outcome already
+    // says why.
+    let Ok(id) = ServiceId::new(service) else {
+        return outcome;
+    };
+    let put_back = before.and_then(|before| desired::put_back(paths, &id, before.as_deref()));
+    match put_back {
         Ok(()) => outcome,
         Err(error) => {
             let problem = format!(
@@ -279,8 +294,10 @@ where
 /// `version` was already selected.
 ///
 /// The services to bring back at the next launch
-/// (`state/desired-services.json`) are put back exactly as they were at
-/// the end: the check's start and stop are not the user's.
+/// (`state/desired-services.json`): the entries of the services this
+/// update stopped and started (the running ones and the slot's) are put
+/// back as they were at the end ([`put_back_desired`]), because the check's
+/// start and stop are not the user's; any other entry is left as it is.
 pub async fn update_in_place<S, F>(
     session: &mut S,
     paths: &Paths,
@@ -312,9 +329,10 @@ where
     S: Session + ?Sized,
     B: FnOnce() -> Result<Option<PendingUpdate>>,
 {
-    let desired_before = desired::snapshot(paths)?;
-    let outcome = replace(session, paths, begin).await;
-    let restored = desired::restore(paths, desired_before);
+    let desired_before = desired::load(paths).ok();
+    let mut touched = Vec::new();
+    let outcome = replace(session, paths, begin, &mut touched).await;
+    let restored = put_back_desired(paths, desired_before.as_ref(), &touched);
     match (outcome, restored) {
         (Ok(mut outcome), Err(error)) => {
             let problem = format!(
@@ -332,11 +350,13 @@ where
     }
 }
 
-/// [`in_place`] without the desired-services snapshot.
+/// [`in_place`] without the desired-services put-back; `touched` gets the
+/// services it may start or stop.
 async fn replace<S, B>(
     session: &mut S,
     paths: &Paths,
     begin: B,
+    touched: &mut Vec<String>,
 ) -> Result<Around<Option<PendingUpdate>>>
 where
     S: Session + ?Sized,
@@ -345,12 +365,19 @@ where
     let running = remember(session).await?;
     let had_supervisor = running.is_some();
     let running = running.unwrap_or_default();
+    touched.clone_from(&running);
     session.preflight().await?;
     let stopped = stop(session, &running).await?;
     let was_running = had_supervisor || stopped;
 
     let update = match begin() {
-        Ok(Some(update)) => update,
+        Ok(Some(update)) => {
+            // An id that does not parse fails the check before any start.
+            if let Ok(id) = update.service_id() {
+                touched.push(id.to_string());
+            }
+            update
+        }
         Ok(None) => {
             let restart = leave(session, running, was_running, stopped).await;
             return Ok(Around {
@@ -735,6 +762,430 @@ async fn undo<S: Session + ?Sized>(
     Around { work, restart }
 }
 
+/// One settings change the runtime dialog or `ck php` saves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SettingsChange {
+    /// One PHP line's whole settings.
+    Php { line: String, settings: PhpSettings },
+    /// The Nginx or MySQL basics.
+    Service(ServiceSettings),
+}
+
+impl SettingsChange {
+    fn store_path(&self, paths: &Paths) -> PathBuf {
+        match self {
+            Self::Php { .. } => php_settings::store_path(paths),
+            Self::Service(settings) => settings.service().store_path(paths),
+        }
+    }
+
+    /// The store's own rules, and for PHP an installed line, whose build
+    /// the extension names are checked against and the save is checked on.
+    fn check(&self, paths: &Paths) -> Result<()> {
+        match self {
+            Self::Php { line, settings } => {
+                php_settings::check(paths, line, settings)?;
+                php_settings::require_installed(paths, line)
+            }
+            Self::Service(settings) => settings.validate().map_err(Error::from),
+        }
+    }
+
+    fn save(&self, paths: &Paths) -> Result<()> {
+        match self {
+            Self::Php { line, settings } => php_settings::save(paths, line, settings),
+            Self::Service(settings) => service_settings::save(paths, settings),
+        }
+    }
+
+    /// The services that must be `Running` again when they were before:
+    /// the line's FPM and Nginx for PHP, whose ini fields also set each
+    /// site's body size and FastCGI timeout; the service itself otherwise.
+    fn services(&self) -> Result<Vec<ServiceId>> {
+        Ok(match self {
+            Self::Php { line, .. } => vec![config::fpm_service_id(line), ServiceId::new("nginx")?],
+            Self::Service(settings) => vec![ServiceId::new(settings.service().as_str())?],
+        })
+    }
+}
+
+/// The most log lines a failed settings check quotes.
+const LOG_TAIL_LINES: usize = 20;
+
+/// How far back that tail reads.
+const LOG_TAIL_BYTES: u64 = 8 * 1024;
+
+/// Saves `change` and keeps it only when its check passes; a save restarts
+/// the engine, because the supervisor renders every config at its start.
+///
+/// 1. Checks the settings against the store's rules, and that a PHP line is
+///    installed; a refusal stops nothing.
+/// 2. Remembers the `Running` services, checks the current stores
+///    ([`Session::preflight`]) and stops the supervisor.
+/// 3. With it stopped, and holding its instance lock so no engine starts
+///    meanwhile, snapshots the store's exact bytes (or that it is absent)
+///    and writes the new store atomically. A write that fails puts the
+///    engine back with the store unchanged.
+/// 4. Starts the supervisor, which renders every config from the stores,
+///    and brings back the remembered services.
+/// 5. The check:
+///    - PHP: `php -n -c <ini> -m` on the line's generated ini through
+///      `php_check`, with the names that ini loads
+///      ([`php_settings::check_target`]).
+///    - Each of [`SettingsChange::services`] that was `Running` before is
+///      `Running` again, read from the status, not from the start's reply.
+/// 6. Failed: stops the supervisor, puts the store's bytes back (or removes
+///    the file) under the instance lock, unless another save changed the
+///    store meanwhile ([`restore_settings`]), and brings back the same
+///    remembered services. The error names the check's failure first, then
+///    up to [`LOG_TAIL_LINES`] lines of the failed service's log.
+///
+/// A supervisor that was not running is started for the check and stopped
+/// again. In the services to bring back at the next launch
+/// (`state/desired-services.json`), the entries of the remembered services,
+/// the ones this save stopped and started, are put back as they were
+/// ([`put_back_desired`]), so a stopped service stays stopped and another
+/// client's change to any other entry is kept. `Ok` carries the report of the restart
+/// that kept the change, `None` when no supervisor ran; another service
+/// that did not come back is in its [`RestartReport::problem`] and does not
+/// undo the change. `php_check` is [`PhpCheckTarget::run`] outside tests.
+pub async fn apply_settings<S, P>(
+    session: &mut S,
+    paths: &Paths,
+    change: &SettingsChange,
+    php_check: P,
+) -> Result<Option<RestartReport>>
+where
+    S: Session + ?Sized,
+    P: Fn(&PhpCheckTarget) -> Result<()>,
+{
+    change.check(paths)?;
+    let desired_before = desired::load(paths).ok();
+    let mut touched = Vec::new();
+    let outcome = settings_in_place(session, paths, change, php_check, &mut touched).await;
+    match (
+        outcome,
+        put_back_desired(paths, desired_before.as_ref(), &touched),
+    ) {
+        (outcome, Ok(())) => outcome,
+        (outcome, Err(error)) => {
+            let problem = format!(
+                "the services to bring back at the next launch could not be put back: {error}"
+            );
+            Err(Error::Internal(match outcome {
+                Ok(_) => format!("the settings are applied, but {problem}"),
+                Err(work) => format!("{work}; {problem}"),
+            }))
+        }
+    }
+}
+
+/// [`apply_settings`] without the desired-services put-back; `touched`
+/// gets the services it may start.
+async fn settings_in_place<S, P>(
+    session: &mut S,
+    paths: &Paths,
+    change: &SettingsChange,
+    php_check: P,
+    touched: &mut Vec<String>,
+) -> Result<Option<RestartReport>>
+where
+    S: Session + ?Sized,
+    P: Fn(&PhpCheckTarget) -> Result<()>,
+{
+    let running = remember(session).await?;
+    let had_supervisor = running.is_some();
+    let running = running.unwrap_or_default();
+    touched.clone_from(&running);
+    session.preflight().await?;
+    let stopped = stop(session, &running).await?;
+    let was_running = had_supervisor || stopped;
+
+    let saved = match write_settings(paths, change) {
+        Ok(saved) => saved,
+        Err(error) => {
+            let restart = leave(session, running, was_running, stopped).await;
+            return Err(with_restart_problem(error, &restart));
+        }
+    };
+    match settings_check(session, paths, change, &running, stopped, &php_check).await {
+        Ok(report) if was_running => Ok(Some(report)),
+        // The check started a supervisor that was not running before.
+        Ok(_) => session
+            .stop_supervisor()
+            .await
+            .map(|_| None)
+            .map_err(|error| {
+                Error::Internal(format!(
+                    "the settings are applied, but the engine started to check them did not \
+                 stop: {error}"
+                ))
+            }),
+        Err(failure) => Err(undo_settings(
+            session,
+            paths,
+            change,
+            saved,
+            failure,
+            running,
+            was_running,
+            stopped,
+        )
+        .await),
+    }
+}
+
+/// A settings store's exact bytes before and after a save; `None` for no
+/// file.
+struct Saved {
+    before: Option<Vec<u8>>,
+    written: Option<Vec<u8>>,
+}
+
+/// Snapshots the store and writes the new one, holding the supervisor's
+/// instance lock so no engine starts between the two, then reads back what
+/// was written for [`restore_settings`].
+fn write_settings(paths: &Paths, change: &SettingsChange) -> Result<Saved> {
+    layout::ensure(paths)?;
+    let _engine = InstanceLock::try_acquire(paths)?.ok_or_else(|| {
+        Error::Internal(format!(
+            "the {} engine started again before the settings were saved, so nothing was \
+             changed; try again",
+            branding::DISPLAY_NAME
+        ))
+    })?;
+    let path = change.store_path(paths);
+    let before = service_settings::snapshot_store(&path)?;
+    change.save(paths)?;
+    match service_settings::snapshot_store(&path) {
+        Ok(written) => Ok(Saved { before, written }),
+        Err(error) => {
+            // Best effort, still under the lock: the read's error is the
+            // one to report.
+            let _ = service_settings::restore_store(&path, before);
+            Err(error)
+        }
+    }
+}
+
+/// What [`restore_settings`] did.
+enum Restored {
+    /// The previous bytes are back.
+    Back,
+    /// Another save changed the store meanwhile; it was left as it is.
+    ChangedMeanwhile,
+}
+
+/// Puts back the store [`write_settings`] replaced, only while it still
+/// holds exactly the bytes that save wrote: a store changed meanwhile is
+/// another save's, and is left. Every save writes under the instance lock,
+/// and so does this when it can take it, so no save writes between the
+/// comparison and the restore. After a stop that worked the lock must be
+/// free (an engine started meanwhile refuses the restore); after a failed
+/// stop the engine that still runs may hold it, which keeps every other
+/// save out as well.
+fn restore_settings(
+    paths: &Paths,
+    change: &SettingsChange,
+    saved: Saved,
+    engine_stopped: bool,
+) -> Result<Restored> {
+    let engine = InstanceLock::try_acquire(paths)?;
+    if engine.is_none() && engine_stopped {
+        return Err(Error::Internal(format!(
+            "the {} engine started again before the previous settings could be put back",
+            branding::DISPLAY_NAME
+        )));
+    }
+    let path = change.store_path(paths);
+    if service_settings::snapshot_store(&path)? != saved.written {
+        return Ok(Restored::ChangedMeanwhile);
+    }
+    service_settings::restore_store(&path, saved.before)?;
+    Ok(Restored::Back)
+}
+
+/// Puts back, in the services to bring back at the next launch, the entry
+/// of each `touched` service as `before` (a [`desired::load`]) had it,
+/// leaving every other entry as it is now ([`desired::put_back`]). With no
+/// readable list before, nothing is put back: the supervisor's own writes
+/// read the list first, so they could not have changed it either.
+fn put_back_desired(
+    paths: &Paths,
+    before: Option<&Option<Vec<ServiceId>>>,
+    touched: &[String],
+) -> Result<()> {
+    let Some(before) = before else {
+        return Ok(());
+    };
+    for service in touched {
+        let id = ServiceId::new(service.as_str())?;
+        desired::put_back(paths, &id, before.as_deref())?;
+    }
+    Ok(())
+}
+
+/// Why a settings check failed, and the log of the service that did not
+/// come back, read before the rollback restarts it.
+struct CheckFailure {
+    reason: Error,
+    log: Option<String>,
+}
+
+impl From<Error> for CheckFailure {
+    fn from(reason: Error) -> Self {
+        Self { reason, log: None }
+    }
+}
+
+/// [`apply_settings`]'s steps 4 and 5.
+async fn settings_check<S, P>(
+    session: &mut S,
+    paths: &Paths,
+    change: &SettingsChange,
+    running: &[String],
+    stopped: bool,
+    php_check: &P,
+) -> std::result::Result<RestartReport, CheckFailure>
+where
+    S: Session + ?Sized,
+    P: Fn(&PhpCheckTarget) -> Result<()>,
+{
+    session.start_supervisor().await?;
+    let report = bring_back(session, running.to_vec(), stopped).await?;
+    if let SettingsChange::Php { line, .. } = change
+        && let Some(target) = php_settings::check_target(paths, line)?
+    {
+        php_check(&target)?;
+    }
+    for id in change.services()? {
+        if !running.iter().any(|service| service == id.as_str()) {
+            continue;
+        }
+        let state = report
+            .services
+            .iter()
+            .find(|status| status.id == id)
+            .map(|status| status.state);
+        if state == Some(ServiceState::Running) {
+            continue;
+        }
+        let reason = report
+            .failed
+            .iter()
+            .find(|failure| failure.service == id.as_str())
+            .map_or_else(
+                || match state {
+                    Some(state) => format!("it is {state:?} instead of running").to_lowercase(),
+                    None => "it is no longer registered".to_owned(),
+                },
+                |failure| failure.reason.clone(),
+            );
+        return Err(CheckFailure {
+            reason: Error::StartFailed {
+                service: id.to_string(),
+                reason,
+            },
+            log: log_tail(paths, &id),
+        });
+    }
+    Ok(report)
+}
+
+/// A failed settings check: stops the supervisor, puts the store's bytes
+/// back ([`restore_settings`]) and brings back the remembered services on
+/// them.
+#[allow(clippy::too_many_arguments)] // the shape of `undo`, plus the store's snapshot
+async fn undo_settings<S: Session + ?Sized>(
+    session: &mut S,
+    paths: &Paths,
+    change: &SettingsChange,
+    saved: Saved,
+    failure: CheckFailure,
+    running: Vec<String>,
+    was_running: bool,
+    stopped: bool,
+) -> Error {
+    let CheckFailure { reason, log } = failure;
+    let stop = session.stop_supervisor().await;
+    // Tried whatever the stop did: a running supervisor read its stores at
+    // its start, so the previous bytes take effect at the next one.
+    let restored = restore_settings(paths, change, saved, stop.is_ok());
+    let error = match (stop, restored) {
+        (Ok(_), Ok(Restored::Back)) => {
+            let restart = leave(session, running, was_running, stopped).await;
+            with_restart_problem(
+                Error::Internal(format!(
+                    "The settings were not kept, so the previous ones are back: {reason}"
+                )),
+                &restart,
+            )
+        }
+        (Ok(_), Ok(Restored::ChangedMeanwhile)) => {
+            let restart = leave(session, running, was_running, stopped).await;
+            with_restart_problem(
+                Error::Internal(format!(
+                    "The settings did not pass ({reason}), and the settings were changed \
+                     meanwhile; not restored"
+                )),
+                &restart,
+            )
+        }
+        (Ok(_), Err(error)) => {
+            let restart = leave(session, running, was_running, stopped).await;
+            with_restart_problem(
+                Error::Internal(format!(
+                    "The settings did not pass ({reason}), and the previous ones could not be \
+                     put back: {error}"
+                )),
+                &restart,
+            )
+        }
+        (Err(error), restored) => {
+            let down = restore(session, &running).await;
+            let saved = match restored {
+                Ok(Restored::Back) => "the previous ones are saved again".to_owned(),
+                Ok(Restored::ChangedMeanwhile) => {
+                    "the settings were changed meanwhile; not restored".to_owned()
+                }
+                Err(error) => format!("the previous ones could not be put back ({error})"),
+            };
+            Error::Internal(format!(
+                "The settings were not kept: {reason}; {saved}, but the engine could not stop \
+                 to use them: {}",
+                interrupted(running, left_down(error, &down))
+            ))
+        }
+    };
+    match log {
+        // A full stop before the tail, so a one-line summary ends there.
+        Some(log) => {
+            let error = error.to_string();
+            let stop = if error.ends_with('.') { "" } else { "." };
+            Error::Internal(format!("{error}{stop}\n{log}"))
+        }
+        None => error,
+    }
+}
+
+/// The last [`LOG_TAIL_LINES`] lines of `id`'s log, headed by its name;
+/// `None` when it has none or cannot be read.
+fn log_tail(paths: &Paths, id: &ServiceId) -> Option<String> {
+    let chunk = logs::tail(paths, &format!("service:{id}"), LOG_TAIL_BYTES).ok()?;
+    let skip = chunk.lines.len().saturating_sub(LOG_TAIL_LINES);
+    let lines: Vec<&str> = chunk.lines[skip..]
+        .iter()
+        .map(|line| line.text.as_str())
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "The last lines of the {id} log:\n{}",
+        lines.join("\n")
+    ))
+}
+
 /// The error for a restart that stopped partway, with what was running.
 fn interrupted(running: Vec<String>, error: Error) -> Error {
     Error::RestartInterrupted {
@@ -999,6 +1450,9 @@ mod tests {
         /// The profile whose `desired-services.json` a service start or
         /// stop records, as the real supervisor does.
         desired_paths: Option<Paths>,
+        /// A service another client starts while the next service stop
+        /// runs, recorded in the desired list.
+        meanwhile: Option<String>,
         calls: Vec<String>,
     }
 
@@ -1019,6 +1473,7 @@ mod tests {
                 lock_paths: None,
                 lock: None,
                 desired_paths: None,
+                meanwhile: None,
                 calls: Vec::new(),
             }
         }
@@ -1200,6 +1655,9 @@ mod tests {
             }
             self.running.remove(service);
             self.remember(service, false);
+            if let Some(other) = self.meanwhile.take() {
+                self.remember(&other, true);
+            }
             Ok(self.status_of(service))
         }
     }
@@ -1543,6 +2001,13 @@ mod tests {
         ));
         send(recover_pending(&mut Live::new(&paths), &paths));
         send(keep_newest(&mut Live::new(&paths), &paths));
+        let change = SettingsChange::Service(ServiceSettings::Nginx(Default::default()));
+        send(apply_settings(
+            &mut Live::new(&paths),
+            &paths,
+            &change,
+            PhpCheckTarget::run,
+        ));
     }
 
     /// A signed catalog of Nginx versions served by a fake transport.
@@ -1825,8 +2290,9 @@ mod tests {
     }
 
     /// A restart whose start fails keeps the service in the list to bring
-    /// back at the next launch; a restart that runs leaves the list as the
-    /// supervisor wrote it.
+    /// back at the next launch, and keeps another client's change made
+    /// meanwhile; a restart that runs leaves the list as the supervisor
+    /// wrote it.
     #[cfg(unix)]
     #[test]
     fn a_failed_restart_keeps_the_service_to_bring_back() {
@@ -1848,6 +2314,21 @@ mod tests {
                 std::fs::read(profile.paths.desired_services_file()).unwrap(),
                 desired
             );
+
+            // Another client starts MySQL while the restart runs: its entry
+            // stays, and nginx's comes back.
+            fake.meanwhile = Some("mysql".to_owned());
+            restart_service(&mut fake, &profile.paths, "nginx")
+                .await
+                .unwrap_err();
+            assert_eq!(
+                desired::load(&profile.paths).unwrap().unwrap(),
+                [
+                    ServiceId::new("mysql").unwrap(),
+                    ServiceId::new("nginx").unwrap()
+                ]
+            );
+            std::fs::write(profile.paths.desired_services_file(), desired).unwrap();
 
             let status = restart_service(&mut fake, &profile.paths, "php-8-5")
                 .await
@@ -2116,6 +2597,376 @@ mod tests {
                 assert!(profile.has(version), "{version} was removed");
             }
             assert_eq!(fake.calls, ["status"]);
+        });
+    }
+
+    /// The Nginx basics with only `client_max_body_size_mb` set.
+    #[cfg(unix)]
+    fn nginx_body(mb: u32) -> SettingsChange {
+        SettingsChange::Service(ServiceSettings::Nginx(
+            crate::service_settings::NginxSettings {
+                client_max_body_size_mb: Some(mb),
+                ..Default::default()
+            },
+        ))
+    }
+
+    /// The PHP probe of a change that is not PHP's: never called.
+    #[cfg(unix)]
+    fn no_php(_: &PhpCheckTarget) -> Result<()> {
+        panic!("only a PHP change runs php -m")
+    }
+
+    /// A PHP 8.5 build in `paths`: `curl` and `opcache` by default (opcache
+    /// as the Zend one), `sodium` by default but not shipped, `soap` and
+    /// `xsl` optional, `pdo` built in.
+    #[cfg(unix)]
+    fn php_build(paths: &Paths) -> std::path::PathBuf {
+        crate::layout::ensure(paths).unwrap();
+        let root = paths.runtime_dir(
+            &crate::catalog::schema::RuntimeName::new("php").unwrap(),
+            &crate::catalog::schema::RuntimeVersion::new("8.5.13-ck1").unwrap(),
+        );
+        std::fs::create_dir_all(root.join("ext")).unwrap();
+        std::fs::write(
+            root.join("ck-runtime.json"),
+            br#"{"schema":1,"extensions":{"builtin":["pdo"],
+                "default":["curl","opcache","sodium"],"optional":["soap","xsl"]}}"#,
+        )
+        .unwrap();
+        for name in ["curl", "opcache", "soap", "xsl"] {
+            std::fs::write(root.join("ext").join(format!("{name}.so")), b"inert").unwrap();
+        }
+        root
+    }
+
+    #[cfg(unix)]
+    fn php_change(f: fn(&mut PhpSettings)) -> SettingsChange {
+        let mut settings = PhpSettings::default();
+        f(&mut settings);
+        SettingsChange::Php {
+            line: "8.5".to_owned(),
+            settings,
+        }
+    }
+
+    /// The check passes: the new store stays, and the engine comes back
+    /// with exactly what ran, through one restart.
+    #[cfg(unix)]
+    #[test]
+    fn settings_that_pass_their_check_are_kept() {
+        block_on(async {
+            let profile = Profile::new();
+            crate::layout::ensure(&profile.paths).unwrap();
+            let mut fake = Fake::new(&["mysql", "nginx"])
+                .running(&["mysql", "nginx"])
+                .locking(&profile.paths);
+
+            let report = apply_settings(&mut fake, &profile.paths, &nginx_body(256), no_php)
+                .await
+                .unwrap()
+                .expect("the engine ran before");
+
+            assert!(report.problem().is_none());
+            assert_eq!(
+                std::fs::read_to_string(
+                    crate::service_settings::Service::Nginx.store_path(&profile.paths)
+                )
+                .unwrap(),
+                "{\"client_max_body_size_mb\":256}\n"
+            );
+            assert_eq!(fake.running, set(&["mysql", "nginx"]));
+            assert_eq!(
+                fake.calls,
+                [
+                    "status",
+                    "preflight",
+                    "stop",
+                    "start",
+                    "start mysql",
+                    "start nginx",
+                    "status"
+                ]
+            );
+        });
+    }
+
+    /// The check fails: the store's previous bytes come back exactly (as
+    /// hand-written, not as a save would write them), or the store is
+    /// removed when there was none, and the engine comes back on them. A
+    /// service that did not come back is named with its log's last lines.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_check_puts_back_the_exact_store_or_none() {
+        block_on(async {
+            let profile = Profile::new();
+            let paths = &profile.paths;
+            crate::layout::ensure(paths).unwrap();
+            let store = crate::service_settings::Service::Nginx.store_path(paths);
+            let before = b"{ \"keepalive_timeout\" : 10 }\n";
+            std::fs::write(&store, before).unwrap();
+            let log = paths.service_log(&ServiceId::new("nginx").unwrap());
+            std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+            let lines: String = (1..=25).map(|n| format!("log line {n}\n")).collect();
+            std::fs::write(&log, lines).unwrap();
+            let mut fake = Fake::new(&["nginx"]).running(&["nginx"]);
+            // Only the start on the new settings fails.
+            fake.refuse_once = Some((
+                "nginx".to_owned(),
+                Error::StartFailed {
+                    service: "nginx".to_owned(),
+                    reason: "it exited while starting".to_owned(),
+                },
+            ));
+
+            let error = apply_settings(&mut fake, paths, &nginx_body(256), no_php)
+                .await
+                .unwrap_err()
+                .to_string();
+
+            assert_eq!(std::fs::read(&store).unwrap(), before);
+            assert!(
+                error.starts_with("The settings were not kept, so the previous ones are back"),
+                "{error}"
+            );
+            assert!(error.contains("it exited while starting"), "{error}");
+            assert!(error.contains("log line 6\n") && error.ends_with("log line 25"));
+            assert!(!error.contains("log line 5\n"), "{error}");
+            assert_eq!(fake.running, set(&["nginx"]));
+            assert_eq!(
+                fake.calls,
+                [
+                    "status",
+                    "preflight",
+                    "stop",
+                    "start",
+                    "start nginx",
+                    "status",
+                    "stop",
+                    "start",
+                    "start nginx",
+                    "status"
+                ]
+            );
+
+            // No store before: PHP refuses the new ini, so it is removed.
+            php_build(paths);
+            let store = php_settings::store_path(paths);
+            assert!(!store.exists());
+            let mut fake = Fake::new(&["php-8-5", "nginx"]).running(&["php-8-5", "nginx"]);
+            let error = apply_settings(
+                &mut fake,
+                paths,
+                &php_change(|s| s.directives = "memory_limit = lots".to_owned()),
+                |_| {
+                    Err(Error::Internal(
+                        "PHP refused the settings: PHP Warning: Failed to set memory limit"
+                            .to_owned(),
+                    ))
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(!store.exists(), "the store was absent and is again");
+            assert!(error.to_string().contains("PHP refused"), "{error}");
+            assert_eq!(fake.running, set(&["php-8-5", "nginx"]));
+        });
+    }
+
+    /// A stopped service is not started by the save, and the services to
+    /// bring back at the next launch are left exactly as they were. With no
+    /// supervisor, one is started for the check and stopped again.
+    #[cfg(unix)]
+    #[test]
+    fn a_stopped_service_stays_stopped() {
+        block_on(async {
+            let profile = Profile::new();
+            let paths = &profile.paths;
+            crate::layout::ensure(paths).unwrap();
+            let desired = b"{\"version\":1,\"running\":[\"nginx\"]}\n";
+            std::fs::write(paths.desired_services_file(), desired).unwrap();
+            let change = SettingsChange::Service(ServiceSettings::Mysql(
+                crate::service_settings::MysqlSettings {
+                    max_connections: Some(300),
+                    ..Default::default()
+                },
+            ));
+            let mut fake = Fake::new(&["mysql", "nginx"])
+                .running(&["nginx"])
+                .recording(paths);
+
+            let report = apply_settings(&mut fake, paths, &change, no_php)
+                .await
+                .unwrap()
+                .unwrap();
+
+            assert!(report.problem().is_none());
+            assert_eq!(fake.running, set(&["nginx"]));
+            assert!(!fake.calls.iter().any(|call| call == "start mysql"));
+            assert_eq!(
+                std::fs::read(paths.desired_services_file()).unwrap(),
+                desired
+            );
+
+            let mut fake = Fake::new(&["mysql", "nginx"]);
+            fake.supervisor = false;
+            let report = apply_settings(&mut fake, paths, &change, no_php)
+                .await
+                .unwrap();
+            assert_eq!(report, None);
+            assert!(!fake.supervisor, "the engine is stopped again");
+            assert_eq!(
+                fake.calls,
+                ["status", "preflight", "stop", "start", "status", "stop"]
+            );
+        });
+    }
+
+    /// A line that is not installed is refused before anything stops or
+    /// is written: there is no build to check its settings on.
+    #[cfg(unix)]
+    #[test]
+    fn settings_for_a_line_that_is_not_installed_are_refused() {
+        block_on(async {
+            let profile = Profile::new();
+            let paths = &profile.paths;
+            crate::layout::ensure(paths).unwrap();
+            let mut fake = Fake::new(&["nginx"]).running(&["nginx"]);
+
+            let error = apply_settings(
+                &mut fake,
+                paths,
+                &php_change(|s| s.ini.memory_limit_mb = Some(256)),
+                |_| panic!("nothing is installed to check"),
+            )
+            .await
+            .unwrap_err();
+
+            assert!(
+                error.to_string().contains("PHP 8.5 is not installed"),
+                "{error}"
+            );
+            assert!(fake.calls.is_empty(), "{:?}", fake.calls);
+            assert!(!php_settings::store_path(paths).exists());
+        });
+    }
+
+    /// A failed check puts the previous store back only while the store
+    /// still holds what this save wrote, under the instance lock (released
+    /// again before the engine restarts); a store another save changed
+    /// meanwhile is left as it is, and the error says so.
+    #[cfg(unix)]
+    #[test]
+    fn a_rollback_leaves_a_store_changed_meanwhile() {
+        block_on(async {
+            let profile = Profile::new();
+            let paths = &profile.paths;
+            php_build(paths);
+            let store = php_settings::store_path(paths);
+            let theirs = b"{\"8.5\":{\"ini\":{\"memory_limit_mb\":512}}}\n";
+            let mut fake = Fake::new(&["php-8-5", "nginx"])
+                .running(&["php-8-5", "nginx"])
+                .locking(paths);
+
+            let error = apply_settings(
+                &mut fake,
+                paths,
+                &php_change(|s| s.ini.memory_limit_mb = Some(256)),
+                |_| {
+                    std::fs::write(&store, theirs).unwrap();
+                    Err(Error::Internal("PHP refused the settings".to_owned()))
+                },
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+
+            assert_eq!(std::fs::read(&store).unwrap(), theirs);
+            assert!(error.contains("PHP refused the settings"), "{error}");
+            assert!(
+                error.contains("the settings were changed meanwhile; not restored"),
+                "{error}"
+            );
+            assert_eq!(fake.running, set(&["php-8-5", "nginx"]));
+        });
+    }
+
+    /// The services to bring back at the next launch: only the entries of
+    /// the services this save stopped and started are put back as they
+    /// were; another client's change to any other entry meanwhile is kept.
+    #[cfg(unix)]
+    #[test]
+    fn a_save_puts_back_only_its_own_entries_to_bring_back() {
+        block_on(async {
+            let profile = Profile::new();
+            let paths = &profile.paths;
+            php_build(paths);
+            let id = |name: &str| ServiceId::new(name).unwrap();
+            std::fs::write(
+                paths.desired_services_file(),
+                b"{\"version\":1,\"running\":[\"php-8-5\",\"mysql\"]}\n",
+            )
+            .unwrap();
+            let mut fake = Fake::new(&["php-8-5", "nginx", "mysql"])
+                .running(&["php-8-5", "nginx"])
+                .recording(paths);
+
+            apply_settings(
+                &mut fake,
+                paths,
+                &php_change(|s| s.ini.memory_limit_mb = Some(256)),
+                |_| {
+                    // Another client stops MySQL while the save runs.
+                    desired::remove(paths, &id("mysql")).unwrap();
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+
+            // Nginx ran but was not listed: its start is not the user's.
+            assert_eq!(desired::load(paths).unwrap().unwrap(), [id("php-8-5")]);
+        });
+    }
+
+    /// The PHP check runs on the line's generated ini and `bin/php`, and
+    /// expects the extensions that ini loads: the default ones the build
+    /// ships, opcache by its `php -m` name, and the one turned on; never
+    /// the default one the build does not ship.
+    #[cfg(unix)]
+    #[test]
+    fn the_php_check_expects_the_extensions_the_ini_loads() {
+        block_on(async {
+            let profile = Profile::new();
+            let paths = &profile.paths;
+            let root = php_build(paths);
+            let mut fake = Fake::new(&["php-8-5", "nginx"]).running(&["php-8-5", "nginx"]);
+            let seen = std::cell::RefCell::new(Vec::new());
+
+            apply_settings(
+                &mut fake,
+                paths,
+                &php_change(|s| {
+                    s.ini.memory_limit_mb = Some(256);
+                    s.extensions.enable.insert("soap".to_owned());
+                }),
+                |target| {
+                    seen.borrow_mut().push(target.clone());
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(
+                seen.into_inner(),
+                [PhpCheckTarget {
+                    ini: config::php_ini_path(paths, "8.5"),
+                    php: root.join("bin").join("php"),
+                    extensions: vec!["curl".into(), "opcache".into(), "soap".into()],
+                }]
+            );
+            assert_eq!(fake.running, set(&["php-8-5", "nginx"]));
         });
     }
 }

@@ -86,6 +86,8 @@
   margin-top: var(--space-1);
   font-size: var(--text-sm);
   word-break: break-word;
+  /* A settings error ends with the service's last log lines. */
+  white-space: pre-wrap;
 }
 
 .row-busy {

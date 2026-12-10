@@ -13,6 +13,7 @@ use ck_core::branding;
 use ck_core::install::{InstallOutcome, InstalledRuntime};
 use ck_core::ipc::protocol::ServiceStatus;
 use ck_core::paths::{BuildKind, Profile};
+use ck_core::php_settings::{ExtensionClass, ExtensionInfo, PhpSettings};
 use ck_core::service::{RestartReport, ServiceState};
 #[cfg(target_os = "linux")]
 use ck_core::trust::{StoreFailure, StoreStatus, TrustStores};
@@ -180,6 +181,21 @@ pub struct InstalledBody {
     pub runtimes: Vec<RuntimeBody>,
 }
 
+/// Body of `ck php set` and `ck php ext enable|disable --json`: the
+/// line's settings as they are now kept.
+#[derive(Serialize)]
+pub struct PhpSettingsBody {
+    pub line: String,
+    pub settings: PhpSettings,
+}
+
+/// Body of `ck php ext list --json`.
+#[derive(Serialize)]
+pub struct PhpExtensionsBody {
+    pub line: String,
+    pub extensions: Vec<ExtensionInfo>,
+}
+
 /// One site as `ck site list` reports it.
 #[derive(Serialize)]
 pub struct SiteBody {
@@ -195,8 +211,8 @@ pub struct SiteBody {
     pub front_controller: bool,
     /// Whether the site answers over HTTPS too.
     pub https: bool,
-    /// Why the site answers 503 "Folder missing" instead of being served;
-    /// absent when it is served.
+    /// Why the site answers 503 instead of being served, naming the folder
+    /// rule it breaks; absent when it is served.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub folder_problem: Option<String>,
 }
@@ -418,10 +434,33 @@ pub fn status_table(services: &[ServiceStatus]) -> String {
             ]
         }))
         .collect();
+    table(&rows)
+}
 
+/// The text `ck php ext list` prints: a header row, then one
+/// `NAME CLASS STATE` row per extension of the line's build.
+pub fn extension_table(extensions: &[ExtensionInfo]) -> String {
+    let header = ["EXTENSION", "CLASS", "STATE"].map(String::from);
+    let rows: Vec<[String; 3]> = std::iter::once(header)
+        .chain(extensions.iter().map(|extension| {
+            let class = match extension.class {
+                ExtensionClass::Builtin => "built-in",
+                ExtensionClass::Default => "default",
+                ExtensionClass::Optional => "optional",
+            };
+            let state = if extension.enabled { "on" } else { "off" };
+            [extension.name.clone(), class.to_owned(), state.to_owned()]
+        }))
+        .collect();
+    table(&rows)
+}
+
+/// Rows as columns, left-aligned and two spaces apart; no line ends in
+/// spaces.
+fn table<const N: usize>(rows: &[[String; N]]) -> String {
     // `format!` pads by `char`, so widths are counted the same way.
-    let mut widths = [0; 5];
-    for row in &rows {
+    let mut widths = [0; N];
+    for row in rows {
         for (width, cell) in widths.iter_mut().zip(row) {
             *width = cell.chars().count().max(*width);
         }

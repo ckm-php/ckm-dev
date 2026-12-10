@@ -8,6 +8,7 @@ pub mod catalog;
 pub mod certs;
 pub mod client;
 pub mod config;
+pub mod config_view;
 pub mod download;
 pub mod error;
 pub mod extract;
@@ -18,10 +19,12 @@ pub mod layout;
 pub mod logs;
 pub mod paths;
 mod php_manifest;
+pub mod php_settings;
 pub mod portcheck;
 pub mod ports;
 pub mod runtime;
 pub mod service;
+pub mod service_settings;
 pub mod settings;
 /// The combined hosts-and-trust helper: Linux only, like the two it joins.
 #[cfg(target_os = "linux")]

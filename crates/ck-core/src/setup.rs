@@ -5,6 +5,10 @@
 //! input once, validates the hosts plan and the CA bytes in memory, and only
 //! then writes those exact bytes. When either input is refused, nothing at
 //! all is written.
+//!
+//! The CA is part of the setup only while a site serves HTTPS ([`plan`]):
+//! with every site on HTTP, the window's setup is the hosts block alone,
+//! through the hosts helper, and no trust store is touched.
 
 use std::ffi::OsString;
 use std::fs;
@@ -12,7 +16,60 @@ use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
 use crate::hosts::{self, ApplySummary, HostsPlan};
-use crate::trust;
+use crate::site::Site;
+use crate::trust::{self, StoreStatus};
+
+/// Whether the local CA has to be trusted: only while some site serves
+/// HTTPS. It is still generated either way; only its install waits.
+pub fn trust_needed(sites: &[Site]) -> bool {
+    sites.iter().any(|site| site.https)
+}
+
+/// The one elevated call the window's setup makes, if any.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Elevate {
+    /// Everything the sites need is in place: no prompt.
+    Nothing,
+    /// `hosts-apply`: the hosts block only; the CA is not needed.
+    Hosts,
+    /// `setup-apply`: the hosts block and the CA together.
+    HostsAndCa,
+}
+
+/// What the window's setup does, decided before anything changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SetupPlan {
+    /// Whether the CA is part of it: imported into the user's browser
+    /// stores and checked in the system store.
+    pub trust: bool,
+    /// The one elevated call, if any.
+    pub elevate: Elevate,
+}
+
+/// Plans the setup from the saved sites and the two reads it makes without
+/// elevation. With HTTPS on anywhere, the CA joins the hosts block, and only
+/// the system store decides the prompt (an unreadable browser store must
+/// not force one). With every site on HTTP, the system store is not asked:
+/// only a hosts file that would change elevates.
+pub fn plan(sites: &[Site], hosts_current: bool, system_trust_current: bool) -> SetupPlan {
+    let trust = trust_needed(sites);
+    let elevate = match (trust, hosts_current, system_trust_current) {
+        (true, true, true) | (false, true, _) => Elevate::Nothing,
+        (true, _, _) => Elevate::HostsAndCa,
+        (false, false, _) => Elevate::Hosts,
+    };
+    SetupPlan { trust, elevate }
+}
+
+/// The window's one trust word: the stores' own verdict, except that a CA
+/// no site needs yet reads `not_needed` instead of asking for a repair.
+pub fn trust_word(overall: StoreStatus, needed: bool) -> &'static str {
+    if needed || overall == StoreStatus::Current {
+        overall.as_str()
+    } else {
+        "not_needed"
+    }
+}
 
 /// The three files the helper reads, named on its command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,7 +147,7 @@ impl Prepared {
 }
 
 /// Reads the rendered block, the site store, the CA and the hosts file
-/// once each (the three named files through [`read_input`]), and
+/// once each (the three named files through [`hosts::read_helper_input`]), and
 /// validates all of them before anything is written: the
 /// hosts plan through [`hosts::plan`], the CA through `validate_ca`. The
 /// validator is passed in because the CA profile check lives in `ck-certs`,
@@ -100,9 +157,9 @@ pub fn prepare(
     hosts_path: &Path,
     validate_ca: &dyn Fn(&[u8], &Path) -> Result<()>,
 ) -> Result<Prepared> {
-    let rendered = read_input(&args.rendered)?;
-    let store = read_input(&args.sites)?;
-    let ca = read_input(&args.ca)?;
+    let rendered = hosts::read_helper_input(&args.rendered)?;
+    let store = hosts::read_helper_input(&args.sites)?;
+    let ca = hosts::read_helper_input(&args.ca)?;
     let current = fs::read(hosts_path).map_err(|e| Error::io("read", hosts_path, e))?;
     let hosts = hosts::plan(
         &rendered,
@@ -138,48 +195,6 @@ fn commit_with(
     };
     install(&prepared.ca)?;
     Ok(summary)
-}
-
-/// The most root reads from one named file. The site store, the rendered
-/// block and the CA are a few KiB each.
-const MAX_INPUT: u64 = 1024 * 1024;
-
-/// Reads one file the command line named, as root: an absolute path to a
-/// regular file of at most [`MAX_INPUT`] bytes, opened without following a
-/// symbolic link as its last component and without waiting on a FIFO or
-/// device; what was opened is checked, not the path. A link in a folder
-/// above the file is still followed: the files are the user's own, and
-/// whatever is read must still pass the hosts plan and the CA profile
-/// before anything is written.
-fn read_input(path: &Path) -> Result<Vec<u8>> {
-    use std::io::Read as _;
-
-    let refuse = |why: &str| Error::Internal(format!("{} is refused: {why}", path.display()));
-    if !path.is_absolute() {
-        return Err(refuse("it is not an absolute path"));
-    }
-    let file = ck_sys::unix::open_no_follow(path).map_err(|e| {
-        if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
-            refuse("it is a symbolic link")
-        } else {
-            Error::io("open", path, e)
-        }
-    })?;
-    let meta = file.metadata().map_err(|e| Error::io("inspect", path, e))?;
-    if !meta.is_file() {
-        return Err(refuse("it is not a regular file"));
-    }
-    if meta.len() > MAX_INPUT {
-        return Err(refuse("it is larger than 1 MiB"));
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_INPUT + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| Error::io("read", path, e))?;
-    if bytes.len() as u64 > MAX_INPUT {
-        return Err(refuse("it is larger than 1 MiB"));
-    }
-    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -383,6 +398,87 @@ mod tests {
         assert_eq!(installed.borrow().as_deref(), Some(CA));
     }
 
+    fn site_with(slug: &str, https: bool) -> Site {
+        Site {
+            slug: slug.to_owned(),
+            root: PathBuf::from("/unused"),
+            php_line: "8.5".to_owned(),
+            front_controller: false,
+            web_dir: String::new(),
+            https,
+        }
+    }
+
+    #[test]
+    fn the_ca_is_needed_only_while_a_site_serves_https() {
+        assert!(!trust_needed(&[]));
+        assert!(!trust_needed(&[
+            site_with("a", false),
+            site_with("b", false)
+        ]));
+        assert!(trust_needed(&[site_with("a", false), site_with("b", true)]));
+    }
+
+    /// Every site on HTTP: the hosts block alone, and the system store's
+    /// verdict never causes a prompt or a CA step.
+    #[test]
+    fn with_every_site_on_http_the_setup_is_the_hosts_block_alone() {
+        let http = [site_with("a", false), site_with("b", false)];
+        for trusted in [false, true] {
+            assert_eq!(
+                plan(&http, false, trusted),
+                SetupPlan {
+                    trust: false,
+                    elevate: Elevate::Hosts
+                }
+            );
+            assert_eq!(
+                plan(&http, true, trusted),
+                SetupPlan {
+                    trust: false,
+                    elevate: Elevate::Nothing
+                }
+            );
+        }
+        assert_eq!(plan(&[], true, false).elevate, Elevate::Nothing);
+    }
+
+    /// One HTTPS site brings the CA back in: one `setup-apply` unless both
+    /// halves are already current, as before.
+    #[test]
+    fn one_https_site_puts_the_ca_in_the_one_prompt() {
+        let mixed = [site_with("a", false), site_with("b", true)];
+        for (hosts, trusted, elevate) in [
+            (true, true, Elevate::Nothing),
+            (false, true, Elevate::HostsAndCa),
+            (true, false, Elevate::HostsAndCa),
+            (false, false, Elevate::HostsAndCa),
+        ] {
+            assert_eq!(
+                plan(&mixed, hosts, trusted),
+                SetupPlan {
+                    trust: true,
+                    elevate
+                },
+                "hosts current {hosts}, system store current {trusted}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_untrusted_ca_no_site_needs_reads_not_needed() {
+        for status in [
+            StoreStatus::NeedsSync,
+            StoreStatus::NotInstalled,
+            StoreStatus::Unknown,
+        ] {
+            assert_eq!(trust_word(status, false), "not_needed");
+            assert_eq!(trust_word(status, true), status.as_str());
+        }
+        assert_eq!(trust_word(StoreStatus::Current, false), "current");
+        assert_eq!(trust_word(StoreStatus::Current, true), "current");
+    }
+
     fn os(args: &[&str]) -> Vec<OsString> {
         args.iter().map(OsString::from).collect()
     }
@@ -466,40 +562,5 @@ mod tests {
                 "must be refused: {relative:?}"
             );
         }
-    }
-
-    /// Root opens only an absolute path to a regular file of at most
-    /// 1 MiB, never through a symlink, and never blocks on a FIFO.
-    #[test]
-    fn root_reads_only_small_regular_files_by_absolute_path() {
-        let dir = TempDir::new("setup-read");
-        let file = dir.path().join("ca.crt");
-        fs::write(&file, CA).unwrap();
-        assert_eq!(read_input(&file).unwrap(), CA);
-
-        let refused = |path: &Path, why: &str| {
-            let err = read_input(path).unwrap_err();
-            assert!(err.to_string().contains(why), "{}: {err}", path.display());
-        };
-        refused(Path::new("ca.crt"), "absolute");
-
-        let link = dir.path().join("link.crt");
-        std::os::unix::fs::symlink(&file, &link).unwrap();
-        refused(&link, "symbolic link");
-
-        let fifo = dir.path().join("fifo.crt");
-        let made = std::process::Command::new("mkfifo")
-            .arg(&fifo)
-            .status()
-            .unwrap();
-        assert!(made.success());
-        refused(&fifo, "regular file");
-        refused(dir.path(), "regular file");
-
-        let big = dir.path().join("big.crt");
-        fs::write(&big, vec![b'a'; MAX_INPUT as usize + 1]).unwrap();
-        refused(&big, "larger than");
-        fs::write(&big, vec![b'a'; MAX_INPUT as usize]).unwrap();
-        assert_eq!(read_input(&big).unwrap().len(), MAX_INPUT as usize);
     }
 }

@@ -13,7 +13,14 @@ use ck_core::ipc::protocol::ServiceStatus;
 use ck_core::paths::BuildKind;
 use ck_core::{ErrorCode, Paths, Result, client, supervisor};
 
-use crate::output::{self, PathsBody, ServiceBody, StatusBody, SupervisorBody, SupervisorStopBody};
+use ck_core::php_settings::{self, PhpCheckTarget, PhpSettings};
+use ck_core::service::RestartReport;
+use ck_core::service::restart::{SettingsChange, apply_settings};
+
+use crate::output::{
+    self, PathsBody, PhpExtensionsBody, PhpSettingsBody, ServiceBody, StatusBody, SupervisorBody,
+    SupervisorStopBody,
+};
 
 #[cfg(feature = "net")]
 use std::time::SystemTime;
@@ -121,6 +128,103 @@ pub async fn apply(paths: &Paths, json: bool) -> Result<()> {
     report.problem().map_or(Ok(()), Err)
 }
 
+/// `ck php …` answers on Linux only this round, as the window's PHP
+/// settings do: PHP-FPM is built and tested there (D26).
+fn php_supported() -> Result<()> {
+    if cfg!(target_os = "linux") {
+        Ok(())
+    } else {
+        Err(ck_core::Error::Internal(
+            "PHP's settings are Linux only this round (D26)".to_owned(),
+        ))
+    }
+}
+
+/// The line's form, refused when the line has no installed build to list.
+fn php_info(paths: &Paths, line: &str) -> Result<php_settings::PhpSettingsInfo> {
+    let info = php_settings::info(paths, line)?;
+    if info.extensions.is_empty() {
+        return Err(ck_core::Error::Internal(format!(
+            "PHP {line} is not installed, or its build lists no extensions"
+        )));
+    }
+    Ok(info)
+}
+
+/// `ck php ext list <line> [--json]`: every extension of the line's build,
+/// its class and whether it is on.
+pub fn php_ext_list(paths: &Paths, line: &str, json: bool) -> Result<()> {
+    php_supported()?;
+    let info = php_info(paths, line)?;
+    if json {
+        return output::print_ok(PhpExtensionsBody {
+            line: info.line,
+            extensions: info.extensions,
+        });
+    }
+    output::print_line(&output::extension_table(&info.extensions))
+}
+
+/// `ck php ext enable|disable <line> <name> [--json]`, applied like the
+/// window's Save ([`apply_php`]).
+pub async fn php_ext(paths: &Paths, line: &str, name: &str, on: bool, json: bool) -> Result<()> {
+    php_supported()?;
+    let info = php_info(paths, line)?;
+    let mut settings = info.settings;
+    php_settings::choose_extension(&mut settings, &info.extensions, name, on)?;
+    let state = if on { "on" } else { "off" };
+    apply_php(paths, line, settings, json, &format!("{name} is {state}")).await
+}
+
+/// `ck php set <line> <key> <value> [--json]`: one typed php.ini value by
+/// its PHP name (`default` clears it), applied like the window's Save
+/// ([`apply_php`]).
+pub async fn php_set(paths: &Paths, line: &str, key: &str, value: &str, json: bool) -> Result<()> {
+    php_supported()?;
+    let mut settings = php_settings::get(paths, line)?;
+    php_settings::set_ini(&mut settings.ini, key, value)?;
+    let done = if value.eq_ignore_ascii_case("default") {
+        format!("{key} is back to its default")
+    } else {
+        format!("{key} is {}", ck_core::error::escape_untrusted(value))
+    };
+    apply_php(paths, line, settings, json, &done).await
+}
+
+/// Saves `settings` for `line` through `restart::apply_settings`: the
+/// engine restarts, and the settings are kept only when PHP and the
+/// services that ran accept them. A service that did not come back
+/// otherwise is printed as `<service>: <reason>` and exits non-zero, as
+/// `ck apply` does.
+async fn apply_php(
+    paths: &Paths,
+    line: &str,
+    settings: PhpSettings,
+    json: bool,
+    done: &str,
+) -> Result<()> {
+    let change = SettingsChange::Php {
+        line: line.to_owned(),
+        settings: settings.clone(),
+    };
+    let report = apply_settings(&mut live(paths), paths, &change, PhpCheckTarget::run).await?;
+    let problem = report.as_ref().and_then(RestartReport::problem);
+    if json {
+        if let Some(problem) = problem {
+            return Err(problem);
+        }
+        return output::print_ok(PhpSettingsBody {
+            line: line.to_owned(),
+            settings,
+        });
+    }
+    output::print_line(&format!("PHP {line}: {done}"))?;
+    for failure in report.iter().flat_map(|report| &report.failed) {
+        output::print_line(&format!("{}: {}", failure.service, failure.reason))?;
+    }
+    problem.map_or(Ok(()), Err)
+}
+
 /// `ck supervisor stop [--json]`. Not an error when none is running.
 pub async fn supervisor_stop(paths: &Paths, json: bool) -> Result<()> {
     let was_running = client::shutdown(paths).await?;
@@ -163,14 +267,14 @@ pub async fn supervisor_run(paths: Paths) -> Result<()> {
 }
 
 /// The root-side half of `ck trust sync` (hidden, Linux this round, D26):
-/// read the profile's CA once, prove those bytes carry CK Dev's
-/// `.test`-only profile, then install exactly them into the system's local
-/// certificate folder. One read, one install: nothing can change under
-/// the path between the two, and nothing here elevates — the sync that
-/// launched this did.
+/// read the profile's CA once (`hosts::read_helper_input`), prove those
+/// bytes carry CK Dev's `.test`-only profile, then install exactly them
+/// into the system's local certificate folder. One read, one install:
+/// nothing can change under the path between the two, and nothing here
+/// elevates — the sync that launched this did.
 #[cfg(all(target_os = "linux", feature = "certs"))]
 pub fn trust_apply(ca: &std::path::Path) -> Result<()> {
-    let bytes = std::fs::read(ca).map_err(|e| ck_core::Error::io("read", ca, e))?;
+    let bytes = ck_core::hosts::read_helper_input(ca)?;
     ck_certs::validate_ca_bytes(&bytes, ca)?;
     ck_core::trust::install(&bytes)?;
     output::print_line("ck trust: the CA is installed")
@@ -216,8 +320,9 @@ pub fn paths(paths: Paths, json: bool) -> Result<()> {
 /// The root-side half of `ck hosts sync` (hidden, Linux this round, D26):
 /// validate the rendered block against the user's site store, then merge it
 /// into the hosts file. Nothing here elevates — the sync that launched
-/// this did — and the helper only reads the two files it is given and
-/// writes the one hosts file, exactly as its tests describe.
+/// this did — and the helper only reads the two files it is given
+/// (`hosts::read_helper_input`) and writes the one hosts file, exactly as
+/// its tests describe.
 #[cfg(target_os = "linux")]
 pub fn hosts_apply(rendered: &std::path::Path, sites: &std::path::Path) -> Result<()> {
     let hosts = std::path::Path::new(ck_core::hosts::HOSTS_FILE);

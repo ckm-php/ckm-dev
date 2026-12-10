@@ -557,7 +557,10 @@ case $1 in
     ;;
   attestation)
     file=$3
-    log "attest ${file##*/} $(opt --signer-workflow "$@")"
+    log "attest ${file##*/} $(opt --signer-workflow "$@") $(opt --source-ref "$@")"
+    if [[ $(opt --source-ref "$@") != refs/heads/main ]]; then
+      fail 'attestation verify without --source-ref refs/heads/main'
+    fi
     if [[ ${FAKE_ATTEST_FAIL:-} == 1 ]]; then
       fail 'attestation verify failed'
     fi
@@ -898,7 +901,7 @@ assert_contains "the publish gets that build and commit" "$(gh_log)" \
 assert_equals "one build, one publish, one check" \
   "$(log_count 'workflow run php-build.yml') $(log_count 'workflow run php-publish.yml') $(log_count 'workflow run catalog-check.yml')" '1 1 1'
 assert_contains "the new release attests against php-publish" "$(gh_log)" \
-  "attest $PHP_TAG-linux-x86_64.tar.gz ckm-php/ckm-dev/.github/workflows/php-publish.yml"
+  "attest $PHP_TAG-linux-x86_64.tar.gz ckm-php/ckm-dev/.github/workflows/php-publish.yml refs/heads/main"
 assert_contains "the listed nginx release attests against nginx-publish" "$(gh_log)" \
   "attest nginx-1.30.8-ck1-macos-aarch64.tar.gz ckm-php/ckm-dev/.github/workflows/nginx-publish.yml"
 assert_contains "payload build reads the notes folder" "$(ck_log)" "--notes catalog/notes"
@@ -950,6 +953,7 @@ plant_key
 must_pass "mysql runs to the checked catalog" mysql
 assert_contains "mysql's candidate is named by run attempt" "$(gh_log)" "-n mysql-release-set-1"
 assert_equals "five archives attest in the mysql set" "$(log_count 'attest ')" 5
+assert_equals "every attestation check requires the main ref" "$(log_count '.yml refs/heads/main')" 5
 assert_equals "the mysql payload holds the whole set" "$(payload_runtimes)" \
   "$MYSQL_TAG,nginx-1.30.8-ck1,php-8.5.13-ck1"
 
@@ -1345,7 +1349,7 @@ assert_contains "it prints the hash" "$OUT" "SHA256:   $deb_sha"
 assert_contains "it names the owner's steps" "$OUT" 'Click "Publish release".'
 assert_equals "both assets are downloaded by id" "$(log_count 'api asset ')" 2
 assert_contains "the draft's deb attests against desktop-build" "$(gh_log)" \
-  "attest $APP_DEB ckm-php/ckm-dev/.github/workflows/desktop-build.yml"
+  "attest $APP_DEB ckm-php/ckm-dev/.github/workflows/desktop-build.yml refs/heads/main"
 assert_contains "MIN_SEQUENCE below the committed sequence is a warning" "$OUT" \
   "MIN_SEQUENCE is 0, below the committed catalog's sequence 2"
 assert_equals "nothing written to GitHub" "$(write_calls)" ''

@@ -42,10 +42,21 @@
 //!   a single-quoted PHP string do not).
 //! - One ini and one pool per PHP minor line, because each line's `ext/`
 //!   and CA bundle are its own. The ini loads the build's default
-//!   extensions (D9), sorted, as its `ck-runtime.json` lists them
-//!   (`php_manifest`): `extension=<name>` for each whose `ext/<name>.so`
-//!   exists, and a shared opcache (7.4 to 8.4) as `zend_extension=` by its
-//!   absolute path. Anything missing is skipped with a note, never refused.
+//!   extensions (D9) with the user's choices laid over them, sorted, as its
+//!   `ck-runtime.json` lists them (`php_manifest`): `extension=<name>` for
+//!   each whose `ext/<name>.so` exists, and a shared opcache (7.4 to 8.4)
+//!   as `zend_extension=` by its absolute path. A default that is missing
+//!   is skipped with a note; an enabled one that is missing refuses.
+//! - The user's PHP settings (`php_settings`, re-checked here) render only
+//!   what the user set. The ini reads, in order: the typed fields, then
+//!   `date.timezone` (the user's or UTC), then the additional directives,
+//!   then the D24 contract keys and the extension lines. PHP keeps the
+//!   last value of a key, so ours win over a directive.
+//! - The Nginx and MySQL settings (`service_settings`, re-checked here)
+//!   are numbers and a switch only. Nginx's go into the http block, never
+//!   a listen, name, root or log line; MySQL's come first in `[mysqld]`,
+//!   above the fixed bind address, port and paths. Unset fields render
+//!   nothing, so a profile with no settings gets the same bytes as before.
 //!
 //! The one input that must not be deterministic is phpMyAdmin's cookie key:
 //! 32 random bytes in `<data>/state/phpmyadmin-secret`, created on first
@@ -68,15 +79,19 @@ use crate::install::InstalledRuntime;
 use crate::layout;
 use crate::paths::Paths;
 use crate::php_manifest;
+use crate::php_settings::{self, ErrorReporting, PhpIni, PhpSettings, PmMode};
 use crate::ports;
 use crate::service::spec::ServiceId;
+use crate::service_settings::{self, MysqlSettings, NginxSettings, Service, invalid_store};
 use crate::site::Site;
 
 /// Generates every service config for the installed runtimes and the
 /// user's sites.
 ///
 /// The files name only what this call's inputs spell: the data folder, the
-/// installed runtimes, the site list and phpMyAdmin's stored secret. A line
+/// installed runtimes, the site list, the settings stores and phpMyAdmin's
+/// stored secret. A store that does not parse or breaks a rule refuses the
+/// call before any file is written, naming the store. A line
 /// with no fixed FPM port is an error, never a silently different port
 /// (D15, D20); a site whose line is not installed, or whose folder is
 /// missing on disk, renders a 503 stub rather than failing the whole
@@ -89,8 +104,7 @@ pub fn generate(
     installed: &[InstalledRuntime],
     sites: &[Site],
 ) -> Result<Vec<String>> {
-    let mut php = php_lines(paths, installed)?;
-    read_extensions(&mut php);
+    let php = php_lines_configured(paths, installed)?;
     let notes = php
         .iter()
         .flat_map(|line| {
@@ -100,6 +114,7 @@ pub fn generate(
                 .map(|note| format!("PHP {} ({}): {note}", line.line, line.version))
         })
         .collect();
+    let services = service_stores(paths)?;
     let secret = phpmyadmin_secret(paths)?;
     // The site folders are checked here, at the start, rather than in
     // `render`, which only builds strings from what it is given; a site
@@ -110,7 +125,7 @@ pub fn generate(
         .filter(|site| !site.folders_ready(paths))
         .map(|site| site.slug.as_str())
         .collect();
-    let files = render(paths, &php, &secret, sites, &missing)?;
+    let files = render(paths, &php, &services, &secret, sites, &missing)?;
     // The folders the files land in. Their parents exist ([`layout::ensure`]);
     // a folder that already exists is checked, never repaired.
     for (path, _) in &files {
@@ -148,18 +163,55 @@ pub(crate) struct PhpLine {
     pub(crate) version: RuntimeVersion,
     /// `<data>/runtimes/php/<version>`.
     pub(crate) root: PathBuf,
-    /// The default extensions the line's ini loads. Empty from
-    /// [`php_lines`]; [`generate`] reads them from the build's manifest
-    /// before it renders, so that [`render`] stays pure and the other
-    /// callers read no manifest.
+    /// The user's settings for the line; nothing set from [`php_lines`].
+    pub(crate) settings: PhpSettings,
+    /// The extensions the line's ini loads. Empty from [`php_lines`];
+    /// [`php_lines_configured`] reads them from the build's manifest
+    /// before anything renders, so that [`render`] stays pure and the
+    /// other callers read no manifest.
     pub(crate) extensions: php_manifest::Extensions,
 }
 
-/// Reads each line's default extensions from its selected build's manifest.
-fn read_extensions(php: &mut [PhpLine]) {
-    for line in php {
-        line.extensions = php_manifest::extensions(&line.root);
+/// [`php_lines`], each with its stored settings and the extensions they
+/// load. Reads only, so the preflight runs it too: a store that fails a
+/// rule, or an enabled extension the build cannot load, is an error
+/// naming the store, before anything stops. A line in the store that is
+/// not installed is not checked against any build.
+pub(crate) fn php_lines_configured(
+    paths: &Paths,
+    installed: &[InstalledRuntime],
+) -> Result<Vec<PhpLine>> {
+    let mut php = php_lines(paths, installed)?;
+    let mut store = php_settings::load(paths)?;
+    let store_path = php_settings::store_path(paths);
+    for line in &mut php {
+        line.settings = store.remove(&line.line).unwrap_or_default();
+        line.extensions =
+            php_manifest::extensions(&line.root, &line.settings.extensions).map_err(|invalid| {
+                invalid_store(
+                    &store_path,
+                    format!("PHP {} ({}): {invalid}", line.line, line.version),
+                )
+            })?;
     }
+    Ok(php)
+}
+
+/// The Nginx and MySQL settings stores, as one start renders them.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ServiceStores {
+    pub(crate) nginx: NginxSettings,
+    pub(crate) mysql: MysqlSettings,
+}
+
+/// Reads and checks both service settings stores. Reads only, so the
+/// preflight runs it too: a store that does not parse or breaks a rule is
+/// an error naming the file, before anything stops.
+pub(crate) fn service_stores(paths: &Paths) -> Result<ServiceStores> {
+    Ok(ServiceStores {
+        nginx: service_settings::load_nginx(paths)?,
+        mysql: service_settings::load_mysql(paths)?,
+    })
 }
 
 /// The installed PHP lines, sorted by line. Profiles without an explicit
@@ -199,6 +251,7 @@ pub(crate) fn php_lines(paths: &Paths, installed: &[InstalledRuntime]) -> Result
             line: format!("{major}.{minor}"),
             version,
             root,
+            settings: PhpSettings::default(),
             extensions: php_manifest::Extensions::default(),
         })
         .collect();
@@ -348,13 +401,17 @@ fn number(text: &str) -> Option<u32> {
 fn render(
     paths: &Paths,
     php: &[PhpLine],
+    services: &ServiceStores,
     secret: &[u8; 32],
     sites: &[Site],
     missing: &[&str],
 ) -> Result<Vec<(PathBuf, String)>> {
     let mut files = Vec::new();
     for line in php {
-        files.push((php_ini_path(paths, &line.line), render_php_ini(line)?));
+        files.push((
+            php_ini_path(paths, &line.line),
+            render_php_ini(paths, line)?,
+        ));
         files.push((
             php_fpm_conf_path(paths, &line.line),
             render_php_fpm(paths, line)?,
@@ -362,9 +419,9 @@ fn render(
     }
     files.push((
         nginx_conf_path(paths),
-        render_nginx(paths, php, sites, missing)?,
+        render_nginx(paths, php, &services.nginx, sites, missing)?,
     ));
-    files.push((mysql_cnf_path(paths), render_mysql(paths)?));
+    files.push((mysql_cnf_path(paths), render_mysql(paths, &services.mysql)?));
     files.push((
         paths.config_dir().join("phpmyadmin").join("config.inc.php"),
         render_phpmyadmin(paths, secret)?,
@@ -684,19 +741,32 @@ fn bootstrap_loopback_root(
 /// Runs `command` to completion within [`BOOTSTRAP_TIMEOUT`], killing it on
 /// the deadline: the bootstrap's own children obey the same bound the
 /// manager imposes on the service itself.
-fn run_bounded(
+fn run_bounded(command: Command, what: &'static str, root: &Path) -> Result<std::process::Output> {
+    run_bounded_within(command, what, root, BOOTSTRAP_TIMEOUT)
+}
+
+/// Runs `command` to completion within `timeout`, killing it on the
+/// deadline. Its stdout and stderr are read on their own threads while it
+/// runs, so a child that prints more than a pipe holds never blocks; each
+/// keeps its first [`BOUNDED_OUTPUT_CAP`] bytes and the rest is read and
+/// dropped. On the deadline the readers are left to end with the pipes:
+/// a grandchild that still holds one must not hold this up.
+pub(crate) fn run_bounded_within(
     mut command: Command,
     what: &'static str,
     root: &Path,
+    timeout: std::time::Duration,
 ) -> Result<std::process::Output> {
     use std::process::Stdio;
 
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = command.spawn().map_err(|e| Error::io(what, root, e))?;
-    let deadline = std::time::Instant::now() + BOOTSTRAP_TIMEOUT;
-    loop {
+    let stdout = child.stdout.take().map(drain_capped);
+    let stderr = child.stderr.take().map(drain_capped);
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(status)) => break status,
             Ok(None) => {}
             Err(e) => return Err(Error::io(what, root, e)),
         }
@@ -705,15 +775,49 @@ fn run_bounded(
             let _ = child.wait();
             return Err(Error::Internal(format!(
                 "{what} did not finish within {} s",
-                BOOTSTRAP_TIMEOUT.as_secs()
+                timeout.as_secs()
             )));
         }
         std::thread::sleep(BOOTSTRAP_POLL);
-    }
-    child
-        .wait_with_output()
-        .map_err(|e| Error::io(what, root, e))
+    };
+    let collect = |reader: Option<std::thread::JoinHandle<io::Result<Vec<u8>>>>| match reader {
+        None => Ok(Vec::new()),
+        Some(reader) => reader
+            .join()
+            .unwrap_or_else(|_| Err(io::Error::other("the output reader panicked")))
+            .map_err(|e| Error::io(what, root, e)),
+    };
+    Ok(std::process::Output {
+        status,
+        stdout: collect(stdout)?,
+        stderr: collect(stderr)?,
+    })
 }
+
+/// Reads `pipe` to its end on a new thread, keeping the first
+/// [`BOUNDED_OUTPUT_CAP`] bytes.
+fn drain_capped<R: io::Read + Send + 'static>(
+    mut pipe: R,
+) -> std::thread::JoinHandle<io::Result<Vec<u8>>> {
+    std::thread::spawn(move || {
+        let mut kept = Vec::new();
+        let mut chunk = [0_u8; 16 * 1024];
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) => return Ok(kept),
+                Ok(read) => {
+                    let room = BOUNDED_OUTPUT_CAP.saturating_sub(kept.len());
+                    kept.extend_from_slice(&chunk[..read.min(room)]);
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+    })
+}
+
+/// The most [`run_bounded_within`] keeps of each output stream.
+const BOUNDED_OUTPUT_CAP: usize = 256 * 1024;
 
 /// How long any one bootstrap step may take: the initialize run, the
 /// server's socket, a client call, the shutdown. The service itself gets
@@ -749,33 +853,79 @@ fn mysql_log_tail(paths: &Paths) -> String {
     }
 }
 
-/// `<data>/config/php-<line>.ini`: the line's ini, carrying the D24
-/// relocation contract, the one setting a dev machine otherwise varies, and
-/// the build's default extensions (D9).
-fn render_php_ini(line: &PhpLine) -> Result<String> {
+/// `<data>/config/php-<line>.ini`: the line's ini. In order: the fields
+/// the user set, `date.timezone` (the user's, or UTC so the machine's own
+/// zone does not leak in), the user's additional directives, then the D24
+/// relocation contract and the extensions (D9). PHP keeps the last value
+/// of a key, so the contract keys win over a directive.
+///
+/// The settings are checked again here, so nothing unchecked is rendered.
+fn render_php_ini(paths: &Paths, line: &PhpLine) -> Result<String> {
+    let settings = &line.settings;
+    settings.validate().map_err(|invalid| {
+        invalid_store(
+            &php_settings::store_path(paths),
+            format!("PHP {}: {invalid}", line.line),
+        )
+    })?;
     let ext = ConfigPath::new(&line.root.join("ext"))?;
     let cafile = ConfigPath::new(&line.root.join("etc").join("ssl").join("cert.pem"))?;
     let mut ini = format!(
         r#"; Generated by CK Dev for PHP {line} ({version}). Do not edit: this
 ; file is regenerated from the installed runtimes at every start.
-
+"#,
+        line = line.line,
+        version = line.version,
+    );
+    let mut typed = php_ini_fields(&settings.ini);
+    // Quoted, though `check_timezone` already allows no quote, `$` or `\`.
+    if let Some(zone) = &settings.ini.date_timezone {
+        typed.push_str(&format!("date.timezone = \"{zone}\"\n"));
+    }
+    if !typed.is_empty() {
+        ini.push_str("\n; The settings chosen in CK Dev; any other keeps PHP's own value.\n");
+        ini.push_str(&typed);
+    }
+    if settings.ini.date_timezone.is_none() {
+        ini.push_str(
+            "\n; One deterministic setting, so the machine's own zone does not leak in.\n\
+             date.timezone = UTC\n",
+        );
+    }
+    // Line by line (`lines` drops each `\r`), trimmed, blank lines left
+    // out, each ending in a newline, so the last can never run into the
+    // contract keys below.
+    let directives: Vec<&str> = settings
+        .directives
+        .lines()
+        .map(str::trim)
+        .filter(|directive| !directive.is_empty())
+        .collect();
+    if !directives.is_empty() {
+        ini.push_str("\n; Additional directives, as entered in CK Dev.\n");
+        for directive in directives {
+            ini.push_str(directive);
+            ini.push('\n');
+        }
+    }
+    ini.push_str(&format!(
+        r#"
 ; The D24 relocation contract: nothing about the install location is baked
-; into the PHP build, so the app passes these paths at run time.
+; into the PHP build, so the app passes these paths at run time. They come
+; last, so a directive above never overrides them.
 extension_dir = {ext}
 openssl.cafile = {cafile}
 curl.cainfo = {cafile}
 include_path = "."
-
-; One deterministic setting, so the machine's own zone does not leak in.
-date.timezone = UTC
 "#,
-        line = line.line,
-        version = line.version,
         ext = ext.php(),
         cafile = cafile.php(),
-    );
+    ));
     if !line.extensions.load.is_empty() {
-        ini.push_str("\n; The build's default extensions (D9), from its ck-runtime.json.\n");
+        ini.push_str(
+            "\n; The build's default extensions (D9) and the ones turned on in CK Dev,\n\
+             ; from its ck-runtime.json.\n",
+        );
     }
     for load in &line.extensions.load {
         match load {
@@ -789,10 +939,81 @@ date.timezone = UTC
     Ok(ini)
 }
 
+/// The typed php.ini fields the user set, one `key = value` line each in
+/// PHP's own syntax, `date.timezone` aside. Every value is a number, a
+/// fixed word or a fixed constant expression, so none needs quoting.
+fn php_ini_fields(ini: &PhpIni) -> String {
+    let megabytes = |mb: u32| format!("{mb}M");
+    let switch = |on: bool| if on { "On" } else { "Off" }.to_owned();
+    let fields: [(&str, Option<String>); 10] = [
+        (
+            "memory_limit",
+            ini.memory_limit_mb.map(|mb| match mb {
+                -1 => "-1".to_owned(),
+                mb => format!("{mb}M"),
+            }),
+        ),
+        ("upload_max_filesize", ini.upload_max_filesize_mb.map(megabytes)),
+        ("post_max_size", ini.post_max_size_mb.map(megabytes)),
+        (
+            "max_execution_time",
+            ini.max_execution_time.map(|s| s.to_string()),
+        ),
+        ("max_input_time", ini.max_input_time.map(|s| s.to_string())),
+        ("max_input_vars", ini.max_input_vars.map(|n| n.to_string())),
+        ("display_errors", ini.display_errors.map(switch)),
+        ("short_open_tag", ini.short_open_tag.map(switch)),
+        ("opcache.enable", ini.opcache_enable.map(switch)),
+        (
+            "error_reporting",
+            ini.error_reporting.map(|level| {
+                match level {
+                    ErrorReporting::All => "E_ALL",
+                    ErrorReporting::NoDeprecated => "E_ALL & ~E_DEPRECATED",
+                    ErrorReporting::ErrorsOnly => {
+                        "E_ERROR | E_PARSE | E_CORE_ERROR | E_COMPILE_ERROR | E_USER_ERROR | E_RECOVERABLE_ERROR"
+                    }
+                }
+                .to_owned()
+            }),
+        ),
+    ];
+    fields
+        .into_iter()
+        .filter_map(|(key, value)| value.map(|value| format!("{key} = {value}\n")))
+        .collect()
+}
+
 /// `<data>/config/php-fpm.d/<line>.conf`: the line's FPM pool. The pid and
 /// log names use the line's service id, so FPM's own files sit beside the
 /// manager's records and logs for the same service.
+///
+/// The pool's `pm` keys are the user's or the defaults
+/// (`php_settings::FpmPool::effective`); only the keys the mode reads are
+/// written, so nothing depends on how FPM treats an unused one.
 fn render_php_fpm(paths: &Paths, line: &PhpLine) -> Result<String> {
+    let fpm = &line.settings.fpm;
+    fpm.validate().map_err(|invalid| {
+        invalid_store(
+            &php_settings::store_path(paths),
+            format!("PHP {}: {invalid}", line.line),
+        )
+    })?;
+    let pool = fpm.effective();
+    let mut pm = format!(
+        "pm = {}\npm.max_children = {}\n",
+        pool.pm.as_str(),
+        pool.max_children
+    );
+    if pool.pm == PmMode::Dynamic {
+        pm.push_str(&format!(
+            "pm.start_servers = {}\npm.min_spare_servers = {}\npm.max_spare_servers = {}\n",
+            pool.start_servers, pool.min_spare_servers, pool.max_spare_servers
+        ));
+    }
+    if let Some(timeout) = fpm.request_terminate_timeout {
+        pm.push_str(&format!("request_terminate_timeout = {timeout}\n"));
+    }
     let port = ports::php_fpm(&line.line).expect("php_lines refused a line with no port");
     let id = fpm_service_id(&line.line);
     let pid = ConfigPath::new(&paths.run_dir().join(format!("{id}.pid")))?.php();
@@ -813,12 +1034,7 @@ error_log = {log}
 ; Loopback TCP only (D20): the manager's readiness probe connects here.
 listen = 127.0.0.1:{port}
 listen.allowed_clients = 127.0.0.1
-pm = dynamic
-pm.max_children = 5
-pm.start_servers = 2
-pm.min_spare_servers = 1
-pm.max_spare_servers = 3
-; Worker stderr reaches the service log instead of /dev/null.
+{pm}; Worker stderr reaches the service log instead of /dev/null.
 catch_workers_output = yes
 "#,
         line = line.line,
@@ -826,18 +1042,29 @@ catch_workers_output = yes
         pid = pid,
         log = log,
         port = port,
+        pm = pm,
     ))
 }
 
 /// `<data>/config/nginx.conf`: Nginx serving phpMyAdmin on the web port,
 /// with one upstream per installed PHP line. `missing` names the sites
-/// whose folder is missing; each answers 503 "Folder missing".
+/// whose folders break a folder rule; each answers 503 with
+/// [`FOLDER_STUB`].
+///
+/// `settings` are checked again here, so nothing unchecked is rendered.
+/// They are numbers only and reach the http block alone: no listen, name,
+/// root or log line depends on them.
 fn render_nginx(
     paths: &Paths,
     php: &[PhpLine],
+    settings: &NginxSettings,
     sites: &[Site],
     missing: &[&str],
 ) -> Result<String> {
+    settings
+        .validate()
+        .map_err(|invalid| invalid_store(&Service::Nginx.store_path(paths), invalid))?;
+    let http_limits = nginx_http_limits(settings);
     let mut upstreams = php
         .iter()
         .map(|line| {
@@ -940,9 +1167,8 @@ http {{
     default_type application/octet-stream;
 
     access_log off;
-    client_max_body_size 64m;
-    # phpMyAdmin's imports run long.
-    fastcgi_read_timeout 300s;
+{http_limits}    # phpMyAdmin's imports run long.
+    fastcgi_read_timeout {read_timeout}s;
 
     # One upstream per installed PHP line, on its fixed port.
 {upstreams}
@@ -998,17 +1224,45 @@ http {{
         php_location = php_location,
         phpmyadmin = phpmyadmin,
         site_servers = site_servers,
+        http_limits = http_limits,
+        read_timeout = FASTCGI_READ_TIMEOUT,
     ))
 }
 
+/// The http block's limits from the Nginx settings: `client_max_body_size`
+/// (64m when unset), then `keepalive_timeout` only when it is set, so an
+/// unset store renders the same bytes as before (Nginx's own 75 s).
+///
+/// The body size is the http level's, which phpMyAdmin's server inherits.
+/// A site whose PHP line sets its upload limits carries its own
+/// `client_max_body_size` in its server block ([`site_php_limits`]), and
+/// Nginx takes the innermost one, so such a site follows its line, not
+/// this value.
+fn nginx_http_limits(settings: &NginxSettings) -> String {
+    let body = settings
+        .client_max_body_size_mb
+        .or(NginxSettings::defaults().client_max_body_size_mb)
+        .unwrap_or_default();
+    let mut limits = format!("    client_max_body_size {body}m;\n");
+    if let Some(seconds) = settings.keepalive_timeout {
+        limits.push_str(&format!("    keepalive_timeout {seconds}s;\n"));
+    }
+    limits
+}
+
+/// The body of a site that is not served: static, with no path in it, and
+/// the same for every folder rule, because the visitor may not be the
+/// site's owner. The window names the rule ([`Site::folder_problem_kind`]).
+const FOLDER_STUB: &str = "This site's folder can't be served. Open CK Dev to see why.";
+
 /// One site's server block (D11): `<slug>.test` on the web port, or on
 /// D15's HTTPS port when `https` is set, with the site's running directory
-/// as the root and PHP served by the site's line. A site whose folder is
-/// missing answers 503 "Folder missing", and one whose PHP line is not
-/// installed answers 503 until the line is: the app shows what is
-/// missing, and fixing it heals the site at the next supervisor start.
-/// Dotfiles such as `.env` or `.htaccess` are never served from a site
-/// root.
+/// as the root and PHP served by the site's line. A site whose folders
+/// break a folder rule answers 503 with [`FOLDER_STUB`], and one whose PHP
+/// line is not installed answers 503 until the line is: the app shows
+/// what is missing, and fixing it heals the site at the next supervisor
+/// start. Dotfiles such as `.env` or `.htaccess` are never served from a
+/// site root.
 ///
 /// The HTTPS twin renders only when the caller has checked the site's
 /// certificate pair exists, so the `ssl_certificate` lines always name
@@ -1029,10 +1283,10 @@ fn render_site_server(
     } else {
         format!(
             "        root {};\n        index index.php index.html;\n",
-            ConfigPath::new(&site.web_root())?.nginx()?
+            ConfigPath::site(&site.web_root())?.nginx()?
         )
     };
-    let served = php.iter().any(|candidate| candidate.line == site.php_line);
+    let served = php.iter().find(|candidate| candidate.line == site.php_line);
     // The site's own logs, shared by its HTTP and HTTPS blocks; the site's
     // Logs tab reads them by the site's slug.
     let logs = format!(
@@ -1081,18 +1335,19 @@ fn render_site_server(
         // A fixed text, never the path: the body is all a visitor sees.
         return Ok(format!(
             r#"{head}
-        # The site's folder is missing; every path answers 503 until it is
-        # back or the site points at another folder.
+        # The site's folders break a folder rule; every path answers 503
+        # until they are fixed or the site points at other folders.
         location / {{
             default_type text/plain;
-            return 503 "Folder missing";
+            return 503 "{stub}";
         }}
     }}
 "#,
             head = head,
+            stub = FOLDER_STUB,
         ));
     }
-    if !served {
+    let Some(served) = served else {
         return Ok(format!(
             r#"{head}
         # PHP {line} is not installed; every path answers 503 until it is,
@@ -1105,15 +1360,16 @@ fn render_site_server(
             head = head,
             line = site.php_line,
         ));
-    }
+    };
     let mut block = format!(
-        r#"{head}
+        r#"{head}{limits}
         # Dotfiles such as .env or .htaccess are never served.
         location ~ /\. {{
             deny all;
         }}
 "#,
         head = head,
+        limits = site_php_limits(&served.line, &served.settings.ini),
     );
     if site.front_controller {
         block.push_str(
@@ -1138,6 +1394,54 @@ fn render_site_server(
 "#,
     );
     Ok(block)
+}
+
+/// The http block's `fastcgi_read_timeout`, in seconds, which a site's
+/// own value never goes below.
+const FASTCGI_READ_TIMEOUT: u32 = 300;
+
+/// What a site's `fastcgi_read_timeout` adds to its line's
+/// `max_execution_time`, so PHP stops a script before Nginx gives up.
+const FASTCGI_READ_MARGIN: u32 = 60;
+
+/// The longest run a `max_execution_time` of 0 (no limit) stands for:
+/// Nginx has no "no limit" read timeout.
+const NO_TIME_LIMIT: u32 = 86_400;
+
+/// A served site's Nginx limits that follow its PHP line's settings,
+/// rendered only when the user set the field they follow; otherwise the
+/// site inherits the http block's values ([`nginx_http_limits`]'s
+/// `client_max_body_size`, `fastcgi_read_timeout 300s`). A value set here
+/// overrides the http block's inside this server block only.
+///
+/// - `client_max_body_size` is the larger of `post_max_size` and
+///   `upload_max_filesize` (the store keeps post at least upload), so
+///   Nginx neither refuses a body PHP accepts nor passes one PHP drops.
+/// - `fastcgi_read_timeout` is `max_execution_time` (0 as a day) plus
+///   [`FASTCGI_READ_MARGIN`], and never below the http block's 300 s: on
+///   Linux `max_execution_time` counts CPU time only, so a script waiting
+///   on a database runs longer than it, and a lower timeout would cut off
+///   requests that run today.
+fn site_php_limits(line: &str, ini: &PhpIni) -> String {
+    let mut limits = String::new();
+    if ini.post_max_size_mb.is_some() || ini.upload_max_filesize_mb.is_some() {
+        let defaults = PhpIni::defaults();
+        let post = ini.post_max_size_mb.or(defaults.post_max_size_mb);
+        let upload = ini
+            .upload_max_filesize_mb
+            .or(defaults.upload_max_filesize_mb);
+        let body = post.max(upload).unwrap_or_default();
+        limits.push_str(&format!("        client_max_body_size {body}m;\n"));
+    }
+    if let Some(seconds) = ini.max_execution_time {
+        let run = if seconds == 0 { NO_TIME_LIMIT } else { seconds };
+        let timeout = (run + FASTCGI_READ_MARGIN).max(FASTCGI_READ_TIMEOUT);
+        limits.push_str(&format!("        fastcgi_read_timeout {timeout}s;\n"));
+    }
+    if limits.is_empty() {
+        return limits;
+    }
+    format!("\n        # PHP {line}'s upload and run-time limits, set in CK Dev.\n{limits}")
 }
 
 /// The PHP-FPM location every PHP-serving server block shares — the
@@ -1184,7 +1488,16 @@ fn php_fastcgi_location(upstream: &str) -> String {
 /// creates an empty-password `root@127.0.0.1` (the XAMPP convention), so a
 /// dev machine's apps reach the server at `-h 127.0.0.1` (D20: loopback
 /// only).
-fn render_mysql(paths: &Paths) -> Result<String> {
+///
+/// `settings` are checked again here, so nothing unchecked is rendered.
+/// They are numbers only, and they come first in `[mysqld]`: MySQL takes
+/// the last value of an option, so the fixed bind address, port and paths
+/// after them always win.
+fn render_mysql(paths: &Paths, settings: &MysqlSettings) -> Result<String> {
+    settings
+        .validate()
+        .map_err(|invalid| invalid_store(&Service::Mysql.store_path(paths), invalid))?;
+    let user = mysql_settings_lines(settings);
     let id = ServiceId::new("mysql").expect("\"mysql\" is a valid service id");
     let datadir = ConfigPath::new(&paths.mysql_data_dir())?.mysql();
     let socket = ConfigPath::new(&paths.run_dir().join("mysql.sock"))?.mysql();
@@ -1204,7 +1517,7 @@ port = {port}
 socket = {socket}
 
 [mysqld]
-bind-address = 127.0.0.1
+{user}bind-address = 127.0.0.1
 # MySQL 8's X protocol has its own address, and it is loopback too (D20). A
 # MariaDB runtime, if one is ever shipped, needs this file changed.
 mysqlx_bind_address = 127.0.0.1
@@ -1222,7 +1535,28 @@ skip-name-resolve
         socket = socket,
         pid = pid,
         log = log,
+        user = user,
     ))
+}
+
+/// The `[mysqld]` lines the user set, with a comment above them; nothing
+/// when none is set, so MySQL's own defaults apply and the file is the
+/// same bytes as before.
+fn mysql_settings_lines(settings: &MysqlSettings) -> String {
+    let mut lines = String::new();
+    if let Some(connections) = settings.max_connections {
+        lines.push_str(&format!("max_connections = {connections}\n"));
+    }
+    if let Some(mb) = settings.innodb_buffer_pool_size_mb {
+        lines.push_str(&format!("innodb_buffer_pool_size = {mb}M\n"));
+    }
+    if let Some(mb) = settings.max_allowed_packet_mb {
+        lines.push_str(&format!("max_allowed_packet = {mb}M\n"));
+    }
+    if lines.is_empty() {
+        return lines;
+    }
+    format!("# Set in CK Dev. They come first, so the fixed lines below win.\n{lines}")
 }
 
 /// `<data>/config/phpmyadmin/config.inc.php`: phpMyAdmin pointing at
@@ -1298,17 +1632,28 @@ fn phpmyadmin_tmp_dir(paths: &Paths) -> PathBuf {
 struct ConfigPath(String);
 
 impl ConfigPath {
-    /// Validates and normalizes `path` for the generated configs.
+    /// Validates and normalizes `path`, a path in CK Dev's data folder,
+    /// for the generated configs.
     fn new(path: &Path) -> Result<Self> {
+        Self::checked(path, "data folder")
+    }
+
+    /// [`new`](Self::new) for a site's served folder, which the user
+    /// chose: an error names it as a site folder.
+    fn site(path: &Path) -> Result<Self> {
+        Self::checked(path, "site folder")
+    }
+
+    fn checked(path: &Path, kind: &str) -> Result<Self> {
         let text = path.to_str().ok_or_else(|| {
             Error::Internal(format!(
-                "the data folder path {} is not valid UTF-8 and cannot be written into a config",
+                "the {kind} path {} is not valid UTF-8 and cannot be written into a config",
                 path.to_string_lossy().escape_debug()
             ))
         })?;
         if let Some(control) = text.chars().find(|c| c.is_control()) {
             return Err(Error::Internal(format!(
-                "the data folder path {} holds the control character {control:?} and cannot be written into a config",
+                "the {kind} path {} holds the control character {control:?} and cannot be written into a config",
                 text.escape_debug()
             )));
         }
@@ -1410,6 +1755,30 @@ mod tests {
     use crate::catalog::schema::{RuntimeName, RuntimeVersion};
     use crate::paths::Profile;
     use crate::test_support::TempDir;
+
+    /// A child that prints more than a pipe holds on both streams (64 KiB
+    /// by default, about 1 MiB on some kernels) finishes well within its
+    /// time, and each stream is kept up to its cap.
+    #[cfg(unix)]
+    #[test]
+    fn a_child_that_prints_more_than_a_pipe_holds_finishes() {
+        let mut command = Command::new("sh");
+        command
+            .arg("-c")
+            .arg("yes stdout | head -c 8000000; yes stderr | head -c 8000000 >&2");
+        let output = run_bounded_within(
+            command,
+            "run the chatty child",
+            Path::new("/"),
+            std::time::Duration::from_secs(10),
+        )
+        .unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout.len(), BOUNDED_OUTPUT_CAP);
+        assert_eq!(output.stderr.len(), BOUNDED_OUTPUT_CAP);
+        assert!(output.stdout.starts_with(b"stdout\n"));
+        assert!(output.stderr.starts_with(b"stderr\n"));
+    }
 
     /// A synthetic data folder with a space in it, like macOS's
     /// `~/Library/Application Support`. `render` only builds strings, so
@@ -1663,6 +2032,13 @@ esac
                 "{control:?}: {result:?}"
             );
         }
+        // The error names the kind of path: CK Dev's own, or the user's site
+        // folder.
+        let path = Path::new("/data/a\nb");
+        let data = ConfigPath::new(path).unwrap_err().to_string();
+        let site = ConfigPath::site(path).unwrap_err().to_string();
+        assert!(data.contains("the data folder path"), "{data}");
+        assert!(site.contains("the site folder path"), "{site}");
     }
 
     #[cfg(unix)]
@@ -1693,7 +2069,15 @@ esac
         ]
         .concat();
         let php = php_lines(&paths, &installed).unwrap();
-        let rendered = render(&paths, &php, &test_secret(), &[], &[]).unwrap();
+        let rendered = render(
+            &paths,
+            &php,
+            &ServiceStores::default(),
+            &test_secret(),
+            &[],
+            &[],
+        )
+        .unwrap();
 
         let expected: [(&str, &str); 7] = [
             (
@@ -1701,15 +2085,16 @@ esac
                 "; Generated by CK Dev for PHP 8.4 (8.4.8). Do not edit: this
 ; file is regenerated from the installed runtimes at every start.
 
+; One deterministic setting, so the machine's own zone does not leak in.
+date.timezone = UTC
+
 ; The D24 relocation contract: nothing about the install location is baked
-; into the PHP build, so the app passes these paths at run time.
+; into the PHP build, so the app passes these paths at run time. They come
+; last, so a directive above never overrides them.
 extension_dir = \"/ck-fixture/Application Support/runtimes/php/8.4.8/ext\"
 openssl.cafile = \"/ck-fixture/Application Support/runtimes/php/8.4.8/etc/ssl/cert.pem\"
 curl.cainfo = \"/ck-fixture/Application Support/runtimes/php/8.4.8/etc/ssl/cert.pem\"
 include_path = \".\"
-
-; One deterministic setting, so the machine's own zone does not leak in.
-date.timezone = UTC
 ",
             ),
             (
@@ -1743,15 +2128,16 @@ catch_workers_output = yes
                 "; Generated by CK Dev for PHP 8.5 (8.5.13-ck1). Do not edit: this
 ; file is regenerated from the installed runtimes at every start.
 
+; One deterministic setting, so the machine's own zone does not leak in.
+date.timezone = UTC
+
 ; The D24 relocation contract: nothing about the install location is baked
-; into the PHP build, so the app passes these paths at run time.
+; into the PHP build, so the app passes these paths at run time. They come
+; last, so a directive above never overrides them.
 extension_dir = \"/ck-fixture/Application Support/runtimes/php/8.5.13-ck1/ext\"
 openssl.cafile = \"/ck-fixture/Application Support/runtimes/php/8.5.13-ck1/etc/ssl/cert.pem\"
 curl.cainfo = \"/ck-fixture/Application Support/runtimes/php/8.5.13-ck1/etc/ssl/cert.pem\"
 include_path = \".\"
-
-; One deterministic setting, so the machine's own zone does not leak in.
-date.timezone = UTC
 ",
             ),
             (
@@ -1959,7 +2345,15 @@ $cfg['VersionCheck'] = false;
     fn a_data_path_with_spaces_is_quoted_in_every_generated_file() {
         let paths = fixture_paths();
         let php = php_lines(&paths, &installed("php", &["8.5.13-ck1"])).unwrap();
-        let rendered = render(&paths, &php, &test_secret(), &[], &[]).unwrap();
+        let rendered = render(
+            &paths,
+            &php,
+            &ServiceStores::default(),
+            &test_secret(),
+            &[],
+            &[],
+        )
+        .unwrap();
         let by_path = |name: &str| {
             rendered
                 .iter()
@@ -1994,7 +2388,15 @@ $cfg['VersionCheck'] = false;
         ]
         .concat();
         let php = php_lines(&paths, &installed).unwrap();
-        let rendered = render(&paths, &php, &test_secret(), &[], &[]).unwrap();
+        let rendered = render(
+            &paths,
+            &php,
+            &ServiceStores::default(),
+            &test_secret(),
+            &[],
+            &[],
+        )
+        .unwrap();
         let by_path = |name: &str| {
             rendered
                 .iter()
@@ -2054,7 +2456,15 @@ $cfg['VersionCheck'] = false;
         let paths = fixture_paths();
         let php = php_lines(&paths, &installed("node", &["22.11.0"])).unwrap();
         assert!(php.is_empty());
-        let rendered = render(&paths, &php, &test_secret(), &[], &[]).unwrap();
+        let rendered = render(
+            &paths,
+            &php,
+            &ServiceStores::default(),
+            &test_secret(),
+            &[],
+            &[],
+        )
+        .unwrap();
         let (_, nginx) = rendered
             .iter()
             .find(|(path, _)| path.ends_with("nginx.conf"))
@@ -2086,7 +2496,15 @@ $cfg['VersionCheck'] = false;
             // 8.2 has a fixed FPM port but is not installed here.
             site("legacy", "/ck-fixture/projects/legacy", "8.2", true),
         ];
-        let rendered = render(&paths, &php, &test_secret(), &sites, &[]).unwrap();
+        let rendered = render(
+            &paths,
+            &php,
+            &ServiceStores::default(),
+            &test_secret(),
+            &sites,
+            &[],
+        )
+        .unwrap();
         let (_, nginx) = rendered
             .iter()
             .find(|(path, _)| path.ends_with("nginx.conf"))
@@ -2204,7 +2622,15 @@ $cfg['VersionCheck'] = false;
         let paths = fixture_paths();
         let php = php_lines(&paths, &installed("php", &["8.5.13-ck1"])).unwrap();
         let sites = vec![site("quoted", "/ck-fixture/my app\"site\"", "8.5", false)];
-        let rendered = render(&paths, &php, &test_secret(), &sites, &[]).unwrap();
+        let rendered = render(
+            &paths,
+            &php,
+            &ServiceStores::default(),
+            &test_secret(),
+            &sites,
+            &[],
+        )
+        .unwrap();
         let (_, nginx) = rendered
             .iter()
             .find(|(path, _)| path.ends_with("nginx.conf"))
@@ -2242,11 +2668,8 @@ $cfg['VersionCheck'] = false;
         let nginx = fs::read_to_string(nginx_conf_path(&paths)).unwrap();
         let gone = &nginx
             [nginx.find("    # Site gone:").unwrap()..nginx.find("    # Site here:").unwrap()];
-        assert_eq!(
-            gone.matches("return 503 \"Folder missing\";").count(),
-            2,
-            "{gone}"
-        );
+        let stub = format!("return 503 \"{FOLDER_STUB}\";");
+        assert_eq!(gone.matches(&stub).count(), 2, "{gone}");
         assert_eq!(
             gone.matches("default_type text/plain;").count(),
             2,
@@ -2255,7 +2678,7 @@ $cfg['VersionCheck'] = false;
         assert!(!gone.contains("fastcgi_pass"), "{gone}");
         let here_block = &nginx[nginx.find("    # Site here:").unwrap()..];
         assert!(here_block.contains("fastcgi_pass php_8_5;"), "{here_block}");
-        assert!(!here_block.contains("Folder missing"), "{here_block}");
+        assert!(!here_block.contains(FOLDER_STUB), "{here_block}");
     }
 
     /// A stored site whose folders break a rule — a link out of its site
@@ -2297,7 +2720,10 @@ $cfg['VersionCheck'] = false;
         for slug in ["dollar", "linked", "planted"] {
             let start = nginx.find(&format!("    # Site {slug}:")).unwrap();
             let block = &nginx[start..start + nginx[start..].find("\n    }\n").unwrap()];
-            assert!(block.contains("return 503 \"Folder missing\";"), "{block}");
+            assert!(
+                block.contains(&format!("return 503 \"{FOLDER_STUB}\";")),
+                "{block}"
+            );
             assert!(!block.contains("root "), "{block}");
             assert!(!block.contains("fastcgi_pass"), "{block}");
         }
@@ -2330,7 +2756,15 @@ $cfg['VersionCheck'] = false;
     fn unknown_hosts_get_the_default_servers() {
         let paths = fixture_paths();
         let php = php_lines(&paths, &installed("php", &["8.5.13-ck1"])).unwrap();
-        let rendered = render(&paths, &php, &test_secret(), &[], &[]).unwrap();
+        let rendered = render(
+            &paths,
+            &php,
+            &ServiceStores::default(),
+            &test_secret(),
+            &[],
+            &[],
+        )
+        .unwrap();
         let (_, nginx) = rendered
             .iter()
             .find(|(path, _)| path.ends_with("nginx.conf"))
@@ -2397,7 +2831,15 @@ $cfg['VersionCheck'] = false;
             // The line is not installed: 503 on both ports.
             site("legacy", "/ck-fixture/projects/legacy", "8.2", false),
         ];
-        let rendered = render(&paths, &php, &test_secret(), &sites, &[]).unwrap();
+        let rendered = render(
+            &paths,
+            &php,
+            &ServiceStores::default(),
+            &test_secret(),
+            &sites,
+            &[],
+        )
+        .unwrap();
         let (_, nginx) = rendered
             .iter()
             .find(|(path, _)| path.ends_with("nginx.conf"))
@@ -2552,7 +2994,7 @@ $cfg['VersionCheck'] = false;
         assert!(
             fs::read_to_string(paths.config_dir().join("php-8.5.ini"))
                 .unwrap()
-                .ends_with("date.timezone = UTC\n")
+                .ends_with("include_path = \".\"\n")
         );
         assert!(
             paths
@@ -2604,9 +3046,8 @@ $cfg['VersionCheck'] = false;
             Some(manifest),
             &["curl", "opcache", "pdo_mysql", "sodium", "soap"],
         );
-        let mut php = php_lines(&paths, &installed("php", &["8.4.8"])).unwrap();
-        read_extensions(&mut php);
-        let ini = render_php_ini(&php[0]).unwrap();
+        let php = php_lines_configured(&paths, &installed("php", &["8.4.8"])).unwrap();
+        let ini = render_php_ini(&paths, &php[0]).unwrap();
 
         // Sorted and once each; opcache, shared before 8.5, loads as a Zend
         // extension by its absolute path. intl has no file, the bad names
@@ -2645,11 +3086,10 @@ $cfg['VersionCheck'] = false;
         ];
         for (version, manifest) in cases {
             php_build(&paths, version, manifest, &["curl"]);
-            let mut php = php_lines(&paths, &installed("php", &[version])).unwrap();
-            read_extensions(&mut php);
-            let ini = render_php_ini(&php[0]).unwrap();
+            let php = php_lines_configured(&paths, &installed("php", &[version])).unwrap();
+            let ini = render_php_ini(&paths, &php[0]).unwrap();
             assert_eq!(load_lines(&ini), Vec::<&str>::new(), "{version}");
-            assert!(ini.ends_with("date.timezone = UTC\n"), "{version}: {ini}");
+            assert!(ini.ends_with("include_path = \".\"\n"), "{version}: {ini}");
             assert_eq!(php[0].extensions.notes.len(), 1, "{version}");
         }
         // The notes reach the caller that logs them, naming the line.
@@ -2669,10 +3109,9 @@ $cfg['VersionCheck'] = false;
         fs::write(&real, br#"{"extensions": {"default": ["curl"]}}"#).unwrap();
         let build = php_build(&paths, "8.4.8", None, &["curl"]);
         std::os::unix::fs::symlink(&real, build.join("ck-runtime.json")).unwrap();
-        let mut php = php_lines(&paths, &installed("php", &["8.4.8"])).unwrap();
-        read_extensions(&mut php);
+        let php = php_lines_configured(&paths, &installed("php", &["8.4.8"])).unwrap();
         assert_eq!(
-            load_lines(&render_php_ini(&php[0]).unwrap()),
+            load_lines(&render_php_ini(&paths, &php[0]).unwrap()),
             Vec::<&str>::new()
         );
         assert_eq!(php[0].extensions.notes.len(), 1);
@@ -2687,5 +3126,533 @@ $cfg['VersionCheck'] = false;
             "{result:?}"
         );
         assert!(!paths.config_dir().join("php-8.6.ini").exists());
+    }
+
+    /// A 7.4–8.4-style build: opcache shared, two defaults, one optional,
+    /// and the built-in pdo.
+    const SETTINGS_MANIFEST: &[u8] = br#"{"extensions": {
+        "builtin": ["pdo"],
+        "default": ["curl", "opcache", "intl"],
+        "optional": ["soap", "ftp"]
+    }}"#;
+
+    #[test]
+    fn a_line_with_settings_renders_its_fields_then_directives_then_the_contract() {
+        let (_root, paths) = profile("config-settings-ini");
+        let build = php_build(
+            &paths,
+            "8.4.8",
+            Some(SETTINGS_MANIFEST),
+            &["curl", "opcache", "intl", "soap", "ftp"],
+        );
+        let settings = PhpSettings {
+            ini: PhpIni {
+                memory_limit_mb: Some(-1),
+                upload_max_filesize_mb: Some(64),
+                post_max_size_mb: Some(128),
+                max_execution_time: Some(120),
+                max_input_vars: Some(5_000),
+                display_errors: Some(false),
+                opcache_enable: Some(true),
+                error_reporting: Some(ErrorReporting::NoDeprecated),
+                date_timezone: Some("Asia/Yangon".to_owned()),
+                ..PhpIni::default()
+            },
+            // CRLF, a blank line, and no newline at the end: the last line
+            // must still not run into the contract keys.
+            directives: "xdebug.mode = debug\r\n\r\n  extension_dir = /elsewhere".to_owned(),
+            extensions: php_settings::ExtensionChoices {
+                enable: ["soap".to_owned()].into(),
+                disable: ["intl".to_owned()].into(),
+            },
+            ..PhpSettings::default()
+        };
+        php_settings::save(&paths, "8.4", &settings).unwrap();
+        let php = php_lines_configured(&paths, &installed("php", &["8.4.8"])).unwrap();
+        let ini = render_php_ini(&paths, &php[0]).unwrap();
+        let path = |rest: &str| ConfigPath::new(&build.join(rest)).unwrap().php();
+        assert_eq!(
+            ini,
+            format!(
+                r#"; Generated by CK Dev for PHP 8.4 (8.4.8). Do not edit: this
+; file is regenerated from the installed runtimes at every start.
+
+; The settings chosen in CK Dev; any other keeps PHP's own value.
+memory_limit = -1
+upload_max_filesize = 64M
+post_max_size = 128M
+max_execution_time = 120
+max_input_vars = 5000
+display_errors = Off
+opcache.enable = On
+error_reporting = E_ALL & ~E_DEPRECATED
+date.timezone = "Asia/Yangon"
+
+; Additional directives, as entered in CK Dev.
+xdebug.mode = debug
+extension_dir = /elsewhere
+
+; The D24 relocation contract: nothing about the install location is baked
+; into the PHP build, so the app passes these paths at run time. They come
+; last, so a directive above never overrides them.
+extension_dir = {ext}
+openssl.cafile = {cafile}
+curl.cainfo = {cafile}
+include_path = "."
+
+; The build's default extensions (D9) and the ones turned on in CK Dev,
+; from its ck-runtime.json.
+extension=curl
+zend_extension={opcache}
+extension=soap
+"#,
+                ext = path("ext"),
+                cafile = path("etc/ssl/cert.pem"),
+                opcache = path("ext/opcache.so"),
+            )
+        );
+
+        // The other values of the fixed choices and memory_limit.
+        let mut line = php.into_iter().next().unwrap();
+        line.settings.ini = PhpIni {
+            memory_limit_mb: Some(256),
+            short_open_tag: Some(true),
+            error_reporting: Some(ErrorReporting::ErrorsOnly),
+            ..PhpIni::default()
+        };
+        let ini = render_php_ini(&paths, &line).unwrap();
+        for wanted in [
+            "\nmemory_limit = 256M\n",
+            "\nshort_open_tag = On\n",
+            "\nerror_reporting = E_ERROR | E_PARSE | E_CORE_ERROR | E_COMPILE_ERROR | E_USER_ERROR | E_RECOVERABLE_ERROR\n",
+            "\ndate.timezone = UTC\n",
+        ] {
+            assert!(ini.contains(wanted), "{wanted:?}: {ini}");
+        }
+
+        // A value that slipped past the store is refused at render time,
+        // naming the store.
+        line.settings.directives = "zend_extension = /tmp/evil.so".to_owned();
+        let error = render_php_ini(&paths, &line).unwrap_err().to_string();
+        assert!(
+            error.contains(&php_settings::store_path(&paths).display().to_string()),
+            "{error}"
+        );
+    }
+
+    /// The pool renders the user's values over the defaults, and only the
+    /// keys the chosen mode reads.
+    #[test]
+    fn the_fpm_pool_renders_the_users_values_over_the_defaults() {
+        let paths = fixture_paths();
+        let mut php = php_lines(&paths, &installed("php", &["8.5.13-ck1"])).unwrap();
+        let pool = |line: &PhpLine| {
+            let conf = render_php_fpm(&paths, line).unwrap();
+            let start = conf.find("pm = ").unwrap();
+            let end = conf.find("; Worker stderr").unwrap();
+            conf[start..end].to_owned()
+        };
+        // Nothing set: the defaults, and no timeout line.
+        assert_eq!(
+            pool(&php[0]),
+            "pm = dynamic\npm.max_children = 5\npm.start_servers = 2\n\
+             pm.min_spare_servers = 1\npm.max_spare_servers = 3\n"
+        );
+        php[0].settings.fpm = php_settings::FpmPool {
+            max_children: Some(20),
+            start_servers: Some(4),
+            max_spare_servers: Some(8),
+            request_terminate_timeout: Some(90),
+            ..php_settings::FpmPool::default()
+        };
+        assert_eq!(
+            pool(&php[0]),
+            "pm = dynamic\npm.max_children = 20\npm.start_servers = 4\n\
+             pm.min_spare_servers = 1\npm.max_spare_servers = 8\n\
+             request_terminate_timeout = 90\n"
+        );
+        for (mode, word) in [(PmMode::Static, "static"), (PmMode::Ondemand, "ondemand")] {
+            php[0].settings.fpm = php_settings::FpmPool {
+                pm: Some(mode),
+                max_children: Some(2),
+                ..php_settings::FpmPool::default()
+            };
+            assert_eq!(pool(&php[0]), format!("pm = {word}\npm.max_children = 2\n"));
+        }
+        // FPM's ordering is checked again at render time.
+        php[0].settings.fpm = php_settings::FpmPool {
+            max_children: Some(2),
+            ..php_settings::FpmPool::default()
+        };
+        assert!(render_php_fpm(&paths, &php[0]).is_err());
+    }
+
+    /// (default ∪ enable) − disable, and every choice the build cannot
+    /// honour refuses the start, naming the store; a stale disabled name
+    /// is only noted.
+    #[test]
+    fn the_extension_choices_are_checked_against_the_build() {
+        let (root, paths) = profile("config-settings-ext");
+        let build = php_build(
+            &paths,
+            "8.4.8",
+            Some(SETTINGS_MANIFEST),
+            &["curl", "opcache", "intl", "soap"],
+        );
+        let installed = installed("php", &["8.4.8"]);
+        let store = php_settings::store_path(&paths);
+        let choose = |enable: &[&str], disable: &[&str]| {
+            let text = serde_json::json!({"8.4": {"extensions": {
+                "enable": enable, "disable": disable,
+            }}});
+            fs::write(&store, text.to_string()).unwrap();
+        };
+        let loaded = || {
+            let php = php_lines_configured(&paths, &installed).unwrap();
+            let names: Vec<String> = php[0]
+                .extensions
+                .load
+                .iter()
+                .map(|load| match load {
+                    php_manifest::Load::Shared(name) => name.clone(),
+                    php_manifest::Load::Zend(_) => "opcache".to_owned(),
+                })
+                .collect();
+            (names, php[0].extensions.notes.clone())
+        };
+
+        choose(&["soap"], &["curl", "opcache"]);
+        assert_eq!(loaded().0, ["intl", "soap"]);
+
+        // A disabled name the build does not ship is only noted.
+        choose(&[], &["xsl"]);
+        let (names, notes) = loaded();
+        assert_eq!(names, ["curl", "intl", "opcache"]);
+        assert!(notes.iter().any(|note| note.contains("xsl")), "{notes:?}");
+        // ...but a save does not store it.
+        let stale = php_settings::PhpSettings {
+            extensions: php_settings::ExtensionChoices {
+                disable: ["xsl".to_owned()].into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(php_settings::check(&paths, "8.4", &stale).is_err());
+
+        for (enable, disable, why) in [
+            (&["xsl"][..], &[][..], "not an extension of this build"),
+            (&["pdo"][..], &[][..], "built into PHP"),
+            (&[][..], &["pdo"][..], "built into PHP"),
+            (&["ftp"][..], &[][..], "ext/ftp.so is not installed"),
+        ] {
+            choose(enable, disable);
+            let error = php_lines_configured(&paths, &installed)
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(error.contains(why), "{enable:?} {disable:?}: {error}");
+            assert!(error.contains(&store.display().to_string()), "{error}");
+            // Generation refuses before it writes any file.
+            assert!(generate(&paths, &installed, &[]).is_err());
+            assert!(!php_ini_path(&paths, "8.4").exists());
+        }
+        // An `ftp.so` that is not a regular file, or (Unix) is a link to
+        // one, is not installed either.
+        let so = build.join("ext").join("ftp.so");
+        fs::create_dir(&so).unwrap();
+        let outside = root.path().join("ftp.so");
+        fs::write(&outside, b"inert").unwrap();
+        let refused = || {
+            choose(&["ftp"], &[]);
+            let error = php_lines_configured(&paths, &installed)
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(error.contains("ext/ftp.so is not installed"), "{error}");
+        };
+        refused();
+        #[cfg(unix)]
+        {
+            fs::remove_dir(&so).unwrap();
+            std::os::unix::fs::symlink(&outside, &so).unwrap();
+            refused();
+        }
+
+        // The form lists each extension with its class and state.
+        choose(&["soap"], &["curl"]);
+        let info = php_settings::info(&paths, "8.4").unwrap();
+        let listed: Vec<(&str, php_settings::ExtensionClass, bool)> = info
+            .extensions
+            .iter()
+            .map(|ext| (ext.name.as_str(), ext.class, ext.enabled))
+            .collect();
+        use php_settings::ExtensionClass as Class;
+        assert_eq!(
+            listed,
+            [
+                ("curl", Class::Default, false),
+                ("ftp", Class::Optional, false),
+                ("intl", Class::Default, true),
+                ("opcache", Class::Default, true),
+                ("pdo", Class::Builtin, true),
+                ("soap", Class::Optional, true),
+            ]
+        );
+    }
+
+    /// A store that does not parse or breaks a rule refuses the render and
+    /// names the file.
+    #[test]
+    fn a_corrupt_settings_store_refuses_the_render_and_names_the_file() {
+        let (_root, paths) = profile("config-settings-corrupt");
+        php_build(&paths, "8.5.13-ck1", Some(SETTINGS_MANIFEST), &["curl"]);
+        let installed = installed("php", &["8.5.13-ck1"]);
+        let store = php_settings::store_path(&paths);
+        for text in [
+            "{not json",
+            r#"{"8.5":{"ini":{"memory_limit_mb":1}}}"#,
+            r#"{"8.5":{"directives":"[PHP]"}}"#,
+        ] {
+            fs::write(&store, text).unwrap();
+            let error = generate(&paths, &installed, &[]).unwrap_err().to_string();
+            assert!(
+                error.contains(&store.display().to_string()),
+                "{text}: {error}"
+            );
+            assert!(!php_ini_path(&paths, "8.5").exists());
+        }
+    }
+
+    /// A served site follows its line's post_max_size and
+    /// max_execution_time when they are set, and only then.
+    #[test]
+    fn a_site_follows_its_lines_upload_and_time_limits() {
+        let paths = fixture_paths();
+        let mut php = php_lines(&paths, &installed("php", &["8.5.13-ck1", "8.4.8"])).unwrap();
+        let sites = vec![
+            site("alpha", "/ck-fixture/projects/alpha", "8.4", false),
+            site("zulu", "/ck-fixture/projects/zulu", "8.5", false),
+        ];
+        let block = |php: &[PhpLine], slug: &str| {
+            let nginx = render_nginx(&paths, php, &NginxSettings::default(), &sites, &[]).unwrap();
+            let start = nginx.find(&format!("server_name {slug}.test;")).unwrap();
+            let end = start + nginx[start..].find("location ~ /\\.").unwrap();
+            nginx[start..end].to_owned()
+        };
+        let limits = |block: &str| {
+            block
+                .lines()
+                .map(str::trim)
+                .filter(|line| {
+                    line.starts_with("client_max_body_size")
+                        || line.starts_with("fastcgi_read_timeout")
+                })
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        // Nothing set: the http block's values apply.
+        assert_eq!(limits(&block(&php, "alpha")), Vec::<String>::new());
+
+        // (upload, post, max_execution_time) -> the two lines.
+        let cases = [
+            (
+                (Some(64), Some(128), None),
+                vec!["client_max_body_size 128m;"],
+            ),
+            // Only upload set: PHP's own post_max_size (8M) is larger.
+            ((Some(4), None, None), vec!["client_max_body_size 8m;"]),
+            ((None, None, Some(600)), vec!["fastcgi_read_timeout 660s;"]),
+            // Never below the http block's 300 s.
+            ((None, None, Some(10)), vec!["fastcgi_read_timeout 300s;"]),
+            // 0 is no limit in PHP: a day, plus the margin.
+            ((None, None, Some(0)), vec!["fastcgi_read_timeout 86460s;"]),
+        ];
+        for ((upload, post, time), wanted) in cases {
+            php[0].settings.ini = PhpIni {
+                upload_max_filesize_mb: upload,
+                post_max_size_mb: post,
+                max_execution_time: time,
+                ..PhpIni::default()
+            };
+            assert_eq!(
+                limits(&block(&php, "alpha")),
+                wanted,
+                "{upload:?} {post:?} {time:?}"
+            );
+            // The other line's site is untouched.
+            assert_eq!(limits(&block(&php, "zulu")), Vec::<String>::new());
+        }
+    }
+
+    /// The Nginx settings reach the http block only: the body size there
+    /// (phpMyAdmin inherits it), keep-alive when set, and no listen line
+    /// moves off loopback. A site whose line sets its upload limits keeps
+    /// its own body size.
+    #[test]
+    fn the_nginx_settings_render_into_the_http_block_only() {
+        let paths = fixture_paths();
+        let mut php = php_lines(&paths, &installed("php", &["8.5.13-ck1", "8.4.8"])).unwrap();
+        php[0].settings.ini.post_max_size_mb = Some(32);
+        let sites = vec![
+            site("alpha", "/ck-fixture/projects/alpha", "8.4", false),
+            site("zulu", "/ck-fixture/projects/zulu", "8.5", false),
+        ];
+        let settings = NginxSettings {
+            client_max_body_size_mb: Some(512),
+            keepalive_timeout: Some(15),
+        };
+        let nginx = render_nginx(&paths, &php, &settings, &sites, &[]).unwrap();
+        let unset = render_nginx(&paths, &php, &NginxSettings::default(), &sites, &[]).unwrap();
+
+        let http = "    access_log off;\n    client_max_body_size 512m;\n    keepalive_timeout 15s;\n    # phpMyAdmin's imports run long.\n";
+        assert!(nginx.contains(http), "{nginx}");
+        // Unset: the generated config's 64m, no keep-alive line; and
+        // nothing else differs.
+        let http_unset = "    access_log off;\n    client_max_body_size 64m;\n    # phpMyAdmin's imports run long.\n";
+        assert!(unset.contains(http_unset), "{unset}");
+        assert_eq!(nginx.replacen(http, http_unset, 1), unset);
+        for line in nginx
+            .lines()
+            .filter(|line| line.trim_start().starts_with("listen"))
+        {
+            assert!(line.trim_start().starts_with("listen 127.0.0.1:"), "{line}");
+        }
+        // Alpha's line sets post_max_size: its block overrides the http
+        // value; zulu and phpMyAdmin inherit it.
+        let block = |name: &str| {
+            let start = nginx.find(&format!("server_name {name};")).unwrap();
+            let end = start + nginx[start..].find("\n    }\n").unwrap();
+            nginx[start..end].to_owned()
+        };
+        assert!(block("alpha.test").contains("client_max_body_size 32m;"));
+        assert!(!block("zulu.test").contains("client_max_body_size"));
+        assert!(!block("localhost 127.0.0.1").contains("client_max_body_size"));
+
+        // A value outside its rule is refused here too, naming the store.
+        let error = render_nginx(
+            &paths,
+            &php,
+            &NginxSettings {
+                keepalive_timeout: Some(99_999),
+                ..NginxSettings::default()
+            },
+            &sites,
+            &[],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains(&Service::Nginx.store_path(&paths).display().to_string()),
+            "{error}"
+        );
+    }
+
+    /// The MySQL settings come right after `[mysqld]`, before the one
+    /// fixed bind address, port and paths, which MySQL takes last and so
+    /// always win; unset fields render nothing.
+    #[test]
+    fn the_mysql_settings_render_before_the_fixed_lines() {
+        let paths = fixture_paths();
+        let settings = MysqlSettings {
+            max_connections: Some(300),
+            innodb_buffer_pool_size_mb: Some(512),
+            max_allowed_packet_mb: Some(256),
+        };
+        let cnf = render_mysql(&paths, &settings).unwrap();
+        let unset = render_mysql(&paths, &MysqlSettings::default()).unwrap();
+        let user = "# Set in CK Dev. They come first, so the fixed lines below win.\nmax_connections = 300\ninnodb_buffer_pool_size = 512M\nmax_allowed_packet = 256M\n";
+        assert!(
+            cnf.contains(&format!("[mysqld]\n{user}bind-address = 127.0.0.1\n")),
+            "{cnf}"
+        );
+        assert_eq!(cnf.replacen(user, "", 1), unset);
+        assert!(unset.contains("[mysqld]\nbind-address = 127.0.0.1\n"));
+        assert_eq!(cnf.matches("bind-address").count(), 1);
+        assert_eq!(cnf.matches("mysqlx_bind_address = 127.0.0.1").count(), 1);
+
+        // One field: only its line.
+        let one = render_mysql(
+            &paths,
+            &MysqlSettings {
+                max_allowed_packet_mb: Some(16),
+                ..MysqlSettings::default()
+            },
+        )
+        .unwrap();
+        assert!(one.contains("win.\nmax_allowed_packet = 16M\nbind-address"));
+        assert!(!one.contains("max_connections") && !one.contains("innodb_buffer_pool_size"));
+
+        let error = render_mysql(
+            &paths,
+            &MysqlSettings {
+                innodb_buffer_pool_size_mb: Some(1),
+                ..MysqlSettings::default()
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains(&Service::Mysql.store_path(&paths).display().to_string()),
+            "{error}"
+        );
+    }
+
+    /// A corrupt Nginx or MySQL store refuses the start before any file
+    /// is written, naming the store.
+    #[test]
+    fn a_corrupt_service_settings_store_refuses_the_render() {
+        for (service, text) in [
+            (Service::Nginx, r#"{"listen":"0.0.0.0:80"}"#),
+            (Service::Nginx, r#"{"client_max_body_size_mb":0}"#),
+            (Service::Mysql, r#"{"port":3306}"#),
+            (Service::Mysql, r#"{"max_allowed_packet_mb":4096}"#),
+            (Service::Mysql, "{not json"),
+        ] {
+            let (_root, paths) = profile("config-service-corrupt");
+            let store = service.store_path(&paths);
+            fs::write(&store, text).unwrap();
+            let error = generate(&paths, &installed("php", &["8.5.13-ck1"]), &[])
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains(&store.display().to_string()),
+                "{text}: {error}"
+            );
+            assert_eq!(tree(&paths.config_dir()), Vec::new(), "{text}");
+        }
+    }
+
+    /// Every generated config but phpMyAdmin's has a viewer id that names
+    /// exactly its path, and no id names phpMyAdmin's.
+    #[test]
+    fn the_viewer_ids_name_the_generated_paths() {
+        use crate::config_view::ConfigId;
+
+        let paths = fixture_paths();
+        let php = php_lines(&paths, &installed("php", &["8.5.13-ck1", "8.4.8"])).unwrap();
+        let rendered = render(
+            &paths,
+            &php,
+            &ServiceStores::default(),
+            &test_secret(),
+            &[],
+            &[],
+        )
+        .unwrap();
+        let mut ids = vec![ConfigId::Nginx, ConfigId::Mysql];
+        for line in ["8.4", "8.5"] {
+            ids.push(format!("php-ini:{line}").parse().unwrap());
+            ids.push(format!("php-fpm:{line}").parse().unwrap());
+        }
+        let viewed: Vec<PathBuf> = ids.iter().map(|id| id.path(&paths)).collect();
+        let phpmyadmin = paths.config_dir().join("phpmyadmin").join("config.inc.php");
+        for (path, _) in &rendered {
+            if *path == phpmyadmin {
+                assert!(!viewed.contains(path));
+            } else {
+                assert!(viewed.contains(path), "{} has no id", path.display());
+            }
+        }
+        assert_eq!(viewed.len(), rendered.len() - 1);
     }
 }

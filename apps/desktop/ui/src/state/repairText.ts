@@ -8,13 +8,20 @@ import type { ApplyResult, SetupResult, StoreFailure, SyncInfo, TrustInfo } from
 /** The hosts file and the local CA together: still loading, all in place, or something not. */
 export type IntegrationState = 'checking' | 'ready' | 'needs_repair';
 
+/**
+ * The trust word while no site serves HTTPS and the CA is not trusted: it is installed with the
+ * first HTTPS site, so nothing needs repair until then.
+ */
+export const TRUST_NOT_NEEDED = 'not_needed';
+
 /** `hosts` is the hosts status word; both null while their reads are in flight. */
 export function integrationState(
   hosts: string | null,
   trust: Pick<TrustInfo, 'status'> | null,
 ): IntegrationState {
   if (hosts === null || trust === null) return 'checking';
-  return hosts === 'current' && trust.status === 'current' ? 'ready' : 'needs_repair';
+  const trustReady = trust.status === 'current' || trust.status === TRUST_NOT_NEEDED;
+  return hosts === 'current' && trustReady ? 'ready' : 'needs_repair';
 }
 
 /** The pill for a state: its colour and its one word. */
@@ -32,11 +39,16 @@ export function integrationPill(state: IntegrationState): {
   }
 }
 
-/** The one line under the pill. */
-export function integrationLine(state: IntegrationState): string {
+/** The one line under the pill; `trust` tells whether HTTPS is part of it yet. */
+export function integrationLine(
+  state: IntegrationState,
+  trust: Pick<TrustInfo, 'status'> | null = null,
+): string {
   switch (state) {
     case 'ready':
-      return 'Your .test sites open in every browser, over HTTPS too.';
+      return trust?.status === TRUST_NOT_NEEDED
+        ? 'Your .test sites open in every browser over HTTP; no site uses HTTPS yet.'
+        : 'Your .test sites open in every browser, over HTTPS too.';
     case 'needs_repair':
       return 'Repair fixes it; your password may be asked for once.';
     case 'checking':
@@ -73,16 +85,58 @@ export function hostsDetail(hosts: string): string {
   }
 }
 
-/** One line per store that reads the local CA, for the Details list. */
-export function trustDetails(trust: Pick<TrustInfo, 'stores'>): string[] {
+/** The labels a Firefox profile's failure starts with: one per place Firefox keeps profiles. */
+const FIREFOX_ROOTS = ['firefox', 'snap:firefox', 'flatpak:org.mozilla.firefox'];
+
+function isFirefox(store: string): boolean {
+  return FIREFOX_ROOTS.some((root) => store === root || store.startsWith(`${root} (`));
+}
+
+/** `line`, followed by each distinct reason of `failures`. */
+function withReasons(line: string, failures: StoreFailure[]): string {
+  const reasons = [...new Set(failures.map((failure) => failure.reason))];
+  return reasons.length > 0 ? `${line} — ${reasons.join('; ')}` : line;
+}
+
+/**
+ * The Details line of a CA no site needs yet, so an untrusted store under a Ready pill explains
+ * itself; none otherwise.
+ */
+export function trustNeedDetail(trust: Pick<TrustInfo, 'status'>): string[] {
+  return trust.status === TRUST_NOT_NEEDED ? ['Local CA: not needed until a site uses HTTPS'] : [];
+}
+
+/**
+ * One line per store that reads the local CA, for the Details list. `failed` is what the last
+ * Repair could not change: each reason goes on its store's line, and one that matches no line
+ * gets its own.
+ */
+export function trustDetails(
+  trust: Pick<TrustInfo, 'stores'>,
+  failed: StoreFailure[] = [],
+): string[] {
   const { stores } = trust;
   const firefox = stores.firefox_profiles;
-  return [
-    `System store: ${storeWord(stores.system)}`,
-    ...stores.nss.map((store) => `${capitalized(store.label)}: ${storeWord(store.status)}`),
+  const nssLabels = new Set(stores.nss.map((store) => store.label));
+  const firefoxLine =
     firefox.profiles === 0
       ? 'Firefox: no profile found'
-      : `Firefox: ${firefox.trusted} of ${firefox.profiles} profiles trusted`,
+      : `Firefox: ${firefox.trusted} of ${firefox.profiles} profiles trusted`;
+  return [
+    `System store: ${storeWord(stores.system)}`,
+    ...stores.nss.map((store) =>
+      withReasons(
+        `${capitalized(store.label)}: ${storeWord(store.status)}`,
+        failed.filter((failure) => failure.store === store.label),
+      ),
+    ),
+    withReasons(
+      firefoxLine,
+      failed.filter((failure) => !nssLabels.has(failure.store) && isFirefox(failure.store)),
+    ),
+    ...failed
+      .filter((failure) => !nssLabels.has(failure.store) && !isFirefox(failure.store))
+      .map((failure) => `${capitalized(failure.store)}: ${failure.reason}`),
   ];
 }
 
@@ -93,6 +147,7 @@ export function trustLine(trust: Pick<TrustInfo, 'status'> | null): string {
     case 'current':
       return 'Trusted by this computer and your browsers.';
     case 'not_installed':
+    case TRUST_NOT_NEEDED:
       return 'Not trusted yet. Repair it in Settings.';
     default:
       return 'Not trusted everywhere. Repair it in Settings.';

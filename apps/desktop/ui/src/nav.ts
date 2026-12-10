@@ -28,9 +28,27 @@ export function pageHref(page: Page): string {
 export const SITE_TABS = ['overview', 'directories', 'ssl', 'logs'] as const;
 export type SiteTab = (typeof SITE_TABS)[number];
 
-/** The runtime dialog's tabs, in the order they show; the first is the default. */
-export const RUNTIME_TABS = ['service', 'logs', 'about'] as const;
+/** Every runtime dialog tab, in the order they show; the first is the default. */
+export const RUNTIME_TABS = [
+  'service',
+  'settings',
+  'fpm',
+  'extensions',
+  'config',
+  'logs',
+  'about',
+] as const;
 export type RuntimeTab = (typeof RUNTIME_TABS)[number];
+
+/** The tabs PHP-FPM alone has; Nginx and MySQL show the rest. */
+const PHP_ONLY_TABS: readonly RuntimeTab[] = ['fpm', 'extensions'];
+
+/** The tabs the dialog of `slot` shows, in order: a PHP line (`php-8-5`) has FPM and Extensions. */
+export function runtimeTabs(slot: string): readonly RuntimeTab[] {
+  return slot.startsWith('php-')
+    ? RUNTIME_TABS
+    : RUNTIME_TABS.filter((tab) => !PHP_ONLY_TABS.includes(tab));
+}
 
 /**
  * Where the window is: a page, an optional site (`#/sites/<slug>?tab=<tab>`), the add request
@@ -102,7 +120,7 @@ export function routeFromHash(hash: string): Route {
     siteTab: site !== null ? knownTab(SITE_TABS, params.get('tab')) : null,
     add: page === 'sites' && site === null && query.split('&').includes('add'),
     runtime,
-    runtimeTab: runtime !== null ? knownTab(RUNTIME_TABS, params.get('tab')) : null,
+    runtimeTab: runtime !== null ? knownTab(runtimeTabs(runtime), params.get('tab')) : null,
   };
 }
 

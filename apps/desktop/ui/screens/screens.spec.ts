@@ -30,9 +30,15 @@ async function startEngine(page: Page) {
   await expect(page.getByText('Port 8900')).toBeVisible();
 }
 
-/** Runs the Add site flow on a long folder path and waits for its Open button. */
-async function runAddSite(page: Page) {
-  await page.goto('/#/sites?add');
+/** A site whose folder leads outside itself through a link, kept on every page load. */
+const LINKS_OUTSIDE = `?mock-folder-missing=${LONG_SITE}&mock-folder-reason=links_outside`;
+
+/**
+ * Runs the Add site flow on a long folder path and waits for its Open button. `query` holds the
+ * mock's switches; every `goto` keeps it, because a new query string reloads the in-memory mock.
+ */
+async function runAddSite(page: Page, query = '') {
+  await page.goto(`/${query}#/sites?add`);
   const form = page.getByRole('region', { name: 'Add a site' });
   await form.getByRole('textbox', { name: /^Site directory/ }).fill(LONG_ROOT);
   await expect(form.getByLabel('Name')).toHaveValue(LONG_SITE);
@@ -44,18 +50,18 @@ async function runAddSite(page: Page) {
   ).toBeVisible();
 }
 
-async function addSite(page: Page) {
-  await runAddSite(page);
+async function addSite(page: Page, query = '') {
+  await runAddSite(page, query);
   await page.getByRole('button', { name: 'Done' }).click();
   await expect(page.getByRole('region', { name: 'Your sites' })).toContainText(`${LONG_SITE}.test`);
   await dismissToasts(page);
 }
 
 /** A site's details on one tab, after adding it. */
-function siteTab(tab: string, ready: (page: Page) => Promise<void>) {
+function siteTab(tab: string, ready: (page: Page) => Promise<void>, query = '') {
   return async (page: Page) => {
-    await addSite(page);
-    await page.goto(`/#/sites/${LONG_SITE}?tab=${tab}`);
+    await addSite(page, query);
+    await page.goto(`/${query}#/sites/${LONG_SITE}?tab=${tab}`);
     await expect(page.getByRole('heading', { level: 1, name: `${LONG_SITE}.test` })).toBeVisible();
     await ready(page);
   };
@@ -124,7 +130,26 @@ const STATES: { name: string; scrolled?: boolean; setup: (page: Page) => Promise
       await dismissToasts(page);
     },
   },
-  { name: 'sites-one', scrolled: true, setup: addSite },
+  { name: 'sites-one', scrolled: true, setup: (page) => addSite(page) },
+  {
+    name: 'sites-folder-links-outside',
+    setup: async (page) => {
+      await addSite(page, LINKS_OUTSIDE);
+      await expect(page.getByRole('region', { name: 'Your sites' })).toContainText(
+        'Folder links outside itself',
+      );
+    },
+  },
+  {
+    name: 'site-folder-links-outside',
+    setup: siteTab(
+      'overview',
+      async (page) => {
+        await expect(page.getByText('Folder links outside itself')).toBeVisible();
+      },
+      LINKS_OUTSIDE,
+    ),
+  },
   {
     name: 'site-overview',
     scrolled: true,
@@ -195,6 +220,96 @@ const STATES: { name: string; scrolled?: boolean; setup: (page: Page) => Promise
     }),
   },
   {
+    name: 'runtime-php-settings',
+    setup: runtimeTab('php-8-5', 'PHP 8.5', 'settings', async (page) => {
+      await expect(page.getByRole('form', { name: 'PHP 8.5 settings' })).toBeVisible();
+    }),
+  },
+  {
+    // Two problems typed in, scrolled down to the directives, Save and its note.
+    name: 'runtime-php-settings-invalid',
+    setup: runtimeTab('php-8-5', 'PHP 8.5', 'settings', async (page) => {
+      const form = page.getByRole('form', { name: 'PHP 8.5 settings' });
+      await form.getByRole('textbox', { name: /^Max upload size/ }).fill('64');
+      await form.getByRole('textbox', { name: /^Additional directives/ }).fill('[PHP]');
+      await expect(form).toContainText('Must be at least the upload size (64 MB).');
+      await form.getByRole('button', { name: 'Save' }).scrollIntoViewIfNeeded();
+      await expect(form.getByRole('button', { name: 'Save' })).toBeDisabled();
+    }),
+  },
+  {
+    // A save against the mock: the form read again with the value kept, and Saved.
+    name: 'runtime-php-settings-saved',
+    setup: runtimeTab('php-8-5', 'PHP 8.5', 'settings', async (page) => {
+      const form = page.getByRole('form', { name: 'PHP 8.5 settings' });
+      await form.getByRole('textbox', { name: /^Memory limit/ }).fill('256');
+      await form.getByRole('switch', { name: 'Display errors' }).click();
+      await form.getByRole('button', { name: 'Save' }).click();
+      await expect(form.getByRole('status').filter({ hasText: 'Saved.' })).toBeVisible();
+      await expect(form.getByRole('textbox', { name: /^Memory limit/ })).toHaveValue('256');
+      await expect(form.getByRole('button', { name: 'Save' })).toBeDisabled();
+    }),
+  },
+  {
+    // A save whose check failed after the restart: the previous settings are back, and Details
+    // holds the service's last log lines.
+    name: 'runtime-nginx-settings-rolled-back',
+    setup: async (page) => {
+      await page.goto('/?mock-settings-rollback=1#/runtimes/nginx?tab=settings');
+      const form = page.getByRole('form', { name: 'Nginx settings' });
+      await form.getByRole('textbox', { name: /^Keep-alive timeout/ }).fill('120');
+      await form.getByRole('button', { name: 'Save' }).click();
+      const alert = form.getByRole('alert');
+      await expect(alert).toContainText('The settings were not kept');
+      await alert.getByText('Details').click();
+      await expect(alert).toContainText('Address already in use');
+    },
+  },
+  {
+    name: 'runtime-php-fpm',
+    setup: runtimeTab('php-8-5', 'PHP 8.5', 'fpm', async (page) => {
+      await expect(page.getByRole('form', { name: 'PHP 8.5 FPM' })).toBeVisible();
+    }),
+  },
+  {
+    name: 'runtime-php-extensions',
+    setup: runtimeTab('php-8-5', 'PHP 8.5', 'extensions', async (page) => {
+      await expect(page.getByRole('switch', { name: 'gmp' })).toBeVisible();
+    }),
+  },
+  {
+    name: 'runtime-php-config',
+    setup: runtimeTab('php-8-5', 'PHP 8.5', 'config', async (page) => {
+      await expect(page.getByRole('dialog', { name: 'PHP 8.5' })).toContainText('date.timezone');
+    }),
+  },
+  {
+    name: 'runtime-nginx-settings',
+    setup: runtimeTab('nginx', 'Nginx', 'settings', async (page) => {
+      await expect(page.getByRole('form', { name: 'Nginx settings' })).toBeVisible();
+    }),
+  },
+  {
+    // MySQL is not installed in the mock: install it from All first.
+    name: 'runtime-mysql-settings',
+    setup: async (page) => {
+      await startEngine(page);
+      await page.goto('/#/runtimes');
+      await page.getByRole('radio', { name: /All/ }).click();
+      const row = page
+        .getByRole('region', { name: 'Runtimes' })
+        .getByRole('listitem')
+        .filter({ hasText: 'MySQL' });
+      await row.getByRole('button', { name: 'Install' }).click();
+      await expect(row.getByRole('link', { name: 'Settings' })).toBeVisible();
+      await dismissToasts(page);
+      await page.goto('/#/runtimes/mysql?tab=settings');
+      await expect(
+        page.getByRole('form', { name: 'MySQL settings' }).getByRole('textbox', { name: /^Port/ }),
+      ).toHaveValue(/^\d+$/);
+    },
+  },
+  {
     name: 'update-notes',
     setup: async (page) => {
       await page.goto('/#/runtimes');
@@ -226,6 +341,18 @@ const STATES: { name: string; scrolled?: boolean; setup: (page: Page) => Promise
       await expect(page.getByRole('region', { name: 'System integration' })).toContainText(
         /Ready|Needs repair/,
       );
+    },
+  },
+  {
+    // No site uses HTTPS, so the CA is not needed yet and the card reads Ready.
+    name: 'settings-http-only',
+    scrolled: true,
+    setup: async (page) => {
+      await page.goto('/?mock-http-only=1#/settings');
+      const system = page.getByRole('region', { name: 'System integration' });
+      await expect(system).toContainText('Ready');
+      await expect(system).toContainText('no site uses HTTPS yet');
+      await system.getByText('Details').click();
     },
   },
   {

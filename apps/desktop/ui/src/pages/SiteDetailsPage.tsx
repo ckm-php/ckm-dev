@@ -36,7 +36,12 @@ import { pageHref, phpSlot, runtimeHref, siteHref, useRoute, type SiteTab } from
 import { mapError, type MappedError } from '../state/errorMap';
 import { siteLogId } from '../state/logView';
 import { certificateText, trustDetails, trustLine } from '../state/repairText';
-import { parentSuggestion, phpLineOf, runningDirChoices } from '../state/siteForm';
+import {
+  folderProblemText,
+  parentSuggestion,
+  phpLineOf,
+  runningDirChoices,
+} from '../state/siteForm';
 import { useLogFollow } from '../state/useLogFollow';
 
 interface SiteDetailsPageProps {
@@ -141,6 +146,8 @@ export function SiteDetailsPage({ bridge, slug, onServicesChanged }: SiteDetails
     );
   }
 
+  const folderProblem = folderProblemText(site);
+
   const copyUrl = async () => {
     try {
       if (!navigator.clipboard) throw new Error('no clipboard');
@@ -243,10 +250,10 @@ export function SiteDetailsPage({ bridge, slug, onServicesChanged }: SiteDetails
           }}
         />
       )}
-      {site.folder_missing && (
+      {folderProblem !== null && (
         <Banner
           kind="warning"
-          title="Folder missing"
+          title={folderProblem.label}
           actions={
             tab !== 'directories' && (
               <a className="btn btn-secondary btn-sm" href={siteHref(site.slug, 'directories')}>
@@ -255,7 +262,7 @@ export function SiteDetailsPage({ bridge, slug, onServicesChanged }: SiteDetails
             )
           }
         >
-          <span className="mono">{site.web_root}</span> is gone, so the site answers 503.
+          <span className="mono">{site.web_root}</span> {folderProblem.detail}
         </Banner>
       )}
 

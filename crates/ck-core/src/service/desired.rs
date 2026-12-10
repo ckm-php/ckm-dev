@@ -4,11 +4,14 @@
 //! - **Who writes it:** the supervisor. A start that reaches `Running`
 //!   adds the service; a stop that succeeds removes it. Shutdown's stop of
 //!   every service, Apply & restart and runtime actions never touch it, so
-//!   the file survives them and a reboot. Two callers put back the exact
-//!   bytes they found ([`snapshot`], [`restore`]): an update's check
-//!   (`restart::update_in_place`), because the check's start and stop are
-//!   not the user's, and a restart whose start failed
-//!   (`restart::restart_service`), because the user still wants it.
+//!   the file survives them and a reboot. An update's check
+//!   (`restart::update_in_place`) and a settings change
+//!   (`restart::apply_settings`) put back the entries of the services they
+//!   stopped and started as they found them ([`put_back`]), because those
+//!   starts and stops are not the user's. A restart whose start failed
+//!   (`restart::restart_service`) puts back only that service's entry,
+//!   because the user still wants it. Each leaves any other client's change
+//!   to another entry made meanwhile.
 //! - **What it means:** a missing file is a first run (`None`); an empty
 //!   list is a user who stopped everything (`Some(empty)`). The app starts
 //!   the list at launch, or what the sites need when there is no file.
@@ -84,29 +87,32 @@ pub fn remove(paths: &Paths, id: &ServiceId) -> Result<()> {
     save(paths, running)
 }
 
-/// The file's exact bytes, `None` when it does not exist, for [`restore`].
-pub fn snapshot(paths: &Paths) -> Result<Option<Vec<u8>>> {
-    let path = paths.desired_services_file();
-    match fs::read(&path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(Error::io("read", path, e)),
+/// Puts `id`'s entry back as `before` (a [`load`]) had it, leaving every
+/// other entry as it is now: listed again (at the end) when it was listed,
+/// unlisted when it was not. With no file before, `id` is unlisted and a
+/// list left empty goes too, so a first run stays a first run rather than
+/// becoming "the user stopped everything".
+pub fn put_back(paths: &Paths, id: &ServiceId, before: Option<&[ServiceId]>) -> Result<()> {
+    if before.is_some_and(|listed| listed.contains(id)) {
+        return add(paths, id);
     }
-}
-
-/// Puts back a [`snapshot`] exactly: its bytes, or no file at all. An
-/// update's check starts and stops a service only to test it, which the
-/// supervisor records like any user's start or stop; this undoes that.
-pub fn restore(paths: &Paths, snapshot: Option<Vec<u8>>) -> Result<()> {
-    let path = paths.desired_services_file();
-    match snapshot {
-        Some(bytes) => layout::write_atomic(&path, &bytes),
-        None => match fs::remove_file(&path) {
+    let Some(mut now) = load(paths)? else {
+        return Ok(());
+    };
+    let count = now.len();
+    now.retain(|listed| listed != id);
+    if before.is_none() && now.is_empty() {
+        let path = paths.desired_services_file();
+        return match fs::remove_file(&path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(Error::io("remove", path, e)),
-        },
+        };
     }
+    if now.len() == count {
+        return Ok(());
+    }
+    save(paths, now)
 }
 
 fn save(paths: &Paths, running: Vec<ServiceId>) -> Result<()> {

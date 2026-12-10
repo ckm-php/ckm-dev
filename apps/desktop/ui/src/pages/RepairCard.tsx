@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { Bridge, TrustInfo } from '../bridge';
+import type { Bridge, StoreFailure, TrustInfo } from '../bridge';
 import {
   Button,
   Card,
@@ -18,6 +18,7 @@ import {
   integrationState,
   repairResultText,
   trustDetails,
+  trustNeedDetail,
   trustRemovable,
   trustRemovedText,
 } from '../state/repairText';
@@ -36,6 +37,8 @@ export function RepairCard({ bridge }: RepairCardProps) {
   const [hosts, setHosts] = useState<string | null>(null);
   const [trust, setTrust] = useState<TrustInfo | null>(null);
   const [error, setError] = useState<MappedError | null>(null);
+  // What the last Repair could not change, shown beside each store in Details.
+  const [failed, setFailed] = useState<StoreFailure[]>([]);
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false);
   const requestRef = useRef(0);
@@ -63,6 +66,7 @@ export function RepairCard({ bridge }: RepairCardProps) {
     busyRef.current = true;
     setBusy(true);
     setError(null);
+    setFailed([]);
     try {
       toast.show({ kind: 'success', text: await action() });
     } catch (reason: unknown) {
@@ -88,7 +92,7 @@ export function RepairCard({ bridge }: RepairCardProps) {
   const state = integrationState(hosts, trust);
   const details = [
     ...(hosts !== null ? [hostsDetail(hosts)] : []),
-    ...(trust !== null ? trustDetails(trust) : []),
+    ...(trust !== null ? [...trustNeedDetail(trust), ...trustDetails(trust, failed)] : []),
   ];
 
   return (
@@ -108,7 +112,7 @@ export function RepairCard({ bridge }: RepairCardProps) {
           }
           subtitle={
             <>
-              {integrationLine(state)}
+              {integrationLine(state, trust)}
               {details.length > 0 && (
                 <details className="error-details store-details">
                   <summary>Details</summary>
@@ -142,7 +146,11 @@ export function RepairCard({ bridge }: RepairCardProps) {
                 loading={busy}
                 onClick={() => {
                   const neededRepair = state === 'needs_repair';
-                  void run(async () => repairResultText(await bridge.systemSetup(), neededRepair));
+                  void run(async () => {
+                    const result = await bridge.systemSetup();
+                    setFailed(result.failed);
+                    return repairResultText(result, neededRepair);
+                  });
                 }}
               >
                 Repair

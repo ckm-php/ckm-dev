@@ -65,10 +65,10 @@ enum Command {
     #[command(hide = true)]
     HostsApply {
         /// The rendered block, written by the sync that elevates us.
-        #[arg(long)]
+        #[arg(long, value_parser = absolute_path)]
         rendered: PathBuf,
         /// The user's site store, re-read and cross-checked as root.
-        #[arg(long)]
+        #[arg(long, value_parser = absolute_path)]
         sites: PathBuf,
     },
     /// The elevated half of `ck trust sync` (hidden): validate the profile's
@@ -78,7 +78,7 @@ enum Command {
     TrustApply {
         /// The profile's own CA, re-validated as root before anything is
         /// installed.
-        #[arg(long)]
+        #[arg(long, value_parser = absolute_path)]
         ca: PathBuf,
     },
     /// The elevated half of `ck trust remove` (hidden): take the CA back out
@@ -90,6 +90,14 @@ enum Command {
     Site {
         #[command(subcommand)]
         command: SiteCommand,
+    },
+    /// A PHP line's settings and extensions (Linux this round, D26). A
+    /// change restarts the engine and is kept only when PHP and the
+    /// services that ran accept it; otherwise the previous settings come
+    /// back.
+    Php {
+        #[command(subcommand)]
+        command: PhpCommand,
     },
     /// Sync the sites' hosts lines into the system hosts file (Linux
     /// this round, D26).
@@ -248,6 +256,55 @@ enum SiteCommand {
     },
 }
 
+#[derive(Subcommand)]
+enum PhpCommand {
+    /// The extensions of a line's build: on or off, built in, default or
+    /// optional.
+    Ext {
+        #[command(subcommand)]
+        command: ExtCommand,
+    },
+    /// Set one php.ini value by its PHP name: memory_limit,
+    /// upload_max_filesize, post_max_size (sizes in MB, as 256M or 1G),
+    /// max_execution_time, max_input_time (seconds), max_input_vars,
+    /// display_errors, short_open_tag, opcache.enable (on or off),
+    /// error_reporting (all, no_deprecated or errors_only) or
+    /// date.timezone. `default` clears the value.
+    Set {
+        /// The PHP minor line ("8.5").
+        line: String,
+        key: String,
+        #[arg(allow_hyphen_values = true)]
+        value: String,
+        #[command(flatten)]
+        flag: JsonFlag,
+    },
+}
+
+#[derive(Subcommand)]
+enum ExtCommand {
+    /// List the line's extensions.
+    List {
+        line: String,
+        #[command(flatten)]
+        flag: JsonFlag,
+    },
+    /// Turn an optional or default extension on.
+    Enable {
+        line: String,
+        name: String,
+        #[command(flatten)]
+        flag: JsonFlag,
+    },
+    /// Turn an optional or default extension off.
+    Disable {
+        line: String,
+        name: String,
+        #[command(flatten)]
+        flag: JsonFlag,
+    },
+}
+
 /// `on` or `off`, for `ck site https`.
 #[derive(Clone, Copy, ValueEnum)]
 enum Switch {
@@ -293,6 +350,14 @@ impl Command {
                 | SiteCommand::Line { flag, .. }
                 | SiteCommand::Remove { flag, .. } => flag.json,
             },
+            Self::Php { command } => match command {
+                PhpCommand::Set { flag, .. } => flag.json,
+                PhpCommand::Ext { command } => match command {
+                    ExtCommand::List { flag, .. }
+                    | ExtCommand::Enable { flag, .. }
+                    | ExtCommand::Disable { flag, .. } => flag.json,
+                },
+            },
             #[cfg(target_os = "linux")]
             Self::Hosts { command } => match command {
                 HostsCommand::Status(flag) | HostsCommand::Sync(flag) => flag.json,
@@ -314,6 +379,18 @@ impl Command {
             #[cfg(all(target_os = "linux", feature = "certs"))]
             Self::TrustApply { .. } | Self::TrustRemove => false,
         }
+    }
+}
+
+/// A path an elevated helper reads as root: absolute only, because root
+/// resolves nothing against its working folder.
+#[cfg(target_os = "linux")]
+fn absolute_path(value: &str) -> std::result::Result<PathBuf, String> {
+    let path = PathBuf::from(value);
+    if path.is_absolute() {
+        Ok(path)
+    } else {
+        Err("the path must be absolute".to_owned())
     }
 }
 
@@ -402,6 +479,23 @@ async fn dispatch(command: Command, paths: Paths) -> Result<()> {
             }
             SiteCommand::Remove { slug, flag } => commands::site_remove(paths, &slug, flag.json),
         },
+        Command::Php { command } => match command {
+            PhpCommand::Set {
+                line,
+                key,
+                value,
+                flag,
+            } => commands::php_set(&paths, &line, &key, &value, flag.json).await,
+            PhpCommand::Ext { command } => match command {
+                ExtCommand::List { line, flag } => commands::php_ext_list(&paths, &line, flag.json),
+                ExtCommand::Enable { line, name, flag } => {
+                    commands::php_ext(&paths, &line, &name, true, flag.json).await
+                }
+                ExtCommand::Disable { line, name, flag } => {
+                    commands::php_ext(&paths, &line, &name, false, flag.json).await
+                }
+            },
+        },
         #[cfg(target_os = "linux")]
         Command::Hosts { command } => match command {
             HostsCommand::Status(flag) => commands::hosts_status(paths, flag.json),
@@ -472,7 +566,7 @@ async fn dispatch(command: Command, paths: Paths) -> Result<()> {
 mod tests {
     use clap::Parser as _;
 
-    use super::{Cli, Command, SiteCommand, Switch};
+    use super::{Cli, Command, ExtCommand, PhpCommand, SiteCommand, Switch};
     use crate::commands::{Confirm, confirmation};
 
     #[test]
@@ -535,6 +629,23 @@ mod tests {
         };
         assert_eq!((web_dir.as_deref(), no_https), (Some("public"), true));
 
+        #[cfg(target_os = "linux")]
+        {
+            let hosts_apply = |rendered: &str, sites: &str| {
+                Cli::try_parse_from([
+                    "ck",
+                    "hosts-apply",
+                    "--rendered",
+                    rendered,
+                    "--sites",
+                    sites,
+                ])
+            };
+            assert!(hosts_apply("/r", "/s").is_ok());
+            assert!(hosts_apply("r", "/s").is_err());
+            assert!(hosts_apply("/r", "./s").is_err());
+        }
+
         let cli = Cli::try_parse_from(["ck", "site", "https", "myapp", "off", "--json"])
             .expect("parse site https");
         assert!(cli.command.json());
@@ -569,6 +680,53 @@ mod tests {
 
         let cli = Cli::try_parse_from(["ck", "restart", "nginx"]).expect("parse restart");
         assert!(matches!(cli.command, Command::Restart { .. }));
+    }
+
+    /// `ck php set` takes a key and a value, a negative one too; `ck php
+    /// ext` takes a line and an extension. The values themselves are read
+    /// by `php_settings::set_ini` (unknown key, bad value).
+    #[test]
+    fn php_commands_parse() {
+        let cli = Cli::try_parse_from(["ck", "php", "set", "8.5", "memory_limit", "-1", "--json"])
+            .expect("parse php set");
+        assert!(cli.command.json());
+        let Command::Php {
+            command: PhpCommand::Set {
+                line, key, value, ..
+            },
+        } = cli.command
+        else {
+            panic!("php set was not parsed");
+        };
+        assert_eq!(
+            (line.as_str(), key.as_str(), value.as_str()),
+            ("8.5", "memory_limit", "-1")
+        );
+
+        let cli = Cli::try_parse_from(["ck", "php", "ext", "disable", "8.5", "xsl"])
+            .expect("parse php ext disable");
+        assert!(matches!(
+            cli.command,
+            Command::Php {
+                command: PhpCommand::Ext {
+                    command: ExtCommand::Disable { ref name, .. }
+                }
+            } if name == "xsl"
+        ));
+        let cli = Cli::try_parse_from(["ck", "php", "ext", "list", "8.5", "--json"])
+            .expect("parse php ext list");
+        assert!(cli.command.json());
+
+        for args in [
+            &["ck", "php", "set", "8.5", "memory_limit"][..],
+            &["ck", "php", "ext", "enable", "8.5"][..],
+            &["ck", "php", "ext", "toggle", "8.5", "xsl"][..],
+        ] {
+            assert!(
+                Cli::try_parse_from(args.iter().copied()).is_err(),
+                "{args:?} must be refused"
+            );
+        }
     }
 
     #[test]

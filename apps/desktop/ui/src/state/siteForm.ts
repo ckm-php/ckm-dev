@@ -1,4 +1,4 @@
-import type { SiteDetect } from '../bridge';
+import type { FolderReason, SiteDetect } from '../bridge';
 
 /**
  * The site forms' helpers: a site name from the chosen folder, the name
@@ -149,4 +149,33 @@ export function parentSuggestion(
     return null;
   }
   return { root: parent, webDir: name };
+}
+
+const FOLDER_TEXT: Record<FolderReason, { label: string; detail: string }> = {
+  missing: { label: 'Folder missing', detail: 'is gone, so the site answers 503.' },
+  links_outside: {
+    label: 'Folder links outside itself',
+    detail: 'leads outside the site directory through a link, so the site answers 503.',
+  },
+  inside_data: {
+    label: "Folder is inside CK Dev's data",
+    detail: "is at, inside or around CK Dev's data folder, so the site answers 503.",
+  },
+  dollar: {
+    label: 'Folder path has a $',
+    detail: 'has a $ in its path, which Nginx cannot serve, so the site answers 503.',
+  },
+};
+
+/**
+ * Why a site's folder is not served, as a short label for the site list and a sentence after
+ * the folder's path for the site page. Null while the site is served. An app core that sends
+ * no reason reads as a missing folder.
+ */
+export function folderProblemText(site: {
+  folder_missing: boolean;
+  folder_reason?: FolderReason | null;
+}): { label: string; detail: string } | null {
+  if (!site.folder_missing) return null;
+  return FOLDER_TEXT[site.folder_reason ?? 'missing'];
 }

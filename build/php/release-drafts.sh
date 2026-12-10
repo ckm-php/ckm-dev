@@ -103,7 +103,7 @@ rd_create() {
       echo "- Commit: $COMMIT"
       echo "- Attestation: $ATTESTATION_URL"
       echo
-      echo "Check an archive with \`gh attestation verify <file> --repo $GITHUB_REPOSITORY --signer-workflow $GITHUB_REPOSITORY/.github/workflows/$rd_runtime-publish.yml\` and against \`SHA256SUMS\`."
+      echo "Check an archive with \`gh attestation verify <file> --repo $GITHUB_REPOSITORY --signer-workflow $GITHUB_REPOSITORY/.github/workflows/$rd_runtime-publish.yml --source-ref refs/heads/main\` and against \`SHA256SUMS\`."
       echo
       rd_marker "$tag"
     } >"$notes"

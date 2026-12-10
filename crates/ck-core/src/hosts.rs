@@ -244,11 +244,51 @@ pub enum ApplySummary {
     AlreadyCurrent,
 }
 
+/// The most a root helper reads from one named file
+/// ([`read_helper_input`]).
+pub const MAX_HELPER_INPUT: u64 = 1024 * 1024;
+
+/// Reads one file an elevated helper's command line named (the rendered
+/// block, the site store, the CA), as root: an absolute path to a regular
+/// file of at most [`MAX_HELPER_INPUT`] bytes, opened without following a
+/// symbolic link as its last component and, on Unix, without waiting on a
+/// FIFO or device; what was opened is checked, not the path. A link in a
+/// folder above the file is still followed: the files are the user's own,
+/// and whatever is read must still pass the helper's own checks before
+/// anything is written.
+pub fn read_helper_input(path: &Path) -> Result<Vec<u8>> {
+    use std::io::Read as _;
+
+    let refuse = |why: &str| Error::Internal(format!("{} is refused: {why}", path.display()));
+    if !path.is_absolute() {
+        return Err(refuse("it is not an absolute path"));
+    }
+    let Some((file, len)) = layout::open_regular_no_follow(path)? else {
+        return Err(Error::io(
+            "open",
+            path,
+            io::Error::from(io::ErrorKind::NotFound),
+        ));
+    };
+    if len > MAX_HELPER_INPUT {
+        return Err(refuse("it is larger than 1 MiB"));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_HELPER_INPUT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| Error::io("read", path, e))?;
+    if bytes.len() as u64 > MAX_HELPER_INPUT {
+        return Err(refuse("it is larger than 1 MiB"));
+    }
+    Ok(bytes)
+}
+
 /// The root-side half of a sync, run by the elevated helper: reads the
-/// three files once each, then [`plan`], then the write.
+/// rendered block and the site store through [`read_helper_input`] and the
+/// hosts file, once each, then [`plan`], then the write.
 pub fn apply(rendered: &Path, sites: &Path, hosts: &Path) -> Result<ApplySummary> {
-    let store = fs::read(sites).map_err(|e| Error::io("read", sites, e))?;
-    let block = fs::read(rendered).map_err(|e| Error::io("read", rendered, e))?;
+    let store = read_helper_input(sites)?;
+    let block = read_helper_input(rendered)?;
     let current = fs::read(hosts).map_err(|e| Error::io("read", hosts, e))?;
     match plan(&block, rendered, &store, sites, &current, hosts)? {
         HostsPlan::AlreadyCurrent => Ok(ApplySummary::AlreadyCurrent),
@@ -914,6 +954,67 @@ mod tests {
             panic!("the block was not merged");
         };
         assert!(merged.contains("127.0.0.1 myapp.test"), "{merged}");
+    }
+
+    /// Root opens only an absolute path to a regular file of at most
+    /// 1 MiB, never through a symlink, and never blocks on a FIFO.
+    #[cfg(unix)]
+    #[test]
+    fn root_reads_only_small_regular_files_by_absolute_path() {
+        let dir = TempDir::new("helper-read");
+        let file = dir.path().join("ca.crt");
+        fs::write(&file, b"bytes").unwrap();
+        assert_eq!(read_helper_input(&file).unwrap(), b"bytes");
+
+        let refused = |path: &Path, why: &str| {
+            let err = read_helper_input(path).unwrap_err();
+            assert!(err.to_string().contains(why), "{}: {err}", path.display());
+        };
+        refused(Path::new("ca.crt"), "absolute");
+
+        let link = dir.path().join("link.crt");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        refused(&link, "symbolic link");
+
+        let fifo = dir.path().join("fifo.crt");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        refused(&fifo, "regular file");
+        refused(dir.path(), "regular file");
+
+        let big = dir.path().join("big.crt");
+        fs::write(&big, vec![b'a'; MAX_HELPER_INPUT as usize + 1]).unwrap();
+        refused(&big, "larger than");
+        fs::write(&big, vec![b'a'; MAX_HELPER_INPUT as usize]).unwrap();
+        assert_eq!(
+            read_helper_input(&big).unwrap().len(),
+            MAX_HELPER_INPUT as usize
+        );
+    }
+
+    /// The helper reads its two named inputs as `setup-apply` does: a
+    /// relative path or an input over 1 MiB is refused before any parse.
+    #[test]
+    fn apply_refuses_a_relative_or_oversized_input() {
+        let (dir, paths) = profile();
+        let sites_path = site::store_path(&paths);
+        site::save(&paths, &[one_site(&paths)]).unwrap();
+        let rendered = dir.path().join("block");
+        fs::write(&rendered, render_block(&[one_site(&paths)])).unwrap();
+        let hosts = dir.path().join("hosts");
+        fs::write(&hosts, hosts_fixture()).unwrap();
+
+        let err = apply(Path::new("block"), &sites_path, &hosts).unwrap_err();
+        assert!(err.to_string().contains("not an absolute path"), "{err}");
+
+        let big = dir.path().join("big.json");
+        fs::write(&big, vec![b' '; MAX_HELPER_INPUT as usize + 1]).unwrap();
+        let err = apply(&rendered, &big, &hosts).unwrap_err();
+        assert!(err.to_string().contains("larger than 1 MiB"), "{err}");
+        assert_eq!(fs::read_to_string(&hosts).unwrap(), hosts_fixture());
     }
 
     #[test]

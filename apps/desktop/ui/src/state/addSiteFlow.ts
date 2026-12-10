@@ -1,6 +1,7 @@
 import type { Bridge, CatalogListing, SiteInfo } from '../bridge';
 import { compareVersions } from '../operation';
 import { mapError, type MappedError } from './errorMap';
+import { TRUST_NOT_NEEDED } from './repairText';
 import { phpLineOf } from './siteForm';
 
 /**
@@ -188,10 +189,13 @@ async function setup(_request: AddSiteRequest, bridge: FlowBridge): Promise<Step
     result.failed.length === 0
       ? null
       : `Not changed: ${result.failed.map((failure) => `${failure.store} (${failure.reason})`).join(', ')}.`;
+  // With every site on HTTP the setup is the hosts file alone; the CA waits for an HTTPS site.
+  const done =
+    result.trust === TRUST_NOT_NEEDED
+      ? 'The hosts file is set up.'
+      : 'The hosts file and the local certificate authority are set up.';
   return {
-    note: result.elevated
-      ? 'The hosts file and the local certificate authority are set up.'
-      : 'Already set up.',
+    note: result.elevated ? done : 'Already set up.',
     warning,
   };
 }

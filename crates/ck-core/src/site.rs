@@ -15,9 +15,9 @@
 //! What the disk says about a stored site's folders never refuses the
 //! store: a folder that is missing, a running directory that leads out of
 //! its site directory through a link, a folder at or inside CK Dev's data
-//! folder, or a path holding a `$` makes that one site answer 503 "Folder
-//! missing" while every other site keeps serving, and the site can still
-//! be changed or removed. Adding a site, or changing its folders, requires
+//! folder, or a path holding a `$` makes that one site answer 503 while
+//! every other site keeps serving ([`FolderProblem`] names why), and the
+//! site can still be changed or removed. Adding a site, or changing its folders, requires
 //! the folders to exist and pass every rule.
 
 use std::{fs, io, io::Write as _, path::Path, path::PathBuf};
@@ -172,45 +172,67 @@ impl Site {
 
     /// Whether the site is served right now: both folders exist, are
     /// folders and pass every folder rule. Otherwise it answers 503
-    /// "Folder missing" ([`folder_problem`](Self::folder_problem) says
-    /// why), and every other site still serves.
+    /// ([`folder_problem`](Self::folder_problem) says why), and every
+    /// other site still serves.
     pub fn folders_ready(&self, paths: &Paths) -> bool {
-        self.folder_problem(paths).is_none()
+        self.folder_check(paths).is_none()
     }
 
-    /// Why the site is not served, `None` when it is: a folder that is
-    /// missing or not a folder, a path with a `$`, a running directory
-    /// that leads out of the site directory through a link, or a folder at
-    /// or inside CK Dev's data folder. The site directory is checked
-    /// against the data folder as configured even when it is missing, so a
-    /// folder created there later never slips past.
+    /// Why the site is not served, in words, `None` when it is: a folder
+    /// that is missing or not a folder, a path with a `$`, a running
+    /// directory that leads out of the site directory through a link, or a
+    /// folder at, inside or around CK Dev's data folder.
     pub fn folder_problem(&self, paths: &Paths) -> Option<&'static str> {
+        self.folder_check(paths).map(|(_, reason)| reason)
+    }
+
+    /// Which rule keeps the site from being served, `None` when it is
+    /// served: what the window shows next to a site that answers 503.
+    pub fn folder_problem_kind(&self, paths: &Paths) -> Option<FolderProblem> {
+        self.folder_check(paths).map(|(kind, _)| kind)
+    }
+
+    /// The folder rules, in order, with the rule broken and its message.
+    /// The site directory is checked against the data folder as configured
+    /// even when it is missing, so a folder created there later never
+    /// slips past.
+    fn folder_check(&self, paths: &Paths) -> Option<(FolderProblem, &'static str)> {
+        use FolderProblem::{InsideData, LinksOutside, Missing};
         if let Some(reason) = self.dollar_problem() {
-            return Some(reason);
+            return Some((FolderProblem::Dollar, reason));
         }
         let Ok(root) = fs::canonicalize(&self.root) else {
             if !outside_data(&self.root, paths) {
-                return Some(DATA_FOLDER);
+                return Some((InsideData, DATA_FOLDER));
             }
-            return Some("the site directory does not exist (or cannot be read)");
+            return Some((
+                Missing,
+                "the site directory does not exist (or cannot be read)",
+            ));
         };
         if !outside_data(&root, paths) {
-            return Some(DATA_FOLDER);
+            return Some((InsideData, DATA_FOLDER));
         }
         if !root.is_dir() {
-            return Some("the site directory is not a folder");
+            return Some((Missing, "the site directory is not a folder"));
         }
         let Ok(web) = fs::canonicalize(self.web_root()) else {
-            return Some("the running directory does not exist (or cannot be read)");
+            return Some((
+                Missing,
+                "the running directory does not exist (or cannot be read)",
+            ));
         };
         if !web.starts_with(&root) {
-            return Some("the running directory leads outside the site directory (through a link)");
+            return Some((
+                LinksOutside,
+                "the running directory leads outside the site directory (through a link)",
+            ));
         }
         if !outside_data(&web, paths) {
-            return Some(DATA_FOLDER);
+            return Some((InsideData, DATA_FOLDER));
         }
         if !web.is_dir() {
-            return Some("the running directory is not a folder");
+            return Some((Missing, "the running directory is not a folder"));
         }
         None
     }
@@ -233,6 +255,24 @@ impl Site {
         }
         None
     }
+}
+
+/// Which folder rule keeps a stored site from being served (D35). The site
+/// answers 503 with a fixed text either way; the window and `ck site list`
+/// name the rule, so the user knows what to fix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FolderProblem {
+    /// The site directory or the running directory is missing, cannot be
+    /// read, or is not a folder.
+    Missing,
+    /// The running directory leads out of the site directory through a
+    /// link.
+    LinksOutside,
+    /// A folder is CK Dev's data folder, inside it or around it.
+    InsideData,
+    /// A path holds a `$`, which Nginx would read as a variable.
+    Dollar,
 }
 
 /// Why a folder at, inside or around the data folder is not served.
@@ -335,7 +375,7 @@ fn store_error(path: &Path) -> impl Fn(Error) -> Error + '_ {
 /// error naming the file (fail closed: a corrupt `sites.json` refuses the
 /// supervisor start, never a silently missing site). The disk is not
 /// read: a site whose folders are missing or break a folder rule loads,
-/// answers 503 "Folder missing" ([`Site::folders_ready`]) and never stops
+/// answers 503 ([`Site::folders_ready`]) and never stops
 /// the other sites from serving or being changed.
 pub fn load(paths: &Paths) -> Result<Vec<Site>> {
     let path = store_path(paths);
@@ -1236,8 +1276,12 @@ mod tests {
         );
         let loaded = load(&paths).unwrap();
         assert_eq!(loaded[0], entry);
-        assert!(!loaded[0].folders_ready(&paths));
+        assert_eq!(
+            loaded[0].folder_problem_kind(&paths),
+            Some(FolderProblem::LinksOutside)
+        );
         assert!(loaded[1].folders_ready(&paths));
+        assert_eq!(loaded[1].folder_problem_kind(&paths), None);
         set_line(&paths, "other", "8.4").unwrap();
         set_https(&paths, "myapp", false).unwrap();
         remove(&paths, "myapp").unwrap();
@@ -1277,11 +1321,24 @@ mod tests {
         );
 
         let loaded = load(&paths).unwrap();
-        assert!(!loaded[0].folders_ready(&paths));
+        assert_eq!(
+            loaded[0].folder_problem_kind(&paths),
+            Some(FolderProblem::InsideData)
+        );
         assert!(loaded[1].folders_ready(&paths));
         set_https(&paths, "myapp", false).unwrap();
         remove(&paths, "sneaky").unwrap();
         assert_eq!(load(&paths).unwrap().len(), 1);
+
+        // A site directory around the data folder breaks the same rule.
+        let around = Site {
+            root: paths.data.parent().unwrap().to_path_buf(),
+            ..site(&paths, "around", "8.5")
+        };
+        assert_eq!(
+            around.folder_problem_kind(&paths),
+            Some(FolderProblem::InsideData)
+        );
     }
 
     /// Nginx has no escape for `$` in a path it may expand, so a folder
@@ -1325,7 +1382,10 @@ mod tests {
             serde_json::to_string(&[dollar_dir]).unwrap().as_bytes(),
         );
         let loaded = load(&paths).unwrap();
-        assert!(!loaded[0].folders_ready(&paths));
+        assert_eq!(
+            loaded[0].folder_problem_kind(&paths),
+            Some(FolderProblem::Dollar)
+        );
 
         assert!(detect(&root).unwrap().subfolders.is_empty());
     }
@@ -1349,7 +1409,10 @@ mod tests {
 
         let loaded = load(&paths).unwrap();
         assert_eq!(loaded, [gone]);
-        assert!(!loaded[0].folders_ready(&paths));
+        assert_eq!(
+            loaded[0].folder_problem_kind(&paths),
+            Some(FolderProblem::Missing)
+        );
         set_https(&paths, "gone", false).unwrap();
 
         let err = add(

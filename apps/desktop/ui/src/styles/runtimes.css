@@ -90,3 +90,84 @@
 .modal-lg .log-body {
   max-height: 50vh;
 }
+
+/* The dialog's settings forms: the fields line up at the top, whatever each hint's length. */
+.settings-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.settings-form .form-grid {
+  align-items: start;
+}
+
+.settings-form .form-actions,
+.settings-form .form-note {
+  margin-top: 0;
+}
+
+.settings-intro {
+  font-size: var(--text-sm);
+}
+
+.runtime-switches,
+.extension-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+  gap: var(--space-3) var(--space-5);
+}
+
+.settings-directives {
+  height: auto;
+  min-height: 96px;
+  padding: var(--space-2);
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  resize: vertical;
+}
+
+/* The read-only config viewer. */
+.config-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.config-toolbar > .btn {
+  margin-left: auto;
+}
+
+.config-picker {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--text-sm);
+  color: var(--text-muted);
+}
+
+.config-text {
+  margin: 0;
+  max-height: 50vh;
+  overflow: auto;
+  padding: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-2);
+  font-size: var(--text-sm);
+  line-height: var(--leading);
+  white-space: pre;
+  tab-size: 4;
+}
+
+.config-text:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+/* A long switch label wraps in its column instead of running under the switch. */
+.runtime-switches .switch-label,
+.extension-grid .switch-label {
+  white-space: normal;
+}

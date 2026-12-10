@@ -89,8 +89,9 @@ pub fn load(paths: &Paths) -> Result<Vec<ServiceSpec>> {
 }
 
 /// Reads every store a supervisor start reads — the site list, the
-/// installed runtimes and their selections, or a debug build's dev
-/// services — and writes nothing. Apply & restart calls it before it stops
+/// installed runtimes and their selections, the PHP settings with each
+/// line's build manifest, the Nginx and MySQL settings, or a debug
+/// build's dev services — and writes nothing. Apply & restart calls it before it stops
 /// anything, so a store the new supervisor would refuse is refused while
 /// every service still runs (round 24 review, M2).
 ///
@@ -115,8 +116,11 @@ pub fn preflight_with_ca(paths: &Paths, validate_ca: Option<CaValidator>) -> Res
             let installed = install::installed(paths)?;
             selected(paths, &installed, "mysql")?;
             selected(paths, &installed, "nginx")?;
-            #[cfg(unix)]
-            config::php_lines(paths, &installed)?;
+            // The PHP lines with their settings store and extension
+            // choices, and the Nginx and MySQL settings, as
+            // `config::generate` reads them on every OS.
+            config::php_lines_configured(paths, &installed)?;
+            config::service_stores(paths)?;
         }
         Profile::Isolated => {
             dev::load(paths)?;
@@ -657,5 +661,43 @@ mod tests {
         preflight_with_ca(&paths, Some(accept)).unwrap();
         let error = preflight_with_ca(&paths, Some(refuse)).unwrap_err();
         assert!(error.to_string().contains("is not the CA"), "{error}");
+    }
+
+    /// A PHP settings store the start would refuse is refused by the
+    /// preflight, naming the file, before anything stops.
+    #[test]
+    fn the_preflight_refuses_a_bad_php_settings_store() {
+        let (_root, paths) = standard("registry-php-settings");
+        preflight(&paths).unwrap();
+        let store = crate::php_settings::store_path(&paths);
+        fs::write(&store, r#"{"8.5":{"fpm":{"max_children":0}}}"#).unwrap();
+        let error = preflight(&paths).unwrap_err();
+        assert!(
+            error.to_string().contains(&store.display().to_string()),
+            "{error}"
+        );
+    }
+
+    /// So is an Nginx or MySQL settings store.
+    #[test]
+    fn the_preflight_refuses_a_bad_service_settings_store() {
+        use crate::service_settings::Service;
+
+        for (service, text) in [
+            (Service::Nginx, r#"{"listen":"0.0.0.0:80"}"#),
+            (Service::Nginx, r#"{"keepalive_timeout":99999}"#),
+            (Service::Mysql, r#"{"bind_address":"0.0.0.0"}"#),
+            (Service::Mysql, "not json"),
+        ] {
+            let (_root, paths) = standard("registry-service-settings");
+            preflight(&paths).unwrap();
+            let store = service.store_path(&paths);
+            fs::write(&store, text).unwrap();
+            let error = preflight(&paths).unwrap_err();
+            assert!(
+                error.to_string().contains(&store.display().to_string()),
+                "{text}: {error}"
+            );
+        }
     }
 }

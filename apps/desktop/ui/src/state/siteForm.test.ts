@@ -2,6 +2,7 @@ import { describe, expect, test } from 'vitest';
 import {
   defaultPhpLine,
   detectedChoice,
+  folderProblemText,
   parentSuggestion,
   phpChoices,
   runningDirChoices,
@@ -104,5 +105,24 @@ describe('the running directory', () => {
     expect(parentSuggestion('/code/shop/public', 'dist')).toBeNull();
     expect(parentSuggestion('/code/shop', '')).toBeNull();
     expect(parentSuggestion('/public', '')).toBeNull();
+  });
+});
+
+describe('folderProblemText', () => {
+  test('names each folder rule, and reads a missing reason as a missing folder', () => {
+    expect(folderProblemText({ folder_missing: false, folder_reason: null })).toBeNull();
+    expect(folderProblemText({ folder_missing: true })?.label).toBe('Folder missing');
+    expect(folderProblemText({ folder_missing: true, folder_reason: null })?.label).toBe(
+      'Folder missing',
+    );
+    expect(folderProblemText({ folder_missing: true, folder_reason: 'links_outside' })?.label).toBe(
+      'Folder links outside itself',
+    );
+    expect(folderProblemText({ folder_missing: true, folder_reason: 'inside_data' })?.label).toBe(
+      "Folder is inside CK Dev's data",
+    );
+    expect(folderProblemText({ folder_missing: true, folder_reason: 'dollar' })?.label).toBe(
+      'Folder path has a $',
+    );
   });
 });

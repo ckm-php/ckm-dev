@@ -4,12 +4,20 @@ import type {
   CatalogChange,
   CatalogListing,
   CatalogUpdate,
+  ConfigText,
+  FolderReason,
   InstalledInfo,
   InstallResult,
   LogChunk,
   LogLine,
+  MysqlSettings,
+  NginxSettings,
+  PhpExtensionInfo,
+  PhpSettings,
+  PhpSettingsInfo,
   PortInfo,
   ServiceInfo,
+  ServiceSettingsInfo,
   Settings,
   SiteDetect,
   SiteInfo,
@@ -27,7 +35,9 @@ import type {
  * all leaves the engine running; runtime actions work while it runs; one
  * version per slot (Nginx, MySQL, each PHP line), so a second install is
  * refused and an update replaces the old version; and the site setup
- * simulates success. It never touches a supervisor, a data folder or the
+ * simulates success. Runtime settings saves are kept in memory after a
+ * light check (post ≥ upload); the real saves also restart the engine and
+ * roll back when the check fails. It never touches a supervisor, a data folder or the
  * network, and it is kept out of production builds by the bridge selection.
  *
  * States that only an upgrade or the network can bring are off by default
@@ -37,8 +47,13 @@ import type {
  * `?mock-port-conflict=1` (another program on MySQL's port),
  * `?mock-slow=<ms>` (each runtime install and the site setup take that long,
  * at most 10 s, so a journey can leave the Add site flow mid-way),
- * `?mock-setup-fails=1` (the first site setup fails, so Retry can resume) and
- * `?mock-folder-missing=<slug>` (that site's folder is gone when it is added).
+ * `?mock-setup-fails=1` (the first site setup fails, so Retry can resume),
+ * `?mock-folder-missing=<slug>` (that site's folder is gone when it is added;
+ * `&mock-folder-reason=links_outside`, `inside_data` or `dollar` names another folder rule),
+ * `?mock-settings-rollback=1` (a valid settings save fails its check after the restart and the
+ * previous settings come back, with the service's last log lines) and
+ * `?mock-http-only=1` (the trust word follows the real rule: `not_needed` while no site uses
+ * HTTPS and the CA is not trusted, and the site setup leaves the CA out).
  */
 
 interface MockService extends ServiceInfo {
@@ -112,10 +127,22 @@ let setupFailed = false;
 /** Requests "served" since the start, so Follow on a site's access log has lines to add. */
 let followedRequests = 0;
 
+/** Each PHP line's stored settings, and the Nginx and MySQL basics: only what was set. */
+const phpSettingsStore = new Map<string, PhpSettings>();
+let nginxSettings: NginxSettings = {};
+let mysqlSettings: MysqlSettings = {};
+
 /** One of the query-string switches above; null outside a browser (Vitest). */
 function mockSwitch(name: string): string | null {
   if (typeof window === 'undefined') return null;
   return new URLSearchParams(window.location.search).get(name);
+}
+
+/** `?mock-folder-reason=<reason>` for a refused site's folder; `missing` by default. */
+function mockFolderReason(): FolderReason {
+  const wanted = mockSwitch('mock-folder-reason');
+  const reasons: FolderReason[] = ['missing', 'links_outside', 'inside_data', 'dollar'];
+  return reasons.find((reason) => reason === wanted) ?? 'missing';
 }
 
 /** Waits `?mock-slow=<ms>` (capped at 10 s); no wait without the switch. */
@@ -435,6 +462,7 @@ function addSite(
   if (line === null) {
     throw new Error('no PHP line is installed to default to; pick one or install PHP first');
   }
+  const refused = mockSwitch('mock-folder-missing') === slug;
   const site: SiteInfo = {
     slug,
     domain: `${slug}.test`,
@@ -442,8 +470,9 @@ function addSite(
     root,
     web_dir: webDir,
     web_root: webRoot(root, webDir),
-    // `?mock-folder-missing=<slug>` shows the "Folder missing" state for that site.
-    folder_missing: mockSwitch('mock-folder-missing') === slug,
+    // `?mock-folder-missing=<slug>` shows the refused-folder state for that site.
+    folder_missing: refused,
+    folder_reason: refused ? mockFolderReason() : null,
     php_line: line,
     php_installed: installed.some(
       (row) => row.name === 'php' && row.version.startsWith(`${line}.`),
@@ -659,7 +688,7 @@ export const mockBridge: Bridge = {
     Promise.resolve({ status: sites.length === 0 || hostsCurrent ? 'current' : 'needs_sync' }),
   trustStatus: (): Promise<TrustInfo> =>
     Promise.resolve({
-      status: trustInstalled ? 'current' : 'not_installed',
+      status: trustWord(),
       stores: trustStores(),
     }),
   trustRemove: () => {
@@ -678,11 +707,14 @@ export const mockBridge: Bridge = {
     const hostsWere = sites.length === 0 || hostsCurrent;
     const trustWas = trustInstalled;
     hostsCurrent = true;
-    trustInstalled = true;
+    // Under `?mock-http-only=1` the CA comes with the first HTTPS site, as in the real setup.
+    const trustNeeded = mockSwitch('mock-http-only') !== '1' || sites.some((site) => site.https);
+    trustInstalled = trustInstalled || trustNeeded;
+    const trustSkipped = !trustWas && !trustNeeded;
     return {
       hosts: hostsWere ? 'current' : 'synced',
-      trust: trustWas ? 'current' : 'synced',
-      elevated: !(hostsWere && trustWas),
+      trust: trustWas ? 'current' : trustSkipped ? 'not_needed' : 'synced',
+      elevated: !(hostsWere && (trustWas || trustSkipped)),
       failed: [],
     };
   },
@@ -719,6 +751,37 @@ export const mockBridge: Bridge = {
       index += 1;
     }
     return logChunk(id, lines.slice(index), size);
+  },
+  phpSettings: async (line) => phpSettingsInfo(line),
+  savePhpSettings: async (line, settings) => {
+    phpSettingsInfo(line);
+    const upload = settings.ini?.upload_max_filesize_mb ?? 2;
+    const post = settings.ini?.post_max_size_mb ?? 8;
+    if (post < upload) {
+      throw new Error(
+        `post_max_size_mb: ${post} MB is below upload_max_filesize_mb (${upload} MB)`,
+      );
+    }
+    failRollback(`php-${line.replace('.', '-')}`);
+    phpSettingsStore.set(line, structuredClone(settings));
+    return phpSettingsInfo(line);
+  },
+  serviceSettings: async (name) => serviceSettingsInfo(name),
+  saveServiceSettings: async (saved) => {
+    failRollback(saved.name);
+    if (saved.name === 'nginx') {
+      nginxSettings = { ...saved.settings };
+    } else {
+      mysqlSettings = { ...saved.settings };
+    }
+    return serviceSettingsInfo(saved.name);
+  },
+  configView: async (id): Promise<ConfigText> => {
+    const text = MOCK_CONFIGS[id] ?? phpConfig(id);
+    if (text === null) {
+      throw new Error(`unknown config: ${id}`);
+    }
+    return { id, text };
   },
   settings: () =>
     Promise.resolve({
@@ -775,4 +838,149 @@ function newestInstalledLine(): string | null {
     .map((row) => phpLine(row.version))
     .sort();
   return lines.length > 0 ? lines[lines.length - 1] : null;
+}
+
+/** The last lines of a service's log after a failed start, as the rollback error quotes them. */
+const ROLLBACK_LOG: Record<string, { failure: string; lines: string[] }> = {
+  nginx: {
+    failure: 'nginx failed to start: it exited with status 1.',
+    lines: [
+      '2026/12/10 09:41:07 [emerg] 48213#0: bind() to 127.0.0.1:8900 failed (98: Address already in use)',
+      '2026/12/10 09:41:07 [emerg] 48213#0: still could not bind()',
+    ],
+  },
+  mysql: {
+    failure: 'mysql failed to start: it exited with status 1.',
+    lines: [
+      '2026-12-10T09:41:07.512Z 0 [ERROR] [MY-010119] [Server] Aborting',
+      '2026-12-10T09:41:07.913Z 0 [System] [MY-010910] [Server] Shutdown complete.',
+    ],
+  },
+};
+
+/**
+ * `?mock-settings-rollback=1`: the app core's answer when the saved settings fail their check
+ * after the restart. The first sentence is the failure; the log lines follow, as `apply_settings`
+ * reports them.
+ */
+function failRollback(service: string) {
+  if (mockSwitch('mock-settings-rollback') !== '1') return;
+  if (service.startsWith('php-')) {
+    throw {
+      code: 'internal',
+      message:
+        'The settings were not kept, so the previous ones are back: PHP refused the settings: ' +
+        'Warning: Invalid "memory_limit" setting. Invalid quantity "abc": no valid leading ' +
+        'digits, interpreting as "0" for backwards compatibility in Unknown on line 0',
+    };
+  }
+  const log = ROLLBACK_LOG[service];
+  throw {
+    code: 'internal',
+    message: [
+      `The settings were not kept, so the previous ones are back: ${log.failure}`,
+      `The last lines of the ${service} log:`,
+      ...log.lines,
+    ].join('\n'),
+  };
+}
+
+/** `?mock-http-only=1`: the real trust word, `not_needed` while no site needs the CA. */
+function trustWord(): string {
+  if (trustInstalled) return 'current';
+  const needed = sites.some((site) => site.https);
+  return mockSwitch('mock-http-only') === '1' && !needed ? 'not_needed' : 'not_installed';
+}
+
+/** The build's extensions of the mock's PHP, by class. */
+const MOCK_EXTENSIONS: Record<PhpExtensionInfo['class'], string[]> = {
+  builtin: ['core', 'ctype', 'date', 'dom', 'fileinfo', 'filter', 'hash', 'json', 'pcre'],
+  default: ['bcmath', 'curl', 'gd', 'intl', 'mbstring', 'opcache', 'openssl', 'pdo_mysql', 'zip'],
+  optional: ['gmp', 'pdo_pgsql', 'pgsql', 'soap', 'xsl'],
+};
+
+/** One PHP line's form; an unknown or uninstalled line is refused, as the real store does. */
+function phpSettingsInfo(line: string): PhpSettingsInfo {
+  if (!installed.some((row) => row.name === 'php' && phpLine(row.version) === line)) {
+    throw new Error(`'${line}' is not a PHP line CK Dev runs`);
+  }
+  const settings = structuredClone(phpSettingsStore.get(line) ?? {});
+  const enable = settings.extensions?.enable ?? [];
+  const disable = settings.extensions?.disable ?? [];
+  const extensions = (Object.keys(MOCK_EXTENSIONS) as PhpExtensionInfo['class'][]).flatMap((kind) =>
+    MOCK_EXTENSIONS[kind].map((name) => ({
+      name,
+      class: kind,
+      enabled:
+        kind === 'builtin' ||
+        (!disable.includes(name) && (kind === 'default' || enable.includes(name))),
+    })),
+  );
+  extensions.sort((a, b) => a.name.localeCompare(b.name));
+  return {
+    line,
+    settings,
+    defaults: {
+      ini: {
+        memory_limit_mb: 128,
+        upload_max_filesize_mb: 2,
+        post_max_size_mb: 8,
+        max_execution_time: 30,
+        max_input_vars: 1000,
+        display_errors: true,
+        short_open_tag: true,
+        opcache_enable: true,
+        error_reporting: 'all',
+        date_timezone: 'UTC',
+      },
+      fpm: {
+        pm: 'dynamic',
+        max_children: 5,
+        start_servers: 2,
+        min_spare_servers: 1,
+        max_spare_servers: 3,
+        request_terminate_timeout: 0,
+      },
+    },
+    extensions,
+  };
+}
+
+function serviceSettingsInfo(name: string): ServiceSettingsInfo {
+  if (name === 'nginx') {
+    return {
+      name,
+      settings: { ...nginxSettings },
+      defaults: { client_max_body_size_mb: 64, keepalive_timeout: 75 },
+    };
+  }
+  if (name === 'mysql') {
+    return {
+      name,
+      settings: { ...mysqlSettings },
+      defaults: {
+        max_connections: 151,
+        innodb_buffer_pool_size_mb: 128,
+        max_allowed_packet_mb: 64,
+      },
+    };
+  }
+  throw new Error(`'${name}' has no settings: only nginx and mysql do`);
+}
+
+const MOCK_CONFIGS: Record<string, string> = {
+  nginx:
+    '# Generated by CK Dev (mock).\nworker_processes 1;\n\nhttp {\n    client_max_body_size 64m;\n}\n',
+  mysql: '# Generated by CK Dev (mock).\n[mysqld]\nbind-address = 127.0.0.1\nport = 13306\n',
+};
+
+/** The mock ini or pool of an installed line; null for any other id. */
+function phpConfig(id: string): string | null {
+  const match = /^php-(ini|fpm):(\d+\.\d+)$/.exec(id);
+  if (!match || !installed.some((row) => row.name === 'php' && phpLine(row.version) === match[2])) {
+    return null;
+  }
+  return match[1] === 'ini'
+    ? `; Generated by CK Dev for PHP ${match[2]} (mock).\ndate.timezone = UTC\n`
+    : `; Generated by CK Dev for PHP ${match[2]} (mock).\n[www]\npm = dynamic\npm.max_children = 5\n`;
 }

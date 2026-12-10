@@ -8,6 +8,7 @@ import {
   integrationState,
   trustDetails,
   trustLine,
+  trustNeedDetail,
 } from './repairText';
 
 function trust(status: string, nss: [string, string][] = [], firefox = [0, 0]): TrustInfo {
@@ -33,6 +34,18 @@ describe('the hosts and CA status', () => {
     expect(integrationLine('needs_repair')).toContain('Repair');
   });
 
+  test('asks for no repair of a CA that no site needs yet, while the hosts file still counts', () => {
+    const notNeeded: TrustInfo = { ...trust('not_installed'), status: 'not_needed' };
+    expect(integrationState('current', notNeeded)).toBe('ready');
+    expect(integrationState('needs_sync', notNeeded)).toBe('needs_repair');
+    expect(integrationLine('ready', notNeeded)).not.toContain('HTTPS too');
+    expect(integrationLine('ready', trust('current'))).toContain('HTTPS too');
+    expect(trustNeedDetail(notNeeded)).toEqual(['Local CA: not needed until a site uses HTTPS']);
+    expect(trustNeedDetail(trust('not_installed'))).toEqual([]);
+    // A stale read after the first site's HTTPS switch still points to Repair.
+    expect(trustLine(notNeeded)).toContain('Settings');
+  });
+
   test('lists each store on its own line, in short words', () => {
     expect(hostsDetail('current')).toBe('Hosts file: up to date');
     expect(hostsDetail('needs_sync')).toBe('Hosts file: needs repair');
@@ -56,6 +69,34 @@ describe('the hosts and CA status', () => {
     expect(trustDetails(trust('not_installed'))).toEqual([
       'System store: not trusted',
       'Firefox: no profile found',
+    ]);
+  });
+
+  test('puts the reason a Repair left a store unchanged on its line', () => {
+    const failed = [
+      { store: 'snap:chromium', reason: 'it is a symbolic link' },
+      { store: 'snap:firefox (aaaa.default)', reason: 'Firefox is open — close it and try again' },
+      { store: 'snap:firefox (bbbb.work)', reason: 'Firefox is open — close it and try again' },
+      { store: 'snap and flatpak browsers', reason: 'cannot list ~/snap' },
+    ];
+    expect(
+      trustDetails(
+        trust(
+          'needs_sync',
+          [
+            ['browsers', 'current'],
+            ['snap:chromium', 'unknown'],
+          ],
+          [2, 0],
+        ),
+        failed,
+      ),
+    ).toEqual([
+      'System store: needs repair',
+      'Browsers: trusted',
+      'Snap:chromium: cannot be read — it is a symbolic link',
+      'Firefox: 0 of 2 profiles trusted — Firefox is open — close it and try again',
+      'Snap and flatpak browsers: cannot list ~/snap',
     ]);
   });
 

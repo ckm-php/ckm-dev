@@ -29,6 +29,7 @@ import { integrationState, siteLineText } from '../state/repairText';
 import {
   defaultPhpLine,
   detectedChoice,
+  folderProblemText,
   phpChoices,
   phpLineOf,
   runningDirChoices,
@@ -418,7 +419,7 @@ export function SitesPage({ bridge, addRequested, flowStore }: SitesPageProps) {
                     {site.folder_missing && (
                       <>
                         {' '}
-                        <StatusPill status="failed" label="Folder missing" />
+                        <StatusPill status="failed" label={folderProblemText(site)?.label} />
                       </>
                     )}
                   </>

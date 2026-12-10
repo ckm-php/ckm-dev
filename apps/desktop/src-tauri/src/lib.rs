@@ -16,6 +16,7 @@
 mod instance;
 mod logs;
 mod pkg;
+mod runtime_settings;
 mod settings;
 mod tray;
 mod update;
@@ -875,6 +876,8 @@ struct SiteInfo {
     /// answers 503 (D35; `Site::folders_ready`, the rule Nginx is rendered
     /// by).
     folder_missing: bool,
+    /// Which folder rule keeps the site from being served, while `folder_missing`.
+    folder_reason: Option<ck_core::site::FolderProblem>,
     php_line: String,
     php_installed: bool,
     front_controller: bool,
@@ -886,6 +889,7 @@ struct SiteInfo {
 
 fn site_info(paths: &Paths, site: &ck_core::site::Site) -> SiteInfo {
     let certificate_expires = site_certificate(paths, site);
+    let folder_reason = site.folder_problem_kind(paths);
     SiteInfo {
         slug: site.slug.clone(),
         domain: site.domain(),
@@ -893,7 +897,8 @@ fn site_info(paths: &Paths, site: &ck_core::site::Site) -> SiteInfo {
         root: site.root.display().to_string(),
         web_dir: site.web_dir.clone(),
         web_root: site.web_root().display().to_string(),
-        folder_missing: !site.folders_ready(paths),
+        folder_missing: folder_reason.is_some(),
+        folder_reason,
         php_line: site.php_line.clone(),
         php_installed: ck_core::site::line_installed(paths, &site.php_line),
         front_controller: site.front_controller,
@@ -1209,8 +1214,9 @@ fn site_remove(slug: String) -> Result<SyncInfo, ErrorBody> {
 }
 
 /// What the site setup did: each of `current` (already in place) or
-/// `synced` (written by the one elevated call), whether that call ran, and
-/// the user trust stores that could not be changed.
+/// `synced` (written by the one elevated call), with `trust` also
+/// `not_needed` while no site serves HTTPS; whether that call ran; and the
+/// user trust stores that could not be changed.
 #[cfg(target_os = "linux")]
 #[derive(Debug, Serialize)]
 struct SetupInfo {
@@ -1221,15 +1227,16 @@ struct SetupInfo {
 }
 
 /// The site setup, the Add-site flow's one elevated step (round 25, D32):
-/// the hosts block and the CA together, behind at most one prompt.
+/// the hosts block and, while a site serves HTTPS, the CA, behind at most
+/// one prompt. `ck_core::setup::plan` decides which.
 ///
 /// 1. Starts the engine, so the profile's CA exists.
-/// 2. Imports the CA into the user's browser stores (no elevation).
-/// 3. When the hosts file holds the sites' block and the system store holds
-///    this CA, stops there: no prompt at all.
-/// 4. Otherwise writes the rendered block into the private config folder
-///    and runs `setup-apply` elevated once, which validates the block and
-///    the CA before writing either.
+/// 2. With HTTPS on anywhere, imports the CA into the user's browser stores
+///    (no elevation). With every site on HTTP, no trust store is touched.
+/// 3. When nothing the sites need is missing, stops there: no prompt.
+/// 4. Otherwise elevates once: `setup-apply` (the block and the CA, both
+///    validated before either is written) or, without HTTPS, the hosts
+///    helper alone (`hosts::sync`).
 #[cfg(target_os = "linux")]
 #[tauri::command]
 async fn system_setup(engine: tauri::State<'_, Engine>) -> Result<SetupInfo, ErrorBody> {
@@ -1240,37 +1247,64 @@ async fn system_setup(engine: tauri::State<'_, Engine>) -> Result<SetupInfo, Err
 
 #[cfg(target_os = "linux")]
 async fn setup_steps(paths: &Paths) -> Result<SetupInfo, Error> {
+    use ck_core::setup::{self, Elevate};
     use ck_core::{hosts, trust};
 
     client::ensure(paths).await?;
-    let ca = paths.ca_cert_file();
-    if !ca.exists() {
-        return Err(Error::Internal(format!(
-            "{} does not exist after the engine started; see the engine log",
-            ca.display()
-        )));
-    }
-    // The user's stores first: a canceled prompt still leaves the browsers
-    // trusting the CA.
-    let failed = trust::sync_user_stores(paths, &ca).failed;
-
     let sites = ck_core::site::load(paths)?;
     let hosts_path = Path::new(hosts::HOSTS_FILE);
     let current = std::fs::read_to_string(hosts_path)
         .map_err(|error| Error::io("read", hosts_path, error))?;
     let hosts_current = matches!(hosts::status(&sites, &current), hosts::HostsStatus::Current);
-    // Only the system store decides the prompt: the browser stores were
-    // synced above without elevation, and one that cannot be read must not
-    // force a prompt.
+    // Only the system store decides the CA's part of the prompt: the
+    // browser stores are synced below without elevation, and one that
+    // cannot be read must not force a prompt.
     let trust_current = trust::system_status(paths) == trust::StoreStatus::Current;
+    let plan = setup::plan(&sites, hosts_current, trust_current);
     let word = |current: bool| if current { "current" } else { "synced" };
-    if hosts_current && trust_current {
-        return Ok(SetupInfo {
-            hosts: "current",
-            trust: "current",
-            elevated: false,
-            failed,
-        });
+
+    let ca = paths.ca_cert_file();
+    let failed = if plan.trust {
+        if !ca.exists() {
+            return Err(Error::Internal(format!(
+                "{} does not exist after the engine started; see the engine log",
+                ca.display()
+            )));
+        }
+        // The user's stores first: a canceled prompt still leaves the
+        // browsers trusting the CA.
+        trust::sync_user_stores(paths, &ca).failed
+    } else {
+        // Every site on HTTP: the CA waits for the first HTTPS site.
+        Vec::new()
+    };
+    let trust_word = if plan.trust {
+        word(trust_current)
+    } else {
+        "not_needed"
+    };
+
+    match plan.elevate {
+        Elevate::Nothing => {
+            return Ok(SetupInfo {
+                hosts: "current",
+                trust: trust_word,
+                elevated: false,
+                failed,
+            });
+        }
+        Elevate::Hosts => {
+            // The hosts helper alone; it elevates only when a byte would change.
+            let summary = hosts::sync(paths, hosts_path)?;
+            let elevated = summary == hosts::SyncSummary::Elevated;
+            return Ok(SetupInfo {
+                hosts: word(!elevated),
+                trust: trust_word,
+                elevated,
+                failed,
+            });
+        }
+        Elevate::HostsAndCa => {}
     }
 
     layout::ensure_private_dir(&paths.data)?;
@@ -1296,7 +1330,7 @@ async fn setup_steps(paths: &Paths) -> Result<SetupInfo, Error> {
     )?;
     Ok(SetupInfo {
         hosts: word(hosts_current),
-        trust: word(trust_current),
+        trust: trust_word,
         elevated: true,
         failed,
     })
@@ -1330,14 +1364,26 @@ struct TrustInfo {
 }
 
 /// Reads every store. It runs `certutil` once or twice per store, so it
-/// runs off the async workers like every other command that spawns.
+/// runs off the async workers like every other command that spawns. While
+/// no site serves HTTPS, an untrusted CA reads `not_needed`, so the window
+/// asks for no repair it does not need; each store keeps its own verdict.
 #[cfg(target_os = "linux")]
 #[tauri::command]
 async fn trust_status() -> Result<TrustInfo, ErrorBody> {
     let paths = current_paths()?;
-    let stores = run_blocking(move || ck_core::trust::status(&paths)).await?;
+    let (stores, needed) = run_blocking(move || {
+        let stores = ck_core::trust::status(&paths)?;
+        // A site store that cannot be read hides nothing: the stores'
+        // own verdict stands.
+        let needed = match ck_core::site::load(&paths) {
+            Ok(sites) => ck_core::setup::trust_needed(&sites),
+            Err(_) => true,
+        };
+        Ok((stores, needed))
+    })
+    .await?;
     Ok(TrustInfo {
-        status: stores.overall().as_str(),
+        status: ck_core::setup::trust_word(stores.overall(), needed),
         stores,
     })
 }
@@ -1509,9 +1555,10 @@ fn is_supervisor_launch() -> bool {
 
 /// The hosts helper's two file paths, parsed from the arguments after
 /// `hosts-apply`: the rendered block and the user's site store, which the
-/// helper validates against each other. `args_os` and `into_string`,
-/// because a non-Unicode path must simply not match, never panic
-/// (round 23).
+/// helper validates against each other. Each flag once, each path absolute
+/// (root resolves nothing against its working folder). `args_os` and
+/// `into_string`, because a non-Unicode path must simply not match, never
+/// panic.
 #[cfg(target_os = "linux")]
 fn hosts_apply_args(
     mut args: impl Iterator<Item = std::ffi::OsString>,
@@ -1524,8 +1571,11 @@ fn hosts_apply_args(
             Some("--sites") if sites.is_none() => &mut sites,
             _ => return None,
         };
-        let value = args.next()?;
-        *slot = Some(PathBuf::from(value.into_string().ok()?));
+        let path = PathBuf::from(args.next()?.into_string().ok()?);
+        if !path.is_absolute() {
+            return None;
+        }
+        *slot = Some(path);
     }
     match (rendered, sites) {
         (Some(rendered), Some(sites)) => Some((rendered, sites)),
@@ -1553,25 +1603,26 @@ fn run_hosts_apply(rendered: &Path, sites: &Path) -> Result<(), Error> {
 }
 
 /// The `trust-apply` argument: one `--ca <path>` to the profile's own CA,
-/// and nothing after it — the same exactness the hosts helper's parser
-/// has, because this argument names the file root will read.
+/// absolute, and nothing after it — the same exactness the hosts helper's
+/// parser has, because this argument names the file root will read.
 #[cfg(target_os = "linux")]
 fn trust_apply_arg(mut args: impl Iterator<Item = std::ffi::OsString>) -> Option<PathBuf> {
     let arg = args.next()?;
     if arg.to_str() != Some("--ca") {
         return None;
     }
-    let value = args.next()?.into_string().ok()?;
-    args.next().is_none().then(|| PathBuf::from(value))
+    let path = PathBuf::from(args.next()?.into_string().ok()?);
+    (args.next().is_none() && path.is_absolute()).then_some(path)
 }
 
-/// The elevated half of a trust sync, before any GTK code (round 23). The
-/// CA is read once, those exact bytes are proved against the `.test`-only
-/// profile, and those same bytes are installed — nothing can change under
-/// the path between the check and the write, and nothing here elevates.
+/// The elevated half of a trust sync, before any GTK code. The CA is read
+/// once ([`ck_core::hosts::read_helper_input`]), those exact bytes are
+/// proved against the `.test`-only profile, and those same bytes are
+/// installed — nothing can change under the path between the check and the
+/// write, and nothing here elevates.
 #[cfg(target_os = "linux")]
 fn run_trust_apply(ca: &Path) -> Result<(), Error> {
-    let bytes = std::fs::read(ca).map_err(|e| Error::io("read", ca, e))?;
+    let bytes = ck_core::hosts::read_helper_input(ca)?;
     ck_certs::validate_ca_bytes(&bytes, ca)?;
     ck_core::trust::install(&bytes)?;
     eprintln!("ck trust: the CA is installed");
@@ -1698,7 +1749,9 @@ pub fn run() -> tauri::Result<()> {
                 }
             }
             None => {
-                eprintln!("ck hosts-apply: the arguments must be --rendered <path> --sites <path>");
+                eprintln!(
+                    "ck hosts-apply: the arguments must be --rendered <absolute path> --sites <absolute path>"
+                );
                 std::process::exit(2);
             }
         }
@@ -1710,7 +1763,7 @@ pub fn run() -> tauri::Result<()> {
         .is_some_and(|arg| arg.to_str() == Some("trust-apply"))
     {
         let Some(ca) = trust_apply_arg(std::env::args_os().skip(2)) else {
-            eprintln!("ck trust-apply: the argument must be --ca <path>");
+            eprintln!("ck trust-apply: the argument must be --ca <absolute path>");
             std::process::exit(2);
         };
         if let Err(error) = run_trust_apply(&ca) {
@@ -1802,6 +1855,11 @@ pub fn run() -> tauri::Result<()> {
             app_quit,
             logs::logs_tail,
             logs::logs_read,
+            runtime_settings::php_settings_get,
+            runtime_settings::php_settings_save,
+            runtime_settings::service_settings_get,
+            runtime_settings::service_settings_save,
+            runtime_settings::config_view,
             settings::settings_get,
             settings::settings_set,
             settings::autostart_set,
@@ -1880,6 +1938,34 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
+
+    /// The root helpers' parsers take each path only when it is absolute.
+    #[test]
+    fn the_root_helpers_take_only_absolute_paths() {
+        let args = |list: &[&str]| {
+            list.iter()
+                .map(std::ffi::OsString::from)
+                .collect::<Vec<_>>()
+                .into_iter()
+        };
+        assert_eq!(
+            hosts_apply_args(args(&["--rendered", "/r", "--sites", "/s"])),
+            Some((PathBuf::from("/r"), PathBuf::from("/s")))
+        );
+        assert_eq!(
+            hosts_apply_args(args(&["--rendered", "r", "--sites", "/s"])),
+            None
+        );
+        assert_eq!(
+            hosts_apply_args(args(&["--rendered", "/r", "--sites", "./s"])),
+            None
+        );
+        assert_eq!(
+            trust_apply_arg(args(&["--ca", "/c"])),
+            Some(PathBuf::from("/c"))
+        );
+        assert_eq!(trust_apply_arg(args(&["--ca", "c"])), None);
+    }
 
     /// Open terminal looks only in absolute `PATH` folders, for an
     /// executable file, so a planted program in the site's folder (a

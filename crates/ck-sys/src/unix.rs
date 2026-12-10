@@ -136,6 +136,40 @@ pub fn open_dir_no_follow(path: &std::path::Path) -> io::Result<fs::File> {
         .open(path)
 }
 
+/// Whether another process holds a POSIX record lock (`fcntl`) that would
+/// conflict with a write lock over the whole of `file`: `Some` with the
+/// holder's pid as the kernel reports it, else `None`. It only asks
+/// (`F_GETLK`) and never takes a lock, so a read-only descriptor is enough.
+/// Record locks are kernel-wide, so a holder inside a snap or flatpak
+/// sandbox is seen too. Only `Some` against `None` means anything: the pid
+/// is 0 for a holder in another pid namespace and -1 for an open-file lock.
+/// A lock this process holds itself never conflicts and reads as `None`.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code, reason = "std has no call that queries a record lock")]
+pub fn record_lock_holder(file: &fs::File) -> io::Result<Option<i32>> {
+    use std::os::fd::AsRawFd;
+
+    // `F_WRLCK` and `SEEK_SET` are small constants that fit `c_short`.
+    let mut query = libc::flock {
+        l_type: libc::F_WRLCK as libc::c_short,
+        l_whence: libc::SEEK_SET as libc::c_short,
+        l_start: 0,
+        l_len: 0,
+        l_pid: 0,
+    };
+    // SAFETY: the descriptor is open for as long as `file` is borrowed, and
+    // `query` is a valid, writable `flock` that `F_GETLK` only fills in.
+    let result = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETLK, &raw mut query) };
+    if result == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    if i32::from(query.l_type) == libc::F_UNLCK {
+        Ok(None)
+    } else {
+        Ok(Some(query.l_pid))
+    }
+}
+
 /// A process's real, effective and saved user ids.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Owner {
@@ -439,6 +473,91 @@ pub(crate) mod tests {
             let _ = self.0.kill();
             let _ = self.0.wait();
         }
+    }
+
+    /// The file the [`hold_a_record_lock`] child locks.
+    #[cfg(target_os = "linux")]
+    const HOLD_LOCK_FILE: &str = "CK_SYS_TEST_HOLD_LOCK";
+
+    /// Not a test: [`record_lock_holder_sees_only_another_process`] runs it
+    /// in a child of this test binary, because a lock this process took
+    /// would not show to its own query. It takes the write lock, says so,
+    /// and keeps it until its stdin closes.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "a helper the record lock test runs in a child"]
+    #[allow(unsafe_code, reason = "std has no call that takes a record lock")]
+    fn hold_a_record_lock() {
+        use std::io::Read as _;
+        use std::os::fd::AsRawFd;
+
+        let Some(path) = std::env::var_os(HOLD_LOCK_FILE) else {
+            return;
+        };
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap();
+        let lock = libc::flock {
+            l_type: libc::F_WRLCK as libc::c_short,
+            l_whence: libc::SEEK_SET as libc::c_short,
+            l_start: 0,
+            l_len: 0,
+            l_pid: 0,
+        };
+        // SAFETY: the descriptor is open while `file` lives, and `lock` is a
+        // valid `flock` that `F_SETLK` only reads.
+        let result = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLK, &raw const lock) };
+        assert_eq!(result, 0, "{}", io::Error::last_os_error());
+        println!("locked");
+        let _ = io::stdin().read_to_end(&mut Vec::new());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn record_lock_holder_sees_only_another_process() {
+        use std::io::{BufRead as _, BufReader};
+        use std::process::Stdio;
+
+        let path = std::env::temp_dir().join(format!(
+            "ck-sys-record-lock-{}-{:?}",
+            std::process::id(),
+            thread::current().id()
+        ));
+        fs::write(&path, b"").unwrap();
+        let query = || record_lock_holder(&fs::File::open(&path).unwrap()).unwrap();
+        assert_eq!(query(), None, "nothing holds a fresh file");
+
+        let mut child = Reap(
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "unix::tests::hold_a_record_lock",
+                    "--ignored",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(HOLD_LOCK_FILE, &path)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let stdout = BufReader::new(child.0.stdout.take().unwrap());
+        let mut lines = stdout.lines();
+        assert!(
+            // The harness's own "test … " has no line end yet.
+            lines.any(|line| line.unwrap().ends_with("locked")),
+            "the child never took the lock"
+        );
+        let holder = i32::try_from(child.0.id()).unwrap();
+        assert_eq!(query(), Some(holder));
+
+        drop(child.0.stdin.take());
+        assert!(child.0.wait().unwrap().success());
+        assert_eq!(query(), None, "the lock goes with its process");
+        fs::remove_file(&path).unwrap();
     }
 
     #[test]

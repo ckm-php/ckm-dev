@@ -1,6 +1,6 @@
 import { useState } from 'react';
-import type { Bridge, CatalogRow, StatusInfo } from '../bridge';
-import { canStart, canStop } from '../bridge/errors';
+import type { Bridge, CatalogRow, StatusInfo } from '../../bridge';
+import { canStart, canStop } from '../../bridge/errors';
 import {
   Button,
   ErrorBanner,
@@ -11,23 +11,29 @@ import {
   TabPanel,
   useConfirm,
   useToast,
-} from '../components';
-import { Pause, Play, RotateCw, Square, Trash } from '../components/icons';
-import { RUNTIME_TABS, type RuntimeTab } from '../nav';
-import { mapError, type MappedError } from '../state/errorMap';
-import type { RuntimeSlot } from '../state/runtimeGroups';
-import { toStatus } from '../state/serviceStatus';
-import { useLogFollow } from '../state/useLogFollow';
-import type { StatusState } from '../state/useStatus';
-import { buildText, versionText } from '../state/versionText';
+} from '../../components';
+import { Pause, Play, RotateCw, Square, Trash } from '../../components/icons';
+import { runtimeTabs, type RuntimeTab } from '../../nav';
+import { mapError, type MappedError } from '../../state/errorMap';
+import type { RuntimeSlot } from '../../state/runtimeGroups';
+import { toStatus } from '../../state/serviceStatus';
+import { useLogFollow } from '../../state/useLogFollow';
+import type { StatusState } from '../../state/useStatus';
+import { phpLineOf } from '../../state/siteForm';
+import { buildText, versionText } from '../../state/versionText';
+import { ConfigTab } from './ConfigTab';
+import { PhpSettingsTab } from './PhpTabs';
+import { ServiceSettingsTab } from './ServiceSettingsTab';
 
 const TAB_LABELS: Record<RuntimeTab, string> = {
   service: 'Service',
+  settings: 'Settings',
+  fpm: 'FPM',
+  extensions: 'Extensions',
+  config: 'Config',
   logs: 'Logs',
   about: 'About',
 };
-
-const TABS = RUNTIME_TABS.map((value) => ({ value, label: TAB_LABELS[value] }));
 
 interface RuntimeDialogProps {
   bridge: Bridge;
@@ -45,7 +51,7 @@ interface RuntimeDialogProps {
   onUninstall: (row: CatalogRow) => void;
 }
 
-/** One runtime's Settings: its service, its log and what is installed. */
+/** One runtime's dialog: its service, settings, generated config, log and what is installed. */
 export function RuntimeDialog({
   bridge,
   slot,
@@ -58,17 +64,42 @@ export function RuntimeDialog({
   onUninstall,
 }: RuntimeDialogProps) {
   const idPrefix = `runtime-${slot.slot}`;
+  const tabs = runtimeTabs(slot.slot);
+  // A tab this runtime does not have (FPM on Nginx) shows the first one.
+  const current = tabs.includes(tab) ? tab : tabs[0];
+  const line = slot.name === 'php' && slot.current ? phpLineOf(slot.current.version) : null;
   return (
     <Modal open size="lg" title={slot.title} subtitle={slot.description} onClose={onClose}>
-      <TabBar tabs={TABS} value={tab} onChange={onTab} label={slot.title} idPrefix={idPrefix} />
-      <TabPanel idPrefix={idPrefix} value={tab}>
-        {tab === 'service' && (
+      <TabBar
+        tabs={tabs.map((value) => ({ value, label: TAB_LABELS[value] }))}
+        value={current}
+        onChange={onTab}
+        label={slot.title}
+        idPrefix={idPrefix}
+      />
+      <TabPanel idPrefix={idPrefix} value={current}>
+        {line !== null &&
+          (current === 'settings' || current === 'fpm' || current === 'extensions') && (
+            <PhpSettingsTab
+              key={current}
+              bridge={bridge}
+              line={line}
+              tab={current}
+              run={run}
+              busy={busy}
+            />
+          )}
+        {current === 'settings' && (slot.name === 'nginx' || slot.name === 'mysql') && (
+          <ServiceSettingsTab bridge={bridge} name={slot.name} run={run} busy={busy} />
+        )}
+        {current === 'config' && <ConfigTab bridge={bridge} name={slot.name} line={line} />}
+        {current === 'service' && (
           <ServiceTab bridge={bridge} slot={slot} status={status} run={run} busy={busy} />
         )}
-        {tab === 'logs' && (
+        {current === 'logs' && (
           <ServiceLog key={slot.slot} bridge={bridge} id={`service:${slot.slot}`} />
         )}
-        {tab === 'about' && <AboutTab slot={slot} busy={busy} onUninstall={onUninstall} />}
+        {current === 'about' && <AboutTab slot={slot} busy={busy} onUninstall={onUninstall} />}
       </TabPanel>
     </Modal>
   );
