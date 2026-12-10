@@ -15,7 +15,10 @@ t_version() {
   local catalog="$PHP_DIR/../../catalog" pin rev
   pin=$(jq -r --arg l "$1." '[.entries[] | select(.name == "php" and (.version | startswith($l))) | .version] | .[0] // empty' "$catalog/sources.lock.json")
   rev=$(jq -r --arg l "$1" '.lines[] | select(.line == $l) | .build_revision' "$catalog/php-lines.json")
-  [ -n "$pin" ] && [ -n "$rev" ] || { echo "release-check-selftest: no version for $1" >&2; exit 1; }
+  if [ -z "$pin" ] || [ -z "$rev" ]; then
+    echo "release-check-selftest: no version for $1" >&2
+    exit 1
+  fi
   printf '%s-ck%s\n' "$pin" "$rev"
 }
 T_V74=$(t_version 7.4)
