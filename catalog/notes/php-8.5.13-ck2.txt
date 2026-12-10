@@ -1,0 +1,1 @@
+Faster out of the box: OPcache and the default extensions now load automatically.

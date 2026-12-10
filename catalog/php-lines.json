@@ -239,7 +239,7 @@
       "stack": "current",
       "platforms": ["linux-x86_64", "macos-aarch64"],
       "ci_only": false,
-      "build_revision": 1,
+      "build_revision": 2,
       "license": "PHP-3.01",
       "extensions": {
         "builtin": [
