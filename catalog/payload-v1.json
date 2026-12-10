@@ -1,7 +1,7 @@
 {
   "schema": 1,
-  "sequence": 4,
-  "expires": 1804377600,
+  "sequence": 5,
+  "expires": 1804636800,
   "runtimes": [
     {
       "name": "mysql",
@@ -83,6 +83,30 @@
           "url": "https://github.com/ckm-php/ckm-dev/releases/download/php-8.5.13-ck1/php-8.5.13-ck1-macos-aarch64.tar.gz",
           "sha256": "1c2d9ee04167036ac6d10abb1b28b72141c19c418f6d8ea39f6ab81ddd60c7c5",
           "size": 33803453,
+          "format": "tar.gz"
+        }
+      ]
+    },
+    {
+      "name": "php",
+      "version": "8.5.13-ck2",
+      "license": "PHP-3.01",
+      "notes": "Faster out of the box: OPcache and the default extensions now load automatically.",
+      "artifacts": [
+        {
+          "os": "linux",
+          "arch": "x86_64",
+          "url": "https://github.com/ckm-php/ckm-dev/releases/download/php-8.5.13-ck2/php-8.5.13-ck2-linux-x86_64.tar.gz",
+          "sha256": "4904e1d8ed8165a1f44f1fdc1646bb6fcbe8e7e587847d77b3c76a31922a89bb",
+          "size": 37620991,
+          "format": "tar.gz"
+        },
+        {
+          "os": "macos",
+          "arch": "aarch64",
+          "url": "https://github.com/ckm-php/ckm-dev/releases/download/php-8.5.13-ck2/php-8.5.13-ck2-macos-aarch64.tar.gz",
+          "sha256": "c7d670b5e9e4b120b9607bf2d62b27190ce6fbb6170243b7b78f11b9dd292348",
+          "size": 33803437,
           "format": "tar.gz"
         }
       ]

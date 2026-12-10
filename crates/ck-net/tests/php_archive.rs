@@ -244,10 +244,12 @@ fn check_runtime_settings(paths: &Paths, root: &Path, line: &str) {
     });
 
     // (b) PHP exits 0 on a bad value and only warns, so the check must fail
-    // whenever PHP says anything. PHP 8.2 and later warn on an invalid
-    // quantity (`zend_ini_parse_uquantity_warn`); older lines read it as 0
-    // through `zend_atol`, so there only the check's agreement with PHP's
-    // own output is required.
+    // whenever PHP says anything. The CLI prints startup warnings on stdout
+    // (display_errors goes to STDOUT there), so a complaint is either any
+    // stderr or a non-module line on stdout. PHP 8.2 and later warn on an
+    // invalid quantity (`zend_ini_parse_uquantity_warn`); older lines read it
+    // as 0 through `zend_atol`, so there only the check's agreement with
+    // PHP's own output is required.
     let warned = PhpSettings {
         directives: "memory_limit = abc".to_owned(),
         ..PhpSettings::default()
@@ -264,17 +266,16 @@ fn check_runtime_settings(paths: &Paths, root: &Path, line: &str) {
         ],
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let complained = !stderr.trim().is_empty() || stdout.contains("Warning:");
     let verdict = target.run();
-    eprintln!("PHP {line} with memory_limit = abc: stderr {stderr:?}, check {verdict:?}");
+    eprintln!("PHP {line} with memory_limit = abc: complained {complained}, check {verdict:?}");
     if warns_on_bad_quantity(line) {
-        assert!(
-            !stderr.trim().is_empty(),
-            "PHP {line} did not warn on memory_limit = abc"
-        );
+        assert!(complained, "PHP {line} did not warn on memory_limit = abc");
     }
     assert_eq!(
         verdict.is_err(),
-        !stderr.trim().is_empty(),
+        complained,
         "the apply check disagrees with PHP's own output"
     );
     save_and_render(paths, line, &PhpSettings::default());
