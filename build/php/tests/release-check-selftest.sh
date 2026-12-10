@@ -8,6 +8,21 @@
 # Usage: build/php/tests/release-check-selftest.sh
 
 PHP_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
+
+# t_version <line>: the version the release plan expects for <line>, from the
+# real lock pin and the line's build_revision, so a revision bump needs no edit.
+t_version() {
+  local catalog="$PHP_DIR/../../catalog" pin rev
+  pin=$(jq -r --arg l "$1." '[.entries[] | select(.name == "php" and (.version | startswith($l))) | .version] | .[0] // empty' "$catalog/sources.lock.json")
+  rev=$(jq -r --arg l "$1" '.lines[] | select(.line == $l) | .build_revision' "$catalog/php-lines.json")
+  [ -n "$pin" ] && [ -n "$rev" ] || { echo "release-check-selftest: no version for $1" >&2; exit 1; }
+  printf '%s-ck%s\n' "$pin" "$rev"
+}
+T_V74=$(t_version 7.4)
+T_V82=$(t_version 8.2)
+T_V83=$(t_version 8.3)
+T_V84=$(t_version 8.4)
+T_V85=$(t_version 8.5)
 # shellcheck source=../lib/common.sh
 . "$PHP_DIR/lib/common.sh"
 ck_require_cmd jq
@@ -124,7 +139,7 @@ t_artifact() {
 # t_release_artifacts <dir>: every publishable line on both platforms.
 t_release_artifacts() {
   local version
-  for version in 8.2.36-ck1 8.3.37-ck1 8.4.28-ck1 8.5.13-ck1; do
+  for version in "$T_V82" "$T_V83" "$T_V84" "$T_V85"; do
     t_artifact "$1" linux "$version"
     t_artifact "$1" macos "$version"
   done
@@ -132,8 +147,8 @@ t_release_artifacts() {
 
 # t_artifacts <dir>: every line, including CI-only 7.4, for partial test builds.
 t_artifacts() {
-  t_artifact "$1" linux 7.4.33-ck1
-  t_artifact "$1" macos 7.4.33-ck1
+  t_artifact "$1" linux "$T_V74"
+  t_artifact "$1" macos "$T_V74"
   t_release_artifacts "$1"
 }
 
@@ -153,11 +168,11 @@ t_set() {
 
 t_release_artifacts "$T_ROOT/a-good"
 t_set "a full set of artifacts is laid out" "" "$T_ROOT/a-good" "$T_ROOT/set"
-t_sums=$(cat "$T_ROOT/set/php-8.5.13-ck1/SHA256SUMS")
+t_sums=$(cat "$T_ROOT/set/php-$T_V85/SHA256SUMS")
 t_expected=$(
-  cd "$T_ROOT/set/php-8.5.13-ck1" &&
-    { sha256sum php-8.5.13-ck1-linux-x86_64.tar.gz php-8.5.13-ck1-macos-aarch64.tar.gz 2>/dev/null ||
-      shasum -a 256 php-8.5.13-ck1-linux-x86_64.tar.gz php-8.5.13-ck1-macos-aarch64.tar.gz; }
+  cd "$T_ROOT/set/php-$T_V85" &&
+    { sha256sum "php-$T_V85-linux-x86_64.tar.gz" "php-$T_V85-macos-aarch64.tar.gz" 2>/dev/null ||
+      shasum -a 256 "php-$T_V85-linux-x86_64.tar.gz" "php-$T_V85-macos-aarch64.tar.gz"; }
 )
 [ "$t_sums" = "$t_expected" ] || t_fail "SHA256SUMS is not what sha256sum writes"
 [ "$(find "$T_ROOT/set" -type f | wc -l)" -eq 20 ] || t_fail "the set does not hold 20 files"
@@ -166,8 +181,8 @@ t_set "the laid-out set passes --check" "" --check "$T_ROOT/set"
 
 # A clean dispatch records its exact scope, so the first catalog can hold
 # 8.5 alone while later ones can hold more.
-t_artifact "$T_ROOT/a-scope" linux 8.5.13-ck1
-t_artifact "$T_ROOT/a-scope" macos 8.5.13-ck1
+t_artifact "$T_ROOT/a-scope" linux "$T_V85"
+t_artifact "$T_ROOT/a-scope" macos "$T_V85"
 t_set "a recorded 8.5-only publish scope is laid out" "" --scope '8.5' 'linux macos' \
   "$T_ROOT/a-scope" "$T_ROOT/set-scope"
 t_set "the scoped set passes --check" "" --scope '8.5' 'linux macos' --check "$T_ROOT/set-scope"
@@ -176,20 +191,20 @@ t_set "the scoped set passes --check" "" --scope '8.5' 'linux macos' --check "$T
 t_ok "the scoped set holds only 8.5's two platforms, descriptors and SHA256SUMS"
 t_set "a scope refuses an extra publishable line" "not an expected release in the clean 8.5 on linux macos plan" \
   --scope '8.5' 'linux macos' --check "$T_ROOT/set"
-t_set "a scope requires every line it names" "has no php-8.2.36-ck1 release folder" \
+t_set "a scope requires every line it names" "has no php-$T_V82 release folder" \
   --scope '8.2 8.5' 'linux macos' --check "$T_ROOT/set-scope"
 t_set "a clean scope refuses a CI-only line" "clean build cannot include a CI-only PHP line" \
   --scope '7.4' 'linux macos' --check "$T_ROOT/set-scope"
 
 t_release_artifacts "$T_ROOT/a-ci-only"
-t_artifact "$T_ROOT/a-ci-only" linux 7.4.33-ck1
-t_artifact "$T_ROOT/a-ci-only" macos 7.4.33-ck1
+t_artifact "$T_ROOT/a-ci-only" linux "$T_V74"
+t_artifact "$T_ROOT/a-ci-only" macos "$T_V74"
 t_set "a CI-only line is refused in a publish set" "not an expected release in the release plan" \
   "$T_ROOT/a-ci-only" "$T_ROOT/set-ci-only"
 t_set "--allow-partial accepts the same smoke artifacts" "" --allow-partial \
   "$T_ROOT/a-ci-only" "$T_ROOT/set-smoke"
 
-t_artifact "$T_ROOT/a-linux" linux 8.5.13-ck1
+t_artifact "$T_ROOT/a-linux" linux "$T_V85"
 t_set "a version without its macOS archive is refused" "has no macos-aarch64 archive" \
   "$T_ROOT/a-linux" "$T_ROOT/set-linux"
 t_set "--allow-partial accepts it for a test build" "" --allow-partial \
@@ -201,28 +216,28 @@ t_set "an extra file in an artifact is refused" "is neither an archive nor a des
   "$T_ROOT/a-extra" "$T_ROOT/set-extra"
 
 t_release_artifacts "$T_ROOT/a-wrong"
-printf 'changed\n' >>"$T_ROOT/a-wrong/php-8.5.13-ck1-macos-aarch64.tar.gz"
+printf 'changed\n' >>"$T_ROOT/a-wrong/php-$T_V85-macos-aarch64.tar.gz"
 t_set "an archive that differs from its descriptor is refused" "does not describe" \
   "$T_ROOT/a-wrong" "$T_ROOT/set-wrong"
 
 t_release_artifacts "$T_ROOT/a-alone"
-rm "$T_ROOT/a-alone/php-8.5.13-ck1-linux-x86_64.json"
+rm "$T_ROOT/a-alone/php-$T_V85-linux-x86_64.json"
 t_set "an archive without its descriptor is refused" "has no descriptor" \
   "$T_ROOT/a-alone" "$T_ROOT/set-alone"
 
 t_release_artifacts "$T_ROOT/a-other"
-jq '.version = "8.5.13-ck2"' "$T_ROOT/a-other/php-8.5.13-ck1-macos-aarch64.json" >"$T_ROOT/other.json"
-mv "$T_ROOT/other.json" "$T_ROOT/a-other/php-8.5.13-ck1-macos-aarch64.json"
+jq '.version = "8.5.13-ck99"' "$T_ROOT/a-other/php-$T_V85-macos-aarch64.json" >"$T_ROOT/other.json"
+mv "$T_ROOT/other.json" "$T_ROOT/a-other/php-$T_V85-macos-aarch64.json"
 t_set "a descriptor for another version is refused" "does not describe" \
   "$T_ROOT/a-other" "$T_ROOT/set-other"
 
 cp -R "$T_ROOT/set" "$T_ROOT/set-crlf"
-sed 's/$/\r/' "$T_ROOT/set/php-8.5.13-ck1/SHA256SUMS" >"$T_ROOT/set-crlf/php-8.5.13-ck1/SHA256SUMS"
+sed 's/$/\r/' "$T_ROOT/set/php-$T_V85/SHA256SUMS" >"$T_ROOT/set-crlf/php-$T_V85/SHA256SUMS"
 t_set "--check refuses SHA256SUMS with CRLF line ends" "SHA256SUMS is not exactly" \
   --check "$T_ROOT/set-crlf"
 
 cp -R "$T_ROOT/set" "$T_ROOT/set-stray"
-printf 'x\n' >"$T_ROOT/set-stray/php-8.5.13-ck1/.hidden"
+printf 'x\n' >"$T_ROOT/set-stray/php-$T_V85/.hidden"
 t_set "--check refuses a stray file" "holds 6 entries, expected 5" --check "$T_ROOT/set-stray"
 
 # A draft's REST tag can differ from the tag that will be created on publish.
@@ -235,7 +250,7 @@ gh() {
   shift
   case "$endpoint" in
     "$repo/releases")
-      [ "$*" = "--method POST -F draft=true -f make_latest=false -f tag_name=$T_TAG -f target_commitish=$T_SHA -f name=PHP 8.5.13-ck1 -F body=@$RUNNER_TEMP/notes-$T_TAG.md" ] ||
+      [ "$*" = "--method POST -F draft=true -f make_latest=false -f tag_name=$T_TAG -f target_commitish=$T_SHA -f name=PHP $T_V85 -F body=@$RUNNER_TEMP/notes-$T_TAG.md" ] ||
         return 1
       jq -n --arg target "$T_SHA" --rawfile body "$RUNNER_TEMP/notes-$T_TAG.md" \
         '{id: 42, tag_name: "untagged-d4b97137932eb183d68d", draft: true, target_commitish: $target, body: $body}' |
@@ -282,7 +297,7 @@ gh() {
   esac
 }
 export -f gh
-export T_ROOT T_SHA T_TAG=php-8.5.13-ck1
+export T_ROOT T_SHA T_V85 T_TAG="php-$T_V85"
 export RUNNER_TEMP="$T_ROOT/runner"
 export GITHUB_REPOSITORY=ckm-php/ckm-dev GITHUB_REF=refs/heads/main GITHUB_SHA="$T_SHA"
 export GITHUB_SERVER_URL=https://github.com GITHUB_RUN_ID=46028817425 GITHUB_RUN_ATTEMPT=1
@@ -300,7 +315,7 @@ t_draft() {
 }
 
 t_draft preflight || t_fail "no existing tag or release"
-printf '%s\n' '[{"tag_name":"untagged-d4b97137932eb183d68d","draft":true,"name":"PHP 8.5.13-ck1"}]' \
+printf '%s\n' "[{\"tag_name\":\"untagged-d4b97137932eb183d68d\",\"draft\":true,\"name\":\"PHP $T_V85\"}]" \
   >"$T_ROOT/releases.json"
 if t_draft preflight; then t_fail "a leftover untagged draft was missed"; fi
 grep -q "a release or draft for $T_TAG already exists" "$T_ROOT/stderr" ||
