@@ -1336,6 +1336,10 @@ desktop_refuses "an artifact with a second file refuses" "must hold exactly $APP
 # publishes, edits, deletes or uploads.
 reset
 export FAKE_DRAFT_DECOY=1
+# The warning case pins its own floor, below the fixture catalog's sequence,
+# so it does not depend on the value the real trust.rs ships.
+sed -i -E 's/^pub const MIN_SEQUENCE: u64 = [0-9]+;$/pub const MIN_SEQUENCE: u64 = 0;/' \
+  "$repo/crates/ck-core/src/catalog/trust.rs"
 must_pass "desktop --release runs to the checked draft" desktop --release
 nonce=$(jstate desktop .build_nonce)
 assert_contains "it dispatches release=true with its request" "$(gh_log)" \
