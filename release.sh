@@ -38,7 +38,6 @@ REPO='ckm-php/ckm-dev'
 CI_WORKFLOW='ci.yml'
 CHECK_WORKFLOW='catalog-check.yml'
 CATALOG_TAG='catalog-v1'
-PHP_OSES='linux macos'
 MAX_CANDIDATE_AGE_DAYS=7
 STATE_VERSION=3
 CK="$ROOT/target/debug/ck-release"
@@ -96,7 +95,9 @@ SIGN_WAIT="${CK_RELEASE_SIGN_WAIT:-}"
 JOB='' KIND='' LINE='' MODE='' BUILD_ONLY=false
 RELEASE=false LAST=false CATALOG_ONLY=false TARGET_NAME='' TARGET_VERSION=''
 STATE_FILE='' WORK='' LOCK_FILE='' DRAFT_CHECKED=false
-TITLE='' BUILD_WORKFLOW='' PUBLISH_WORKFLOW='' BUILD_BUDGET=0 ARCHIVES=0 VERSION_RE=''
+TITLE='' BUILD_WORKFLOW='' PUBLISH_WORKFLOW='' BUILD_BUDGET=0 VERSION_RE=''
+# A runtime job's active platforms (<os>-<cpu>, one per line), read in main.
+PLATFORMS=''
 
 die() {
   printf 'release: error: %s\n' "$1" >&2
@@ -207,18 +208,17 @@ configure_job() {
   case $KIND in
     php)
       TITLE=PHP BUILD_WORKFLOW=php-build.yml PUBLISH_WORKFLOW=php-publish.yml
-      BUILD_BUDGET=$WAIT_PHP_BUILD ARCHIVES=2
+      BUILD_BUDGET=$WAIT_PHP_BUILD
       VERSION_RE=$(runtime_version_re php)
       ;;
     nginx)
       TITLE=Nginx BUILD_WORKFLOW=nginx-build.yml PUBLISH_WORKFLOW=nginx-publish.yml
-      BUILD_BUDGET=$WAIT_RUNTIME_BUILD ARCHIVES=2
+      BUILD_BUDGET=$WAIT_RUNTIME_BUILD
       VERSION_RE=$(runtime_version_re nginx)
       ;;
     mysql)
-      # D26: Linux only, one archive.
       TITLE=MySQL BUILD_WORKFLOW=mysql-build.yml PUBLISH_WORKFLOW=mysql-publish.yml
-      BUILD_BUDGET=$WAIT_RUNTIME_BUILD ARCHIVES=1
+      BUILD_BUDGET=$WAIT_RUNTIME_BUILD
       VERSION_RE=$(runtime_version_re mysql)
       ;;
     re-sign | withdraw | restore | desktop) ;;
@@ -628,6 +628,92 @@ catalog_asset() {
   esac
 }
 
+# The active platforms of a runtime, from catalog/platforms.json (D37);
+# build/platforms.sh is its one reader and fails on a missing or broken file.
+runtime_platforms() { # <name> -> <os>-<cpu> per line
+  local out
+  out=$(bash build/platforms.sh runtime "$1") ||
+    die "cannot read the active $1 platforms from catalog/platforms.json (build/platforms.sh runtime $1)"
+  [[ -n $out ]] || die "catalog/platforms.json gives $1 no active platform"
+  printf '%s\n' "$out"
+}
+
+# Every platform a runtime is built for, paused ones included: the lists of
+# build/platforms.sh. Releases built while an OS was active keep its archive.
+known_platforms() { # <name> -> <os>-<cpu> per line
+  case $1 in
+    php | nginx) printf '%s\n' linux-x86_64 macos-aarch64 ;;
+    mysql) printf '%s\n' linux-x86_64 ;;
+    *) die "unknown runtime: ${1:-none}" ;;
+  esac
+}
+
+# The OS ids of the job's platforms, space-separated, as the PHP build's
+# `oses` input takes them.
+dispatch_oses() {
+  local p oses=''
+  local -a list=()
+  mapfile -t list <<<"$PLATFORMS"
+  for p in "${list[@]}"; do
+    oses+="${oses:+ }${p%-*}"
+  done
+  printf '%s\n' "$oses"
+}
+
+# The platform of each archive of <tag> in <dir>, sorted, one per line. An
+# archive must be named <tag>-<os>-<cpu>.tar.gz.
+archive_platforms() { # <dir> <tag>
+  local f name sorted
+  local -a found=()
+  for f in "$1"/*.tar.gz; do
+    [[ -f $f ]] || continue
+    name=${f##*/}
+    [[ $name == "$2-"*.tar.gz ]] || die "$name is not an archive of $2"
+    name=${name#"$2"-}
+    found+=("${name%.tar.gz}")
+  done
+  ((${#found[@]} > 0)) || die "$2 holds no archives"
+  sorted=$(printf '%s\n' "${found[@]}" | LC_ALL=C sort) || die "cannot sort the archives of $2"
+  printf '%s\n' "$sorted"
+}
+
+# The job's new release holds exactly the job's active platforms. A release
+# already in the catalog keeps the archives it was published with: one or
+# more (archive_platforms), each one its runtime is built for, so editing the
+# switch never strands it (D37). Its entry must also stay the published one
+# (step_catalog_prepare).
+check_release_platforms() { # <tag> <platforms, one per line> <new tag or ''>
+  local tag=$1 name=${1%%-*} known want p
+  local -a have=()
+  if [[ $tag == "$3" ]]; then
+    want=$(LC_ALL=C sort <<<"$PLATFORMS") || die 'cannot sort the active platforms'
+    [[ $2 == "$want" ]] ||
+      die "release $tag holds ${2//$'\n'/, }, not exactly the active platforms of catalog/platforms.json: ${want//$'\n'/, }"
+    return 0
+  fi
+  known=$(known_platforms "$name")
+  mapfile -t have <<<"$2"
+  for p in "${have[@]}"; do
+    [[ $'\n'$known$'\n' == *$'\n'"$p"$'\n'* ]] || die "release $tag holds a $p archive, a platform $name is not built for"
+  done
+}
+
+# The payload check's platform sets, as "<os>/<cpu>": every platform each
+# runtime is built for, and the job's active ones for its new release.
+platform_rules() { # <tag>... -> {known: {"<name>": [...]}, active: [...]}
+  local t known rules
+  rules=$(jq -nc --arg active "$PLATFORMS" '
+    {known: {}, active: ($active | split("\n") | map(select(length > 0) | sub("-"; "/")))}') ||
+    die 'cannot build the platform rules'
+  for t in "$@"; do
+    known=$(known_platforms "${t%%-*}")
+    rules=$(jq -c --arg name "${t%%-*}" --arg known "$known" '
+      .known += {($name): ($known | split("\n") | map(select(length > 0) | sub("-"; "/")))}' <<<"$rules") ||
+      die 'cannot build the platform rules'
+  done
+  printf '%s\n' "$rules"
+}
+
 archive_hashes() { # <dir> -> "<sha256>  <file>" per archive, sorted
   local out sorted
   out=$(cd -- "$1" && sha256sum -- *.tar.gz) || die "cannot hash the archives in $1"
@@ -685,7 +771,7 @@ check_candidate_age() {
 # Downloads the build's release set into a fresh folder. It must hold
 # exactly one folder, the job's own tag, whose files match its SHA256SUMS.
 fetch_candidate() { # <run>
-  local run=$1 tag json attempt created artifact dir entries hashes count
+  local run=$1 tag json attempt created artifact dir entries hashes found want
   tag=$(field tag)
   json=$(gh run view "$run" -R "$REPO" --json attempt,createdAt) || die "cannot read build run $run"
   attempt=$(jq -r '.attempt // "" | tostring' <<<"$json") || die "cannot read build run $run"
@@ -704,35 +790,38 @@ fetch_candidate() { # <run>
   [[ $entries == "$tag" ]] || die "the candidate must hold exactly one folder, $tag; it holds: ${entries//$'\n'/ }"
   [[ -d $dir/$tag && ! -L $dir/$tag ]] || die "the candidate's $tag is not a folder"
   (cd -- "$dir/$tag" && sha256sum -c SHA256SUMS) >&2 || die "the candidate's files do not match its SHA256SUMS"
+  # A new release holds exactly the platforms active now; only releases
+  # already published keep the archives of a paused OS.
+  found=$(archive_platforms "$dir/$tag" "$tag")
+  want=$(LC_ALL=C sort <<<"$PLATFORMS") || die 'cannot sort the active platforms'
+  [[ $found == "$want" ]] ||
+    die "the candidate holds ${found//$'\n'/, }, not exactly the active platforms of catalog/platforms.json: ${want//$'\n'/, }"
   hashes=$(archive_hashes "$dir/$tag")
-  count=$(grep -c . <<<"$hashes") || die "the candidate holds no archives"
-  [[ $count == "$ARCHIVES" ]] || die "the candidate holds $count archives, not $ARCHIVES"
   set_fields candidate_hashes "$hashes" build_created_at "$created" build_attempt "$attempt"
 }
 
-# Each release, downloaded into one folder per tag, must carry its platform
-# set (two archives for PHP and Nginx, one for MySQL, D26), each attested by
-# the workflow that published it.
-fetch_releases() { # <tag>...
-  local dir="$WORK/releases" t f signer expected counted
+# Each release, downloaded into one folder per tag, must pass
+# check_release_platforms, each archive attested by the workflow that
+# published it.
+fetch_releases() { # <new tag or ''> <tag>...
+  local dir="$WORK/releases" new=$1 t f signer found
+  shift
   rm -rf -- "$dir" || die "cannot clear $dir"
   mkdir -p -- "$dir" || die "cannot create $dir"
   for t in "$@"; do
     case $t in
-      php-*) signer='php-publish.yml' expected=2 ;;
-      nginx-*) signer='nginx-publish.yml' expected=2 ;;
-      mysql-*) signer='mysql-publish.yml' expected=1 ;;
+      php-*) signer='php-publish.yml' ;;
+      nginx-*) signer='nginx-publish.yml' ;;
+      mysql-*) signer='mysql-publish.yml' ;;
       *) die "unknown runtime in the catalog: $t" ;;
     esac
     gh release download "$t" -R "$REPO" -D "$dir/$t" >&2 || die "cannot download release $t"
-    counted=0
+    found=$(archive_platforms "$dir/$t" "$t")
+    check_release_platforms "$t" "$found" "$new"
     for f in "$dir/$t"/*.tar.gz; do
-      [[ -f $f ]] || die "release $t holds no archives"
       gh attestation verify "$f" --repo "$REPO" --signer-workflow "$REPO/.github/workflows/$signer" --source-ref refs/heads/main >&2 ||
         die "the attestation of ${f##*/} does not verify against $signer"
-      counted=$((counted + 1))
     done
-    [[ $counted == "$expected" ]] || die "release $t holds $counted archives, not $expected"
   done
 }
 
@@ -745,11 +834,12 @@ build_ck() {
 
 # The tag, its notes and its line, all known before anything is dispatched.
 check_target() {
-  local info version tag
+  local info version tag oses
   case $KIND in
     php)
-      bash build/php/plan-matrix.sh workflow_dispatch "$LINE" "$PHP_OSES" true >/dev/null ||
-        die "PHP $LINE cannot be released: a clean build takes one line of catalog/php-lines.json that is not CI-only"
+      oses=$(dispatch_oses)
+      bash build/php/plan-matrix.sh workflow_dispatch "$LINE" "$oses" true >/dev/null ||
+        die "PHP $LINE cannot be released on $oses: a clean build takes one line of catalog/php-lines.json that is not CI-only and is built for every active platform"
       info=$("$CK" lock line "$LINE") || die "cannot read PHP $LINE from the lock"
       version=$(awk -F '\t' '$1 == "version" { print $2 }' <<<"$info") || die "cannot read PHP $LINE from the lock"
       ;;
@@ -1132,7 +1222,7 @@ step_preflight() {
 }
 
 step_dispatch_build() {
-  local commit run head
+  local commit run head oses
   commit=$(field build_commit)
   adopt_run build "$BUILD_WORKFLOW" "$commit"
   run=$(field build_run_id)
@@ -1140,7 +1230,8 @@ step_dispatch_build() {
     head=$(main_head)
     [[ $head == "$commit" ]] || die "main moved from $commit to $head before the build was dispatched. Run: $(job_command) --restart"
     if [[ $KIND == php ]]; then
-      dispatch_run build "$BUILD_WORKFLOW" "$commit" -f clean=true -f lines="$LINE" -f oses="$PHP_OSES"
+      oses=$(dispatch_oses)
+      dispatch_run build "$BUILD_WORKFLOW" "$commit" -f clean=true -f lines="$LINE" -f oses="$oses"
     else
       dispatch_run build "$BUILD_WORKFLOW" "$commit"
     fi
@@ -1263,7 +1354,7 @@ step_catalog_pin() {
 # The payload is built and checked outside the checkout, and moved into
 # catalog/payload-v1.json only once every check passed.
 step_catalog_prepare() {
-  local head served base_payload list base target tag t expiry sorted expected new_tag sha baseline summary same last
+  local head served base_payload list base target tag t expiry sorted expected new_tag sha baseline summary same last rules
   local -a current=() tags=()
   head=$(main_head)
   require_clean_checkout "$head"
@@ -1314,35 +1405,39 @@ step_catalog_prepare() {
       fi
       ;;
   esac
-  fetch_releases "${tags[@]}"
+  fetch_releases "$new_tag" "${tags[@]}"
+  rules=$(platform_rules "${tags[@]}")
   expiry=$(expiry_90_days)
   "$CK" payload build --releases "$WORK/releases" --sequence "$target" --expires "$expiry" \
     --notes "$NOTES_DIR" --out "$WORK/payload.json" >&2 || die 'ck-release payload build failed'
   sorted=$(printf '%s\n' "${tags[@]}" | LC_ALL=C sort) || die 'cannot sort the runtime set'
   expected=${sorted//$'\n'/,}
-  jq -e --argjson target "$target" --arg expected "$expected" --arg new "$new_tag" '
+  jq -e --argjson target "$target" --arg expected "$expected" --arg new "$new_tag" --argjson rules "$rules" '
     .sequence == $target and
     (([.runtimes[] | "\(.name)-\(.version)"] | sort | join(",")) == $expected) and
     all(.runtimes[];
-      (if .name == "mysql"
-       then ([.artifacts[] | "\(.os)/\(.arch)"] | sort) == ["linux/x86_64"]
-       else ([.artifacts[] | "\(.os)/\(.arch)"] | sort) == ["linux/x86_64", "macos/aarch64"]
-       end)) and
+      [.artifacts[] | "\(.os)/\(.arch)"] as $have
+      | $rules.known[.name] as $known
+      | $known != null
+        and ($have | length) > 0
+        and ($have | length) == ($have | unique | length)
+        and (if "\(.name)-\(.version)" == $new
+             then ($have | sort) == ($rules.active | sort)
+             else ($have - $known | length == 0) end)) and
     all(.runtimes[].artifacts[];
       (.url | startswith("https://github.com/ckm-php/ckm-dev/releases/download/"))) and
     ($new == "" or any(.runtimes[]; "\(.name)-\(.version)" == $new and ((.notes // "") | length > 0)))
-  ' "$WORK/payload.json" >/dev/null || die "the payload is not sequence $target over exactly $expected, each with its platform set and the new release's notes"
-  # A catalog operation re-signs entries it did not build: each one it keeps
-  # must be the published entry, only its notes free to change.
-  if [[ $CATALOG_ONLY == true ]]; then
-    jq -e --slurpfile base "$base_payload" '
-      def key: "\(.name)-\(.version)";
-      def core: {name, version, license, artifacts};
-      ([$base[0].runtimes[] | {key: key, value: core}] | from_entries) as $old
-      | all(.runtimes[]; $old[key] == null or $old[key] == core)
-    ' "$WORK/payload.json" >/dev/null ||
-      die 'a kept runtime differs from the published catalog in its name, version, licence or artifacts; stop and check its release'
-  fi
+  ' "$WORK/payload.json" >/dev/null || die "the payload is not sequence $target over exactly $expected, the new release with exactly the active platforms and every other with one or more known ones, and the new release's notes"
+  # Every job re-signs entries it did not build: each one it keeps must be
+  # the published entry, only its notes free to change. So a kept release
+  # keeps the archives it was published with (D37).
+  jq -e --slurpfile base "$base_payload" '
+    def key: "\(.name)-\(.version)";
+    def core: {name, version, license, artifacts};
+    ([$base[0].runtimes[] | {key: key, value: core}] | from_entries) as $old
+    | all(.runtimes[]; $old[key] == null or $old[key] == core)
+  ' "$WORK/payload.json" >/dev/null ||
+    die 'a kept runtime differs from the published catalog in its name, version, licence or artifacts; stop and check its release'
   "$CK" assets verify --payload "$WORK/payload.json" --releases "$WORK/releases" >&2 || die 'ck-release assets verify failed'
   sha=$(sha256_of "$WORK/payload.json")
   baseline=$(sha256_of "$served")
@@ -1845,6 +1940,8 @@ options:
                   publish request no run carries yet, once anything is
                   published, and once a catalog operation is signed)
 
+A new runtime release holds exactly the active platforms of
+catalog/platforms.json; releases already in the catalog keep theirs.
 The same command resumes a job at any phase. State: ~/ck-release-work/jobs/.
 EOF
 }
@@ -1970,6 +2067,12 @@ main() {
     need gh jq git sha256sum od awk sed mktemp flock
   else
     need gh jq git cargo sha256sum cmp openssl od awk mktemp flock
+  fi
+  # A missing or broken catalog/platforms.json refuses every job here, before
+  # anything is read from GitHub or dispatched.
+  bash build/platforms.sh active >/dev/null || die 'cannot read catalog/platforms.json (build/platforms.sh active)'
+  if [[ $KIND =~ ^(php|nginx|mysql)$ ]]; then
+    PLATFORMS=$(runtime_platforms "$KIND")
   fi
   configure_job
   lock_job

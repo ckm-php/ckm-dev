@@ -3,7 +3,13 @@
 #   - release-check.sh accepts only a clean, successful "PHP build" dispatch
 #     on main at the publish run's own commit (fixtures/release-check/).
 #   - release-set.sh lays out and checks the release set that gets published:
-#     both platforms per version, nothing extra, and exact SHA256SUMS.
+#     exactly the active platforms per version (catalog/platforms.json, D37),
+#     nothing extra, and exact SHA256SUMS.
+#   - release-drafts.sh publishes by draft ID and names only the platforms its
+#     set holds.
+#   - build/nginx/check-release.sh accepts exactly the active Nginx platforms,
+#     and build/mysql/check-release.sh only Linux x86_64; both fail closed on
+#     an unreadable switch (Linux only, as on their runners).
 #
 # Usage: build/php/tests/release-check-selftest.sh
 
@@ -115,7 +121,22 @@ t_check "a malformed run id is refused" . . "the run id is not a number" 'RUN_ID
 t_check "a publish run off main is refused" . . "this workflow's ref is \"refs/heads/other\"" \
   GITHUB_REF=refs/heads/other
 
-# release-set.sh, on synthetic archives (their contents are never read).
+# release-set.sh, on synthetic archives (their contents are never read). It
+# runs in temporary copies of the tree, each with its own
+# catalog/platforms.json (D37): Linux only, then Linux and macOS.
+
+# t_tree <dir> <active OSes as a JSON array>: a copy of what release-set.sh
+# and its planner read, with its own switch.
+t_tree() {
+  mkdir -p "$1/build/php" "$1/catalog"
+  cp "$PHP_DIR/release-set.sh" "$PHP_DIR/plan-matrix.sh" "$1/build/php/"
+  cp -R "$PHP_DIR/lib" "$1/build/php/lib"
+  cp "$PHP_DIR/../platforms.sh" "$1/build/"
+  cp "$PHP_DIR/../../catalog/php-lines.json" "$PHP_DIR/../../catalog/sources.lock.json" "$1/catalog/"
+  printf '{"schema": 1, "active": %s}\n' "$2" >"$1/catalog/platforms.json"
+}
+t_tree "$T_ROOT/tree-linux" '["linux"]'
+t_tree "$T_ROOT/tree-both" '["linux", "macos"]'
 
 # t_artifact <dir> <os> <version>: writes one php-<os>-<line> artifact's
 # archive and descriptor into <dir>, as the payload job's merged download
@@ -139,27 +160,31 @@ t_artifact() {
     >"$dir/$stem.json"
 }
 
-# t_release_artifacts <dir>: every publishable line on both platforms.
+# t_release_artifacts <dir> <os...>: every publishable line on those OSes.
 t_release_artifacts() {
-  local version
+  local dir=$1 version os
+  shift
   for version in "$T_V82" "$T_V83" "$T_V84" "$T_V85"; do
-    t_artifact "$1" linux "$version"
-    t_artifact "$1" macos "$version"
+    for os in "$@"; do
+      t_artifact "$dir" "$os" "$version"
+    done
   done
 }
 
-# t_artifacts <dir>: every line, including CI-only 7.4, for partial test builds.
+# t_artifacts <dir>: every line on both OSes, including CI-only 7.4, for
+# partial test builds.
 t_artifacts() {
   t_artifact "$1" linux "$T_V74"
   t_artifact "$1" macos "$T_V74"
-  t_release_artifacts "$1"
+  t_release_artifacts "$1" linux macos
 }
 
-# t_set <what> <expected reason, or empty> <release-set.sh args...>
+# t_set <what> <expected reason, or empty> <release-set.sh args...>: runs the
+# release-set.sh of the tree in $T_TREE.
 t_set() {
   local what=$1 reason=$2 status=0
   shift 2
-  bash "$PHP_DIR/release-set.sh" "$@" >"$T_ROOT/stdout" 2>"$T_ROOT/stderr" || status=$?
+  bash "$T_TREE/build/php/release-set.sh" "$@" >"$T_ROOT/stdout" 2>"$T_ROOT/stderr" || status=$?
   if [ -z "$reason" ]; then
     [ "$status" -eq 0 ] || t_fail "$what: refused (exit $status)"
   else
@@ -169,68 +194,81 @@ t_set() {
   t_ok "$what"
 }
 
-t_release_artifacts "$T_ROOT/a-good"
-t_set "a full set of artifacts is laid out" "" "$T_ROOT/a-good" "$T_ROOT/set"
+# Linux only.
+T_TREE=$T_ROOT/tree-linux
+t_release_artifacts "$T_ROOT/a-good" linux
+t_set "a full Linux-only set of artifacts is laid out" "" "$T_ROOT/a-good" "$T_ROOT/set"
 t_sums=$(cat "$T_ROOT/set/php-$T_V85/SHA256SUMS")
 t_expected=$(
   cd "$T_ROOT/set/php-$T_V85" &&
-    { sha256sum "php-$T_V85-linux-x86_64.tar.gz" "php-$T_V85-macos-aarch64.tar.gz" 2>/dev/null ||
-      shasum -a 256 "php-$T_V85-linux-x86_64.tar.gz" "php-$T_V85-macos-aarch64.tar.gz"; }
+    { sha256sum "php-$T_V85-linux-x86_64.tar.gz" 2>/dev/null ||
+      shasum -a 256 "php-$T_V85-linux-x86_64.tar.gz"; }
 )
 [ "$t_sums" = "$t_expected" ] || t_fail "SHA256SUMS is not what sha256sum writes"
-[ "$(find "$T_ROOT/set" -type f | wc -l)" -eq 20 ] || t_fail "the set does not hold 20 files"
-t_ok "SHA256SUMS is sha256sum's text form, in name order"
+[ "$(find "$T_ROOT/set" -type f | wc -l)" -eq 12 ] || t_fail "the set does not hold 12 files"
+t_ok "SHA256SUMS is sha256sum's text form, and the set holds Linux archives only"
 t_set "the laid-out set passes --check" "" --check "$T_ROOT/set"
 
 # A clean dispatch records its exact scope, so the first catalog can hold
 # 8.5 alone while later ones can hold more.
 t_artifact "$T_ROOT/a-scope" linux "$T_V85"
-t_artifact "$T_ROOT/a-scope" macos "$T_V85"
-t_set "a recorded 8.5-only publish scope is laid out" "" --scope '8.5' 'linux macos' \
+t_set "a recorded 8.5-only Linux publish scope is laid out" "" --scope '8.5' 'linux' \
   "$T_ROOT/a-scope" "$T_ROOT/set-scope"
-t_set "the scoped set passes --check" "" --scope '8.5' 'linux macos' --check "$T_ROOT/set-scope"
-[ "$(find "$T_ROOT/set-scope" -type f | wc -l)" -eq 5 ] ||
-  t_fail "the scoped set does not hold five files"
-t_ok "the scoped set holds only 8.5's two platforms, descriptors and SHA256SUMS"
-t_set "a scope refuses an extra publishable line" "not an expected release in the clean 8.5 on linux macos plan" \
-  --scope '8.5' 'linux macos' --check "$T_ROOT/set"
+t_set "the Linux-only scoped set passes --check" "" --scope '8.5' 'linux' --check "$T_ROOT/set-scope"
+[ "$(find "$T_ROOT/set-scope" -type f | wc -l)" -eq 3 ] ||
+  t_fail "the scoped set does not hold three files"
+t_ok "the scoped set holds only 8.5's Linux archive, its descriptor and SHA256SUMS"
+t_set "a scope refuses an extra publishable line" "not an expected release in the clean 8.5 on linux plan" \
+  --scope '8.5' 'linux' --check "$T_ROOT/set"
 t_set "a scope requires every line it names" "has no php-$T_V82 release folder" \
-  --scope '8.2 8.5' 'linux macos' --check "$T_ROOT/set-scope"
+  --scope '8.2 8.5' 'linux' --check "$T_ROOT/set-scope"
 t_set "a clean scope refuses a CI-only line" "clean build cannot include a CI-only PHP line" \
-  --scope '7.4' 'linux macos' --check "$T_ROOT/set-scope"
+  --scope '7.4' 'linux' --check "$T_ROOT/set-scope"
+t_set "a clean scope refuses a paused OS" "paused: macos" \
+  --scope '8.5' 'linux macos' --check "$T_ROOT/set-scope"
 
-t_release_artifacts "$T_ROOT/a-ci-only"
-t_artifact "$T_ROOT/a-ci-only" linux "$T_V74"
-t_artifact "$T_ROOT/a-ci-only" macos "$T_V74"
+t_artifacts "$T_ROOT/a-ci-only"
 t_set "a CI-only line is refused in a publish set" "not an expected release in the release plan" \
   "$T_ROOT/a-ci-only" "$T_ROOT/set-ci-only"
-t_set "--allow-partial accepts the same smoke artifacts" "" --allow-partial \
+t_set "--allow-partial accepts the same smoke artifacts, paused OS included" "" --allow-partial \
   "$T_ROOT/a-ci-only" "$T_ROOT/set-smoke"
 
-t_artifact "$T_ROOT/a-linux" linux "$T_V85"
-t_set "a version without its macOS archive is refused" "has no macos-aarch64 archive" \
-  "$T_ROOT/a-linux" "$T_ROOT/set-linux"
-t_set "--allow-partial accepts it for a test build" "" --allow-partial \
-  "$T_ROOT/a-linux" "$T_ROOT/set-partial"
+t_release_artifacts "$T_ROOT/a-stray" linux
+t_artifact "$T_ROOT/a-stray" macos "$T_V85"
+t_set "a stray macOS archive is refused" \
+  "php-$T_V85-macos-aarch64.tar.gz is for macos-aarch64, which the release plan does not include" \
+  "$T_ROOT/a-stray" "$T_ROOT/set-stray-macos"
+t_artifact "$T_ROOT/a-stray-scope" linux "$T_V85"
+t_artifact "$T_ROOT/a-stray-scope" macos "$T_V85"
+t_set "a stray macOS archive is refused in a Linux scope" "which the clean 8.5 on linux plan does not include" \
+  --scope '8.5' 'linux' "$T_ROOT/a-stray-scope" "$T_ROOT/set-stray-scope"
+cp -R "$T_ROOT/set-scope" "$T_ROOT/set-stray-check"
+t_artifact "$T_ROOT/set-stray-check/php-$T_V85" macos "$T_V85"
+t_set "--check refuses a stray macOS archive" "holds 5 entries, expected 3" \
+  --scope '8.5' 'linux' --check "$T_ROOT/set-stray-check"
 
-t_release_artifacts "$T_ROOT/a-extra"
+t_artifact "$T_ROOT/a-macos" macos "$T_V85"
+t_set "--allow-partial accepts a macOS-only test build" "" --allow-partial \
+  "$T_ROOT/a-macos" "$T_ROOT/set-macos"
+
+t_release_artifacts "$T_ROOT/a-extra" linux
 printf 'x\n' >"$T_ROOT/a-extra/notes.txt"
 t_set "an extra file in an artifact is refused" "is neither an archive nor a descriptor" \
   "$T_ROOT/a-extra" "$T_ROOT/set-extra"
 
-t_release_artifacts "$T_ROOT/a-wrong"
-printf 'changed\n' >>"$T_ROOT/a-wrong/php-$T_V85-macos-aarch64.tar.gz"
+t_release_artifacts "$T_ROOT/a-wrong" linux
+printf 'changed\n' >>"$T_ROOT/a-wrong/php-$T_V85-linux-x86_64.tar.gz"
 t_set "an archive that differs from its descriptor is refused" "does not describe" \
   "$T_ROOT/a-wrong" "$T_ROOT/set-wrong"
 
-t_release_artifacts "$T_ROOT/a-alone"
+t_release_artifacts "$T_ROOT/a-alone" linux
 rm "$T_ROOT/a-alone/php-$T_V85-linux-x86_64.json"
 t_set "an archive without its descriptor is refused" "has no descriptor" \
   "$T_ROOT/a-alone" "$T_ROOT/set-alone"
 
-t_release_artifacts "$T_ROOT/a-other"
-jq '.version = "8.5.13-ck99"' "$T_ROOT/a-other/php-$T_V85-macos-aarch64.json" >"$T_ROOT/other.json"
-mv "$T_ROOT/other.json" "$T_ROOT/a-other/php-$T_V85-macos-aarch64.json"
+t_release_artifacts "$T_ROOT/a-other" linux
+jq '.version = "8.5.13-ck99"' "$T_ROOT/a-other/php-$T_V85-linux-x86_64.json" >"$T_ROOT/other.json"
+mv "$T_ROOT/other.json" "$T_ROOT/a-other/php-$T_V85-linux-x86_64.json"
 t_set "a descriptor for another version is refused" "does not describe" \
   "$T_ROOT/a-other" "$T_ROOT/set-other"
 
@@ -241,7 +279,34 @@ t_set "--check refuses SHA256SUMS with CRLF line ends" "SHA256SUMS is not exactl
 
 cp -R "$T_ROOT/set" "$T_ROOT/set-stray"
 printf 'x\n' >"$T_ROOT/set-stray/php-$T_V85/.hidden"
-t_set "--check refuses a stray file" "holds 6 entries, expected 5" --check "$T_ROOT/set-stray"
+t_set "--check refuses a stray file" "holds 4 entries, expected 3" --check "$T_ROOT/set-stray"
+
+# Linux and macOS: the two-OS path still works.
+T_TREE=$T_ROOT/tree-both
+t_release_artifacts "$T_ROOT/b-good" linux macos
+t_set "with macOS active, a full two-OS set is laid out" "" "$T_ROOT/b-good" "$T_ROOT/set-both"
+t_sums=$(cat "$T_ROOT/set-both/php-$T_V85/SHA256SUMS")
+t_expected=$(
+  cd "$T_ROOT/set-both/php-$T_V85" &&
+    { sha256sum "php-$T_V85-linux-x86_64.tar.gz" "php-$T_V85-macos-aarch64.tar.gz" 2>/dev/null ||
+      shasum -a 256 "php-$T_V85-linux-x86_64.tar.gz" "php-$T_V85-macos-aarch64.tar.gz"; }
+)
+[ "$t_sums" = "$t_expected" ] || t_fail "the two-OS SHA256SUMS is not what sha256sum writes"
+[ "$(find "$T_ROOT/set-both" -type f | wc -l)" -eq 20 ] || t_fail "the two-OS set does not hold 20 files"
+t_ok "the two-OS SHA256SUMS lists both archives in name order"
+t_artifact "$T_ROOT/b-scope" linux "$T_V85"
+t_artifact "$T_ROOT/b-scope" macos "$T_V85"
+t_set "with macOS active, an 8.5 scope on both OSes is laid out" "" --scope '8.5' 'linux macos' \
+  "$T_ROOT/b-scope" "$T_ROOT/set-scope-both"
+[ "$(find "$T_ROOT/set-scope-both" -type f | wc -l)" -eq 5 ] ||
+  t_fail "the two-OS scoped set does not hold five files"
+t_set "with macOS active, a Linux-only clean scope is refused" "needs every active platform" \
+  --scope '8.5' 'linux' --check "$T_ROOT/set-scope"
+t_artifact "$T_ROOT/b-linux" linux "$T_V85"
+t_set "with macOS active, a version without its macOS archive is refused" "has no macos-aarch64 archive" \
+  "$T_ROOT/b-linux" "$T_ROOT/set-b-linux"
+t_set "--allow-partial accepts it for a test build" "" --allow-partial \
+  "$T_ROOT/b-linux" "$T_ROOT/set-partial"
 
 # A draft's REST tag can differ from the tag that will be created on publish.
 # The fake API rejects requests that use anything other than the recorded ID.
@@ -328,6 +393,9 @@ printf '[]\n' >"$T_ROOT/releases.json"
 
 t_draft create || t_fail "create an untagged draft by ID"
 grep -qx 42 "$RUNNER_TEMP/release-ids/$T_TAG" || t_fail "no recorded draft ID"
+[ "$(head -n 1 "$RUNNER_TEMP/notes-$T_TAG.md")" = "PHP $T_V85 for Linux x86_64, built by CK Dev's CI." ] ||
+  t_fail "the release text does not name only Linux"
+t_ok "a Linux-only set's release text names Linux only"
 t_draft upload || t_fail "upload to the untagged draft by ID"
 t_draft verify-assets || t_fail "download from the untagged draft and verify by ID"
 t_draft publish || t_fail "publish the untagged draft by ID"
@@ -378,5 +446,105 @@ t_draft report || t_fail "could not report a leftover draft"
 grep -q "Draft 42 for $T_TAG remains" "$T_ROOT/stdout" || t_fail "no leftover draft guidance"
 if grep -Eq -- '--method (PATCH|DELETE|POST)' "$T_ROOT/api-calls"; then t_fail "report mutated a release"; fi
 t_ok "failure reporting distinguishes published releases and drafts without mutating either"
+
+# A two-OS set names both, in a fresh runner folder.
+export RUNNER_TEMP="$T_ROOT/runner-both"
+mkdir -p "$RUNNER_TEMP/release-set"
+cp -R "$T_ROOT/set-scope-both/$T_TAG" "$RUNNER_TEMP/release-set/"
+t_draft create || t_fail "create a two-OS draft"
+[ "$(head -n 1 "$RUNNER_TEMP/notes-$T_TAG.md")" = \
+  "PHP $T_V85 for Linux x86_64 and macOS on Apple Silicon, built by CK Dev's CI." ] ||
+  t_fail "the release text does not name both platforms"
+t_ok "a two-OS set's release text names both platforms"
+
+# build/nginx/check-release.sh and build/mysql/check-release.sh, in temporary
+# copies with their own switch. A stub stands in for ck-release and records
+# that the payload check was reached.
+T_NGINX_TAG="nginx-$(cat "$PHP_DIR/../nginx/version")"
+T_MYSQL_TAG="mysql-$(cat "$PHP_DIR/../mysql/version")"
+
+# t_nginx_tree <dir> <switch file contents>: a copy holding both checks.
+t_nginx_tree() {
+  mkdir -p "$1/build/nginx" "$1/build/mysql" "$1/build/php" "$1/catalog"
+  cp "$PHP_DIR/../nginx/check-release.sh" "$PHP_DIR/../nginx/version" "$1/build/nginx/"
+  cp "$PHP_DIR/../mysql/check-release.sh" "$PHP_DIR/../mysql/version" "$1/build/mysql/"
+  cp -R "$PHP_DIR/lib" "$1/build/php/lib"
+  cp "$PHP_DIR/../platforms.sh" "$1/build/"
+  printf '%s\n' "$2" >"$1/catalog/platforms.json"
+}
+
+# t_mysql_set <dir>: a MySQL release set with its one Linux archive.
+t_mysql_set() {
+  local dir=$1/$T_MYSQL_TAG stem=$T_MYSQL_TAG-linux-x86_64
+  mkdir -p "$dir"
+  printf 'mysql for linux\n' >"$dir/$stem.tar.gz"
+  printf '{}\n' >"$dir/$stem.json"
+  (cd "$dir" && sha256sum "$stem.tar.gz" >SHA256SUMS)
+}
+
+# t_nginx_set <dir> <platform...>: a release set with those archives, their
+# descriptors and SHA256SUMS in the given order.
+t_nginx_set() {
+  local dir=$1/$T_NGINX_TAG platform archives=()
+  shift
+  mkdir -p "$dir"
+  for platform in "$@"; do
+    printf 'nginx for %s\n' "$platform" >"$dir/$T_NGINX_TAG-$platform.tar.gz"
+    printf '{}\n' >"$dir/$T_NGINX_TAG-$platform.json"
+    archives+=("$T_NGINX_TAG-$platform.tar.gz")
+  done
+  (cd "$dir" && sha256sum "${archives[@]}" >SHA256SUMS)
+}
+
+# t_nginx <what> <tree> <set> <expected reason, or empty> [runtime]
+t_nginx() {
+  local what=$1 tree=$2 set=$3 reason=$4 runtime=${5:-nginx} status=0
+  : >"$T_ROOT/ck-release-calls"
+  CK_RELEASE_BIN="$T_ROOT/bin/ck-release" bash "$tree/build/$runtime/check-release.sh" "$set" \
+    >"$T_ROOT/stdout" 2>"$T_ROOT/stderr" || status=$?
+  if [ -z "$reason" ]; then
+    [ "$status" -eq 0 ] || t_fail "$what: refused (exit $status)"
+    grep -qx 'payload build' "$T_ROOT/ck-release-calls" || t_fail "$what: the payload check did not run"
+  else
+    [ "$status" -eq 1 ] || t_fail "$what: exit $status, expected 1"
+    grep -qF -- "$reason" "$T_ROOT/stderr" || t_fail "$what: the reason does not name \"$reason\""
+    [ ! -s "$T_ROOT/ck-release-calls" ] || t_fail "$what: reached the payload check"
+  fi
+  t_ok "$what"
+}
+
+# The check uses GNU find and date, as on its Linux runners.
+if [ "$(uname -s)" = Linux ]; then
+  mkdir -p "$T_ROOT/bin"
+  # shellcheck disable=SC2016 # the stub expands these itself
+  printf '#!/bin/sh\necho "$1 $2" >>"$CK_STUB_CALLS"\n' >"$T_ROOT/bin/ck-release"
+  chmod +x "$T_ROOT/bin/ck-release"
+  export CK_STUB_CALLS="$T_ROOT/ck-release-calls"
+  t_nginx_tree "$T_ROOT/nginx-linux" '{"schema": 1, "active": ["linux"]}'
+  t_nginx_tree "$T_ROOT/nginx-both" '{"schema": 1, "active": ["linux", "macos"]}'
+  t_nginx_tree "$T_ROOT/nginx-bad" '{"schema": 1, "active": []}'
+  t_nginx_set "$T_ROOT/nginx-set-linux" linux-x86_64
+  t_nginx_set "$T_ROOT/nginx-set-both" linux-x86_64 macos-aarch64
+  t_nginx "a Linux-only Nginx set passes under a Linux-only switch" \
+    "$T_ROOT/nginx-linux" "$T_ROOT/nginx-set-linux" ""
+  t_nginx "a stray macOS Nginx archive is refused under a Linux-only switch" \
+    "$T_ROOT/nginx-linux" "$T_ROOT/nginx-set-both" "unexpected files for $T_NGINX_TAG"
+  t_nginx "a two-OS Nginx set passes with macOS active" \
+    "$T_ROOT/nginx-both" "$T_ROOT/nginx-set-both" ""
+  t_nginx "an unreadable switch refuses the Nginx set" \
+    "$T_ROOT/nginx-bad" "$T_ROOT/nginx-set-linux" "cannot read the active Nginx platforms"
+  t_nginx_tree "$T_ROOT/nginx-macos" '{"schema": 1, "active": ["macos"]}'
+  t_mysql_set "$T_ROOT/mysql-set"
+  t_nginx "the MySQL set passes under a Linux-only switch" \
+    "$T_ROOT/nginx-linux" "$T_ROOT/mysql-set" "" mysql
+  t_nginx "the MySQL set passes with macOS active too" \
+    "$T_ROOT/nginx-both" "$T_ROOT/mysql-set" "" mysql
+  t_nginx "a switch without Linux refuses the MySQL set" \
+    "$T_ROOT/nginx-macos" "$T_ROOT/mysql-set" "cannot read the active MySQL platforms" mysql
+  t_nginx "an unreadable switch refuses the MySQL set" \
+    "$T_ROOT/nginx-bad" "$T_ROOT/mysql-set" "cannot read the active MySQL platforms" mysql
+else
+  printf 'skip - the Nginx release check runs on Linux only\n'
+fi
 
 printf 'release-check-selftest: %d checks passed\n' "$T_PASSED"

@@ -210,12 +210,25 @@ php_version() { # <line>
   fail "no PHP version for line $1"
 }
 
-# One release folder, with the platform set the runtime ships: two archives,
-# or MySQL's one (D26). The bytes depend only on the tag and platform, so a
-# candidate and its published release are the same files.
+# The platforms a tag's release holds: $FAKE/platforms/<tag> when the test
+# wrote one (the old two-archive tags), else MySQL's Linux, else the new
+# builds' set. Kept in step with tag_platforms in the test.
+tag_platforms() { # <tag>
+  if [[ -f $FAKE/platforms/$1 ]]; then
+    cat "$FAKE/platforms/$1"
+  elif [[ $1 == mysql-* ]]; then
+    echo linux-x86_64
+  else
+    echo "${FAKE_NEW_PLATFORMS:-linux-x86_64}"
+  fi
+}
+
+# One release folder with the tag's platforms. The bytes depend only on the
+# tag and platform, so a candidate and its published release are the same
+# files.
 materialize() { # <dest> <tag> [archives]
-  local dest=$1 tag=$2 only=${3:-} platforms='linux-x86_64 macos-aarch64' p stem
-  case $tag in mysql-*) platforms='linux-x86_64' ;; esac
+  local dest=$1 tag=$2 only=${3:-} platforms p stem
+  platforms=$(tag_platforms "$tag")
   mkdir -p "$dest"
   for p in $platforms; do
     stem="$tag-$p"
@@ -224,7 +237,10 @@ materialize() { # <dest> <tag> [archives]
       printf '{"file":"%s.tar.gz"}\n' "$stem" >"$dest/$stem.json"
     fi
   done
-  if [[ -z $only ]]; then
+  # A tag the test empties holds no archive, only an empty SHA256SUMS.
+  if [[ -z $only && -z $platforms ]]; then
+    : >"$dest/SHA256SUMS"
+  elif [[ -z $only ]]; then
     (cd "$dest" && sha256sum -- *.tar.gz >SHA256SUMS)
   fi
 }
@@ -650,6 +666,9 @@ case "$1 ${2:-}" in
       for f in "$dir"/*.tar.gz; do
         platform=$(basename "$f" .tar.gz)
         platform=${platform#"$tag"-}
+        if [[ " ${FAKE_PAYLOAD_DROP:-} " == *" $tag-$platform "* ]]; then
+          continue
+        fi
         artifacts=$(jq -c --arg os "${platform%-*}" --arg arch "${platform##*-}" --arg tag "$tag" \
           --arg sha "$(sha256sum <"$f" | cut -d' ' -f1)" '. + [{os: $os, arch: $arch,
             url: "https://github.com/ckm-php/ckm-dev/releases/download/\($tag)/\($tag)-\($os)-\($arch).tar.gz",
@@ -696,11 +715,27 @@ STUB
   chmod +x "$repo/target/debug/ck-release"
 }
 
+# The fake gh's tag_platforms: what the release of <tag> holds.
+tag_platforms() { # <tag>
+  if [[ -f $FAKE/platforms/$1 ]]; then
+    cat "$FAKE/platforms/$1"
+  elif [[ $1 == mysql-* ]]; then
+    echo linux-x86_64
+  else
+    echo "${FAKE_NEW_PLATFORMS:-linux-x86_64}"
+  fi
+}
+
+# The switch, catalog/platforms.json, in the sandbox checkout.
+set_active() { # <JSON array of OS ids>
+  printf '{"schema":1,"active":%s}\n' "$1" >"$repo/catalog/platforms.json"
+}
+
 # The catalog entry the fake payload build makes for <tag>, without notes:
 # a kept entry must match it exactly.
 fake_entry() { # <tag>
-  local tag=$1 platforms='linux-x86_64 macos-aarch64' p sha artifacts='[]'
-  case $tag in mysql-*) platforms='linux-x86_64' ;; esac
+  local tag=$1 platforms p sha artifacts='[]'
+  platforms=$(tag_platforms "$tag")
   for p in $platforms; do
     sha=$(printf 'fake archive %s %s\n' "$tag" "$p" | sha256sum | cut -d' ' -f1)
     artifacts=$(jq -c --arg os "${p%-*}" --arg arch "${p##*-}" --arg tag "$tag" --arg sha "$sha" \
@@ -732,7 +767,7 @@ write_baseline() {
 
 reset() {
   rm -rf -- "$state" "$repo" "$FAKE" "$work/home/.ck-dev-keys"
-  mkdir -p "$state" "$FAKE/tags" "$FAKE/assets" "$repo/catalog/notes" "$repo/build/php" \
+  mkdir -p "$state" "$FAKE/tags" "$FAKE/assets" "$FAKE/platforms" "$repo/catalog/notes" "$repo/build/php" \
     "$repo/build/nginx" "$repo/build/mysql" "$repo/target/debug" "$repo/crates/ck-core/src/catalog"
   cp "$REPO_ROOT/release.sh" "$repo/release.sh"
   # The real files, so the version and MIN_SEQUENCE are read from their real
@@ -740,6 +775,12 @@ reset() {
   sed -E "s/^version = \"[^\"]*\"$/version = \"$FAKE_APP_VERSION\"/" "$REPO_ROOT/Cargo.toml" >"$repo/Cargo.toml"
   cp "$REPO_ROOT/crates/ck-core/src/catalog/trust.rs" "$repo/crates/ck-core/src/catalog/trust.rs"
   cp "$REPO_ROOT/build/php/plan-matrix.sh" "$repo/build/php/"
+  cp "$REPO_ROOT/build/platforms.sh" "$repo/build/"
+  # Today's switch (D37): Linux only. The tags published before it keep
+  # their two archives, so every scenario signs a mixed catalog.
+  set_active '["linux"]'
+  printf 'linux-x86_64 macos-aarch64\n' >"$FAKE/platforms/php-8.5.13-ck1"
+  printf 'linux-x86_64 macos-aarch64\n' >"$FAKE/platforms/nginx-1.30.8-ck1"
   cp -R "$REPO_ROOT/build/php/lib" "$repo/build/php/lib"
   cp "$REPO_ROOT/catalog/php-lines.json" "$REPO_ROOT/catalog/sources.lock.json" "$repo/catalog/"
   cp "$REPO_ROOT/catalog/notes/README.md" "$repo/catalog/notes/"
@@ -764,10 +805,10 @@ reset() {
     FAKE_VIEW_SHA FAKE_CREATED_AT FAKE_KILL_AFTER_DISPATCH FAKE_DISPATCH_FAIL \
     FAKE_DUP_DISPATCH FAKE_STRANGER_DISPATCH FAKE_WORKFLOW_NOISE FAKE_EXTRA_FOLDER \
     FAKE_PUBLISH_DRAFT FAKE_UPLOAD_FAIL_ONCE FAKE_ATTEST_FAIL FAKE_NOTES_BAD \
-    FAKE_PAYLOAD_FAIL FAKE_PAYLOAD_WRONG FAKE_ASSETS_FAIL GH_ENV_JSON FAKE_DISPATCH_AT \
+    FAKE_PAYLOAD_FAIL FAKE_PAYLOAD_WRONG FAKE_PAYLOAD_DROP FAKE_ASSETS_FAIL GH_ENV_JSON FAKE_DISPATCH_AT \
     CK_RELEASE_MAX_POLLS FAKE_DESKTOP_DEB FAKE_DESKTOP_INSTALL FAKE_DESKTOP_DRAFT_JOB \
     FAKE_DRAFT_OTHER_DEB FAKE_DRAFT_BAD_SUMS FAKE_DRAFT_EXTRA_ASSET FAKE_DRAFT_DECOY \
-    FAKE_DRAFT_NOT_DRAFT FAKE_ARTIFACT_EXTRA
+    FAKE_DRAFT_NOT_DRAFT FAKE_ARTIFACT_EXTRA FAKE_NEW_PLATFORMS
 }
 
 # The owner's passphrase-free default key A (D28): a throwaway key, so the
@@ -893,7 +934,7 @@ assert_contains "CI is checked at main's head" "$(cat "$FAKE/gh.log.raw")" \
   "run list -R ckm-php/ckm-dev --workflow ci.yml --branch main --event push"
 nonce=$(jstate php-8.5 .build_nonce)
 assert_contains "the clean build carries the line, the OSes and the request" "$(gh_log)" \
-  "workflow run php-build.yml -R ckm-php/ckm-dev --ref main -f clean=true -f lines=8.5 -f oses=linux macos -f request=$nonce"
+  "workflow run php-build.yml -R ckm-php/ckm-dev --ref main -f clean=true -f lines=8.5 -f oses=linux -f request=$nonce"
 build_run=$(jstate php-8.5 .build_run_id)
 assert_contains "the candidate comes from the recorded build" "$(gh_log)" "run download $build_run -n release-set"
 assert_contains "the publish gets that build and commit" "$(gh_log)" \
@@ -911,6 +952,10 @@ assert_equals "the new runtime carries its notes" \
 assert_equals "the payload is the whole set at the next sequence" \
   "$(jq -r .sequence "$repo/catalog/payload-v1.json") $(payload_runtimes)" \
   "3 nginx-1.30.8-ck1,php-8.5.13-ck1,$PHP_TAG"
+assert_equals "a mixed catalog: the old tags keep two archives, the new one holds Linux only" \
+  "$(jq -r '[.runtimes[] | "\(.name)-\(.version)=\([.artifacts[] | .os] | sort | join("+"))"] | sort | join(" ")' \
+    "$repo/catalog/payload-v1.json")" \
+  "nginx-1.30.8-ck1=linux+macos php-8.5.13-ck1=linux+macos $PHP_TAG=linux"
 assert_contains "the default key signs" "$OUT" 'signing with the default key A (D28)'
 assert_contains "the signed catalog is uploaded" "$(gh_log)" 'release upload catalog-v1'
 assert_equals "GitHub serves the signed catalog" "$(cmp -s "$FAKE/served.json" "$repo/catalog/catalog-v1.json" && echo same)" same
@@ -942,7 +987,7 @@ assert_contains "the nginx build carries only the request" "$(gh_log)" \
   "workflow run nginx-build.yml -R ckm-php/ckm-dev --ref main -f request="
 assert_contains "nginx's candidate is named by run attempt" "$(gh_log)" "-n nginx-release-set-1"
 assert_contains "the new nginx attests against nginx-publish" "$(gh_log)" \
-  "attest $NGINX_TAG-macos-aarch64.tar.gz ckm-php/ckm-dev/.github/workflows/nginx-publish.yml"
+  "attest $NGINX_TAG-linux-x86_64.tar.gz ckm-php/ckm-dev/.github/workflows/nginx-publish.yml"
 assert_equals "the nginx payload holds the whole set" "$(payload_runtimes)" \
   "nginx-1.30.8-ck1,$NGINX_TAG,php-8.5.13-ck1"
 assert_contains "green banner" "$OUT" 'CATALOG CHECK GREEN.'
@@ -956,6 +1001,120 @@ assert_equals "five archives attest in the mysql set" "$(log_count 'attest ')" 5
 assert_equals "every attestation check requires the main ref" "$(log_count '.yml refs/heads/main')" 5
 assert_equals "the mysql payload holds the whole set" "$(payload_runtimes)" \
   "$MYSQL_TAG,nginx-1.30.8-ck1,php-8.5.13-ck1"
+
+# --- The platform switch (D37). A new release holds exactly the active
+# platforms; a release already in the catalog keeps the archives it was
+# published with: one or more, each a platform its runtime is built for, and
+# its entry exactly the published one.
+reset
+printf 'linux-x86_64 macos-aarch64\n' >"$FAKE/platforms/$PHP_TAG"
+must_refuse "a candidate with a stray macOS archive is refused" \
+  'the candidate holds linux-x86_64, macos-aarch64, not exactly the active platforms of catalog/platforms.json: linux-x86_64' \
+  php 8.5 --build-only
+assert_equals "nothing is published from it" "$(log_count 'workflow run php-publish.yml')" 0
+reset
+printf 'macos-aarch64\n' >"$FAKE/platforms/$NGINX_TAG"
+must_refuse "a one-archive candidate of the wrong platform is refused" \
+  'the candidate holds macos-aarch64, not exactly the active platforms' nginx --build-only
+reset
+printf 'linux-x86_64 windows-x86_64\n' >"$FAKE/platforms/$PHP_TAG"
+must_refuse "a candidate with an archive its runtime is not built for is refused" \
+  'the candidate holds linux-x86_64, windows-x86_64, not exactly the active platforms' php 8.5 --build-only
+
+# A kept release whose archives no longer match its published entry is
+# refused before the sign, in a runtime job as in a catalog operation.
+reset
+plant_key
+printf 'macos-aarch64\n' >"$FAKE/platforms/nginx-1.30.8-ck1"
+must_refuse "a kept tag that lost an archive is refused in a php job" \
+  'a kept runtime differs from the published catalog' php 8.5
+assert_equals "the php job holds before the payload" "$(jstate php-8.5 .phase)" catalog-pinned
+assert_equals "nothing is uploaded" "$(log_count 'release upload')" 0
+reset
+plant_key
+: >"$FAKE/platforms/nginx-1.30.8-ck1"
+must_refuse "a kept tag with no archive is refused" 'nginx-1.30.8-ck1 holds no archives' re-sign
+reset
+plant_key
+set_active '["linux","macos"]'
+printf 'linux-x86_64 windows-x86_64\n' >"$FAKE/platforms/php-8.5.13-ck1"
+write_baseline
+must_refuse "a kept tag with an archive its runtime is not built for is refused" \
+  'release php-8.5.13-ck1 holds a windows-x86_64 archive' re-sign
+assert_equals "nothing is uploaded" "$(log_count 'release upload')" 0
+
+# A missing or broken switch refuses before any GitHub call.
+reset
+printf '{"schema":1,"active":[]}\n' >"$repo/catalog/platforms.json"
+must_refuse "an empty switch is refused" 'cannot read catalog/platforms.json' php 8.5
+check "the refusal makes no GitHub call" test ! -s "$FAKE/gh.log.raw"
+check "and starts no job" test ! -e "$state/jobs/php-8.5.json"
+printf 'not json\n' >"$repo/catalog/platforms.json"
+must_refuse "a malformed switch is refused" 'cannot read catalog/platforms.json' nginx
+rm -f -- "$repo/catalog/platforms.json"
+must_refuse "a missing switch refuses a runtime job" 'cannot read catalog/platforms.json' mysql
+must_refuse "and a catalog operation" 'cannot read catalog/platforms.json' re-sign
+check "none of them makes a GitHub call" test ! -s "$FAKE/gh.log.raw"
+
+# Bringing macOS back is the switch edit alone: the two-OS path builds and
+# signs, MySQL stays Linux only, and the Linux-only releases already in the
+# catalog stay valid for a re-sign, a withdraw and the next two-OS release.
+reset
+plant_key
+set_active '["linux","macos"]'
+export FAKE_NEW_PLATFORMS='linux-x86_64 macos-aarch64'
+must_pass "with macOS active, php 8.5 runs to the checked catalog" php 8.5
+assert_contains "the clean build names both OSes" "$(gh_log)" '-f lines=8.5 -f oses=linux macos -f request='
+assert_equals "the new release holds both archives" \
+  "$(jq -r --arg v "${PHP_TAG#php-}" '.runtimes[] | select(.version == $v) | [.artifacts[] | .os] | sort | join("+")' \
+    "$repo/catalog/payload-v1.json")" 'linux+macos'
+reset
+plant_key
+set_active '["linux","macos"]'
+must_pass "with macOS active, mysql still builds Linux only" mysql --build-only
+reset
+plant_key
+set_active '["linux","macos"]'
+must_refuse "with macOS active, a Linux-only candidate is refused" \
+  'the candidate holds linux-x86_64, not exactly the active platforms of catalog/platforms.json: linux-x86_64, macos-aarch64' \
+  php 8.5 --build-only
+# The new release is held to the switch again at the catalog prepare: a
+# two-OS candidate resumed after macOS was paused again is not signed. The
+# publish before it does not recheck the switch, so the release is published
+# and the job stops at the catalog.
+reset
+plant_key
+set_active '["linux","macos"]'
+export FAKE_NEW_PLATFORMS='linux-x86_64 macos-aarch64'
+must_pass "a two-OS candidate is built while macOS is active" php 8.5 --build-only
+set_active '["linux"]'
+must_refuse "resumed under a Linux-only switch, the new release is refused at the catalog" \
+  "release $PHP_TAG holds linux-x86_64, macos-aarch64, not exactly the active platforms of catalog/platforms.json: linux-x86_64" \
+  php 8.5
+assert_equals "nothing is uploaded" "$(log_count 'release upload')" 0
+# linux_only_catalog: both published tags Linux only, as releases built
+# while macOS was paused, and the catalog listing them so.
+linux_only_catalog() {
+  reset
+  plant_key
+  set_active '["linux","macos"]'
+  printf 'linux-x86_64\n' >"$FAKE/platforms/php-8.5.13-ck1"
+  printf 'linux-x86_64\n' >"$FAKE/platforms/nginx-1.30.8-ck1"
+  write_baseline
+}
+linux_only_catalog
+must_pass "with macOS active, a re-sign keeps the Linux-only releases" re-sign
+assert_equals "the re-sign keeps the set" "$(payload_runtimes)" 'nginx-1.30.8-ck1,php-8.5.13-ck1'
+linux_only_catalog
+must_pass "with macOS active, a Linux-only release can be withdrawn" withdraw php 8.5.13-ck1 --last
+assert_equals "the withdraw keeps the other Linux-only release" "$(payload_runtimes)" 'nginx-1.30.8-ck1'
+linux_only_catalog
+export FAKE_NEW_PLATFORMS='linux-x86_64 macos-aarch64'
+must_pass "with macOS active, the next php release carries both archives beside the Linux-only ones" php 8.5
+assert_equals "a mixed catalog: the new release holds both, the kept ones Linux only" \
+  "$(jq -r '[.runtimes[] | "\(.name)-\(.version)=\([.artifacts[] | .os] | sort | join("+"))"] | sort | join(" ")' \
+    "$repo/catalog/payload-v1.json")" \
+  "nginx-1.30.8-ck1=linux php-8.5.13-ck1=linux $PHP_TAG=linux+macos"
 
 # --- A re-sign: no build, no publish; an upload that fails after the
 # automatic sign is retried by the same command, and --restart is refused once
@@ -1041,6 +1200,28 @@ for failure in FAKE_ATTEST_FAIL FAKE_PAYLOAD_FAIL FAKE_PAYLOAD_WRONG FAKE_ASSETS
   assert_equals "$failure: the job holds before the payload" "$(jstate php-8.5 .phase)" catalog-pinned
   assert_equals "$failure: catalog/payload-v1.json is untouched" "$(payload_sha)" "$before"
 done
+# The payload's own platform rule, behind the release checks: the new entry
+# without an active platform, or a kept entry with no artifact, is never
+# signed; a kept entry that lost one differs from the published catalog.
+payload_drop() { # <what> <expected reason> <archives to drop> <job...>
+  local what=$1 reason=$2 drop=$3 before
+  shift 3
+  reset
+  plant_key
+  before=$(payload_sha)
+  export FAKE_PAYLOAD_DROP=$drop
+  must_refuse "$what" "$reason" "$@"
+  assert_absent "$what: it is not signed" "$(ck_log)" 'sign'
+  assert_absent "$what: or uploaded" "$(gh_log)" 'release upload'
+  assert_equals "$what: catalog/payload-v1.json is untouched" "$(payload_sha)" "$before"
+  unset FAKE_PAYLOAD_DROP
+}
+payload_drop "a new payload entry without its Linux artifact is refused" \
+  'the new release with exactly the active platforms' "$PHP_TAG-linux-x86_64" php 8.5
+payload_drop "a kept payload entry with no artifact is refused" \
+  'every other with one or more known ones' 'php-8.5.13-ck1-linux-x86_64 php-8.5.13-ck1-macos-aarch64' re-sign
+payload_drop "a kept payload entry without one of its artifacts is refused" \
+  'a kept runtime differs from the published catalog' php-8.5.13-ck1-linux-x86_64 re-sign
 
 # --- Killed between the dispatch and recording its run, the next command
 # finds the run by its request id and dispatches nothing.
@@ -1101,8 +1282,8 @@ must_pass "php 8.4 builds" php 8.4 --build-only
 must_pass "php 8.5 builds beside it" php 8.5 --build-only
 assert_equals "each line has its own state and tag" \
   "$(jstate php-8.4 .tag) $(jstate php-8.5 .tag)" "$PHP84_TAG $PHP_TAG"
-assert_contains "8.4 was built alone" "$(gh_log)" '-f lines=8.4 -f oses=linux macos'
-assert_contains "8.5 was built alone" "$(gh_log)" '-f lines=8.5 -f oses=linux macos'
+assert_contains "8.4 was built alone" "$(gh_log)" '-f lines=8.4 -f oses=linux -f'
+assert_contains "8.5 was built alone" "$(gh_log)" '-f lines=8.5 -f oses=linux -f'
 plant_key
 must_pass "php 8.5 publishes while 8.4 waits" php 8.5
 assert_equals "8.4 still waits at its candidate" "$(jstate php-8.4 .phase)" candidate-ready

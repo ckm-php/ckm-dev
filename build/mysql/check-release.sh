@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Validate exactly one MySQL release for its one supported platform
-# (D26: Linux only).
+# (D26: Linux only), which this checkout's catalog/platforms.json must list
+# as active (D37).
 
 mysql_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 # shellcheck source=../php/lib/common.sh
@@ -8,6 +9,9 @@ mysql_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 
 [ "$#" -eq 1 ] || ck_die "usage: check-release.sh <release-set directory>"
 set_dir=$1
+platforms=$(bash "$mysql_dir/../platforms.sh" runtime mysql) ||
+  ck_die "cannot read the active MySQL platforms from catalog/platforms.json"
+[[ $platforms == linux-x86_64 ]] || ck_die "the active MySQL platforms are not exactly linux-x86_64: $platforms"
 version=$(cat "$mysql_dir/version")
 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+-ck[1-9][0-9]*$ ]] || ck_die "invalid MySQL version"
 tag="mysql-$version"

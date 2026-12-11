@@ -4,13 +4,21 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+    inputs:
+      all_platforms:
+        description: Run the gate on every OS, paused ones too (never gates a release)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  # A newer push or run on the same branch replaces the older one.
+  # A newer push or run on the same branch replaces the older one. A manual
+  # run has its own group, so it never cancels the push run that
+  # release.sh waits for.
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 defaults:
@@ -40,8 +48,9 @@ jobs:
       - name: shellcheck and bash -n
         run: |
           mapfile -d '' files < <(find build/php build/nginx build/mysql build/notices build/deb catalog -type f -name '*.sh' -print0 | sort -z)
-          # The release command lives at the repository root.
-          files+=(release.sh)
+          # The release command lives at the repository root, and the
+          # platform switch's reader in build/ itself.
+          files+=(release.sh build/platforms.sh)
           if [ "${#files[@]}" -eq 0 ]; then
             echo "::error::no build scripts found"
             exit 1
@@ -69,13 +78,41 @@ jobs:
       - name: Release conductor self-test
         run: bash catalog/tests/release-selftest.sh
 
+  # The gate runs on the active OSes of catalog/platforms.json (D37); paused
+  # OSes keep their steps below and come back with the switch. A manual run
+  # with all_platforms covers every OS and gates nothing.
+  plan:
+    name: Plan the gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Choose the operating systems
+        id: plan
+        env:
+          ALL_PLATFORMS: ${{ github.event_name == 'workflow_dispatch' && inputs.all_platforms }}
+        run: |
+          if [ "$ALL_PLATFORMS" = true ]; then
+            matrix='["ubuntu-24.04","macos-15","windows-2025"]'
+          else
+            matrix=$(bash build/platforms.sh gate-matrix)
+          fi
+          echo "matrix: $matrix"
+          echo "matrix=$matrix" >>"$GITHUB_OUTPUT"
+
   gate:
     name: Gate (${{ matrix.os }})
+    needs: plan
     strategy:
       # Each OS reports on its own, so one platform's failure does not hide another's.
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2025, macos-15]
+        os: ${{ fromJSON(needs.plan.outputs.matrix) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:

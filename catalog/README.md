@@ -266,7 +266,7 @@ openssl pkey -in ~/.ck-dev-keys/ck-catalog-key-a.pem | ./target/debug/ck-release
 gh workflow run "Catalog check" -R ckm-php/ckm-dev -f mode=probe
 ```
 
-- It must pass on Linux, macOS and Windows.
+- It runs on the active OSes of `platforms.json` (Linux today, D37). A manual `all_platforms=true` run covers all three.
 - `probe` works only while `transport-probe.txt` is on the `catalog-v1` release (until step 7).
 - The weekly run of the same workflow is independent of this push. It stays red until the first catalog is uploaded; that is expected.
 
@@ -274,12 +274,12 @@ gh workflow run "Catalog check" -R ckm-php/ckm-dev -f mode=probe
 
 ```bash
 gh workflow run "PHP build" -R ckm-php/ckm-dev --ref main \
-  -f clean=true -f lines='8.5' -f oses='linux macos'
+  -f clean=true -f lines='8.5' -f oses='linux'
 gh run list -R ckm-php/ckm-dev --workflow php-build.yml --event workflow_dispatch -L 3 \
   --json databaseId,headSha,status,conclusion
 ```
 
-- The `oses` default (`linux`) is refused for a clean build. Build only 8.5 for this candidate; a PHP 7.4 release already exists and must not be republished.
+- A clean build takes exactly the active OSes of `catalog/platforms.json` (D37): `oses='linux'` now, and any other value is refused. Build only 8.5 for this candidate; a PHP 7.4 release already exists and must not be republished.
 - A clean run restores no cache, so it takes longer than a test run, and nothing cancels it.
 - Note its run id (`databaseId`) and commit (`headSha`). The commit must be `main`'s current head.
 - **From now until the publish run, push nothing to `main`.** Publishing requires the candidate's commit to be `main`'s head. A push in between means a new candidate.
@@ -306,7 +306,7 @@ gh workflow run "PHP publish" -R ckm-php/ckm-dev -f run_id=<run id> -f commit=<h
 
 1. The `prepare` job checks, with read-only permissions and before anything is created:
    - that the candidate is a clean, successful "PHP build" dispatch on `main` at this commit;
-   - that each archive matches its descriptor and `SHA256SUMS`, and each version is the manifest's, with both platforms;
+   - that each archive matches its descriptor and `SHA256SUMS`, and each version is the manifest's, with every active platform and no other;
    - that no release or tag of those versions exists.
 
    It writes a summary of tags, files, sizes and SHA256 hashes. Compare the hashes with the files you checked.
@@ -362,7 +362,7 @@ jq -e '
   .sequence == 1 and
   (.runtimes | length == 1) and
   (.runtimes[0] | .name == "php" and .version == "8.5.13-ck1" and
-    ([.artifacts[] | "\(.os)/\(.arch)"] | sort == ["linux/x86_64", "macos/aarch64"]))
+    ([.artifacts[] | "\(.os)/\(.arch)"] | sort == ["linux/x86_64", "macos/aarch64"]))   # the first catalog; a Linux-only release lists just linux/x86_64
 ' catalog/payload-v1.json
 jq -r '.runtimes[].artifacts[] | "\(.sha256)  \(.url | split("/") | last)"' catalog/payload-v1.json
 ```
@@ -485,3 +485,14 @@ Raise `MIN_SEQUENCE` in `crates/ck-core/src/catalog/trust.rs` to the sequence of
 ## Checking a release build
 
 `cargo test -p ck-core --release --locked --test release_trust` checks two things. A release build refuses a catalog signed by a throwaway test key. It also refuses plain HTTP to loopback. The test asserts the refusal, not an empty slot, so it keeps passing after the real keys are added.
+
+## Bringing back macOS or Windows (D37)
+
+CI, the weekly catalog check, clean PHP builds, the Nginx build and `release.sh` build only for the OSes listed in `catalog/platforms.json` (`{"schema":1,"active":["linux"]}`). Every **new** release holds exactly the active platforms; releases already in the catalog keep the archives they were published with. A release never gains an archive.
+
+1. Edit `catalog/platforms.json`, for example `"active":["linux","macos"]`. `build/platforms.sh active` must print the list you meant. Check that each runtime supports the OS (`build/platforms.sh runtime php`).
+2. Push it. `ci.yml` now gates on the new OS, and the weekly catalog check covers it.
+3. The next release of each runtime carries every active platform: `./release.sh php <line>`, `./release.sh nginx` (MySQL stays Linux only). A release of a version that is already published needs a new `-ckN` (a new `build_revision` or upstream version), as always.
+4. The Linux-only tags already in the catalog stay valid. Re-signs, withdraws and other releases keep working while they are listed; they go when a newer version replaces them or you withdraw them as usual (`./release.sh withdraw <name> <version>`).
+
+To see what a manual all-OS check would find first, dispatch `CI` or `Catalog check` with `all_platforms=true`. It never gates a release.

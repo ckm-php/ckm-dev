@@ -1,9 +1,15 @@
 #!/usr/bin/env bash
 # plan-matrix.sh <push|pull_request|workflow_dispatch|release> [<lines> <oses> <true|false>]
-# Dispatch filters are whitespace-delimited. Push and PR smoke all configured pairs;
-# release plans the publishable (non-CI-only) lines on their full platform sets.
-# `publishable` is true only for a clean dispatch and for release plans. Stdout
-# is one JSON object; no network, build tools or build root are needed.
+# Dispatch filters are whitespace-delimited. Push and PR smoke all configured pairs,
+# and a test dispatch may pick any of them, paused OSes included. Release plans
+# the publishable (non-CI-only) lines on their active platforms, and a clean
+# dispatch must name exactly the active platforms of each line it selects: the
+# active OSes come from catalog/platforms.json through build/platforms.sh (D37),
+# and the `platforms` of catalog/php-lines.json stay the build coverage.
+# `publishable` is true only for a clean dispatch and for release plans;
+# `complete` is true when the pairs cover every active platform of each
+# selected line. Stdout is one JSON object; no network, build tools or build
+# root are needed.
 
 PLAN_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 # shellcheck source=lib/common.sh
@@ -26,8 +32,10 @@ case "$event" in
 esac
 
 ck_require_cmd jq
+active=$(bash "$CK_REPO_ROOT/build/platforms.sh" active)
 jq -cen \
   --arg event "$event" --arg lines "$lines" --arg oses "$oses" --argjson clean "$clean" \
+  --arg active "$active" \
   --slurpfile manifests "$CK_REPO_ROOT/catalog/php-lines.json" \
   --slurpfile locks "$CK_REPO_ROOT/catalog/sources.lock.json" '
   def require($ok; $message): if $ok then . else error("plan: " + $message) end;
@@ -58,10 +66,13 @@ jq -cen \
   | ($manifest.lines | map(.line)) as $known_lines
   | require(($known_lines | unique | length) == ($known_lines | length); "duplicate PHP line")
   | ($manifest.lines | map(.platforms[]) | unique | map($platforms[.].os) | unique) as $known_oses
+  | ($active | tokens) as $active_oses
   | (if $event == "workflow_dispatch" then ($lines | tokens)
      elif $event == "release" then [$manifest.lines[] | select(.ci_only | not) | .line]
      else $known_lines end) as $want_lines
-  | (if $event == "workflow_dispatch" then ($oses | tokens) else $known_oses end) as $want_oses
+  | (if $event == "workflow_dispatch" then ($oses | tokens)
+     elif $event == "release" then [$known_oses[] | select(. as $os | $active_oses | index($os))]
+     else $known_oses end) as $want_oses
   | require(($want_lines | length > 0) and ($want_oses | length > 0); "choose at least one PHP line and one OS")
   | require(($want_lines - $known_lines | length == 0); "unknown PHP line in lines; allowed: \($known_lines | join(", "))")
   | require(($want_oses - $known_oses | length == 0); "unknown OS in oses; allowed: \($known_oses | join(", "))")
@@ -71,12 +82,16 @@ jq -cen \
      | . + ($line | {line, stack})] as $pairs
   | require(($want_lines - ($pairs | map(.line)) | length == 0)
         and ($want_oses - ($pairs | map(.os)) | length == 0); "a requested line or OS has no eligible build")
-  | (($pairs | length) == ($selected | map(.platforms | length) | add)) as $complete
+  | [$selected[] | {line, oses: ([.platforms[] | $platforms[.].os
+      | select(. as $os | $active_oses | index($os))] | unique)}] as $active_scopes
+  | all($active_scopes[]; .line as $line | .oses
+      | all(.[]; . as $os | $pairs | any(.line == $line and .os == $os))) as $complete
   | (($event == "release") or ($event == "workflow_dispatch" and $clean)) as $publishable
   | require(($publishable | not) or all($selected[]; .ci_only | not); "a clean build cannot include a CI-only PHP line")
-  | require(($publishable | not) or ($complete and all($selected[];
-      ([.platforms[] | $platforms[.].os] | unique) == $want_oses));
-      "a clean build needs every eligible platform and one shared OS scope for all selected lines")
+  | require(($publishable | not) or ($want_oses - $active_oses | length == 0);
+      "a clean build may use only the active OSes of catalog/platforms.json (\($active_oses | join(", "))); paused: \($want_oses - $active_oses | join(", "))")
+  | require(($publishable | not) or ($complete and all($active_scopes[]; .oses == $want_oses));
+      "a clean build needs every active platform and one shared OS scope for all selected lines")
   | [$selected[] | .line as $line
      | [$lock.entries[] | select(.name == "php")
         | .version | select(type == "string" and (split(".")[:-1] | join(".")) == $line)] as $pins

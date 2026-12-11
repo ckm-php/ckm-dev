@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Validate exactly one Nginx release for the two supported platforms.
+# Validate exactly one Nginx release holding exactly the active platforms of
+# catalog/platforms.json (D37), as this checkout's switch lists them: the
+# publish workflow runs it at the candidate's own commit.
 
 nginx_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 # shellcheck source=../php/lib/common.sh
@@ -11,18 +13,29 @@ version=$(cat "$nginx_dir/version")
 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+-ck[1-9][0-9]*$ ]] || ck_die "invalid Nginx version"
 tag="nginx-$version"
 folder="$set_dir/$tag"
-linux="$tag-linux-x86_64"
-macos="$tag-macos-aarch64"
+
+platforms=$(bash "$nginx_dir/../platforms.sh" runtime nginx) ||
+  ck_die "cannot read the active Nginx platforms from catalog/platforms.json"
+[ -n "$platforms" ] || ck_die "no active Nginx platform"
+files=(SHA256SUMS)
+archives=()
+for platform in $platforms; do
+  # Only the tar.gz platforms this check knows.
+  [[ $platform =~ ^(linux-x86_64|macos-aarch64)$ ]] || ck_die "unsupported Nginx platform: $platform"
+  files+=("$tag-$platform.json" "$tag-$platform.tar.gz")
+  archives+=("$tag-$platform.tar.gz")
+done
 
 actual=$(find "$set_dir" -mindepth 1 -maxdepth 1 -printf '%f\n' | LC_ALL=C sort)
 [[ "$actual" == "$tag" && -d "$folder" && ! -L "$folder" ]] || ck_die "unexpected Nginx release set"
 actual=$(find "$folder" -mindepth 1 -maxdepth 1 -printf '%f\n' | LC_ALL=C sort)
-expected=$(printf '%s\n' SHA256SUMS "$linux.json" "$linux.tar.gz" "$macos.json" "$macos.tar.gz")
+expected=$(printf '%s\n' "${files[@]}" | LC_ALL=C sort)
 [[ "$actual" == "$expected" ]] || ck_die "unexpected files for $tag"
-for file in SHA256SUMS "$linux.json" "$linux.tar.gz" "$macos.json" "$macos.tar.gz"; do
+for file in "${files[@]}"; do
   [[ -f "$folder/$file" && ! -L "$folder/$file" ]] || ck_die "not a regular release file: $file"
 done
-expected=$(cd "$folder" && sha256sum "$linux.tar.gz" "$macos.tar.gz")
+# SHA256SUMS lists the archives in the switch's order, as nginx-build.yml writes it.
+expected=$(cd "$folder" && sha256sum "${archives[@]}")
 printf '%s\n' "$expected" | cmp -s - "$folder/SHA256SUMS" || ck_die "wrong SHA256SUMS for $tag"
 
 work=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/ck-nginx-release.XXXXXXXX")

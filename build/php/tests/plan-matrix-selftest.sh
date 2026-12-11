@@ -1,19 +1,39 @@
 #!/usr/bin/env bash
 # No-network tests: real smoke/clean defaults and synthetic policy changes.
+# The planner and build/platforms.sh run in temporary copies of the tree, each
+# with its own catalog/platforms.json, so the cases hold whichever OSes the
+# real switch lists (D37).
 TEST_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 # shellcheck source=../lib/common.sh
 . "$TEST_DIR/../lib/common.sh"
 
-plan=$TEST_DIR/../plan-matrix.sh
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/ck-matrix-test.XXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
 lock=$CK_REPO_ROOT/catalog/sources.lock.json
 manifest=$CK_REPO_ROOT/catalog/php-lines.json
 
+# tree <dir> <active OSes as a JSON array>: a copy of what the planner reads,
+# with its own switch.
+tree() {
+  mkdir -p "$1/build/php/lib" "$1/catalog"
+  cp "$TEST_DIR/../plan-matrix.sh" "$1/build/php/"
+  cp "$TEST_DIR/../lib/common.sh" "$1/build/php/lib/"
+  cp "$CK_REPO_ROOT/build/platforms.sh" "$1/build/"
+  cp "$manifest" "$lock" "$1/catalog/"
+  printf '{"schema": 1, "active": %s}\n' "$2" >"$1/catalog/platforms.json"
+}
+tree "$tmp/linux" '["linux"]'
+tree "$tmp/both" '["linux", "macos"]'
+
+# The real switch is valid, whatever it lists.
+bash "$CK_REPO_ROOT/build/platforms.sh" active >/dev/null
+bash "$CK_REPO_ROOT/build/php/plan-matrix.sh" release >/dev/null
+
+# reject <tree> <message> <planner args...>
 reject() {
-  local message=$1
-  shift
-  if bash "$plan" "$@" >"$tmp/out" 2>"$tmp/err"; then
+  local root=$1 message=$2
+  shift 2
+  if bash "$root/build/php/plan-matrix.sh" "$@" >"$tmp/out" 2>"$tmp/err"; then
     ck_die "plan self-test: unexpectedly accepted a selection"
   fi
   if [ -s "$tmp/out" ] || ! grep -qF -- "$message" "$tmp/err"; then
@@ -22,31 +42,122 @@ reject() {
   fi
 }
 
-smoke=$(bash "$plan" push)
-[ "$smoke" = "$(bash "$plan" pull_request)" ]
-[ "$smoke" = "$(bash "$plan" workflow_dispatch $'8.5\t7.4\n8.4 8.2\n8.3 8.5' 'macos linux linux' false)" ]
-jq -e '
-  .complete and (.tool.include == [
-    {os: "linux", arch: "x86_64", runner: "ubuntu-24.04"},
-    {os: "macos", arch: "aarch64", runner: "macos-15"}
-  ])
-  and ([.php.include[] | [.os, .line, .stack]] == [
-    ["linux", "7.4", "legacy"], ["linux", "8.2", "current"],
-    ["linux", "8.3", "current"], ["linux", "8.4", "current"],
-    ["linux", "8.5", "current"], ["macos", "7.4", "legacy"],
-    ["macos", "8.2", "current"], ["macos", "8.3", "current"],
-    ["macos", "8.4", "current"], ["macos", "8.5", "current"]
-  ])
-  and (.deps.include | length == 4)
-  and (.lines == ["7.4", "8.2", "8.3", "8.4", "8.5"])
-  and (.oses == ["linux", "macos"])
-  and (.publishable | not)
-' <<<"$smoke" >/dev/null
+# platforms <tree> <args...>: build/platforms.sh in that tree.
+platforms() {
+  local root=$1
+  shift
+  bash "$root/build/platforms.sh" "$@"
+}
+
+# The switch helper's three answers, in the fixed order.
+[ "$(platforms "$tmp/linux" active)" = linux ]
+[ "$(platforms "$tmp/linux" gate-matrix)" = '["ubuntu-24.04"]' ]
+[ "$(platforms "$tmp/linux" runtime php)" = linux-x86_64 ]
+[ "$(platforms "$tmp/linux" runtime nginx)" = linux-x86_64 ]
+[ "$(platforms "$tmp/linux" runtime mysql)" = linux-x86_64 ]
+tree "$tmp/all" '["windows", "macos", "linux"]'
+[ "$(platforms "$tmp/all" active)" = $'linux\nmacos\nwindows' ]
+[ "$(platforms "$tmp/all" gate-matrix)" = '["ubuntu-24.04","macos-15","windows-2025"]' ]
+[ "$(platforms "$tmp/both" runtime php)" = $'linux-x86_64\nmacos-aarch64' ]
+[ "$(platforms "$tmp/both" runtime nginx)" = $'linux-x86_64\nmacos-aarch64' ]
+[ "$(platforms "$tmp/both" runtime mysql)" = linux-x86_64 ]
+# The PHP lines build no platform the helper does not know for PHP.
+[ "$(jq -r '[.lines[].platforms[]] | unique | .[]' "$manifest")" = "$(platforms "$tmp/both" runtime php)" ]
+printf 'plan self-test: the switch helper lists active OSes, runners and runtime platforms OK\n'
+
+# reject_switch <message> <switch file contents>: the helper and the planner
+# both refuse that switch.
+reject_switch() {
+  local message=$1
+  printf '%s' "$2" >"$tmp/bad/catalog/platforms.json"
+  if platforms "$tmp/bad" active >"$tmp/out" 2>"$tmp/err" || [ -s "$tmp/out" ] ||
+    ! grep -qF -- "$message" "$tmp/err"; then
+    cat "$tmp/err" >&2
+    ck_die "plan self-test: the helper accepted a bad switch: $2"
+  fi
+  reject "$tmp/bad" "$message" push
+}
+tree "$tmp/bad" '["linux"]'
+bad='must be {"schema":1,"active":[...]}'
+reject_switch "$bad" ''
+reject_switch "$bad" '{"schema": 1, "active": ["linux"]'
+reject_switch "$bad" '{"schema": 1, "active": []}'
+reject_switch "$bad" '{"schema": 1, "active": ["linux", "freebsd"]}'
+reject_switch "$bad" '{"schema": 1, "active": ["Linux"]}'
+reject_switch "$bad" '{"schema": 1, "active": ["linux", "linux"]}'
+reject_switch "$bad" '{"schema": 2, "active": ["linux"]}'
+reject_switch "$bad" '{"schema": 1, "active": "linux"}'
+reject_switch "$bad" '{"schema": 1, "active": ["linux"], "paused": ["macos"]}'
+reject_switch "$bad" '["linux"]'
+reject_switch "$bad" '{"schema": 1, "active": ["linux"]}{"schema": 1, "active": ["macos"]}'
+reject_switch "$bad" '{"schema": 1, "active": ["linux"]}
+{"schema": 1, "active": ["linux"]}'
+rm "$tmp/bad/catalog/platforms.json"
+reject "$tmp/bad" 'is missing or not a regular file' push
+ln -s "$tmp/linux/catalog/platforms.json" "$tmp/bad/catalog/platforms.json"
+reject "$tmp/bad" 'is missing or not a regular file' push
+if platforms "$tmp/linux" runtime python 2>/dev/null; then ck_die "plan self-test: an unknown runtime was accepted"; fi
+tree "$tmp/macos" '["macos"]'
+if platforms "$tmp/macos" runtime mysql 2>/dev/null; then ck_die "plan self-test: mysql had an active platform on macOS"; fi
+tree "$tmp/windows" '["windows"]'
+if platforms "$tmp/windows" runtime php 2>/dev/null; then ck_die "plan self-test: php had an active platform on Windows"; fi
+printf 'plan self-test: a missing, malformed, empty or unknown switch and a runtime with no active platform refused\n'
+
+# Push and PR smoke every configured pair, paused OSes included.
+for root in "$tmp/linux" "$tmp/both"; do
+  plan=$root/build/php/plan-matrix.sh
+  smoke=$(bash "$plan" push)
+  [ "$smoke" = "$(bash "$plan" pull_request)" ]
+  [ "$smoke" = "$(bash "$plan" workflow_dispatch $'8.5\t7.4\n8.4 8.2\n8.3 8.5' 'macos linux linux' false)" ]
+  jq -e '
+    .complete and (.tool.include == [
+      {os: "linux", arch: "x86_64", runner: "ubuntu-24.04"},
+      {os: "macos", arch: "aarch64", runner: "macos-15"}
+    ])
+    and ([.php.include[] | [.os, .line, .stack]] == [
+      ["linux", "7.4", "legacy"], ["linux", "8.2", "current"],
+      ["linux", "8.3", "current"], ["linux", "8.4", "current"],
+      ["linux", "8.5", "current"], ["macos", "7.4", "legacy"],
+      ["macos", "8.2", "current"], ["macos", "8.3", "current"],
+      ["macos", "8.4", "current"], ["macos", "8.5", "current"]
+    ])
+    and (.deps.include | length == 4)
+    and (.lines == ["7.4", "8.2", "8.3", "8.4", "8.5"])
+    and (.oses == ["linux", "macos"])
+    and (.publishable | not)
+  ' <<<"$smoke" >/dev/null
+done
 printf 'plan self-test: push/PR smoke, stable order and deduplication OK\n'
 
-clean=$(bash "$plan" workflow_dispatch '8.5' 'linux macos' true)
 version=$(jq -er '.entries[] | select(.name == "php" and (.version | startswith("8.5."))) | .version' "$lock")
 revision=$(jq -er '.lines[] | select(.line == "8.5") | .build_revision' "$manifest")
+
+# Linux only: a clean build holds exactly the Linux platform; macOS is paused
+# for publishing but still builds for tests.
+plan=$tmp/linux/build/php/plan-matrix.sh
+bash "$plan" workflow_dispatch '8.5' linux true | jq -e --arg version "$version-ck$revision" '
+  .complete and .publishable
+  and ([.php.include[] | [.os, .arch, .line, .version]] == [["linux", "x86_64", "8.5", $version]])
+  and ([.deps.include[] | [.os, .stack]] == [["linux", "current"]])
+  and (.lines == ["8.5"]) and (.oses == ["linux"])
+' >/dev/null
+reject "$tmp/linux" 'may use only the active OSes of catalog/platforms.json (linux); paused: macos' \
+  workflow_dispatch '8.5' 'linux macos' true
+reject "$tmp/linux" 'paused: macos' workflow_dispatch '8.5' macos true
+bash "$plan" workflow_dispatch '8.5' macos false | jq -e '
+  (.complete | not) and (.publishable | not)
+  and ([.php.include[] | [.os, .line]] == [["macos", "8.5"]]) and (.oses == ["macos"])
+' >/dev/null
+bash "$plan" release | jq -e '
+  .complete and .publishable and (.php.include | length == 4)
+  and all(.php.include[]; .os == "linux" and .arch == "x86_64")
+  and (.lines == ["8.2", "8.3", "8.4", "8.5"]) and (.oses == ["linux"])
+' >/dev/null
+printf 'plan self-test: Linux only: a clean Linux build is publishable, a paused OS is refused for clean and planned for tests OK\n'
+
+# Linux and macOS: the two-OS path still works.
+plan=$tmp/both/build/php/plan-matrix.sh
+clean=$(bash "$plan" workflow_dispatch '8.5' 'linux macos' true)
 jq -e --arg version "$version-ck$revision" '
   .complete and (.php.include | length == 2)
   and all(.php.include[]; .line == "8.5" and .stack == "current" and .version == $version)
@@ -58,7 +169,7 @@ bash "$plan" workflow_dispatch '7.4' macos false | jq -e '
   and ([.deps.include[] | [.os, .stack]] == [["macos", "legacy"]])
   and ([.php.include[] | [.os, .line]] == [["macos", "7.4"]])
 ' >/dev/null
-printf 'plan self-test: selected stacks, release version, full clean and partial smoke OK\n'
+printf 'plan self-test: Linux and macOS: selected stacks, release version, full clean and partial smoke OK\n'
 
 release=$(bash "$plan" release)
 jq -e --slurpfile manifest "$manifest" --slurpfile lock "$lock" '
@@ -79,28 +190,25 @@ jq -e --slurpfile manifest "$manifest" --slurpfile lock "$lock" '
   and (.lines == ["8.2", "8.3", "8.4", "8.5"])
   and (.oses == ["linux", "macos"]) and .publishable
 ' <<<"$release" >/dev/null
-printf 'plan self-test: release plan excludes CI-only lines and keeps every platform OK\n'
+printf 'plan self-test: release plan excludes CI-only lines and keeps every active platform OK\n'
 
-reject 'choose at least one' workflow_dispatch ' ' linux false
-reject 'choose at least one' workflow_dispatch 8.5 ' ' false
-reject 'unknown PHP line' workflow_dispatch '8.5 *' linux false
-reject 'unknown PHP line' workflow_dispatch '8.5 8.0' linux false
-reject 'unknown OS' workflow_dispatch 8.5 'linux windows' false
-reject 'clean must be true or false' workflow_dispatch 8.5 linux TRUE
-reject 'needs every eligible platform' workflow_dispatch 8.5 linux true
-reject 'needs every eligible platform' workflow_dispatch 8.5 macos true
-reject 'CI-only PHP line' workflow_dispatch '7.4 8.5' 'linux macos' true
+reject "$tmp/both" 'choose at least one' workflow_dispatch ' ' linux false
+reject "$tmp/both" 'choose at least one' workflow_dispatch 8.5 ' ' false
+reject "$tmp/both" 'unknown PHP line' workflow_dispatch '8.5 *' linux false
+reject "$tmp/both" 'unknown PHP line' workflow_dispatch '8.5 8.0' linux false
+reject "$tmp/both" 'unknown OS' workflow_dispatch 8.5 'linux windows' false
+reject "$tmp/both" 'clean must be true or false' workflow_dispatch 8.5 linux TRUE
+reject "$tmp/both" 'needs every active platform' workflow_dispatch 8.5 linux true
+reject "$tmp/both" 'needs every active platform' workflow_dispatch 8.5 macos true
+reject "$tmp/both" 'CI-only PHP line' workflow_dispatch '7.4 8.5' 'linux macos' true
 printf 'plan self-test: empty/unknown filters, partial clean and CI-only clean refused\n'
 
 # Add a synthetic line without touching the production policy. Its stack is
 # only needed on Linux, and the version must follow the lock and revision.
-mkdir -p "$tmp/build/php/lib" "$tmp/catalog"
-cp "$plan" "$tmp/build/php/plan-matrix.sh"
-cp "$TEST_DIR/../lib/common.sh" "$tmp/build/php/lib/"
-plan=$tmp/build/php/plan-matrix.sh
+syn=$tmp/both
 jq '.lines += [{line: "9.9", stack: "current", platforms: ["linux-x86_64"], ci_only: false, build_revision: 3}]' \
-  "$manifest" >"$tmp/catalog/php-lines.json"
-jq '.entries += [{name: "php", version: "9.9.7"}]' "$lock" >"$tmp/catalog/sources.lock.json"
+  "$manifest" >"$syn/catalog/php-lines.json"
+jq '.entries += [{name: "php", version: "9.9.7"}]' "$lock" >"$syn/catalog/sources.lock.json"
 bash "$plan" workflow_dispatch '7.4 9.9' 'linux macos' false | jq -e '
   (.complete) and (.php.include | length == 3)
   and ([.deps.include[] | [.os, .stack]] == [
@@ -108,10 +216,14 @@ bash "$plan" workflow_dispatch '7.4 9.9' 'linux macos' false | jq -e '
   ])
   and ([.php.include[] | select(.line == "9.9") | [.os, .version]] == [["linux", "9.9.7-ck3"]])
 ' >/dev/null
-reject 'no eligible build' workflow_dispatch '9.9' macos false
-reject 'one shared OS scope' workflow_dispatch '8.5 9.9' 'linux macos' true
-cp "$lock" "$tmp/catalog/sources.lock.json"
-reject 'exactly one valid source pin' workflow_dispatch '9.9' linux false
-jq '.lines[0].platforms += ["windows-x86_64"]' "$manifest" >"$tmp/catalog/php-lines.json"
-reject 'invalid line, stack, build revision, CI-only flag or platform policy' push
-printf 'plan self-test: manifest changes affect pairings; mixed clean scope, missing pin and unsupported platform refused\n'
+reject "$syn" 'no eligible build' workflow_dispatch '9.9' macos false
+reject "$syn" 'one shared OS scope' workflow_dispatch '8.5 9.9' 'linux macos' true
+# A line built only for a paused OS cannot be released.
+printf '{"schema": 1, "active": ["macos"]}\n' >"$syn/catalog/platforms.json"
+reject "$syn" 'no eligible build' release
+printf '{"schema": 1, "active": ["linux", "macos"]}\n' >"$syn/catalog/platforms.json"
+cp "$lock" "$syn/catalog/sources.lock.json"
+reject "$syn" 'exactly one valid source pin' workflow_dispatch '9.9' linux false
+jq '.lines[0].platforms += ["windows-x86_64"]' "$manifest" >"$syn/catalog/php-lines.json"
+reject "$syn" 'invalid line, stack, build revision, CI-only flag or platform policy' push
+printf 'plan self-test: manifest changes affect pairings; mixed clean scope, paused-only line, missing pin and unsupported platform refused\n'

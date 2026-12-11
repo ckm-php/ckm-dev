@@ -36,16 +36,42 @@ case "$rd_runtime" in
   *) ck_die "release drafts: unsupported runtime" ;;
 esac
 [[ ${TAGS:-} =~ $rd_tags_re ]] || ck_die "release drafts: invalid release tag set"
-# The platform line of the release notes: what this runtime actually ships.
-case "$rd_runtime" in
-  mysql) rd_platforms='Linux x86_64 (D26: Linux only)' ;;
-  *) rd_platforms='Linux x86_64 and macOS on Apple Silicon' ;;
-esac
 
 rd_repo="repos/$GITHUB_REPOSITORY"
 rd_state="${RUNNER_TEMP:?}/release-ids"
 rd_set="$RUNNER_TEMP/release-set"
 rd_digits='^[1-9][0-9]*$'
+
+# rd_platforms <tag>: the platforms whose archives the tag's set folder holds,
+# as the release text names them. Only what is published is named, so a
+# release built while an OS was paused (D37) never claims it.
+rd_platforms() {
+  local tag=$1 archive platform label text='' count=0 last=''
+  for archive in "$rd_set/$tag/$tag"-*.tar.gz "$rd_set/$tag/$tag"-*.zip; do
+    [ -f "$archive" ] || continue
+    platform=${archive##*/}
+    platform=${platform#"$tag"-}
+    platform=${platform%.tar.gz}
+    platform=${platform%.zip}
+    case "$platform" in
+      linux-x86_64) label='Linux x86_64' ;;
+      macos-aarch64) label='macOS on Apple Silicon' ;;
+      windows-x86_64) label='Windows x64' ;;
+      *) ck_die "release drafts: unknown platform $platform in the set for $tag" ;;
+    esac
+    if [ -n "$last" ]; then
+      text="${text:+$text, }$last"
+    fi
+    last=$label
+    count=$((count + 1))
+  done
+  [ "$count" -gt 0 ] || ck_die "release drafts: the set for $tag holds no archive"
+  if [ -n "$text" ]; then
+    printf '%s and %s\n' "$text" "$last"
+  else
+    printf '%s\n' "$last"
+  fi
+}
 
 rd_marker() {
   printf '<!-- ck-dev-publish:%s/%s:%s -->\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$1"
@@ -91,13 +117,14 @@ rd_preflight() {
 }
 
 rd_create() {
-  local tag version notes reply id
+  local tag version notes reply id platforms
   mkdir -m 700 "$rd_state"
   for tag in $TAGS; do
     version=${tag#"$rd_runtime"-}
     notes="$RUNNER_TEMP/notes-$tag.md"
+    platforms=$(rd_platforms "$tag")
     {
-      echo "$rd_title $version for $rd_platforms, built by CK Dev's CI."
+      echo "$rd_title $version for $platforms, built by CK Dev's CI."
       echo
       echo "- Build run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$RUN_ID"
       echo "- Commit: $COMMIT"

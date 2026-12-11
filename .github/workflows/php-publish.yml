@@ -132,7 +132,7 @@ jobs:
       - name: Build ck-release
         run: cargo build -p ck-release --release --locked
 
-      # The recorded scope, every eligible platform per version and nothing
+      # The recorded scope, exactly the active platforms per version and nothing
       # else; each archive equals its descriptor and SHA256SUMS (checked twice,
       # by the script and by ck-release); each version is the manifest's.
       - name: Check the release set

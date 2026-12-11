@@ -1,5 +1,7 @@
-# Fetches the published catalog over real HTTPS on each OS (T7,
-# crates/ck-net/tests/published.rs), read-only. Modes (CK_PUBLISHED_CHECK):
+# Fetches the published catalog over real HTTPS (T7,
+# crates/ck-net/tests/published.rs), read-only, on each active OS of
+# catalog/platforms.json (D37). A manual run with all_platforms adds the
+# paused OSes. Modes (CK_PUBLISHED_CHECK):
 #   probe  the catalog release's transport probe: TLS, GitHub's redirect and
 #          the strict URL parser, before any catalog exists
 #   fetch  the catalog, verified with the compiled release keys
@@ -23,6 +25,10 @@ on:
         description: Release command nonce (optional)
         type: string
         default: ''
+      all_platforms:
+        description: Check on every OS, paused ones too
+        type: boolean
+        default: false
   schedule:
     - cron: '17 6 * * 1'
 
@@ -30,7 +36,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # An all-OS run waits for runners of paused OSes, so it never queues the
+  # release command's check behind it.
+  group: ${{ github.workflow }}-${{ github.ref }}${{ inputs.all_platforms && '-all-platforms' || '' }}
   cancel-in-progress: false
 
 defaults:
@@ -38,12 +46,37 @@ defaults:
     shell: bash
 
 jobs:
+  plan:
+    name: Plan the check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Choose the operating systems
+        id: plan
+        env:
+          ALL_PLATFORMS: ${{ github.event_name == 'workflow_dispatch' && inputs.all_platforms }}
+        run: |
+          if [ "$ALL_PLATFORMS" = true ]; then
+            matrix='["ubuntu-24.04","macos-15","windows-2025"]'
+          else
+            matrix=$(bash build/platforms.sh gate-matrix)
+          fi
+          echo "matrix: $matrix"
+          echo "matrix=$matrix" >>"$GITHUB_OUTPUT"
+
   check:
     name: Catalog check (${{ matrix.os }})
+    needs: plan
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15, windows-2025]
+        os: ${{ fromJSON(needs.plan.outputs.matrix) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:

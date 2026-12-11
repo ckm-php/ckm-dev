@@ -16,7 +16,7 @@
 #
 #   release-set.sh [--allow-partial | --scope <lines> <oses>] --check <dir>
 #       Checks a release set: each folder holds exactly the archive and the
-#       descriptor of each platform the manifest requires for that version and
+#       descriptor of each platform the plan requires for that version and
 #       SHA256SUMS; each descriptor names its archive, version and platform,
 #       and its SHA256 and size equal the archive's; SHA256SUMS is byte for
 #       byte what `sha256sum` writes for the archives in name order, and lists
@@ -26,9 +26,11 @@
 # reads the same manifest and lock as the build planner. `--scope` replays the
 # clean dispatch's recorded `lines` and `oses`, so a first catalog can contain
 # one line while later catalogs can contain more. The default `release` plan
-# covers every non-CI-only line on its full platform set. `--allow-partial` uses
-# `push` (all lines) and accepts a version with only some of its platforms, for
-# test builds of one OS.
+# covers every non-CI-only line on its active platforms. Both require exactly
+# the active platforms of catalog/platforms.json (D37), so an archive for a
+# paused OS is refused. `--allow-partial` uses `push` (all lines, every built
+# platform) and accepts a version with only some of its platforms, for test
+# builds of one OS.
 
 RS_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 # shellcheck source=lib/common.sh
@@ -234,7 +236,7 @@ rs_check() {
 
 # rs_build <artifacts-dir> <out-dir>: lays out the artifacts (see the header).
 rs_build() {
-  local artifacts=$1 out=$2 entry name stem tag os cpu format suffix archive matched
+  local artifacts=$1 out=$2 entry name stem tag os cpu format suffix archive matched platforms
   rs_real_dir "$artifacts"
   if [ -e "$out" ] || [ -L "$out" ]; then
     ck_die "release-set: $out already exists"
@@ -278,8 +280,13 @@ rs_build() {
     cpu=${BASH_REMATCH[3]}
     [ "$cpu" = "$(rs_cpu_of "$os")" ] ||
       ck_die "release-set: $archive is not for a supported platform"
-    [ -n "$(rs_platforms_of "$tag")" ] ||
+    platforms=$(rs_platforms_of "$tag")
+    [ -n "$platforms" ] ||
       ck_die "release-set: $tag is not an expected release in the $RS_POLICY_LABEL plan"
+    case " $platforms " in
+      *" $os-$cpu "*) ;;
+      *) ck_die "release-set: $archive is for $os-$cpu, which the $RS_POLICY_LABEL plan does not include (it requires $platforms)" ;;
+    esac
     format=$(rs_format_of "$os")
     case "$format" in
       tar.gz) suffix=.tar.gz ;;

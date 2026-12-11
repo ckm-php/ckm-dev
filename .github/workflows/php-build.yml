@@ -24,7 +24,7 @@ on:
         type: string
         default: linux
       clean:
-        description: Clean candidate for publishing (no caches; requires the full eligible platform set)
+        description: Clean candidate for publishing (no caches; requires exactly the active platforms of catalog/platforms.json)
         type: boolean
         default: false
       request:
@@ -129,6 +129,8 @@ jobs:
       - name: shellcheck and bash -n
         run: |
           mapfile -d '' files < <(find build/php -type f -name '*.sh' -print0 | sort -z)
+          # The planner reads the platform switch through this one.
+          files+=(build/platforms.sh)
           if [ "${#files[@]}" -eq 0 ]; then
             echo "::error::no build scripts found"
             exit 1
