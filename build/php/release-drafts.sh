@@ -47,16 +47,14 @@ rd_digits='^[1-9][0-9]*$'
 # release built while an OS was paused (D37) never claims it.
 rd_platforms() {
   local tag=$1 archive platform label text='' count=0 last=''
-  for archive in "$rd_set/$tag/$tag"-*.tar.gz "$rd_set/$tag/$tag"-*.zip; do
+  for archive in "$rd_set/$tag/$tag"-*.tar.gz; do
     [ -f "$archive" ] || continue
     platform=${archive##*/}
     platform=${platform#"$tag"-}
     platform=${platform%.tar.gz}
-    platform=${platform%.zip}
     case "$platform" in
       linux-x86_64) label='Linux x86_64' ;;
       macos-aarch64) label='macOS on Apple Silicon' ;;
-      windows-x86_64) label='Windows x64' ;;
       *) ck_die "release drafts: unknown platform $platform in the set for $tag" ;;
     esac
     if [ -n "$last" ]; then

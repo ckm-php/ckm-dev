@@ -6,10 +6,8 @@
 # dispatch must name exactly the active platforms of each line it selects: the
 # active OSes come from catalog/platforms.json through build/platforms.sh (D37),
 # and the `platforms` of catalog/php-lines.json stay the build coverage.
-# `publishable` is true only for a clean dispatch and for release plans;
-# `complete` is true when the pairs cover every active platform of each
-# selected line. Stdout is one JSON object; no network, build tools or build
-# root are needed.
+# `publishable` is true only for a clean dispatch and for release plans.
+# Stdout is one JSON object; no network, build tools or build root are needed.
 
 PLAN_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 # shellcheck source=lib/common.sh
@@ -104,6 +102,5 @@ jq -cen \
       php: {include: [$pairs[] | . + {version: $versions[.line]}] | sort_by(.os, .arch, .line)},
       lines: [$selected[] | .line],
       oses: [$pairs[] | .os] | unique,
-      publishable: $publishable,
-      complete: $complete
+      publishable: $publishable
     }'

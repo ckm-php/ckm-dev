@@ -58,7 +58,6 @@ jobs:
       lines: ${{ steps.matrix.outputs.lines }}
       oses: ${{ steps.matrix.outputs.oses }}
       publishable: ${{ steps.matrix.outputs.publishable }}
-      complete: ${{ steps.matrix.outputs.complete }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

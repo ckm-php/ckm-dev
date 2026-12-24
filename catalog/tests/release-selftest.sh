@@ -37,7 +37,8 @@ MYSQL_TAG='mysql-8.4.14.1-ck1'
 HEAD_C=3333333333333333333333333333333333333333
 FAKE_APP_VERSION='0.3.0'
 APP_DEB="ck-dev_${FAKE_APP_VERSION}_amd64.deb"
-export FAKE PHP_TAG NGINX_TAG MYSQL_TAG FAKE_APP_VERSION
+FAKE_REPO=$repo
+export FAKE FAKE_REPO PHP_TAG NGINX_TAG MYSQL_TAG FAKE_APP_VERSION
 
 ok_count=0
 fail_count=0
@@ -354,6 +355,10 @@ publish_outcome() { # <run json> <conclusion>
     update "$FAKE/releases.json" '. + [{id: $id, tag_name: $tag, name: $name, draft: false}]' \
       --argjson id "$id" --arg tag "$tag" --arg name "$title $version"
     jq -r .headSha <<<"$run" >"$FAKE/tags/$tag"
+    if [[ -n ${FAKE_SWITCH_ON_PUBLISH:-} ]]; then
+      # The owner edits the switch while the publish runs.
+      printf '{"schema":1,"active":%s}\n' "$FAKE_SWITCH_ON_PUBLISH" >"$FAKE_REPO/catalog/platforms.json"
+    fi
   elif [[ ${FAKE_PUBLISH_DRAFT:-} == 1 ]]; then
     id=$(next_id)
     update "$FAKE/releases.json" '. + [{id: $id, tag_name: "untagged-0123abcd", name: $name, draft: true}]' \
@@ -593,6 +598,15 @@ case "$1 ${2:-}" in
   'status --porcelain') printf '%s' "${FAKE_GIT_STATUS:-}" ;;
   'rev-parse HEAD') printf '%s\n' "${FAKE_LOCAL_HEAD:-$FAKE_HEAD}" ;;
   'show HEAD:catalog/catalog-v1.json') cat "$FAKE/committed.json" ;;
+  'log --full-history')
+    [[ "$*" == 'log --full-history --format=%H -- catalog/catalog-v1.json' && -z ${FAKE_GIT_LOG_FAIL:-} ]] || exit 128
+    cat "$FAKE/history/order"
+    ;;
+  'show '*':catalog/catalog-v1.json')
+    commit=${2%%:*}
+    [[ -f $FAKE/history/$commit.json ]] || exit 128
+    cat "$FAKE/history/$commit.json"
+    ;;
   *)
     printf 'FORBIDDEN git %s\n' "$*" >>"$FAKE/gh.log"
     exit 99
@@ -670,9 +684,9 @@ case "$1 ${2:-}" in
           continue
         fi
         artifacts=$(jq -c --arg os "${platform%-*}" --arg arch "${platform##*-}" --arg tag "$tag" \
-          --arg sha "$(sha256sum <"$f" | cut -d' ' -f1)" '. + [{os: $os, arch: $arch,
+          --arg sha "$(sha256sum <"$f" | cut -d' ' -f1)" --argjson size "$(wc -c <"$f")" '. + [{os: $os, arch: $arch,
             url: "https://github.com/ckm-php/ckm-dev/releases/download/\($tag)/\($tag)-\($os)-\($arch).tar.gz",
-            sha256: $sha, format: "tar.gz"}]' <<<"$artifacts")
+            sha256: $sha, size: $size, format: "tar.gz"}]' <<<"$artifacts")
       done
       note=''
       if [[ -n $notes && -f $notes/$tag.txt ]]; then
@@ -706,8 +720,11 @@ case "$1 ${2:-}" in
     ;;
   verify*)
     envelope_file=$2
-    payload=$4
-    [[ $(jq -j '.payload | @base64d' "$envelope_file") == "$(cat "$payload")" ]] || fail 'the envelope does not carry the payload'
+    payload=${4:-}
+    [[ $(jq -r .signature "$envelope_file") == selftest ]] || fail 'the signature does not verify'
+    if [[ -n $payload ]]; then
+      [[ $(jq -j '.payload | @base64d' "$envelope_file") == "$(cat "$payload")" ]] || fail 'the envelope does not carry the payload'
+    fi
     ;;
   *) fail "unhandled: $*" ;;
 esac
@@ -734,14 +751,15 @@ set_active() { # <JSON array of OS ids>
 # The catalog entry the fake payload build makes for <tag>, without notes:
 # a kept entry must match it exactly.
 fake_entry() { # <tag>
-  local tag=$1 platforms p sha artifacts='[]'
+  local tag=$1 platforms p sha size artifacts='[]'
   platforms=$(tag_platforms "$tag")
   for p in $platforms; do
     sha=$(printf 'fake archive %s %s\n' "$tag" "$p" | sha256sum | cut -d' ' -f1)
+    size=$(printf 'fake archive %s %s\n' "$tag" "$p" | wc -c)
     artifacts=$(jq -c --arg os "${p%-*}" --arg arch "${p##*-}" --arg tag "$tag" --arg sha "$sha" \
-      '. + [{os: $os, arch: $arch,
+      --argjson size "$size" '. + [{os: $os, arch: $arch,
         url: "https://github.com/ckm-php/ckm-dev/releases/download/\($tag)/\($tag)-\($os)-\($arch).tar.gz",
-        sha256: $sha, format: "tar.gz"}]' <<<"$artifacts")
+        sha256: $sha, size: $size, format: "tar.gz"}]' <<<"$artifacts")
   done
   jq -nc --arg name "${tag%%-*}" --arg version "${tag#*-}" --argjson artifacts "$artifacts" \
     '{name: $name, version: $version, license: "Test-only", artifacts: $artifacts}'
@@ -754,6 +772,19 @@ publish_payload() {
     >"$repo/catalog/catalog-v1.json"
   cp "$repo/catalog/catalog-v1.json" "$FAKE/served.json"
   cp "$repo/catalog/catalog-v1.json" "$FAKE/committed.json"
+  commit_history "$repo/catalog/catalog-v1.json" >/dev/null
+}
+
+# Adds <envelope> to main's history of catalog/catalog-v1.json as its newest
+# commit, which `git log` lists first. Prints the commit.
+commit_history() { # <envelope> -> the commit
+  local n commit
+  n=$(($(wc -l <"$FAKE/history/order") + 1))
+  commit=$(printf '%040x' "$n")
+  cp "$1" "$FAKE/history/$commit.json"
+  { printf '%s\n' "$commit"; cat "$FAKE/history/order"; } >"$FAKE/history/order.new"
+  mv "$FAKE/history/order.new" "$FAKE/history/order"
+  printf '%s\n' "$commit"
 }
 
 # The catalog as published today: sequence 2 with PHP 8.5.13 and Nginx
@@ -767,7 +798,7 @@ write_baseline() {
 
 reset() {
   rm -rf -- "$state" "$repo" "$FAKE" "$work/home/.ck-dev-keys"
-  mkdir -p "$state" "$FAKE/tags" "$FAKE/assets" "$FAKE/platforms" "$repo/catalog/notes" "$repo/build/php" \
+  mkdir -p "$state" "$FAKE/tags" "$FAKE/assets" "$FAKE/platforms" "$FAKE/history" "$repo/catalog/notes" "$repo/build/php" \
     "$repo/build/nginx" "$repo/build/mysql" "$repo/target/debug" "$repo/crates/ck-core/src/catalog"
   cp "$REPO_ROOT/release.sh" "$repo/release.sh"
   # The real files, so the version and MIN_SEQUENCE are read from their real
@@ -793,6 +824,7 @@ reset() {
   : >"$FAKE/gh.log"
   : >"$FAKE/ck.log"
   printf '1000\n' >"$FAKE/counter"
+  : >"$FAKE/history/order"
   printf '[]\n' >"$FAKE/runs.json"
   jq -n '[{id: 1, tag_name: "php-8.5.13-ck1", name: "PHP 8.5.13-ck1", draft: false},
           {id: 2, tag_name: "nginx-1.30.8-ck1", name: "Nginx 1.30.8-ck1", draft: false}]' \
@@ -808,7 +840,7 @@ reset() {
     FAKE_PAYLOAD_FAIL FAKE_PAYLOAD_WRONG FAKE_PAYLOAD_DROP FAKE_ASSETS_FAIL GH_ENV_JSON FAKE_DISPATCH_AT \
     CK_RELEASE_MAX_POLLS FAKE_DESKTOP_DEB FAKE_DESKTOP_INSTALL FAKE_DESKTOP_DRAFT_JOB \
     FAKE_DRAFT_OTHER_DEB FAKE_DRAFT_BAD_SUMS FAKE_DRAFT_EXTRA_ASSET FAKE_DRAFT_DECOY \
-    FAKE_DRAFT_NOT_DRAFT FAKE_ARTIFACT_EXTRA FAKE_NEW_PLATFORMS
+    FAKE_DRAFT_NOT_DRAFT FAKE_ARTIFACT_EXTRA FAKE_NEW_PLATFORMS FAKE_GIT_LOG_FAIL FAKE_SWITCH_ON_PUBLISH
 }
 
 # The owner's passphrase-free default key A (D28): a throwaway key, so the
@@ -1078,20 +1110,45 @@ set_active '["linux","macos"]'
 must_refuse "with macOS active, a Linux-only candidate is refused" \
   'the candidate holds linux-x86_64, not exactly the active platforms of catalog/platforms.json: linux-x86_64, macos-aarch64' \
   php 8.5 --build-only
-# The new release is held to the switch again at the catalog prepare: a
-# two-OS candidate resumed after macOS was paused again is not signed. The
-# publish before it does not recheck the switch, so the release is published
-# and the job stops at the catalog.
+# The new release is held to the switch again before the catalog: a two-OS
+# candidate resumed after macOS was paused again is not signed. The publish
+# before it does not recheck the switch, so the release is published and the
+# job stops before it takes the catalog marker: a re-sign still runs, and
+# putting the switch back lets the job finish.
 reset
 plant_key
 set_active '["linux","macos"]'
 export FAKE_NEW_PLATFORMS='linux-x86_64 macos-aarch64'
 must_pass "a two-OS candidate is built while macOS is active" php 8.5 --build-only
 set_active '["linux"]'
-must_refuse "resumed under a Linux-only switch, the new release is refused at the catalog" \
-  "release $PHP_TAG holds linux-x86_64, macos-aarch64, not exactly the active platforms of catalog/platforms.json: linux-x86_64" \
+must_refuse "resumed under a Linux-only switch, the new release is refused before the catalog" \
+  "the platform switch changed after this build: $PHP_TAG holds linux-x86_64, macos-aarch64, and catalog/platforms.json now asks for linux-x86_64; put catalog/platforms.json back" \
   php 8.5
+assert_equals "the job stays published and the marker free" \
+  "$(jstate php-8.5 .phase) $(test -e "$state/catalog.owner" && echo held || echo free)" 'published free'
+must_refuse "--restart is refused there, as the refusal says" 'is published; --restart is refused' php 8.5 --restart
 assert_equals "nothing is uploaded" "$(log_count 'release upload')" 0
+must_pass "a re-sign still runs after the refusal" re-sign
+assert_equals "the re-sign keeps the set" "$(payload_runtimes)" 'nginx-1.30.8-ck1,php-8.5.13-ck1'
+publish_payload
+export FAKE_HEAD=$HEAD_B
+set_active '["linux","macos"]'
+must_pass "with the switch put back, the job finishes" php 8.5
+assert_equals "the new release holds both archives" \
+  "$(jq -r --arg v "${PHP_TAG#php-}" '.runtimes[] | select(.version == $v) | [.artifacts[] | .os] | sort | join("+")' \
+    "$repo/catalog/payload-v1.json")" 'linux+macos'
+# The switch is read again within one run: an edit while the publish runs
+# stops the job before the catalog, as an edit between runs does.
+reset
+plant_key
+export FAKE_SWITCH_ON_PUBLISH='["linux","macos"]'
+must_refuse "a switch edited while the publish runs is caught in the same run" \
+  "the platform switch changed after this build: $PHP_TAG holds linux-x86_64, and catalog/platforms.json now asks for linux-x86_64, macos-aarch64" \
+  php 8.5
+assert_equals "the job stays published and the marker free" \
+  "$(jstate php-8.5 .phase) $(test -e "$state/catalog.owner" && echo held || echo free)" 'published free'
+assert_equals "nothing is uploaded" "$(log_count 'release upload')" 0
+unset FAKE_SWITCH_ON_PUBLISH
 # linux_only_catalog: both published tags Linux only, as releases built
 # while macOS was paused, and the catalog listing them so.
 linux_only_catalog() {
@@ -1683,6 +1740,91 @@ mv "$work/job.json" "$state/jobs/catalog-op.json"
 must_refuse "without the flag the last PHP 8.5 stays" 'is the last PHP 8.5 version' withdraw php 8.5.13-ck1
 must_pass "--last given now withdraws it" withdraw php 8.5.13-ck1 --last
 assert_equals "and is stored" "$(jstate catalog-op .last) $(payload_runtimes)" 'true nginx-1.30.8-ck1'
+
+# --- A withdraw counts each active platform: the last PHP 8.5 that carries
+# macOS goes only with --last, even with a Linux-only 8.5 left.
+reset
+plant_key
+set_active '["linux","macos"]'
+jq --arg tag "$PHP_TAG" '. + [{id: 3, tag_name: $tag, name: "PHP 8.5.14-ck1", draft: false}]' \
+  "$FAKE/releases.json" >"$FAKE/r.json"
+mv "$FAKE/r.json" "$FAKE/releases.json"
+printf '%s\n' "$OLD_COMMIT" >"$FAKE/tags/$PHP_TAG"
+printf 'linux-x86_64\n' >"$FAKE/platforms/$PHP_TAG"
+jq --argjson entry "$(fake_entry "$PHP_TAG")" '.runtimes += [$entry]' \
+  "$repo/catalog/payload-v1.json" >"$FAKE/p.json"
+mv "$FAKE/p.json" "$repo/catalog/payload-v1.json"
+publish_payload
+must_refuse "the last PHP 8.5 for macOS needs --last" \
+  'withdrawing php-8.5.13-ck1 leaves no PHP 8.5 version for macos-aarch64' withdraw php 8.5.13-ck1
+must_pass "with --last it goes" withdraw php 8.5.13-ck1 --last
+assert_equals "the Linux-only 8.5 stays" "$(payload_runtimes)" "nginx-1.30.8-ck1,$PHP_TAG"
+# A runtime with no active platform at all (MySQL while only macOS is on)
+# has no platform to count, so the switch is no reason to refuse.
+reset
+plant_key
+set_active '["macos"]'
+for t in mysql-8.4.13.1-ck1 "$MYSQL_TAG"; do
+  jq --arg tag "$t" '. + [{id: (length + 10), tag_name: $tag, name: "MySQL \($tag)", draft: false}]' \
+    "$FAKE/releases.json" >"$FAKE/r.json"
+  mv "$FAKE/r.json" "$FAKE/releases.json"
+  printf '%s\n' "$OLD_COMMIT" >"$FAKE/tags/$t"
+  jq --argjson entry "$(fake_entry "$t")" '.runtimes += [$entry]' \
+    "$repo/catalog/payload-v1.json" >"$FAKE/p.json"
+  mv "$FAKE/p.json" "$repo/catalog/payload-v1.json"
+done
+publish_payload
+must_pass "a MySQL with no active platform is withdrawn without --last" withdraw mysql 8.4.13.1-ck1
+assert_equals "the other MySQL stays" "$(payload_runtimes)" "$MYSQL_TAG,nginx-1.30.8-ck1,php-8.5.13-ck1"
+
+# --- A restore brings back only what a signed catalog committed on main
+# listed, and only as it was listed.
+reset
+plant_key
+jq '. + [{id: 3, tag_name: "php-8.5.99-ck1", name: "PHP 8.5.99-ck1", draft: false}]' \
+  "$FAKE/releases.json" >"$FAKE/r.json"
+mv "$FAKE/r.json" "$FAKE/releases.json"
+printf '%s\n' "$OLD_COMMIT" >"$FAKE/tags/php-8.5.99-ck1"
+# A committed envelope lists it, but its signature does not verify.
+jq -n --argjson php "$(fake_entry php-8.5.99-ck1)" \
+  '{schema: 1, sequence: 1, expires: "2027-01-01T00:00:00Z", runtimes: [$php]}' >"$work/forged.json"
+jq -n --arg payload "$(jq -r -Rs @base64 <"$work/forged.json")" \
+  '{format: 1, key_id: "selftest", payload: $payload, signature: "forged"}' >"$work/forged-envelope.json"
+commit_history "$work/forged-envelope.json" >/dev/null
+must_refuse "a tag no signed catalog listed is not restored" \
+  'php-8.5.99-ck1 was never listed by a signed catalog committed on main' restore php 8.5.99-ck1
+export FAKE_GIT_LOG_FAIL=1
+must_refuse "an unreadable history refuses the restore" 'cannot read the history of catalog/catalog-v1.json' \
+  restore php 8.5.99-ck1
+unset FAKE_GIT_LOG_FAIL
+# A listing whose archives differ from what the release now rebuilds.
+reset
+plant_key
+jq '.runtimes |= map(select(.name != "php"))' "$repo/catalog/payload-v1.json" >"$FAKE/p.json"
+mv "$FAKE/p.json" "$repo/catalog/payload-v1.json"
+history_first=$(tail -n 1 "$FAKE/history/order")
+jq -j '.payload | @base64d' "$FAKE/history/$history_first.json" |
+  jq '.runtimes |= map(if .name == "php" then .artifacts[0].sha256 = ("0" * 64) else . end)' >"$work/changed.json"
+jq -n --arg payload "$(jq -r -Rs @base64 <"$work/changed.json")" \
+  '{format: 1, key_id: "selftest", payload: $payload, signature: "selftest"}' >"$FAKE/history/$history_first.json"
+publish_payload
+must_refuse "a restore whose rebuilt entry differs from the listed one is refused" \
+  'the rebuilt php-8.5.13-ck1 differs from the entry a signed catalog listed' restore php 8.5.13-ck1
+assert_contains "the refusal says how to start over" "$OUT" 'run ./release.sh restore php 8.5.13-ck1 --restart'
+assert_equals "nothing is uploaded" "$(log_count 'release upload')" 0
+# The same with only an archive's size changed.
+reset
+plant_key
+jq '.runtimes |= map(select(.name != "php"))' "$repo/catalog/payload-v1.json" >"$FAKE/p.json"
+mv "$FAKE/p.json" "$repo/catalog/payload-v1.json"
+history_first=$(tail -n 1 "$FAKE/history/order")
+jq -j '.payload | @base64d' "$FAKE/history/$history_first.json" |
+  jq '.runtimes |= map(if .name == "php" then .artifacts[0].size += 1 else . end)' >"$work/changed.json"
+jq -n --arg payload "$(jq -r -Rs @base64 <"$work/changed.json")" \
+  '{format: 1, key_id: "selftest", payload: $payload, signature: "selftest"}' >"$FAKE/history/$history_first.json"
+publish_payload
+must_refuse "a restore whose listed archive size differs is refused" \
+  'the rebuilt php-8.5.13-ck1 differs from the entry a signed catalog listed' restore php 8.5.13-ck1
 
 # --- Status: every job's phase and next action, and the marker; it reads
 # only, and creates nothing.

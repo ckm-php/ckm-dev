@@ -28,7 +28,7 @@ The script finds which place it is in and refuses if that disagrees with the par
 
 CK Dev for Linux x86_64 (Ubuntu 24.04 and other Debian-based systems).
 
-- **Install:** `sha256sum --check SHA256SUMS`, then `sudo apt install ./ck-dev_<version>_amd64.deb`. You get the window (CK Dev in the app menu) and the `ck` command. PHP, Nginx and MySQL are downloaded on demand from the signed catalog.
+- **Install:** download the deb and `SHA256SUMS` into one folder (`cd ~/Downloads`, then `curl -fLO` each file from the release), run `sha256sum --check SHA256SUMS` (it prints `<deb>: OK`), then `sudo apt install ./ck-dev_<version>_amd64.deb`. apt may print a notice that the download is performed unsandboxed as root because `_apt` cannot read your home folder; it is harmless. You get the window (CK Dev in the app menu) and the `ck` command. PHP, Nginx and MySQL are downloaded on demand from the signed catalog.
 - **Upgrade:** install the new package over the old one. Running services keep running. The window then offers **Restart the engine**, or **Reopen CK Dev** if it was open during the upgrade.
 - **Update notice:** at each start the app checks this repository's latest release once and shows a notice when a newer `v<version>` exists. It downloads nothing.
 - **Uninstall:** see below. The steps must run in that order.

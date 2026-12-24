@@ -61,21 +61,42 @@ tree "$tmp/all" '["windows", "macos", "linux"]'
 [ "$(platforms "$tmp/both" runtime php)" = $'linux-x86_64\nmacos-aarch64' ]
 [ "$(platforms "$tmp/both" runtime nginx)" = $'linux-x86_64\nmacos-aarch64' ]
 [ "$(platforms "$tmp/both" runtime mysql)" = linux-x86_64 ]
+# What exists, whatever the switch lists: every OS, its runner, and each
+# runtime's built platforms.
+[ "$(platforms "$tmp/linux" known)" = "$(platforms "$tmp/all" active)" ]
+[ "$(platforms "$tmp/linux" gate-matrix --all)" = "$(platforms "$tmp/all" gate-matrix)" ]
+[ "$(platforms "$tmp/linux" known php)" = $'linux-x86_64\nmacos-aarch64' ]
+[ "$(platforms "$tmp/linux" known nginx)" = $'linux-x86_64\nmacos-aarch64' ]
+[ "$(platforms "$tmp/linux" known mysql)" = linux-x86_64 ]
 # The PHP lines build no platform the helper does not know for PHP.
 [ "$(jq -r '[.lines[].platforms[]] | unique | .[]' "$manifest")" = "$(platforms "$tmp/both" runtime php)" ]
-printf 'plan self-test: the switch helper lists active OSes, runners and runtime platforms OK\n'
+printf 'plan self-test: the switch helper lists active and known OSes, runners and runtime platforms OK\n'
 
-# reject_switch <message> <switch file contents>: the helper and the planner
-# both refuse that switch.
+# switch_free <tree>: the subcommands that never read the switch still answer.
+switch_free() {
+  [ "$(platforms "$1" known)" = "$(platforms "$tmp/all" active)" ] ||
+    ck_die "plan self-test: known needed the switch"
+  [ "$(platforms "$1" known php)" = $'linux-x86_64\nmacos-aarch64' ] ||
+    ck_die "plan self-test: known php needed the switch"
+  [ "$(platforms "$1" gate-matrix --all)" = '["ubuntu-24.04","macos-15","windows-2025"]' ] ||
+    ck_die "plan self-test: gate-matrix --all needed the switch"
+}
+
+# reject_switch <message> <switch file contents>: every subcommand that reads
+# the switch, and the planner, refuse it; the others still answer.
 reject_switch() {
-  local message=$1
+  local message=$1 args
   printf '%s' "$2" >"$tmp/bad/catalog/platforms.json"
-  if platforms "$tmp/bad" active >"$tmp/out" 2>"$tmp/err" || [ -s "$tmp/out" ] ||
-    ! grep -qF -- "$message" "$tmp/err"; then
-    cat "$tmp/err" >&2
-    ck_die "plan self-test: the helper accepted a bad switch: $2"
-  fi
+  for args in active gate-matrix 'runtime php'; do
+    # shellcheck disable=SC2086 # args holds the subcommand and its argument
+    if platforms "$tmp/bad" $args >"$tmp/out" 2>"$tmp/err" || [ -s "$tmp/out" ] ||
+      ! grep -qF -- "$message" "$tmp/err"; then
+      cat "$tmp/err" >&2
+      ck_die "plan self-test: $args accepted a bad switch: $2"
+    fi
+  done
   reject "$tmp/bad" "$message" push
+  switch_free "$tmp/bad"
 }
 tree "$tmp/bad" '["linux"]'
 bad='must be {"schema":1,"active":[...]}'
@@ -94,14 +115,20 @@ reject_switch "$bad" '{"schema": 1, "active": ["linux"]}
 {"schema": 1, "active": ["linux"]}'
 rm "$tmp/bad/catalog/platforms.json"
 reject "$tmp/bad" 'is missing or not a regular file' push
+switch_free "$tmp/bad"
 ln -s "$tmp/linux/catalog/platforms.json" "$tmp/bad/catalog/platforms.json"
 reject "$tmp/bad" 'is missing or not a regular file' push
+switch_free "$tmp/bad"
 if platforms "$tmp/linux" runtime python 2>/dev/null; then ck_die "plan self-test: an unknown runtime was accepted"; fi
+if platforms "$tmp/linux" known python 2>/dev/null; then ck_die "plan self-test: known took an unknown runtime"; fi
+if platforms "$tmp/linux" known php nginx 2>/dev/null; then ck_die "plan self-test: known took two runtimes"; fi
+if platforms "$tmp/linux" gate-matrix --bogus 2>/dev/null; then ck_die "plan self-test: gate-matrix took an unknown flag"; fi
+if platforms "$tmp/linux" gate-matrix --all extra 2>/dev/null; then ck_die "plan self-test: gate-matrix took an extra argument"; fi
 tree "$tmp/macos" '["macos"]'
 if platforms "$tmp/macos" runtime mysql 2>/dev/null; then ck_die "plan self-test: mysql had an active platform on macOS"; fi
 tree "$tmp/windows" '["windows"]'
 if platforms "$tmp/windows" runtime php 2>/dev/null; then ck_die "plan self-test: php had an active platform on Windows"; fi
-printf 'plan self-test: a missing, malformed, empty or unknown switch and a runtime with no active platform refused\n'
+printf 'plan self-test: a missing, malformed, empty or unknown switch, bad arguments and a runtime with no active platform refused; known and gate-matrix --all need no switch\n'
 
 # Push and PR smoke every configured pair, paused OSes included.
 for root in "$tmp/linux" "$tmp/both"; do
@@ -110,7 +137,7 @@ for root in "$tmp/linux" "$tmp/both"; do
   [ "$smoke" = "$(bash "$plan" pull_request)" ]
   [ "$smoke" = "$(bash "$plan" workflow_dispatch $'8.5\t7.4\n8.4 8.2\n8.3 8.5' 'macos linux linux' false)" ]
   jq -e '
-    .complete and (.tool.include == [
+    (.tool.include == [
       {os: "linux", arch: "x86_64", runner: "ubuntu-24.04"},
       {os: "macos", arch: "aarch64", runner: "macos-15"}
     ])
@@ -136,7 +163,7 @@ revision=$(jq -er '.lines[] | select(.line == "8.5") | .build_revision' "$manife
 # for publishing but still builds for tests.
 plan=$tmp/linux/build/php/plan-matrix.sh
 bash "$plan" workflow_dispatch '8.5' linux true | jq -e --arg version "$version-ck$revision" '
-  .complete and .publishable
+  .publishable
   and ([.php.include[] | [.os, .arch, .line, .version]] == [["linux", "x86_64", "8.5", $version]])
   and ([.deps.include[] | [.os, .stack]] == [["linux", "current"]])
   and (.lines == ["8.5"]) and (.oses == ["linux"])
@@ -145,11 +172,11 @@ reject "$tmp/linux" 'may use only the active OSes of catalog/platforms.json (lin
   workflow_dispatch '8.5' 'linux macos' true
 reject "$tmp/linux" 'paused: macos' workflow_dispatch '8.5' macos true
 bash "$plan" workflow_dispatch '8.5' macos false | jq -e '
-  (.complete | not) and (.publishable | not)
+  (.publishable | not)
   and ([.php.include[] | [.os, .line]] == [["macos", "8.5"]]) and (.oses == ["macos"])
 ' >/dev/null
 bash "$plan" release | jq -e '
-  .complete and .publishable and (.php.include | length == 4)
+  .publishable and (.php.include | length == 4)
   and all(.php.include[]; .os == "linux" and .arch == "x86_64")
   and (.lines == ["8.2", "8.3", "8.4", "8.5"]) and (.oses == ["linux"])
 ' >/dev/null
@@ -159,13 +186,13 @@ printf 'plan self-test: Linux only: a clean Linux build is publishable, a paused
 plan=$tmp/both/build/php/plan-matrix.sh
 clean=$(bash "$plan" workflow_dispatch '8.5' 'linux macos' true)
 jq -e --arg version "$version-ck$revision" '
-  .complete and (.php.include | length == 2)
+  (.php.include | length == 2)
   and all(.php.include[]; .line == "8.5" and .stack == "current" and .version == $version)
   and ([.deps.include[] | [.os, .stack]] == [["linux", "current"], ["macos", "current"]])
   and (.lines == ["8.5"]) and (.oses == ["linux", "macos"]) and .publishable
 ' <<<"$clean" >/dev/null
 bash "$plan" workflow_dispatch '7.4' macos false | jq -e '
-  (.complete | not) and ([.tool.include[].os] == ["linux", "macos"])
+  ([.tool.include[].os] == ["linux", "macos"])
   and ([.deps.include[] | [.os, .stack]] == [["macos", "legacy"]])
   and ([.php.include[] | [.os, .line]] == [["macos", "7.4"]])
 ' >/dev/null
@@ -181,8 +208,7 @@ jq -e --slurpfile manifest "$manifest" --slurpfile lock "$lock" '
                   and (($pin.version | split(".")[:-1] | join(".")) == $line.line))
          | "\($pin.version)-ck\($line.build_revision)")
    | sort) as $versions
-  | .complete
-  and (.php.include | length == 8)
+  | (.php.include | length == 8)
   and (([.php.include[].version] | unique | sort) == $versions)
   and ([.php.include[].line] | unique == ["8.2", "8.3", "8.4", "8.5"])
   and all(.php.include[]; .stack == "current")
@@ -210,7 +236,7 @@ jq '.lines += [{line: "9.9", stack: "current", platforms: ["linux-x86_64"], ci_o
   "$manifest" >"$syn/catalog/php-lines.json"
 jq '.entries += [{name: "php", version: "9.9.7"}]' "$lock" >"$syn/catalog/sources.lock.json"
 bash "$plan" workflow_dispatch '7.4 9.9' 'linux macos' false | jq -e '
-  (.complete) and (.php.include | length == 3)
+  (.php.include | length == 3)
   and ([.deps.include[] | [.os, .stack]] == [
     ["linux", "current"], ["linux", "legacy"], ["macos", "legacy"]
   ])

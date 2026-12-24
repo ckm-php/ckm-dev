@@ -37,6 +37,8 @@ done
 [[ ${VERSION:-} =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] ||
     die "VERSION is not a plain x.y.z version"
 [[ -n ${RELEASE_DIR:-} && -d $RELEASE_DIR ]] || die "RELEASE_DIR is not a folder"
+# The notes hand the owner curl commands built from it.
+[[ ${GITHUB_SERVER_URL:-} = https://github.com ]] || die "GITHUB_SERVER_URL is not https://github.com"
 
 tag="v$VERSION"
 title="CK Dev $VERSION"
@@ -124,10 +126,17 @@ create() {
         echo
         echo "## Install"
         echo
+        echo "Download both files below into one folder (the commands do it for you), then check and install:"
+        echo
         echo '```sh'
-        echo "sha256sum --check SHA256SUMS"
+        echo "cd ~/Downloads"
+        echo "curl -fLO $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$tag/$deb_name"
+        echo "curl -fLO $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$tag/SHA256SUMS"
+        echo "sha256sum --check SHA256SUMS   # prints: $deb_name: OK"
         echo "sudo apt install ./$deb_name"
         echo '```'
+        echo
+        echo "apt may print a notice that the download is performed unsandboxed as root because \`_apt\` cannot read your home folder; it is harmless."
         echo
         echo "The package installs the window (\`ck-desktop\`, in the app menu as CK Dev) and the \`ck\` command. Runtimes (PHP, Nginx, MySQL) are downloaded on demand from the signed catalog."
         echo
@@ -149,6 +158,8 @@ create() {
         echo "- \`gh attestation verify $deb_name --repo $GITHUB_REPOSITORY --signer-workflow $GITHUB_REPOSITORY/.github/workflows/desktop-build.yml --source-ref refs/heads/main\`"
         echo "- Build run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
         echo "- Commit: $COMMIT"
+        echo
+        echo "The checksum proves the download is complete and unchanged; the attestation proves the deb was built by this repository's workflow."
         echo
         marker
     } >"$notes"

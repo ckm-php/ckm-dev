@@ -3,7 +3,8 @@
 # catalog/platforms.json (D37). A manual run with all_platforms adds the
 # paused OSes. Modes (CK_PUBLISHED_CHECK):
 #   probe  the catalog release's transport probe: TLS, GitHub's redirect and
-#          the strict URL parser, before any catalog exists
+#          the strict URL parser; works only while transport-probe.txt is on
+#          catalog-v1
 #   fetch  the catalog, verified with the compiled release keys
 #   run    as fetch, then installs each version for this OS into a temporary
 #          isolated profile and runs it (Linux and macOS; Windows has no
@@ -17,10 +18,10 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: probe, fetch or run (Windows runs fetch for run)
+        description: run, fetch or probe (Windows runs fetch for run; probe works only while transport-probe.txt is on catalog-v1)
         type: choice
         options: [probe, fetch, run]
-        default: probe
+        default: run
       request:
         description: Release command nonce (optional)
         type: string
@@ -63,7 +64,7 @@ jobs:
           ALL_PLATFORMS: ${{ github.event_name == 'workflow_dispatch' && inputs.all_platforms }}
         run: |
           if [ "$ALL_PLATFORMS" = true ]; then
-            matrix='["ubuntu-24.04","macos-15","windows-2025"]'
+            matrix=$(bash build/platforms.sh gate-matrix --all)
           else
             matrix=$(bash build/platforms.sh gate-matrix)
           fi

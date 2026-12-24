@@ -634,18 +634,17 @@ runtime_platforms() { # <name> -> <os>-<cpu> per line
   local out
   out=$(bash build/platforms.sh runtime "$1") ||
     die "cannot read the active $1 platforms from catalog/platforms.json (build/platforms.sh runtime $1)"
-  [[ -n $out ]] || die "catalog/platforms.json gives $1 no active platform"
   printf '%s\n' "$out"
 }
 
-# Every platform a runtime is built for, paused ones included: the lists of
-# build/platforms.sh. Releases built while an OS was active keep its archive.
+# Every platform a runtime is built for, paused ones included, from
+# build/platforms.sh's table. Releases built while an OS was active keep its
+# archive.
 known_platforms() { # <name> -> <os>-<cpu> per line
-  case $1 in
-    php | nginx) printf '%s\n' linux-x86_64 macos-aarch64 ;;
-    mysql) printf '%s\n' linux-x86_64 ;;
-    *) die "unknown runtime: ${1:-none}" ;;
-  esac
+  local out
+  out=$(bash build/platforms.sh known "$1") ||
+    die "cannot read the platforms ${1:-none} is built for (build/platforms.sh known ${1:-none})"
+  printf '%s\n' "$out"
 }
 
 # The OS ids of the job's platforms, space-separated, as the PHP build's
@@ -881,22 +880,26 @@ check_not_in_catalog() {
   [[ $listed == false ]] || die "$tag is already in the published catalog"
 }
 
-served_tags() { # -> "<name>-<version>" per runtime in the published catalog
-  local served list
-  served="$WORK/served.json"
+# The published catalog's payload into $WORK/served-payload.json; prints
+# "<name>-<version>" per runtime it lists.
+served_payload() {
+  local served="$WORK/served.json" list
   fetch_served "$served"
-  list=$(jq -r '.payload | @base64d | fromjson | .runtimes[] | "\(.name)-\(.version)"' "$served") ||
+  jq -j '.payload | @base64d' "$served" >"$WORK/served-payload.json" || die 'cannot read the published catalog'
+  list=$(jq -r '.runtimes[] | "\(.name)-\(.version)"' "$WORK/served-payload.json") ||
     die 'cannot read the published catalog'
   [[ -n $list ]] || die 'the published catalog lists no runtimes'
   printf '%s\n' "$list"
 }
 
 # A withdrawn version must be listed, and the last version of its name (PHP:
-# of its line) goes only with --last: the app then offers none at all.
-check_withdraw_set() { # <tag> <last> <list>
-  local tag=$1 last=$2 t listed=0 same=0 group what
-  local -a list=()
-  mapfile -t list <<<"$3"
+# of its line) goes only with --last: the app then offers none at all. So
+# does the last one for an active platform, on that platform.
+check_withdraw_set() { # <tag> <last> <payload file>
+  local tag=$1 last=$2 payload=$3 list t listed=0 same=0 group what active carried p left
+  local -a tags=() platforms=()
+  list=$(jq -r '.runtimes[] | "\(.name)-\(.version)"' "$payload") || die "cannot read $payload"
+  mapfile -t tags <<<"$list"
   case $tag in
     php-*)
       group=${tag#php-}
@@ -909,7 +912,7 @@ check_withdraw_set() { # <tag> <last> <list>
       what=${tag%%-*}
       ;;
   esac
-  for t in "${list[@]}"; do
+  for t in "${tags[@]}"; do
     if [[ $t == "$tag" ]]; then
       listed=1
     fi
@@ -918,27 +921,86 @@ check_withdraw_set() { # <tag> <last> <list>
     fi
   done
   ((listed == 1)) || die "$tag is not in the published catalog; there is nothing to withdraw"
-  if ((same == 1)) && [[ $last != true ]]; then
+  [[ $last != true ]] || return 0
+  if ((same == 1)); then
     die "$tag is the last $what version in the published catalog: withdrawing it leaves the app no $what to offer. To withdraw it anyway, run: ./release.sh withdraw ${tag%%-*} ${tag#*-} --last"
   fi
+  # Only the platforms the tag itself carries: a platform no version carries
+  # yet (an OS just brought back) is no reason to refuse. A runtime with no
+  # active platform at all has none to count; an unreadable switch still
+  # refuses.
+  if ! active=$(bash build/platforms.sh runtime "${tag%%-*}" 2>/dev/null); then
+    bash build/platforms.sh active >/dev/null || die 'cannot read catalog/platforms.json (build/platforms.sh active)'
+    known_platforms "${tag%%-*}" >/dev/null
+    active=''
+  fi
+  carried=$(jq -r --arg tag "$tag" \
+    '.runtimes[] | select("\(.name)-\(.version)" == $tag) | .artifacts[] | "\(.os)-\(.arch)"' \
+    "$payload") || die "cannot read $payload"
+  mapfile -t platforms <<<"$carried"
+  for p in "${platforms[@]}"; do
+    [[ $'\n'$active$'\n' == *$'\n'"$p"$'\n'* ]] || continue
+    left=$(jq -r --arg tag "$tag" --arg group "$group" --arg p "$p" '
+      [.runtimes[] | "\(.name)-\(.version)" as $t
+        | select(($t | startswith($group)) and $t != $tag and any(.artifacts[]; "\(.os)-\(.arch)" == $p))]
+      | length' "$payload") || die "cannot read $payload"
+    if [[ $left == 0 ]]; then
+      die "withdrawing $tag leaves no $what version for $p, a platform catalog/platforms.json has active: the app there offers no $what. To withdraw it anyway, run: ./release.sh withdraw ${tag%%-*} ${tag#*-} --last"
+    fi
+  done
 }
 
 check_withdraw() {
-  local tag list
+  local tag
   tag="$TARGET_NAME-$TARGET_VERSION"
-  list=$(served_tags)
-  check_withdraw_set "$tag" "$LAST" "$list"
+  served_payload >/dev/null
+  check_withdraw_set "$tag" "$LAST" "$WORK/served-payload.json"
   set_fields tag "$tag" last "$LAST" summary "withdraw $TARGET_NAME $TARGET_VERSION"
 }
 
+# The archives (url, sha256 and size, sorted by url) that the newest signed
+# catalog committed on main listed for <tag>, or nothing when none did. Every
+# signed catalog is committed, so main's history of the envelope is the list
+# of everything ever signed. An envelope that does not verify under the
+# compiled keys, or has expired, does not count.
+signed_listing() { # <tag>
+  local tag=$1 commits c file entry
+  local -a list=()
+  commits=$(git log --full-history --format=%H -- catalog/catalog-v1.json) || die 'cannot read the history of catalog/catalog-v1.json'
+  mapfile -t list <<<"$commits"
+  file="$WORK/historic.json"
+  for c in "${list[@]}"; do
+    [[ $c =~ ^[0-9a-f]{40}$ ]] || continue
+    # A commit that deleted the file has nothing to read.
+    if ! git show "$c:catalog/catalog-v1.json" >"$file" 2>/dev/null; then
+      continue
+    fi
+    if ! "$CK" verify "$file" >/dev/null 2>&1; then
+      continue
+    fi
+    entry=$(jq -c --arg tag "$tag" '.payload | @base64d | fromjson
+      | [.runtimes[] | select("\(.name)-\(.version)" == $tag)]
+      | if length == 1 then .[0].artifacts | map({url, sha256, size}) | sort_by(.url) else empty end' \
+      "$file") || die "cannot read catalog/catalog-v1.json at $c"
+    if [[ -n $entry ]]; then
+      rm -f -- "$file"
+      printf '%s\n' "$entry"
+      return 0
+    fi
+  done
+  rm -f -- "$file"
+}
+
 # A restored version comes from its release, still published (D25): one
-# release of that tag, not a draft, its tag at a commit. Its archives are
-# attested and hashed with the rest of the set when the catalog is prepared.
+# release of that tag, not a draft, its tag at a commit. A signed catalog
+# committed on main must have listed it, and the catalog prepare holds its
+# rebuilt entry to that listing. Its archives are attested and hashed with
+# the rest of the set when the catalog is prepared.
 check_restore() {
-  local tag list t releases published ref sha file owner
+  local tag list t releases published ref sha file owner listing
   local -a listed=()
   tag="$TARGET_NAME-$TARGET_VERSION"
-  list=$(served_tags)
+  list=$(served_payload)
   mapfile -t listed <<<"$list"
   for t in "${listed[@]}"; do
     [[ $t != "$tag" ]] || die "$tag is in the published catalog already; there is nothing to restore"
@@ -958,6 +1020,9 @@ check_restore() {
   ref=$(gh api "repos/$REPO/git/ref/tags/$tag") || die "release $tag is published, but its tag cannot be read"
   sha=$(jq -r 'if .object.type == "commit" then .object.sha else "" end' <<<"$ref") || die "cannot read the tag $tag"
   [[ $sha =~ ^[0-9a-f]{40}$ ]] || die "the tag $tag does not point at a commit"
+  listing=$(signed_listing "$tag")
+  [[ -n $listing ]] ||
+    die "$tag was never listed by a signed catalog committed on main that still verifies (catalogs expire after 90 days); a restore brings back only what one listed. Release it as a new version instead"
   set_fields tag "$tag" summary "restore $TARGET_NAME $TARGET_VERSION"
 }
 
@@ -1343,9 +1408,27 @@ step_publish_failed() {
 # Once published, a moved main no longer strands the release: the catalog
 # phase pins itself to a clean checkout at main's current head.
 step_catalog_pin() {
-  local head
+  local head tag hashes line file found want
+  local -a lines=() built=()
   head=$(main_head)
   require_clean_checkout "$head"
+  # The switch is read again, at the checkout the catalog is signed from: the
+  # catalog prepare holds the new release to it, so a switch edited since the
+  # build (in this run or between runs) would stop the job there holding the
+  # marker, and block every other catalog operation.
+  PLATFORMS=$(runtime_platforms "$KIND")
+  tag=$(field tag)
+  hashes=$(field candidate_hashes)
+  mapfile -t lines <<<"$hashes"
+  for line in "${lines[@]}"; do
+    file=${line##* }
+    file=${file#"$tag"-}
+    built+=("${file%.tar.gz}")
+  done
+  found=$(printf '%s\n' "${built[@]}" | LC_ALL=C sort) || die 'cannot sort the candidate platforms'
+  want=$(LC_ALL=C sort <<<"$PLATFORMS") || die 'cannot sort the active platforms'
+  [[ $found == "$want" ]] ||
+    die "the platform switch changed after this build: $tag holds ${found//$'\n'/, }, and catalog/platforms.json now asks for ${want//$'\n'/, }; put catalog/platforms.json back, then run: $(job_command) (--restart is refused once a release is published)"
   acquire_marker
   set_fields catalog_commit "$head" phase catalog-pinned
   note "the catalog phase is pinned to $head"
@@ -1355,9 +1438,13 @@ step_catalog_pin() {
 # catalog/payload-v1.json only once every check passed.
 step_catalog_prepare() {
   local head served base_payload list base target tag t expiry sorted expected new_tag sha baseline summary same last rules
+  local listed rebuilt
   local -a current=() tags=()
   head=$(main_head)
   require_clean_checkout "$head"
+  if [[ $CATALOG_ONLY != true ]]; then
+    PLATFORMS=$(runtime_platforms "$KIND")
+  fi
   build_ck
   served="$WORK/served.json"
   fetch_served "$served"
@@ -1384,7 +1471,7 @@ step_catalog_prepare() {
         last=true
         set_fields last true
       fi
-      check_withdraw_set "$tag" "$last" "$list"
+      check_withdraw_set "$tag" "$last" "$base_payload"
       tags=()
       for t in "${current[@]}"; do
         if [[ $t != "$tag" ]]; then
@@ -1439,6 +1526,15 @@ step_catalog_prepare() {
   ' "$WORK/payload.json" >/dev/null ||
     die 'a kept runtime differs from the published catalog in its name, version, licence or artifacts; stop and check its release'
   "$CK" assets verify --payload "$WORK/payload.json" --releases "$WORK/releases" >&2 || die 'ck-release assets verify failed'
+  if [[ $KIND == restore ]]; then
+    listed=$(signed_listing "$tag")
+    [[ -n $listed ]] ||
+      die "$tag was never listed by a signed catalog committed on main that still verifies; run $(job_command) --restart to start over"
+    rebuilt=$(jq -c --arg tag "$tag" '[.runtimes[] | select("\(.name)-\(.version)" == $tag)][0].artifacts
+      | map({url, sha256, size}) | sort_by(.url)' "$WORK/payload.json") || die 'cannot read the new payload'
+    [[ $rebuilt == "$listed" ]] ||
+      die "the rebuilt $tag differs from the entry a signed catalog listed (the url, sha256 or size of an archive, or an archive more or less); stop and check its release, then run $(job_command) --restart to start over"
+  fi
   sha=$(sha256_of "$WORK/payload.json")
   baseline=$(sha256_of "$served")
   mv -- "$WORK/payload.json" catalog/payload-v1.json || die 'cannot write catalog/payload-v1.json'

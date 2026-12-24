@@ -103,6 +103,10 @@ A runtime job checks CI, dispatches the clean build, waits for it, verifies the 
 
 The catalog payload is always built over the **whole** published set at one sequence higher, each archive attested against its own publish workflow. `withdraw` leaves a version out of the next catalog and `restore` signs it back from its still-published release; neither deletes a release.
 
+- **Withdraw:** the last version of a name (PHP: of a line) goes only with `--last`. So does the last one that carries an active platform of `catalog/platforms.json`: withdrawing the only PHP 8.5 with a macOS archive while macOS is active needs `--last`, even with a Linux-only 8.5 left. A platform the withdrawn version does not carry is not counted.
+- **Restore:** only a version that a signed catalog committed on `main` listed can come back, and only as it was listed (owner, 2026-12-11). The command reads `catalog/catalog-v1.json` at each commit of `main`'s history (read-only git), keeps only envelopes that verify under the compiled keys (`ck-release verify`, which also refuses an expired one), and takes the newest one that lists the tag. The rebuilt entry must equal that listing: the url, sha256 and size of every archive, none more or less. A version that was never listed gets a normal release instead. Because `verify` refuses an expired envelope, a version whose last listing has expired (90 days after its signing) can no longer be restored either; release it again under a new `-ckN`.
+- **The switch after a build:** a runtime job re-reads `catalog/platforms.json` before it takes the catalog. If the switch changed since the build, it stops with "the platform switch changed after this build" and leaves the catalog free, so re-signs and other jobs keep working. The release is published by then, so `--restart` is refused: put `catalog/platforms.json` back and run the same command again.
+
 Run the same command again to resume at any phase. After a failed build, publish, desktop build or catalog check, `--retry` dispatches again; `--restart` archives the job's state and starts over (refused while a publish or desktop build runs, for ten minutes after a publish request that no run carries yet, once anything is published, and once a catalog operation is signed). State is one file per job in `~/ck-release-work/jobs/`; an old `release-state.json` archives itself. Only one command works on a job at a time; a second one on the same job is refused.
 
 **Never upload `catalog-v1.json` by hand while a job sits at `catalog-signed`** (`./release.sh status` shows it). That job takes a missing served catalog for its own failed upload. Finish it with its own command instead.
@@ -268,6 +272,7 @@ gh workflow run "Catalog check" -R ckm-php/ckm-dev -f mode=probe
 
 - It runs on the active OSes of `platforms.json` (Linux today, D37). A manual `all_platforms=true` run covers all three.
 - `probe` works only while `transport-probe.txt` is on the `catalog-v1` release (until step 7).
+- A manual dispatch defaults to `run`; pass `-f mode=probe` or `-f mode=fetch` for the others.
 - The weekly run of the same workflow is independent of this push. It stays red until the first catalog is uploaded; that is expected.
 
 **3. Clean candidate.** Pass all three inputs:
@@ -494,5 +499,13 @@ CI, the weekly catalog check, clean PHP builds, the Nginx build and `release.sh`
 2. Push it. `ci.yml` now gates on the new OS, and the weekly catalog check covers it.
 3. The next release of each runtime carries every active platform: `./release.sh php <line>`, `./release.sh nginx` (MySQL stays Linux only). A release of a version that is already published needs a new `-ckN` (a new `build_revision` or upstream version), as always.
 4. The Linux-only tags already in the catalog stay valid. Re-signs, withdraws and other releases keep working while they are listed; they go when a newer version replaces them or you withdraw them as usual (`./release.sh withdraw <name> <version>`).
+
+Order matters:
+
+1. Edit `catalog/platforms.json` only when no release job is between build and catalog (`./release.sh status`).
+2. Release each runtime (every PHP line, Nginx, MySQL where it supports the OS), so each has an archive for the returning OS.
+3. Only then re-sign, or rely on the weekly check.
+
+Until step 2 is done, Catalog check on that OS fails with "nothing for this platform". That is by design: `published.rs` stays strict.
 
 To see what a manual all-OS check would find first, dispatch `CI` or `Catalog check` with `all_platforms=true`. It never gates a release.

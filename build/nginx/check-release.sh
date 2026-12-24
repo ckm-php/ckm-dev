@@ -16,7 +16,6 @@ folder="$set_dir/$tag"
 
 platforms=$(bash "$nginx_dir/../platforms.sh" runtime nginx) ||
   ck_die "cannot read the active Nginx platforms from catalog/platforms.json"
-[ -n "$platforms" ] || ck_die "no active Nginx platform"
 files=(SHA256SUMS)
 archives=()
 for platform in $platforms; do
