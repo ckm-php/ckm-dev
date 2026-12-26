@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "sequence": 9,
+  "sequence": 10,
   "expires": 1806019200,
   "runtimes": [
     {
@@ -155,6 +155,22 @@
           "url": "https://github.com/ckm-php/ckm-dev/releases/download/php-8.5.13-ck3/php-8.5.13-ck3-linux-x86_64.tar.gz",
           "sha256": "f26f5245508ed1fa4577d4256bf7c95b6229086c8e688bc12a711cb918303573",
           "size": 37893113,
+          "format": "tar.gz"
+        }
+      ]
+    },
+    {
+      "name": "phpmyadmin",
+      "version": "5.2.3-ck1",
+      "license": "GPL-2.0-only",
+      "notes": "phpMyAdmin 5.2.3 for the bundled MySQL, at http://localhost:8900/ (no login needed).",
+      "artifacts": [
+        {
+          "os": "linux",
+          "arch": "x86_64",
+          "url": "https://github.com/ckm-php/ckm-dev/releases/download/phpmyadmin-5.2.3-ck1/phpmyadmin-5.2.3-ck1-linux-x86_64.tar.gz",
+          "sha256": "3baa9a59203d686d74fc1b2a71899d8f702bd3cc3931afda55a2923adafa3889",
+          "size": 14408055,
           "format": "tar.gz"
         }
       ]
