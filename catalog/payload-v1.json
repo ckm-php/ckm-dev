@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "sequence": 6,
+  "sequence": 7,
   "expires": 1806019200,
   "runtimes": [
     {
@@ -123,6 +123,22 @@
           "url": "https://github.com/ckm-php/ckm-dev/releases/download/php-8.5.13-ck3/php-8.5.13-ck3-linux-x86_64.tar.gz",
           "sha256": "f26f5245508ed1fa4577d4256bf7c95b6229086c8e688bc12a711cb918303573",
           "size": 37893113,
+          "format": "tar.gz"
+        }
+      ]
+    },
+    {
+      "name": "valkey",
+      "version": "9.2.2-ck1",
+      "license": "BSD-3-Clause AND BSD-2-Clause AND MIT AND BSL-1.0 AND (CC0-1.0 OR BSD-2-Clause) AND (Apache-2.0 OR MIT OR BSL-1.0)",
+      "notes": "Redis-compatible cache and queue server (Valkey 9.2.2), on 127.0.0.1:16379. Updates stay within 9.2.x.",
+      "artifacts": [
+        {
+          "os": "linux",
+          "arch": "x86_64",
+          "url": "https://github.com/ckm-php/ckm-dev/releases/download/valkey-9.2.2-ck1/valkey-9.2.2-ck1-linux-x86_64.tar.gz",
+          "sha256": "def7248d575310d815ed45ad65a18ccf276b0cffb3f6e51704adc9c8075a8bff",
+          "size": 2703066,
           "format": "tar.gz"
         }
       ]
