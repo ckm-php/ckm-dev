@@ -1,7 +1,7 @@
 {
   "schema": 1,
-  "sequence": 5,
-  "expires": 1804636800,
+  "sequence": 6,
+  "expires": 1806019200,
   "runtimes": [
     {
       "name": "mysql",
@@ -107,6 +107,22 @@
           "url": "https://github.com/ckm-php/ckm-dev/releases/download/php-8.5.13-ck2/php-8.5.13-ck2-macos-aarch64.tar.gz",
           "sha256": "c7d670b5e9e4b120b9607bf2d62b27190ce6fbb6170243b7b78f11b9dd292348",
           "size": 33803437,
+          "format": "tar.gz"
+        }
+      ]
+    },
+    {
+      "name": "php",
+      "version": "8.5.13-ck3",
+      "license": "PHP-3.01",
+      "notes": "Adds the redis extension (phpredis 6.4.0), on by default, so apps can use Redis (Valkey) with REDIS_CLIENT=phpredis.",
+      "artifacts": [
+        {
+          "os": "linux",
+          "arch": "x86_64",
+          "url": "https://github.com/ckm-php/ckm-dev/releases/download/php-8.5.13-ck3/php-8.5.13-ck3-linux-x86_64.tar.gz",
+          "sha256": "f26f5245508ed1fa4577d4256bf7c95b6229086c8e688bc12a711cb918303573",
+          "size": 37893113,
           "format": "tar.gz"
         }
       ]
