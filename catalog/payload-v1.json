@@ -1,8 +1,24 @@
 {
   "schema": 1,
-  "sequence": 7,
+  "sequence": 8,
   "expires": 1806019200,
   "runtimes": [
+    {
+      "name": "mailpit",
+      "version": "1.35.1-ck1",
+      "license": "MIT",
+      "notes": "Catches the mail your sites send (Mailpit 1.35.1): SMTP on 127.0.0.1:11025, inbox at http://127.0.0.1:18025/.",
+      "artifacts": [
+        {
+          "os": "linux",
+          "arch": "x86_64",
+          "url": "https://github.com/ckm-php/ckm-dev/releases/download/mailpit-1.35.1-ck1/mailpit-1.35.1-ck1-linux-x86_64.tar.gz",
+          "sha256": "e88b681b3e5c1f9e39e207e96ab0d3b959df131ea53a54a3a15fbf36e4eb5e26",
+          "size": 11258729,
+          "format": "tar.gz"
+        }
+      ]
+    },
     {
       "name": "mysql",
       "version": "8.4.13.1-ck1",
