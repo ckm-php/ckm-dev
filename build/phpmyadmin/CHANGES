@@ -1,0 +1,19 @@
+phpMyAdmin as packaged by CK Dev
+
+This archive is phpMyAdmin 5.2.3 (phpMyAdmin-5.2.3-all-languages.tar.xz from
+https://files.phpmyadmin.net/, signed by the phpMyAdmin release manager),
+licensed under the GNU General Public License version 2 (LICENSE in this
+folder). CK Dev changed it as follows on 2026-12-25:
+
+- libraries/vendor_config.php is replaced by CK Dev's copy of upstream's
+  RELEASE_5_2_3 file with two changes:
+  - configFile is the CK_PMA_CONFIG FastCGI parameter when it is a non-empty
+    string, otherwise upstream's ROOT_PATH . 'config.inc.php';
+  - versionCheckDefault is false, so phpMyAdmin makes no version check.
+- The setup/ and examples/ folders are removed.
+- The contents of the top folder phpMyAdmin-5.2.3-all-languages/ are moved
+  to the archive root, and this folder (licenses/phpmyadmin/) is added.
+
+No other file is changed. The unmodified source is the upstream archive
+named above; CK Dev's copy of vendor_config.php is build/phpmyadmin/ in
+CK Dev's repository.

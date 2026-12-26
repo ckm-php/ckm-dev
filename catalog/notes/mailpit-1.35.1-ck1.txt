@@ -1,0 +1,1 @@
+Catches the mail your sites send (Mailpit 1.35.1): SMTP on 127.0.0.1:11025, inbox at http://127.0.0.1:18025/.

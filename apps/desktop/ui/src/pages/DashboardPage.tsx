@@ -22,7 +22,7 @@ import {
 import { ADD_SITE_HREF, pageHref } from '../nav';
 import { mapError } from '../state/errorMap';
 import { productOf } from '../state/runtimeGroups';
-import { toStatus } from '../state/serviceStatus';
+import { servicePill } from '../state/serviceStatus';
 import { updateLabel, versionText } from '../state/versionText';
 
 /** `PHP 8.5.12 → 8.5.13`, or `Nginx 1.30.8: Update (rebuild 2)` when only our build changed. */
@@ -166,7 +166,7 @@ export function DashboardPage({ bridge, status, updates }: DashboardProps) {
               icon={Server}
               title={service.id}
               subtitle={`Port ${service.port}`}
-              trailing={<StatusPill status={toStatus(service.state)} />}
+              trailing={<StatusPill {...servicePill(service)} />}
             />
           ))}
         </ul>

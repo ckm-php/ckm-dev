@@ -9,9 +9,9 @@
 //!   the slot's service reaches `Running` on it; otherwise the old version
 //!   comes back.
 //! - [`recover_pending`] resolves the updates an interrupted run left.
-//! - [`keep_newest`] is the launch's rule for Nginx and MySQL: a slot
-//!   switches to its newest installed version through the same check, and
-//!   older versions are removed.
+//! - [`keep_newest`] is the launch's rule for every single slot
+//!   (`runtime::SINGLE_SLOTS`): a slot switches to its newest installed
+//!   version through the same check, and older versions are removed.
 //! - [`apply_settings`] saves a runtime's settings and keeps them only
 //!   when its check passes; otherwise the previous store comes back.
 //!
@@ -19,9 +19,13 @@
 //! supervisor instead of processes. [`Live`] is the real session over the
 //! same IPC the CLI and the window use.
 //!
-//! Only services that were `Running` are remembered. A service that was
-//! `Starting` never reached a steady state and a `Failed` or `Stopped` one
-//! was not meant to be up, so neither is started behind the user's back.
+//! Only services that were `Running` are remembered, and a `Failed` one
+//! whose restart on crash waits (D39), because it is meant to be up. A
+//! service that was `Starting` never reached a steady state and another
+//! `Failed` or `Stopped` one was not meant to be up, so neither is started
+//! behind the user's back. A check never passes on a service that crashed
+//! and was restarted meanwhile (`restarts` above 0): restart on crash must
+//! not mask a change that breaks it.
 //!
 //! A preflight reads every store the new supervisor will read *before*
 //! anything stops, so a broken store is refused while every service still
@@ -506,7 +510,7 @@ pub struct Newest {
     /// The slots switched to a newer version already on disk; the older
     /// version is removed.
     pub switched: Vec<PendingUpdate>,
-    /// The older Nginx and MySQL versions removed afterwards.
+    /// The older versions of each slot removed afterwards.
     pub removed: Vec<crate::install::InstalledRuntime>,
     /// One error per failure: a switch that did not happen or did not
     /// pass its check (that slot keeps every version), or a status read or
@@ -514,8 +518,9 @@ pub struct Newest {
     pub problems: Vec<Error>,
 }
 
-/// The launch's rule for Nginx and MySQL: each slot keeps its newest
-/// installed version, through the same check the Update action runs.
+/// The launch's rule for every single slot (`runtime::SINGLE_SLOTS`): each
+/// keeps its newest installed version, through the same check the Update
+/// action runs.
 ///
 /// 1. Reads which services are up (starting, running or stopping); a slot
 ///    whose service is up is left whole, for the Update action.
@@ -604,12 +609,16 @@ async fn active_services<S: Session + ?Sized>(session: &mut S) -> Result<Vec<Ser
         .collect())
 }
 
-/// The `Running` services, or `None` when no supervisor answers.
+/// The `Running` services and those waiting to restart after a crash, or
+/// `None` when no supervisor answers.
 async fn remember<S: Session + ?Sized>(session: &mut S) -> Result<Option<Vec<String>>> {
     Ok(session.status().await?.map(|services| {
         services
             .into_iter()
-            .filter(|service| service.state == ServiceState::Running)
+            .filter(|service| {
+                service.state == ServiceState::Running
+                    || (service.state == ServiceState::Failed && service.restart_at.is_some())
+            })
             .map(|service| service.id.to_string())
             .collect()
     }))
@@ -704,6 +713,12 @@ async fn check<S: Session + ?Sized>(
         return Err(Error::StartFailed {
             service: id.to_string(),
             reason: format!("it is {:?} instead of running", status.state).to_lowercase(),
+        });
+    }
+    if status.restarts > 0 {
+        return Err(Error::StartFailed {
+            service: id.to_string(),
+            reason: restarted_reason(status.restarts),
         });
     }
     if !running.iter().any(|service| service == id.as_str()) {
@@ -1062,12 +1077,10 @@ where
         if !running.iter().any(|service| service == id.as_str()) {
             continue;
         }
-        let state = report
-            .services
-            .iter()
-            .find(|status| status.id == id)
-            .map(|status| status.state);
-        if state == Some(ServiceState::Running) {
+        let status = report.services.iter().find(|status| status.id == id);
+        let state = status.map(|status| status.state);
+        let restarts = status.map_or(0, |status| status.restarts);
+        if state == Some(ServiceState::Running) && restarts == 0 {
             continue;
         }
         let reason = report
@@ -1076,6 +1089,7 @@ where
             .find(|failure| failure.service == id.as_str())
             .map_or_else(
                 || match state {
+                    Some(ServiceState::Running) => restarted_reason(restarts),
                     Some(state) => format!("it is {state:?} instead of running").to_lowercase(),
                     None => "it is no longer registered".to_owned(),
                 },
@@ -1090,6 +1104,15 @@ where
         });
     }
     Ok(report)
+}
+
+/// Why a check fails on a service that runs only because restart on crash
+/// started it again.
+fn restarted_reason(restarts: u32) -> String {
+    match restarts {
+        1 => "it crashed and was restarted once".to_owned(),
+        n => format!("it crashed and was restarted {n} times"),
+    }
 }
 
 /// A failed settings check: stops the supervisor, puts the store's bytes
@@ -1453,6 +1476,11 @@ mod tests {
         /// A service another client starts while the next service stop
         /// runs, recorded in the desired list.
         meanwhile: Option<String>,
+        /// The next start of this service runs, then it crashes and restart
+        /// on crash starts it again, as the status then says.
+        restart_once: Option<String>,
+        /// The services restart on crash restarted under this supervisor.
+        restarted: HashSet<String>,
         calls: Vec<String>,
     }
 
@@ -1474,6 +1502,8 @@ mod tests {
                 lock: None,
                 desired_paths: None,
                 meanwhile: None,
+                restart_once: None,
+                restarted: HashSet::new(),
                 calls: Vec::new(),
             }
         }
@@ -1539,6 +1569,8 @@ mod tests {
                 adopted: false,
                 protected: false,
                 last_error: None,
+                restarts: u32::from(self.restarted.contains(service)),
+                restart_at: None,
             }
         }
     }
@@ -1607,6 +1639,7 @@ mod tests {
             }
             self.supervisor = true;
             self.running.clear();
+            self.restarted.clear();
             Ok(())
         }
 
@@ -1643,6 +1676,10 @@ mod tests {
             }
             self.running.insert(service.to_owned());
             self.remember(service, true);
+            if self.restart_once.as_deref() == Some(service) {
+                self.restart_once = None;
+                self.restarted.insert(service.to_owned());
+            }
             Ok(self.status_of(service))
         }
 
@@ -2286,6 +2323,58 @@ mod tests {
                 desired,
                 "the update put the services to bring back back exactly"
             );
+        });
+    }
+
+    /// A service that crashed and was restarted during a check fails it,
+    /// both an update's and a settings save's: restart on crash never masks
+    /// a change that breaks the service.
+    #[cfg(unix)]
+    #[test]
+    fn a_service_restarted_after_a_crash_fails_the_checks() {
+        let _spawns = crate::test_support::spawn_guard();
+        block_on(async {
+            let profile = Profile::new();
+            let runtimes = Runtimes::nginx(&profile.paths, &[OLD, NEW]);
+            let service = runtimes.service(&profile.paths);
+            service.install("nginx", OLD, || at(NOW)).unwrap();
+            let mut fake = Fake::new(&["nginx"])
+                .running(&["nginx"])
+                .locking(&profile.paths)
+                .recording(&profile.paths);
+            fake.restart_once = Some("nginx".to_owned());
+
+            let outcome =
+                update_in_place(&mut fake, &profile.paths, &service, "nginx", NEW, || {
+                    at(NOW)
+                })
+                .await
+                .unwrap();
+
+            let message = outcome.work.unwrap_err().to_string();
+            assert!(
+                message.contains("crashed and was restarted once"),
+                "{message}"
+            );
+            assert_eq!(profile.selected(), OLD);
+            assert!(!profile.has(NEW), "the rollback removed the new version");
+
+            let profile = Profile::new();
+            crate::layout::ensure(&profile.paths).unwrap();
+            let store = crate::service_settings::Service::Nginx.store_path(&profile.paths);
+            let mut fake = Fake::new(&["nginx"])
+                .running(&["nginx"])
+                .locking(&profile.paths);
+            fake.restart_once = Some("nginx".to_owned());
+
+            let error = apply_settings(&mut fake, &profile.paths, &nginx_body(256), no_php)
+                .await
+                .unwrap_err()
+                .to_string();
+
+            assert!(error.contains("crashed and was restarted once"), "{error}");
+            assert!(!store.exists(), "the store was absent and is again");
+            assert_eq!(fake.running, set(&["nginx"]));
         });
     }
 

@@ -27,7 +27,7 @@ pub struct SettingsInfo {
 /// One port the engine needs and who holds it.
 #[derive(Debug, Serialize)]
 pub struct PortInfo {
-    /// `HTTP`, `HTTPS` or `MySQL`.
+    /// `HTTP`, `HTTPS`, `MySQL`, `Valkey`, `Mailpit SMTP` or `Mailpit inbox`.
     label: &'static str,
     port: u16,
     /// `free`, `ck` (held by CK Dev), `other` or `unknown`.
@@ -78,14 +78,18 @@ pub fn autostart_set(enabled: bool) -> Result<bool, ErrorBody> {
     autostart::is_enabled(&paths).map_err(|error| body(&error))
 }
 
-/// The ports the engine needs, with the service that serves each.
-const CHECKED: [(&str, u16, &str); 3] = [
+/// The ports the engine needs, with the service that serves each. The
+/// labels key the window's rows, so each is distinct.
+const CHECKED: [(&str, u16, &str); 6] = [
     ("HTTP", ports::WEB, "nginx"),
     ("HTTPS", ports::HTTPS, "nginx"),
     ("MySQL", ports::MYSQL, "mysql"),
+    ("Valkey", ports::VALKEY, "valkey"),
+    ("Mailpit SMTP", ports::MAIL_SMTP, "mailpit"),
+    ("Mailpit inbox", ports::MAIL_UI, "mailpit"),
 ];
 
-/// The HTTP, HTTPS and MySQL ports and who holds each. Read-only: nothing
+/// The ports of [`CHECKED`] and who holds each. Read-only: nothing
 /// is stopped or reassigned (D15), and the engine's gate is not taken.
 #[tauri::command]
 pub async fn ports_check(engine: tauri::State<'_, Engine>) -> Result<Vec<PortInfo>, ErrorBody> {

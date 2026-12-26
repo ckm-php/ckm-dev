@@ -25,6 +25,8 @@ fn main() {
         "site_open",
         "site_open_folder",
         "site_open_terminal",
+        "open_mail_inbox",
+        "open_phpmyadmin",
         "site_line",
         "site_set_dirs",
         "site_set_https",

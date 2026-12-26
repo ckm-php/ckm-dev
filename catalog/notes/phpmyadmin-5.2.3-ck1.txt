@@ -1,0 +1,1 @@
+phpMyAdmin 5.2.3 for the bundled MySQL, at http://localhost:8900/ (no login needed).

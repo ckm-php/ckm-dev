@@ -1,7 +1,7 @@
 //! The read-only config viewer behind the runtime dialog's Config tab.
 //!
-//! - **Ids, never paths:** `php-ini:<line>`, `php-fpm:<line>`, `nginx` and
-//!   `mysql`. Each maps to one generated file under `<data>/config/`
+//! - **Ids, never paths:** `php-ini:<line>`, `php-fpm:<line>`, `nginx`,
+//!   `mysql` and `valkey`. Each maps to one generated file under `<data>/config/`
 //!   (the config module's path helpers), and a line must be one with a
 //!   fixed FPM port, so no id can name another file.
 //! - **Never phpMyAdmin's config:** it holds the cookie key, and no id
@@ -41,6 +41,8 @@ pub enum ConfigId {
     Nginx,
     /// `<data>/config/mysql.cnf`
     Mysql,
+    /// `<data>/config/valkey.conf`
+    Valkey,
 }
 
 impl ConfigId {
@@ -50,6 +52,7 @@ impl ConfigId {
             Self::PhpFpm(line) => config::php_fpm_conf_path(paths, line),
             Self::Nginx => config::nginx_conf_path(paths),
             Self::Mysql => config::mysql_cnf_path(paths),
+            Self::Valkey => config::valkey_conf_path(paths),
         }
     }
 }
@@ -62,6 +65,7 @@ impl FromStr for ConfigId {
         let parsed = match id {
             "nginx" => Some(Self::Nginx),
             "mysql" => Some(Self::Mysql),
+            "valkey" => Some(Self::Valkey),
             _ => {
                 if let Some(rest) = id.strip_prefix(PHP_INI_PREFIX) {
                     line(rest).map(Self::PhpIni)
@@ -83,6 +87,7 @@ impl fmt::Display for ConfigId {
             Self::PhpFpm(line) => write!(f, "{PHP_FPM_PREFIX}{line}"),
             Self::Nginx => f.write_str("nginx"),
             Self::Mysql => f.write_str("mysql"),
+            Self::Valkey => f.write_str("valkey"),
         }
     }
 }
@@ -142,12 +147,13 @@ mod tests {
     }
 
     #[test]
-    fn only_the_four_generated_configs_have_ids() {
+    fn only_the_generated_configs_have_ids() {
         for (id, expected) in [
             ("php-ini:8.5", ConfigId::PhpIni("8.5".into())),
             ("php-fpm:7.4", ConfigId::PhpFpm("7.4".into())),
             ("nginx", ConfigId::Nginx),
             ("mysql", ConfigId::Mysql),
+            ("valkey", ConfigId::Valkey),
         ] {
             let parsed: ConfigId = id.parse().unwrap();
             assert_eq!(parsed, expected);
@@ -162,6 +168,8 @@ mod tests {
             "php-fpm:",
             "php-ini:8.5/../../state/phpmyadmin-secret",
             "nginx.conf",
+            "valkey.conf",
+            "mailpit",
             "../config/nginx.conf",
             "/etc/passwd",
             "",

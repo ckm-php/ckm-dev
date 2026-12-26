@@ -12,10 +12,11 @@
 //! <data>/state/dev-services.json   debug builds in a test profile only
 //! <data>/state/catalog-state.json  sequence and payload SHA-256 of the accepted catalog
 //! <data>/state/catalog.lock        empty; locked while a catalog is accepted
-//! <data>/state/phpmyadmin-secret   phpMyAdmin's cookie key (see the config module)
+//! <data>/state/phpmyadmin-secret   phpMyAdmin's blowfish_secret (see the config module)
 //! <data>/state/desired-services.json  the services the user last left running (service::desired)
 //! <data>/state/settings.json       the window's settings (the settings module)
-//! <data>/state/<slot>.active       the selected version of a slot: nginx, mysql or php-<line>
+//! <data>/state/<slot>.active       the selected version of a slot: nginx, mysql, valkey,
+//!                                  mailpit or php-<line>
 //! <data>/state/<slot>.pending      an update between its install and its check (runtime)
 //! <data>/catalog/catalog.json      the accepted catalog: its exact signed envelope
 //! <data>/downloads/<name>-<version>.lock                 empty; locked for an install or uninstall
@@ -23,9 +24,11 @@
 //! <data>/runtimes/<name>/<version>/                      an installed runtime version
 //! <data>/runtimes/.staging/<name>-<version>.<pid>.<n>/   an unpack or removal in progress
 //! <data>/config/                   generated service configs (the config module)
-//! <data>/web/phpmyadmin/           web root Nginx serves phpMyAdmin from (M3b installs it)
+//! <data>/web/phpmyadmin/           served while phpMyAdmin is not installed; its TempDir
 //! <data>/db/mysql/                 MySQL's datadir, outside `runtimes/` so upgrades and
 //!                                  uninstalls never touch the databases
+//! <data>/db/valkey/                Valkey's snapshot (`dump.rdb`), kept the same way
+//! <data>/db/mailpit/               Mailpit's message store (`mailpit.db`), kept the same way
 //! ```
 //!
 //! On Unix, folders are 0700 and files 0600. On Windows managed folders are
@@ -59,6 +62,8 @@ const CONFIG_DIR: &str = "config";
 const WEB_DIR: &str = "web";
 const DB_DIR: &str = "db";
 const MYSQL_DATA_DIR_NAME: &str = "mysql";
+const VALKEY_DATA_DIR_NAME: &str = "valkey";
+const MAILPIT_DATA_DIR_NAME: &str = "mailpit";
 const PART_SUFFIX: &str = ".part";
 /// The suffix of an update marker in `state/` ([`Paths::pending_update_file`]).
 pub(crate) const PENDING_SUFFIX: &str = ".pending";
@@ -240,7 +245,18 @@ impl Paths {
         self.db_dir().join(MYSQL_DATA_DIR_NAME)
     }
 
-    /// `<data>/state/phpmyadmin-secret`: phpMyAdmin's cookie key, created
+    /// `<data>/db/valkey`: Valkey's working folder, where it saves its
+    /// snapshot.
+    pub fn valkey_data_dir(&self) -> PathBuf {
+        self.db_dir().join(VALKEY_DATA_DIR_NAME)
+    }
+
+    /// `<data>/db/mailpit`: the folder of Mailpit's message store.
+    pub fn mailpit_data_dir(&self) -> PathBuf {
+        self.db_dir().join(MAILPIT_DATA_DIR_NAME)
+    }
+
+    /// `<data>/state/phpmyadmin-secret`: phpMyAdmin's `blowfish_secret`, created
     /// once by the config module and reused.
     pub fn phpmyadmin_secret_file(&self) -> PathBuf {
         self.state_dir().join("phpmyadmin-secret")
@@ -350,6 +366,8 @@ pub fn ensure(paths: &Paths) -> Result<()> {
         paths.web_dir(),
         paths.db_dir(),
         paths.mysql_data_dir(),
+        paths.valkey_data_dir(),
+        paths.mailpit_data_dir(),
     ] {
         ensure_private_dir(&dir)?;
     }
@@ -880,6 +898,8 @@ mod tests {
             paths.web_dir(),
             paths.db_dir(),
             paths.mysql_data_dir(),
+            paths.valkey_data_dir(),
+            paths.mailpit_data_dir(),
         ] {
             check_private_dir(&dir).unwrap();
         }
@@ -899,6 +919,8 @@ mod tests {
             paths.web_dir(),
             paths.db_dir(),
             paths.mysql_data_dir(),
+            paths.valkey_data_dir(),
+            paths.mailpit_data_dir(),
         ] {
             // A folder inside `db/` needs its parent first; the others sit in
             // the data folder's root.

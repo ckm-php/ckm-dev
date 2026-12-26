@@ -85,8 +85,8 @@ pf_active() {
 pf_runtime_platforms() {
   case "$1" in
     php | nginx) echo linux-x86_64 macos-aarch64 ;;
-    mysql) echo linux-x86_64 ;;
-    *) pf_die "unknown runtime: $1 (php, nginx or mysql)" ;;
+    mysql | valkey | mailpit | composer | phpmyadmin) echo linux-x86_64 ;;
+    *) pf_die "unknown runtime: $1 (php, nginx, mysql, valkey, mailpit, composer or phpmyadmin)" ;;
   esac
 }
 

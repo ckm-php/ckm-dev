@@ -47,7 +47,7 @@ jobs:
 
       - name: shellcheck and bash -n
         run: |
-          mapfile -d '' files < <(find build/php build/nginx build/mysql build/notices build/deb catalog -type f -name '*.sh' -print0 | sort -z)
+          mapfile -d '' files < <(find build/php build/nginx build/mysql build/valkey build/mailpit build/repack build/phpmyadmin build/composer build/notices build/deb catalog -type f -name '*.sh' -print0 | sort -z)
           # The release command lives at the repository root, and the
           # platform switch's reader in build/ itself.
           files+=(release.sh build/platforms.sh)

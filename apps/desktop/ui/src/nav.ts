@@ -40,14 +40,36 @@ export const RUNTIME_TABS = [
 ] as const;
 export type RuntimeTab = (typeof RUNTIME_TABS)[number];
 
-/** The tabs PHP-FPM alone has; Nginx and MySQL show the rest. */
+/** The tabs PHP-FPM alone has. */
 const PHP_ONLY_TABS: readonly RuntimeTab[] = ['fpm', 'extensions'];
 
-/** The tabs the dialog of `slot` shows, in order: a PHP line (`php-8-5`) has FPM and Extensions. */
+/** The other slots with a settings form; the rest have none. */
+const SETTINGS_SLOTS: readonly string[] = ['nginx', 'mysql'];
+
+/** The other slots with a generated config the viewer shows (Mailpit takes arguments only). */
+const CONFIG_SLOTS: readonly string[] = ['nginx', 'mysql', 'valkey'];
+
+/**
+ * The rows that run no service of their own: Composer is a command, and phpMyAdmin is served by
+ * Nginx, so a Service or Logs tab there would act on Nginx for every site. Their dialog is About
+ * only.
+ */
+export const TOOL_SLOTS: readonly string[] = ['phpmyadmin', 'composer'];
+
+/**
+ * The tabs the dialog of `slot` shows, in order: a PHP line (`php-8-5`) has all of them; Nginx and
+ * MySQL have Settings and Config; Valkey has Config; every other service has Service, Logs and
+ * About; a tool row (`TOOL_SLOTS`) has About only.
+ */
 export function runtimeTabs(slot: string): readonly RuntimeTab[] {
-  return slot.startsWith('php-')
-    ? RUNTIME_TABS
-    : RUNTIME_TABS.filter((tab) => !PHP_ONLY_TABS.includes(tab));
+  if (slot.startsWith('php-')) return RUNTIME_TABS;
+  if (TOOL_SLOTS.includes(slot)) return ['about'];
+  return RUNTIME_TABS.filter((tab) => {
+    if (PHP_ONLY_TABS.includes(tab)) return false;
+    if (tab === 'settings') return SETTINGS_SLOTS.includes(slot);
+    if (tab === 'config') return CONFIG_SLOTS.includes(slot);
+    return true;
+  });
 }
 
 /**
@@ -76,7 +98,8 @@ export function siteHref(slug: string, tab?: SiteTab): string {
 
 /**
  * A runtime slot is the id of the one service it runs: `php-8-5` for a PHP line, `nginx`,
- * `mysql`. The dialog's Service and Logs tabs use it as is (`service:<slot>` is its log).
+ * `mysql`, `valkey`, `mailpit`. The dialog's Service and Logs tabs use it as is
+ * (`service:<slot>` is its log). A tool row's slot is its runtime name (`phpmyadmin`, `composer`).
  */
 export function phpSlot(line: string): string {
   return `php-${line.replace('.', '-')}`;

@@ -8,7 +8,8 @@
 #
 #   build.sh php <X.Y>
 #       Needs the line's stack, already built (or restored) at its prefix.
-#       Builds PHP into $(ck_php_prefix <X.Y>), assembles and relocates
+#       Builds PHP into $(ck_php_prefix <X.Y>), then the line's out-of-tree
+#       extensions (pecl.sh) into the same prefix, assembles and relocates
 #       $(ck_php_root <X.Y>) with ck-runtime.json and licences, audits it
 #       (T6), runs the smoke test on it, then packs it with `ck-release pack`
 #       into $(ck_out_dir):
@@ -42,6 +43,8 @@ CK_BUILD_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 . "$CK_BUILD_DIR/deps/all.sh"
 # shellcheck source=php.sh
 . "$CK_BUILD_DIR/php.sh"
+# shellcheck source=pecl.sh
+. "$CK_BUILD_DIR/pecl.sh"
 # shellcheck source=audit.sh
 . "$CK_BUILD_DIR/audit.sh"
 # shellcheck source=relocate.sh
@@ -111,6 +114,7 @@ ck_build_main() {
       ck_build_needs_release
       ck_build_needs_root
       ck_php_build "$arg"
+      ck_pecl_build "$arg"
       ck_php_relocate "$arg"
       root=$(ck_php_root "$arg")
       ck_audit "$root"

@@ -7,6 +7,7 @@
 
 // The hidden Linux helper's file arguments (round 23), and the site
 // command's web root on every OS.
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -113,11 +114,12 @@ enum Command {
         #[command(subcommand)]
         command: TrustCommand,
     },
-    /// Install a runtime version from the signed catalog. Nginx and MySQL
-    /// default to the newest version for this computer; PHP needs one.
-    /// One Nginx, one MySQL and one patch per PHP line (Linux and macOS):
-    /// a second is refused, so update it instead. The running services are
-    /// restarted around it.
+    /// Install a runtime version from the signed catalog. Nginx, MySQL,
+    /// Valkey, Mailpit, phpMyAdmin and Composer default to the newest
+    /// version for this computer; PHP needs one. One version of each
+    /// service and one patch per PHP line (Linux and macOS): a second is
+    /// refused, so update it instead. The running services are restarted
+    /// around it; Composer's install leaves them alone.
     #[cfg(feature = "net")]
     Install {
         name: String,
@@ -125,18 +127,22 @@ enum Command {
         #[command(flatten)]
         flag: JsonFlag,
     },
-    /// Install and select a newer PHP patch, or a newer Nginx or MySQL
-    /// version, keeping it only when its service starts on it (Linux and
-    /// macOS). The running services are restarted around it.
+    /// Install and select a newer PHP patch, or a newer Nginx, MySQL,
+    /// Valkey, Mailpit or phpMyAdmin version, keeping it only when its
+    /// service starts on it (Linux and macOS). The running services are
+    /// restarted around it. `ck update composer` takes no version: it
+    /// installs the newest Composer and removes the older ones, with no
+    /// restart.
     #[cfg(feature = "net")]
     Update {
         name: String,
-        version: String,
+        version: Option<String>,
         #[command(flatten)]
         flag: JsonFlag,
     },
-    /// Select an installed PHP, Nginx or MySQL version, including a rollback
-    /// (Linux and macOS). The running services are restarted around it.
+    /// Select an installed PHP, Nginx, MySQL, Valkey, Mailpit or phpMyAdmin
+    /// version, including a rollback (Linux and macOS). The running
+    /// services are restarted around it.
     #[cfg(feature = "net")]
     Use {
         name: String,
@@ -144,8 +150,10 @@ enum Command {
         #[command(flatten)]
         flag: JsonFlag,
     },
-    /// Remove an installed PHP, Nginx or MySQL version (Linux and macOS).
-    /// The running services are restarted around it. With `--all`, take CK
+    /// Remove an installed PHP, Nginx, MySQL, Valkey, Mailpit, phpMyAdmin or
+    /// Composer version (Linux and macOS). The running services are
+    /// restarted around it, except for Composer. Valkey's data folder is
+    /// kept. With `--all`, take CK
     /// Dev off this computer for you instead (Linux): stop the engine, take
     /// the local CA out of your browsers' stores and remove start at login;
     /// then `sudo apt remove ck-dev` removes the rest.
@@ -171,6 +179,17 @@ enum Command {
     /// List installed runtime versions.
     #[cfg(feature = "net")]
     Installed(JsonFlag),
+    /// Run Composer on the PHP line of the current folder: the nearest
+    /// `.php-version`, else the site that holds the folder, else the newest
+    /// installed line (Linux this round). Every argument goes to Composer,
+    /// `--help` included; `self-update` is refused (update Composer from CK
+    /// Dev instead).
+    // No help flag of our own, so `ck composer --help` reaches Composer.
+    #[command(disable_help_flag = true)]
+    Composer {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<OsString>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -374,6 +393,8 @@ impl Command {
             | Self::Use { flag, .. }
             | Self::Uninstall { flag, .. }
             | Self::Installed(flag) => flag.json,
+            // Composer owns the terminal; our error is plain text.
+            Self::Composer { .. } => false,
             #[cfg(target_os = "linux")]
             Self::HostsApply { .. } => false,
             #[cfg(all(target_os = "linux", feature = "certs"))]
@@ -422,6 +443,11 @@ fn run(command: Command) -> Result<()> {
         supervisor::detach()?;
     }
     let paths = Paths::current()?;
+    // Composer replaces this process, so no async runtime is built for it.
+    let command = match command {
+        Command::Composer { args } => return commands::composer(&paths, &args),
+        command => command,
+    };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -531,7 +557,7 @@ async fn dispatch(command: Command, paths: Paths) -> Result<()> {
         } => {
             let policy = ck_core::download::policy::TransportPolicy::current(paths.profile);
             let transport = ck_net::HttpTransport::new(&policy);
-            commands::update(&paths, &transport, &name, &version, flag.json).await
+            commands::update(&paths, &transport, &name, version.as_deref(), flag.json).await
         }
         #[cfg(feature = "net")]
         Command::Use {
@@ -559,6 +585,8 @@ async fn dispatch(command: Command, paths: Paths) -> Result<()> {
         },
         #[cfg(feature = "net")]
         Command::Installed(flag) => commands::installed(&paths, flag.json),
+        // `run` handles it before the async runtime starts.
+        Command::Composer { args } => commands::composer(&paths, &args),
     }
 }
 
@@ -580,16 +608,29 @@ mod tests {
         assert_eq!(name, "php");
         assert_eq!(version.as_deref(), Some("8.5.13-ck1"));
 
-        // Nginx and MySQL may leave the version out: the newest is installed.
-        for runtime in ["nginx", "mysql"] {
+        // The single slots and the tools may leave the version out: the
+        // newest is installed.
+        for runtime in [
+            "nginx",
+            "mysql",
+            "valkey",
+            "mailpit",
+            "phpmyadmin",
+            "composer",
+        ] {
             let cli = Cli::try_parse_from(["ck", "install", runtime]).expect("parse install");
             let Command::Install { name, version, .. } = cli.command else {
                 panic!("install command was not parsed");
             };
             assert_eq!((name.as_str(), version), (runtime, None));
         }
-        // Update still names its version.
-        assert!(Cli::try_parse_from(["ck", "update", "nginx"]).is_err());
+        // `ck update composer` names no version; `commands::update` refuses
+        // a missing version for every other runtime.
+        let cli = Cli::try_parse_from(["ck", "update", "composer"]).expect("parse update");
+        let Command::Update { name, version, .. } = cli.command else {
+            panic!("update command was not parsed");
+        };
+        assert_eq!((name.as_str(), version), ("composer", None));
 
         let cli = Cli::try_parse_from(["ck", "installed", "--json"]).expect("parse installed");
         assert!(cli.command.json());
@@ -726,6 +767,31 @@ mod tests {
                 Cli::try_parse_from(args.iter().copied()).is_err(),
                 "{args:?} must be refused"
             );
+        }
+    }
+
+    /// Every argument after `ck composer` reaches Composer as given, its
+    /// own flags and `--help` included.
+    #[test]
+    fn composer_passes_every_argument_through() {
+        let args = |list: &[&str]| -> Vec<std::ffi::OsString> {
+            let cli = Cli::try_parse_from(["ck", "composer"].iter().chain(list).copied())
+                .expect("parse composer");
+            assert!(!cli.command.json());
+            let Command::Composer { args } = cli.command else {
+                panic!("composer was not parsed");
+            };
+            args
+        };
+        for list in [
+            &["install", "--no-dev"][..],
+            &["--help"][..],
+            &["--version"][..],
+            &["-V"][..],
+            &["require", "monolog/monolog", "--json"][..],
+            &[][..],
+        ] {
+            assert_eq!(args(list), list, "{list:?}");
         }
     }
 

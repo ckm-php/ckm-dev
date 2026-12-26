@@ -35,7 +35,8 @@ ck_refresh_usage() {
 usage: refresh-pins.sh <name> <version> [--url <url>]
 
 names: php openssl icu curl libxml2 sqlite zlib oniguruma libsodium cacert
-       pkgconf patchelf
+       pkgconf patchelf nginx mysql libaio valkey mailpit phpmyadmin
+       composer phpredis
 --url is required for sqlite and pkgconf, and replaces the known URL for
 any other name.
 EOF
@@ -77,6 +78,13 @@ ck_refresh_url() {
       echo "https://cdn.mysql.com/Downloads/MySQL-${v%.*.*}/mysql-$v-linux-glibc2.28-x86_64-minimal.tar.xz"
       ;;
     libaio) echo "https://deb.debian.org/debian/pool/main/liba/libaio/libaio1_$v-4_amd64.deb" ;;
+    # GitHub's tag archive; build/valkey/build.sh checks its embedded commit.
+    valkey) echo "$gh/valkey-io/valkey/archive/refs/tags/$v.tar.gz" ;;
+    mailpit) echo "$gh/axllent/mailpit/releases/download/v$v/mailpit-linux-amd64.tar.gz" ;;
+    phpmyadmin) echo "https://files.phpmyadmin.net/phpMyAdmin/$v/phpMyAdmin-$v-all-languages.tar.xz" ;;
+    composer) echo "$gh/composer/composer/releases/download/$v/composer.phar" ;;
+    # GitHub's tag archive, like valkey.
+    phpredis) echo "$gh/phpredis/phpredis/archive/refs/tags/$v.tar.gz" ;;
     sqlite | pkgconf) ck_die "$name has no known URL; pass --url" ;;
     *) ck_die "unknown component: $name" ;;
   esac
@@ -106,6 +114,11 @@ ck_refresh_license() {
     nginx) echo BSD-2-Clause ;;
     mysql) echo GPL-2.0-only ;;
     libaio) echo LGPL-2.1-or-later ;;
+    valkey) echo BSD-3-Clause ;;
+    mailpit) echo MIT ;;
+    phpmyadmin) echo GPL-2.0-only ;;
+    composer) echo MIT ;;
+    phpredis) echo PHP-3.01 ;;
     *) ck_die "unknown component: $1" ;;
   esac
 }
@@ -123,7 +136,7 @@ ck_refresh_check_host() {
     www.php.net | github.com | download.gnome.org | www.sqlite.org | curl.se | \
       downloads.php.net | git.almalinux.org | repo.almalinux.org | \
       security.ubuntu.com | archive.ubuntu.com | nginx.org | cdn.mysql.com | \
-      dev.mysql.com | repo.mysql.com | deb.debian.org) ;;
+      dev.mysql.com | repo.mysql.com | deb.debian.org | files.phpmyadmin.net) ;;
     *) ck_die "host not approved for pins: $host ($url)" ;;
   esac
   [ "$rest" != "$host" ] || ck_die "the URL has no path: $url"
@@ -347,7 +360,7 @@ ck_refresh_main() {
       [ "$expected" = "$sha" ] || ck_die "php.net's release JSON gives $expected for $file, the download is $sha"
       checked+=("sha256 matches php.net's release JSON")
       ;;
-    openssl | oniguruma | cacert)
+    openssl | oniguruma | cacert | phpmyadmin)
       ck_refresh_check_host "$url.sha256"
       ck_download "$url.sha256" "$work/sum" 65536
       expected=$(ck_sumfile_hash "$work/sum" "$file") || exit 1
@@ -368,7 +381,7 @@ ck_refresh_main() {
 
   # A signature.
   case "$name" in
-    php | openssl | curl | icu | zlib)
+    php | openssl | curl | icu | zlib | phpmyadmin | composer)
       if [ -f "$CK_KEYS_DIR/$name.unsigned" ]; then
         local reason
         reason=$(ck_unsigned_reason "$CK_KEYS_DIR/$name.unsigned" "$CK_KEYS_DIR/$name.gpg") || exit 1

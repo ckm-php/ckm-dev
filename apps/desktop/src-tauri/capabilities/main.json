@@ -25,6 +25,8 @@
     "allow-site-open",
     "allow-site-open-folder",
     "allow-site-open-terminal",
+    "allow-open-mail-inbox",
+    "allow-open-phpmyadmin",
     "allow-site-line",
     "allow-site-set-dirs",
     "allow-site-set-https",

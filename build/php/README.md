@@ -10,7 +10,7 @@ This file is the contract between the scripts, `crates/ck-release` and the app. 
 - Every script sources `lib/common.sh` first. It sets `set -euo pipefail` and `umask 022`.
 - No `sudo` anywhere. The workflow creates the build root on the CI runner. Nothing creates it on a developer's machine.
 - Every download is pinned in `catalog/sources.lock.json` and checked against its SHA256 before use. A mismatch deletes the file and fails. The build never refreshes a pin. Pin refresh may use only the hosts in `ck-release`'s exact allow-list. The extra build-only hosts approved 2026-11-28 (`downloads.php.net`, `git.almalinux.org`, `repo.almalinux.org`, `security.ubuntu.com`, `archive.ubuntu.com`) are for CI and review; the app still downloads runtime assets only from verified GitHub Releases.
-- Compilers and tools run in the hermetic environment (`ck_hermetic_env`). Its `PATH` is the stack's `bin/` plus `/usr/bin:/bin:/usr/sbin:/sbin`, never `/usr/local` or Homebrew. `pkg-config` lookups use `PKG_CONFIG_LIBDIR` only, never `PKG_CONFIG_PATH`.
+- Compilers and tools run in the hermetic environment (`ck_hermetic_env`). Its `PATH` is the stack's `bin/` plus `/usr/bin:/bin:/usr/sbin:/sbin`, never `/usr/local` or Homebrew. `pkg-config` lookups use `PKG_CONFIG_LIBDIR` only, never `PKG_CONFIG_PATH`. The one exception is the autoconf that `phpize` runs (see [Out-of-tree extensions](#out-of-tree-extensions)), named by absolute path for `phpize` only.
 
 ## Library stacks
 
@@ -26,6 +26,20 @@ Every library PHP links is built from pinned source, as a shared library, into o
 Current publishable lines are 8.2, 8.3, 8.4 and 8.5. PHP 7.4 is only in the smoke matrix (`ci_only: true`) until an EOL patch stream is proven; its existing immutable release is untouched. PHP 8.2's official security support ends 2026-12-31, so its eligibility must be rechecked immediately before any publication. EOL 8.0 and 8.1, and the 8.6 stretch line, remain blocked until their provenance and notices are separately approved.
 
 The build tools `pkgconf` and `patchelf` (Linux) are built from pins into each stack's `bin/`. They are never shipped.
+
+## Out-of-tree extensions
+
+Some default extensions are not in PHP's source. `pecl.sh` builds them after the PHP stage and before relocation, against the PHP just installed in `prefix/`, and `make install` puts each `.so` in the prefix's extension folder. Relocation then copies it with PHP's own, so the exact `ext/` match, the audit, the smoke runs and T4 treat it like any other shared extension. In `php.sh`, `ck_php_ext_flag` knows these names as shared-only and prints no configure flag for them.
+
+| Extension | Source         | Licence  | Configure                                                                             |
+| --------- | -------------- | -------- | ------------------------------------------------------------------------------------- |
+| `redis`   | phpredis 6.4.0 | PHP-3.01 | `--enable-redis` (session and JSON support on; igbinary, msgpack, lzf, zstd, lz4 off) |
+
+- **Provenance:** the source is a pin in `catalog/sources.lock.json` (`lock export --stack` lists it), fetched and checked by SHA256 like every input. phpredis publishes no signature or checksum file, so the pin is GitHub's tag archive with `signature: none` (`keys/README.md`). The commit the archive was cut from is recorded in `ck_pecl_commit` and checked with `git get-tar-commit-id` before the archive is unpacked; a new pin needs its commit recorded in the same change.
+- **Build:** `phpize`, then `./configure --with-php-config=<prefix>/bin/php-config <flag>`, `make` and `make install`, with the PHP stage's `CFLAGS` and `LDFLAGS`. The source is unpacked fresh under `php/<line>/pecl/`, inside the build root, so `-ffile-prefix-map` keeps its path out of the `.so`.
+- **autoconf:** `phpize` needs `autoconf` and `autoheader`. On Linux the PHP job installs the `autoconf` package (which brings `m4`), and `pecl.sh` passes `/usr/bin/autoconf` and `/usr/bin/autoheader` to `phpize` through `PHP_AUTOCONF` and `PHP_AUTOHEADER`; it fails with a clear message when they are missing. On macOS it uses Homebrew's in `/opt/homebrew/bin`, for `phpize` only. That path is untested while macOS builds are paused (D26).
+- **In the archive:** the source's `LICENSE` is in `licenses/<source>/LICENSE`, and `ck-runtime.json` lists each one in `extension_sources` (`extension`, `name`, `version`, `license`, `source_sha256`, `commit`). The app ignores that key.
+- An extension is built only when the line's `default` or `optional` class names it. The class decides whether it is on, and a user can switch it off per line like any other default extension.
 
 ## Build root layout
 
@@ -44,11 +58,12 @@ The build root is fixed: `/opt/ck-dev-build`. Only root can create it on a user'
   php/<line>/
     src/                          unpacked PHP source tree
     prefix/                       PHP's --prefix (`make install` writes here)
+    pecl/<name>-<version>/        unpacked out-of-tree extension sources
     root/                         the relocated archive tree that `pack` packs
   out/                            archives and their descriptors
 ```
 
-`<file>` is the last segment of the pin's URL (the eighth field of `lock export`). Stages: `deps` (library stacks), `php` (configure, make, install into `prefix/`), `relocate` (copy into `root/`, fix library paths, sign on macOS), `audit` (static checks) and `smoke` (run tests).
+`<file>` is the last segment of the pin's URL (the eighth field of `lock export`). Stages: `deps` (library stacks), `php` (configure, make, install into `prefix/`), `pecl` (out-of-tree extensions into `prefix/`), `relocate` (copy into `root/`, fix library paths, sign on macOS), `audit` (static checks) and `smoke` (run tests).
 
 ## Archive layout
 
@@ -63,7 +78,8 @@ licenses/<component>/    the licence and notice of PHP and of each library;
                          licenses/php/ also holds README.REDIST.BINS
 ck-runtime.json          version, line, build revision, OS, CPU, thread safety,
                          module API, extension classes, each library's version
-                         and SHA256, baseline, toolchain, runner image
+                         and SHA256, each out-of-tree extension's source,
+                         baseline, toolchain, runner image
 ```
 
 - **Version:** `<php version>-ck<build revision>`, such as `8.5.12-ck1`. A rebuild of the same PHP raises the revision. A version folder is never overwritten.
@@ -143,7 +159,7 @@ They run in the PHP build's `lint` job and in `/verify`, with no network:
 - **`catalog/sources.lock.json`:** `{"schema": 1, "entries": [...]}`. Each entry is `{name, version, url, sha256, size, license, signature}`, in that key order. Only `ck-release lock set` writes it, and `ck-release` refuses a file that is not byte for byte its canonical form (entries sorted by name, then version; two-space JSON; one trailing newline). Prettier ignores it.
   - `name`: `[a-z0-9][a-z0-9-]{0,31}`. The PHP source is `php`.
   - `version`: `ck-core`'s runtime version rule. A `php` version is `X.Y.Z`, and its line `X.Y` must be in `php-lines.json`, with at most one pin per line.
-  - `url`: HTTPS, written in normal form, with no user, port, query or fragment. Its host is exactly one of `www.php.net`, `github.com`, `download.gnome.org`, `www.sqlite.org`, `curl.se`, `downloads.php.net`, `git.almalinux.org`, `repo.almalinux.org`, `security.ubuntu.com` or `archive.ubuntu.com`. The last five are build-only sources for pin refresh; the app never downloads runtime assets from them. Its last segment is a safe file name: `[A-Za-z0-9][A-Za-z0-9._+-]*`, at most 128 bytes, no `..`.
+  - `url`: HTTPS, written in normal form, with no user, port, query or fragment. Its host is exactly one of `ck_release::lock::APPROVED_HOSTS`: `www.php.net`, `github.com`, `download.gnome.org`, `www.sqlite.org`, `curl.se`, `downloads.php.net`, `git.almalinux.org`, `repo.almalinux.org`, `security.ubuntu.com`, `archive.ubuntu.com`, `nginx.org`, `cdn.mysql.com`, `dev.mysql.com`, `repo.mysql.com`, `deb.debian.org` or `files.phpmyadmin.net`. Every host after `curl.se` is a build-only source for the build and the pin refresh; the app never downloads runtime assets from them. Its last segment is a safe file name: `[A-Za-z0-9][A-Za-z0-9._+-]*`, at most 128 bytes, no `..`.
   - `sha256`: 64 lower-case hex characters. `size`: 1 byte to 2 GiB.
   - `license`: SPDX, 1 to 128 bytes, no control characters.
   - `signature`: what the pin refresh checked upstream besides the hash: `gpg`, `minisig`, `sha256-file` or `none`.
@@ -300,7 +316,7 @@ Sourcing also defines the read-only `CK_BUILD_ROOT` and `CK_REPO_ROOT`. It creat
 | Stage                    | Does                                                                                                                                                                                                                             |
 | ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `deps <legacy\|current>` | Builds the stack into `<root>/deps/<stack>`. It also saves each library's licence files in `share/ck-licenses/<name>-<version>/`, which the cached prefix carries to the `php` stage.                                            |
-| `php <X.Y>`              | Builds PHP for the line, then relocates, audits, smoke-tests and packs it. Stdout holds only two lines: the archive path, then the descriptor path, both in `<root>/out`.                                                        |
+| `php <X.Y>`              | Builds PHP for the line and its out-of-tree extensions, then relocates, audits, smoke-tests and packs it. Stdout holds only two lines: the archive path, then the descriptor path, both in `<root>/out`.                         |
 | `audit <root>`           | The static audit (T6) of an unpacked root                                                                                                                                                                                        |
 | `bare-root <archive>`    | T7. Linux verifies the runner has glibc 2.39, then runs the archive in a bare root holding only glibc, its iconv codecs and the allow-listed system libraries (`docker import`, no network). macOS runs it with Homebrew hidden. |
 
@@ -327,4 +343,4 @@ Sourcing also defines the read-only `CK_BUILD_ROOT` and `CK_REPO_ROOT`. It creat
 
 ### Keys
 
-`keys/<component>.gpg` and `.fingerprints` hold the keyring and the allowed signers that `refresh-pins.sh` verifies against. `keys/<component>.unsigned` records why a component has no signature check (zlib: its key is on no approved host). `keys/README.md` lists where each key came from.
+`keys/<component>.gpg` and `.fingerprints` hold the keyring and the allowed signers that `refresh-pins.sh` verifies against. `keys/<component>.unsigned` records why a component has no signature check (zlib: its key is on no approved host; Composer: its key is on no channel we could confirm). `keys/README.md` lists where each key came from.

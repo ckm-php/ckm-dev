@@ -7,6 +7,7 @@ pub mod branding;
 pub mod catalog;
 pub mod certs;
 pub mod client;
+pub mod composer;
 pub mod config;
 pub mod config_view;
 pub mod download;

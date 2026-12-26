@@ -14,11 +14,24 @@ use std::time::{Duration, Instant};
 
 use ck_core::ErrorCode;
 use ck_core::service::{ServiceId, ServiceState, desired};
+use ck_core::supervisor::registry::DevRestart;
 
 use support::{Proc, Program, TestProfile, dummy, free_ports, hold_port, wait_until};
 
 /// How long a process may take to go after it was stopped or killed.
 const EXIT_WAIT: Duration = Duration::from_secs(10);
+
+/// A restart on crash policy that runs in seconds: `min_uptime_ms` of
+/// uptime, then restarts after `first_delay_ms`, doubling, at most
+/// `max_in_window` in a minute.
+fn fast_restarts(min_uptime_ms: u64, first_delay_ms: u64, max_in_window: u32) -> DevRestart {
+    DevRestart {
+        min_uptime_ms,
+        first_delay_ms,
+        max_in_window,
+        window_ms: 60_000,
+    }
+}
 
 #[test]
 fn start_spawns_one_supervisor_and_supervisor_stop_ends_everything() {
@@ -655,6 +668,179 @@ fn a_service_that_exits_while_starting_fails_the_start() {
     profile.fails(&["start", "svc", "--json"], ErrorCode::StartFailed);
     let service = profile.status().service("svc");
     assert_eq!((service.state, service.pid), (ServiceState::Failed, None));
+}
+
+/// Restart on crash (D39): a service the user started that is killed after
+/// its minimum uptime comes back on a new process, counted, with one log
+/// line; the user's next stop clears the count.
+#[test]
+fn a_crash_after_the_minimum_uptime_is_restarted() {
+    let [port] = free_ports();
+    let mut service = dummy("svc", port);
+    service.restart = Some(fast_restarts(300, 200, 5));
+    let mut profile = TestProfile::new(vec![service]);
+    profile.run_supervisor();
+    let started = profile.start("svc");
+    let first = profile.process(
+        started.pid.expect("a running service has a pid"),
+        Program::TestService,
+    );
+    thread::sleep(Duration::from_millis(600));
+
+    first.kill();
+
+    wait_until(EXIT_WAIT, "the service to come back", || {
+        let service = profile.status().service("svc");
+        service.state == ServiceState::Running && service.pid.is_some_and(|pid| pid != first.pid())
+    });
+    let service = profile.status().service("svc");
+    assert_eq!(
+        (service.restarts, service.restart_at.as_deref()),
+        (1, None),
+        "{service:?}"
+    );
+    let log = profile.supervisor_log();
+    assert!(log.contains("svc exited unexpectedly ("), "{log}");
+    assert!(log.contains("; restart 1 of 5 in 0.2 s"), "{log}");
+    let stopped = profile.stop("svc");
+    assert_eq!(
+        (stopped.state, stopped.restarts),
+        (ServiceState::Stopped, 0)
+    );
+}
+
+/// A service that keeps crashing is restarted up to the cap, then left
+/// failed with the reason: it reads as crashed.
+#[test]
+fn a_crash_loop_gives_up_after_the_cap() {
+    let [port] = free_ports();
+    let mut service = dummy("svc", port);
+    // Every process runs well past the minimum uptime, even on a loaded
+    // machine, then exits with code 3.
+    service
+        .args
+        .extend(["--exit-after-ms", "2000"].map(str::to_owned));
+    service.restart = Some(fast_restarts(300, 100, 2));
+    let mut profile = TestProfile::new(vec![service]);
+    profile.run_supervisor();
+    profile.start("svc");
+
+    wait_until(
+        Duration::from_secs(20),
+        "restart on crash to give up",
+        || {
+            let service = profile.status().service("svc");
+            service.state == ServiceState::Failed
+                && service
+                    .last_error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("was not restarted again"))
+        },
+    );
+    let service = profile.status().service("svc");
+    assert_eq!(
+        (service.restarts, service.restart_at.as_deref(), service.pid),
+        (2, None, None),
+        "{service:?}"
+    );
+    let error = service.last_error.unwrap_or_default();
+    assert!(
+        error.starts_with(
+            "it crashed 3 times in 1 minute and was not restarted again (last: exited unexpectedly ("
+        ),
+        "{error}"
+    );
+}
+
+/// A stop while a restart waits replaces it: the service stays stopped.
+#[test]
+fn a_stop_while_a_restart_waits_keeps_the_service_stopped() {
+    let [port] = free_ports();
+    let mut service = dummy("svc", port);
+    service.restart = Some(fast_restarts(300, 3_000, 5));
+    let mut profile = TestProfile::new(vec![service]);
+    profile.run_supervisor();
+    let started = profile.start("svc");
+    let first = profile.process(
+        started.pid.expect("a running service has a pid"),
+        Program::TestService,
+    );
+    thread::sleep(Duration::from_millis(600));
+    first.kill();
+    wait_until(EXIT_WAIT, "the restart to wait", || {
+        profile.status().service("svc").restart_at.is_some()
+    });
+    let waiting = profile.status().service("svc");
+    assert_eq!((waiting.state, waiting.restarts), (ServiceState::Failed, 1));
+
+    let stopped = profile.stop("svc");
+
+    assert_eq!(
+        (
+            stopped.state,
+            stopped.restarts,
+            stopped.restart_at.as_deref()
+        ),
+        (ServiceState::Stopped, 0, None)
+    );
+    thread::sleep(Duration::from_secs(4));
+    let service = profile.status().service("svc");
+    assert_eq!((service.state, service.pid), (ServiceState::Stopped, None));
+    let id = ServiceId::new("svc").unwrap();
+    assert!(
+        !desired::load(profile.paths())
+            .unwrap()
+            .unwrap_or_default()
+            .contains(&id)
+    );
+}
+
+/// An exit before the minimum uptime, and a clean exit (code 0), are not
+/// crashes: neither is restarted.
+#[test]
+fn an_early_exit_and_a_clean_exit_are_not_restarted() {
+    use std::io::Write as _;
+
+    let [early_port, clean_port] = free_ports();
+    let mut early = dummy("early", early_port);
+    early
+        .args
+        .extend(["--exit-after-ms", "1000"].map(str::to_owned));
+    early.restart = Some(fast_restarts(5_000, 100, 5));
+    let mut clean = dummy("clean", clean_port);
+    clean.restart = Some(fast_restarts(300, 100, 5));
+    let mut profile = TestProfile::new(vec![early, clean]);
+    profile.run_supervisor();
+    profile.start("early");
+    profile.start("clean");
+    thread::sleep(Duration::from_millis(600));
+
+    let mut stop = TcpStream::connect((Ipv4Addr::LOCALHOST, clean_port)).expect("connect to clean");
+    stop.write_all(b"stop\n").expect("ask clean to stop");
+    drop(stop);
+
+    wait_until(EXIT_WAIT, "both services to exit", || {
+        let status = profile.status();
+        ["early", "clean"]
+            .iter()
+            .all(|id| status.service(id).state == ServiceState::Failed)
+    });
+    // Well past the 100 ms a restart would have waited.
+    thread::sleep(Duration::from_millis(800));
+    let status = profile.status();
+    for id in ["early", "clean"] {
+        let service = status.service(id);
+        assert_eq!(
+            (
+                service.state,
+                service.pid,
+                service.restarts,
+                service.restart_at.as_deref()
+            ),
+            (ServiceState::Failed, None, 0, None),
+            "{service:?}"
+        );
+    }
 }
 
 /// `ck use` changes a PHP selection while the engine runs: it stops the

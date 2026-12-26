@@ -1,0 +1,145 @@
+name: Repack build
+run-name: Repack build ${{ inputs.name }} ${{ inputs.request }}
+
+# One workflow for every runtime we repack from a pinned upstream release
+# instead of building it (build/<name>/build.sh). A service has its own
+# contract step below; Composer and phpMyAdmin are not services and get
+# only the static audit their build.sh runs.
+on:
+  workflow_dispatch:
+    inputs:
+      name:
+        description: Runtime to repack
+        required: true
+        type: choice
+        options:
+          - mailpit
+          - composer
+          - phpmyadmin
+      request:
+        description: Release command nonce (optional)
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: repack-build-${{ inputs.name }}-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  NAME: ${{ inputs.name }}
+
+jobs:
+  build:
+    name: Repack and smoke-test ${{ inputs.name }} (linux x86_64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - name: Require main and a repacked runtime
+        run: |
+          test "$GITHUB_REF" = refs/heads/main
+          [[ $NAME =~ ^(mailpit|composer|phpmyadmin)$ ]] || { echo "not a repacked runtime: $NAME" >&2; exit 1; }
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build the release tool
+        run: |
+          rustup toolchain install
+          cargo build -p ck-release --release --locked
+
+      - name: Repack and audit
+        env:
+          CK_RELEASE_BIN: ${{ github.workspace }}/target/release/ck-release
+        run: bash "build/$NAME/build.sh" "$RUNNER_TEMP/$NAME"
+
+      - name: Install and run the packed Mailpit
+        id: mailpit
+        if: inputs.name == 'mailpit'
+        run: |
+          set -o pipefail
+          stem="$RUNNER_TEMP/mailpit/mailpit-$(cat build/mailpit/version)-linux-x86_64"
+          # --exact on the full path, and exactly one passing test: a filter
+          # that matches nothing would pass too.
+          CK_MAILPIT_ARCHIVE="$stem.tar.gz" CK_MAILPIT_DESCRIPTOR="$stem.json" \
+            cargo test -p ck-core --locked --lib -- --ignored --exact --nocapture \
+            install::tests::mailpit::mailpit_candidate_runs_through_the_service_manager 2>&1 |
+            tee "$RUNNER_TEMP/contract.log"
+          grep -q '^test result: ok\. 1 passed' "$RUNNER_TEMP/contract.log"
+
+      # A skipped step counts as passed, so a service's candidate is handed
+      # on only when its own contract step ran and passed.
+      - name: Hand on the candidate
+        id: smoke
+        env:
+          MAILPIT_CONTRACT: ${{ steps.mailpit.outcome }}
+          TARGET: linux-x86_64
+        run: |
+          case $NAME in
+            mailpit) [[ $MAILPIT_CONTRACT == success ]] ;;
+            composer | phpmyadmin) ;;
+            *) exit 1 ;;
+          esac
+          stem="$RUNNER_TEMP/$NAME/$NAME-$(cat "build/$NAME/version")-$TARGET"
+          [[ -f $stem.tar.gz && -f $stem.json ]]
+          echo "archive=$stem.tar.gz" >>"$GITHUB_OUTPUT"
+          echo "descriptor=$stem.json" >>"$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.name }}-linux-x86_64-${{ github.run_attempt }}
+          path: |
+            ${{ steps.smoke.outputs.archive }}
+            ${{ steps.smoke.outputs.descriptor }}
+          if-no-files-found: error
+          compression-level: 0
+
+  release-set:
+    name: Check the complete candidate
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Require a repacked runtime
+        run: '[[ $NAME =~ ^(mailpit|composer|phpmyadmin)$ ]] || { echo "not a repacked runtime: $NAME" >&2; exit 1; }'
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.name }}-linux-x86_64-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/parts
+
+      - name: Check and pack the release set
+        run: |
+          rustup toolchain install
+          cargo build -p ck-release --release --locked
+          tag="$NAME-$(cat "build/$NAME/version")"
+          dir="$RUNNER_TEMP/release-set/$tag"
+          mkdir -p "$dir"
+          stem="$tag-linux-x86_64"
+          actual=$(find "$RUNNER_TEMP/parts" -mindepth 1 -maxdepth 1 -printf '%f\n' | LC_ALL=C sort)
+          expected=$(printf '%s\n' "$stem.json" "$stem.tar.gz")
+          [[ "$actual" == "$expected" ]]
+          for file in "$stem.json" "$stem.tar.gz"; do
+            [[ -f "$RUNNER_TEMP/parts/$file" && ! -L "$RUNNER_TEMP/parts/$file" && ! -e "$dir/$file" ]]
+            cp -- "$RUNNER_TEMP/parts/$file" "$dir/$file"
+          done
+          (cd "$dir" && LC_ALL=C sha256sum "$stem.tar.gz" >SHA256SUMS)
+          CK_RELEASE_BIN="$PWD/target/release/ck-release" bash build/repack/check-release.sh "$NAME" "$RUNNER_TEMP/release-set"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.name }}-release-set-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release-set/
+          if-no-files-found: error
+          compression-level: 0

@@ -101,7 +101,11 @@ async fn nginx_candidate_runs_through_the_service_manager() {
         .install("nginx", version, || at(NOW))
         .unwrap();
     let paths = &setup.paths;
-    let web = paths.web_dir().join("phpmyadmin");
+    // An installed phpMyAdmin moves the localhost server's root to its
+    // folder; a planted folder is enough, since a FastCGI peer stands in
+    // for PHP.
+    let web = paths.runtime_dir(&RuntimeName::new("phpmyadmin").unwrap(), &ver("5.2.3-ck1"));
+    fs::create_dir_all(&web).unwrap();
     let conf = config::nginx_conf_path(paths);
     let installed = crate::install::installed(paths).unwrap();
     config::generate(paths, &installed, &[]).unwrap();
@@ -121,11 +125,21 @@ async fn nginx_candidate_runs_through_the_service_manager() {
     installed.extend(installed_php(&["8.5.13-ck1"]));
     config::generate(paths, &installed, &[]).unwrap();
     run_candidate(paths, &root, &conf, Some(backend_port), "200").await;
-    timeout(Duration::from_secs(5), backend)
+    let params = timeout(Duration::from_secs(5), backend)
         .await
         .unwrap()
         .unwrap()
         .unwrap();
+    // A FastCGI name-value pair is the two lengths, then the name and the
+    // value back to back.
+    let config_path = paths.config_dir().join("phpmyadmin").join("config.inc.php");
+    let mut pair = b"CK_PMA_CONFIG".to_vec();
+    pair.extend_from_slice(config_path.to_str().unwrap().as_bytes());
+    assert!(
+        params.windows(pair.len()).any(|window| window == pair),
+        "{}",
+        String::from_utf8_lossy(&params)
+    );
 
     // The PHP location must fail closed when its configured peer is gone.
     run_candidate(paths, &root, &conf, Some(backend_port), "502").await;
@@ -220,14 +234,20 @@ async fn request(port: u16, path: &str) -> io::Result<String> {
     Ok(response)
 }
 
-async fn fastcgi_reply(listener: TcpListener) -> io::Result<()> {
+/// Answers one FastCGI request and returns the bytes of its
+/// `FCGI_PARAMS` records.
+async fn fastcgi_reply(listener: TcpListener) -> io::Result<Vec<u8>> {
     let (mut stream, _) = listener.accept().await?;
+    let mut params = Vec::new();
     loop {
         let mut header = [0; 8];
         stream.read_exact(&mut header).await?;
         let length = u16::from_be_bytes([header[4], header[5]]);
         let mut body = vec![0; usize::from(length) + usize::from(header[6])];
         stream.read_exact(&mut body).await?;
+        if header[1] == 4 {
+            params.extend_from_slice(&body[..usize::from(length)]);
+        }
         if header[1] == 5 && length == 0 {
             break;
         }
@@ -240,5 +260,5 @@ async fn fastcgi_reply(listener: TcpListener) -> io::Result<()> {
     stream
         .write_all(&[1, 3, 0, 1, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
         .await?;
-    Ok(())
+    Ok(params)
 }

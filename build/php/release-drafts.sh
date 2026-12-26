@@ -16,6 +16,9 @@ ck_require_cmd gh jq
 [[ ${GITHUB_RUN_ID:-} =~ ^[1-9][0-9]*$ && ${GITHUB_RUN_ATTEMPT:-} =~ ^[1-9][0-9]*$ ]] ||
   ck_die "release drafts: invalid workflow run"
 rd_runtime=${RELEASE_RUNTIME:-php}
+# The workflow that publishes and attests the runtime: its own pair, or the
+# shared repack pair.
+rd_signer="$rd_runtime-publish.yml"
 case "$rd_runtime" in
   php)
     rd_title=PHP
@@ -32,6 +35,29 @@ case "$rd_runtime" in
     # MySQL's refresh shape: four dotted numbers (8.4.13.1-ck1).
     rd_version_re='[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+-ck[1-9][0-9]*'
     rd_tags_re="^mysql-$rd_version_re$"
+    ;;
+  valkey)
+    rd_title=Valkey
+    rd_version_re='[0-9]+\.[0-9]+\.[0-9]+-ck[1-9][0-9]*'
+    rd_tags_re="^valkey-$rd_version_re$"
+    ;;
+  mailpit)
+    rd_title=Mailpit
+    rd_signer=repack-publish.yml
+    rd_version_re='[0-9]+\.[0-9]+\.[0-9]+-ck[1-9][0-9]*'
+    rd_tags_re="^mailpit-$rd_version_re$"
+    ;;
+  composer)
+    rd_title=Composer
+    rd_signer=repack-publish.yml
+    rd_version_re='[0-9]+\.[0-9]+\.[0-9]+-ck[1-9][0-9]*'
+    rd_tags_re="^composer-$rd_version_re$"
+    ;;
+  phpmyadmin)
+    rd_title=phpMyAdmin
+    rd_signer=repack-publish.yml
+    rd_version_re='[0-9]+\.[0-9]+\.[0-9]+-ck[1-9][0-9]*'
+    rd_tags_re="^phpmyadmin-$rd_version_re$"
     ;;
   *) ck_die "release drafts: unsupported runtime" ;;
 esac
@@ -128,7 +154,7 @@ rd_create() {
       echo "- Commit: $COMMIT"
       echo "- Attestation: $ATTESTATION_URL"
       echo
-      echo "Check an archive with \`gh attestation verify <file> --repo $GITHUB_REPOSITORY --signer-workflow $GITHUB_REPOSITORY/.github/workflows/$rd_runtime-publish.yml --source-ref refs/heads/main\` and against \`SHA256SUMS\`."
+      echo "Check an archive with \`gh attestation verify <file> --repo $GITHUB_REPOSITORY --signer-workflow $GITHUB_REPOSITORY/.github/workflows/$rd_signer --source-ref refs/heads/main\` and against \`SHA256SUMS\`."
       echo
       rd_marker "$tag"
     } >"$notes"

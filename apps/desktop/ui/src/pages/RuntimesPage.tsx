@@ -16,14 +16,19 @@ import {
   useToast,
 } from '../components';
 import {
+  Boxes,
   CircleArrowUp,
   Code,
   Database,
+  DatabaseZap,
   Download,
+  ExternalLink,
   Globe,
+  Mail,
   Package,
   RefreshCw,
   Settings,
+  TableProperties,
   type IconType,
 } from '../components/icons';
 import { pageHref, runtimeHref, useRoute, type RuntimeTab } from '../nav';
@@ -32,11 +37,12 @@ import { mapError, type MappedError } from '../state/errorMap';
 import {
   filterCounts,
   filterSlots,
+  restartsServices,
   runtimeSlots,
   type RuntimeFilter,
   type RuntimeSlot,
 } from '../state/runtimeGroups';
-import { toStatus } from '../state/serviceStatus';
+import { servicePill } from '../state/serviceStatus';
 import type { CatalogState } from '../state/useCatalog';
 import type { StatusState } from '../state/useStatus';
 import {
@@ -62,17 +68,27 @@ interface PendingUpdate {
   update: CatalogUpdate;
 }
 
-const ICONS: Record<string, IconType> = { php: Code, nginx: Globe, mysql: Database };
+const ICONS: Record<string, IconType> = {
+  php: Code,
+  nginx: Globe,
+  mysql: Database,
+  valkey: DatabaseZap,
+  mailpit: Mail,
+  phpmyadmin: TableProperties,
+  composer: Boxes,
+};
 
 const closeDialog = () => {
   window.location.hash = pageHref('runtimes');
 };
 
 /**
- * The runtimes as a store: one row per slot (each PHP line, Nginx, MySQL) with its version, its
- * service's state and Install, Update or Settings. Settings opens the runtime dialog on its route
- * (`#/runtimes/<slot>`). The listing is the App's shared catalog state (cached rows, then the one
- * start-up refresh, D10); Refresh fetches it again, and offline the cached rows stay.
+ * The runtimes as a store: one row per slot (each PHP line, Nginx, MySQL, Valkey, Mailpit) with
+ * its version, its service's state and Install, Update or Settings, then the tool rows
+ * (phpMyAdmin, Composer) with their version and no state; phpMyAdmin's row also opens it. Settings opens the runtime
+ * dialog on its route (`#/runtimes/<slot>`). The listing is the App's shared catalog state
+ * (cached rows, then the one start-up refresh, D10); Refresh fetches it again, and offline the
+ * cached rows stay.
  */
 interface RuntimesPageProps {
   bridge: Bridge;
@@ -140,6 +156,7 @@ export function RuntimesPage({ bridge, catalog, statusState }: RuntimesPageProps
 
   const rows = listing?.runtimes ?? [];
   const slots = runtimeSlots(rows, listing?.updates ?? []);
+  const phpMyAdmin = slots.some((slot) => slot.name === 'phpmyadmin' && slot.current !== null);
   const open = route.runtime !== null ? slots.find((slot) => slot.slot === route.runtime) : null;
 
   // The dialog is for an installed slot only: an unknown slot, or one just uninstalled, goes back
@@ -184,6 +201,17 @@ export function RuntimesPage({ bridge, catalog, statusState }: RuntimesPageProps
 
   const disabled = active !== null || refreshing;
 
+  // It starts MySQL, PHP and Nginx when they are stopped, so it runs as a service action.
+  const openPhpMyAdmin = () => {
+    setError(null);
+    statusState
+      .run(() => bridge.openPhpMyAdmin())
+      .then(
+        () => toast.show({ kind: 'success', text: 'phpMyAdmin is open in your browser.' }),
+        (reason: unknown) => setError(mapError(reason)),
+      );
+  };
+
   const actions = (slot: RuntimeSlot) => {
     if (active?.slot === slot.slot) {
       return (
@@ -220,6 +248,17 @@ export function RuntimesPage({ bridge, catalog, statusState }: RuntimesPageProps
             {updateLabel(action.update)}
           </Button>
         )}
+        {slot.name === 'phpmyadmin' && slot.current && (
+          <Button
+            size="sm"
+            icon={ExternalLink}
+            disabled={disabled || statusState.busy}
+            aria-label="Open phpMyAdmin"
+            onClick={openPhpMyAdmin}
+          >
+            Open
+          </Button>
+        )}
         {slot.current && (
           <a className="btn btn-secondary btn-sm" href={runtimeHref(slot.slot)}>
             <Settings size={14} aria-hidden="true" />
@@ -231,11 +270,13 @@ export function RuntimesPage({ bridge, catalog, statusState }: RuntimesPageProps
   };
 
   const statusOf = (slot: RuntimeSlot) => {
-    if (!slot.current) return null;
+    if (!slot.current || slot.kind === 'tool') return null;
     const status = statusState.status;
     const service = status?.services.find((item) => item.id === slot.slot);
-    return (
-      <StatusPill status={status === null ? 'unknown' : toStatus(service?.state ?? 'stopped')} />
+    return status === null ? (
+      <StatusPill status="unknown" />
+    ) : (
+      <StatusPill {...servicePill(service)} />
     );
   };
 
@@ -269,7 +310,7 @@ export function RuntimesPage({ bridge, catalog, statusState }: RuntimesPageProps
       />
       <p className="page-intro">
         One version of each runtime (one per PHP line). Install and Update stop your services
-        briefly and bring them back.
+        briefly and bring them back; Composer’s leave them running.
       </p>
       {error && <ErrorBanner error={error} onDismiss={() => setError(null)} />}
       {!error && catalog.error && (
@@ -308,7 +349,9 @@ export function RuntimesPage({ bridge, catalog, statusState }: RuntimesPageProps
                 trailing={
                   <>
                     <span className="runtime-version">
-                      {versionText((slot.current ?? slot.newest).version)}
+                      {slot.kind === 'tool' && slot.current
+                        ? `Installed ${versionText(slot.current.version)}`
+                        : versionText((slot.current ?? slot.newest).version)}
                     </span>
                     <span className="runtime-status">{statusOf(slot)}</span>
                     <span className="runtime-row-actions">{actions(slot)}</span>
@@ -348,6 +391,7 @@ export function RuntimesPage({ bridge, catalog, statusState }: RuntimesPageProps
           run={statusState.run}
           busy={statusState.busy || disabled}
           onUninstall={(row) => void uninstall(open, row)}
+          phpMyAdmin={phpMyAdmin}
         />
       )}
       <Modal
@@ -355,7 +399,11 @@ export function RuntimesPage({ bridge, catalog, statusState }: RuntimesPageProps
         title={pending ? `${updateLabel(pending.update)}?` : ''}
         subtitle={
           pending
-            ? `${pending.slot.product} ${versionText(pending.update.installed)} is replaced. Your services stop briefly and come back.`
+            ? `${pending.slot.product} ${versionText(pending.update.installed)} is replaced. ${
+                restartsServices(pending.slot.name)
+                  ? 'Your services stop briefly and come back.'
+                  : 'Your services keep running.'
+              }`
             : undefined
         }
         onClose={() => setPending(null)}

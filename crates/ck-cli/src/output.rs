@@ -351,10 +351,30 @@ pub const fn state_name(state: ServiceState) -> &'static str {
     }
 }
 
+/// A service's state as the text output shows it: its state name, or what
+/// restart on crash (D39) makes of it. A `failed` service whose restart
+/// waits is `restarting`, one that was restarted and failed again without
+/// one waiting is `crashed`, and a service restarted since the user last
+/// started it says how often, as `running (restarted 2 times)`.
+pub fn state_text(service: &ServiceStatus) -> String {
+    let state = state_name(service.state);
+    match (
+        service.state,
+        service.restart_at.is_some(),
+        service.restarts,
+    ) {
+        (ServiceState::Failed, true, _) => "restarting".to_owned(),
+        (ServiceState::Failed, false, 1..) => "crashed".to_owned(),
+        (_, _, 0) => state.to_owned(),
+        (_, _, 1) => format!("{state} (restarted once)"),
+        (_, _, n) => format!("{state} (restarted {n} times)"),
+    }
+}
+
 /// One service after `ck start` or `ck stop`, such as
 /// `mysql: running (pid 4242, port 13306)` or `php-8-5: stopped (port 19085)`.
 pub fn service_line(service: &ServiceStatus) -> String {
-    let state = state_name(service.state);
+    let state = state_text(service);
     match service.pid {
         Some(pid) => format!("{}: {state} (pid {pid}, port {})", service.id, service.port),
         None => format!("{}: {state} (port {})", service.id, service.port),
@@ -422,7 +442,7 @@ pub fn status_table(services: &[ServiceStatus]) -> String {
         .chain(services.iter().map(|service| {
             [
                 service.id.to_string(),
-                state_name(service.state).to_owned(),
+                state_text(service),
                 service
                     .pid
                     .map_or_else(|| EMPTY_CELL.to_owned(), |pid| pid.to_string()),
@@ -561,7 +581,34 @@ mod status_tests {
             adopted: false,
             protected: false,
             last_error: None,
+            restarts: 0,
+            restart_at: None,
         }
+    }
+
+    #[test]
+    fn restart_on_crash_reads_as_restarting_crashed_or_restarted() {
+        let mut mysql = service("mysql", ServiceState::Failed, None, ports::MYSQL, None);
+        mysql.restarts = 2;
+        mysql.restart_at = Some("2026-12-25T01:02:03Z".to_owned());
+        assert_eq!(state_text(&mysql), "restarting");
+        mysql.restart_at = None;
+        assert_eq!(state_text(&mysql), "crashed");
+        // A plain failure, never restarted, stays `failed`.
+        mysql.restarts = 0;
+        assert_eq!(state_text(&mysql), "failed");
+
+        let mut nginx = service("nginx", ServiceState::Running, Some(42), ports::WEB, None);
+        nginx.restarts = 1;
+        assert_eq!(
+            service_line(&nginx),
+            format!(
+                "nginx: running (restarted once) (pid 42, port {})",
+                ports::WEB
+            )
+        );
+        nginx.restarts = 3;
+        assert_eq!(state_text(&nginx), "running (restarted 3 times)");
     }
 
     #[test]

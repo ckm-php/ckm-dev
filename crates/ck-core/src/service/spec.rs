@@ -8,6 +8,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
+use crate::service::supervise::RestartPolicy;
 
 /// How long a start waits for the port to accept connections, by default.
 pub const DEFAULT_READY_TIMEOUT: Duration = Duration::from_secs(15);
@@ -99,23 +100,36 @@ pub struct ServiceSpec {
     /// Added after the cleared environment's short allow-list.
     pub env: Vec<(OsString, OsString)>,
     /// The loopback port the service listens on. Checked free before each
-    /// start, never changed.
+    /// start, never changed. Records, adoption and status keep only this one.
     pub port: u16,
+    /// Further loopback ports the service listens on, such as a web UI beside
+    /// a mail port. Each is checked free before a start and awaited by
+    /// readiness, like `port`. Empty for most services.
+    pub extra_ports: Vec<u16>,
     pub stop: StopMethod,
     /// A protected service is never force-killed: a stop that times out
     /// returns `stop_failed` and leaves it running.
     pub protected: bool,
     pub ready_timeout: Duration,
     pub stop_timeout: Duration,
+    /// Restart on crash (D39); [`RestartPolicy::PRODUCTION`] for every real
+    /// service.
+    pub restart: RestartPolicy,
 }
 
 impl ServiceSpec {
+    /// The primary port, then every extra port.
+    pub fn ports(&self) -> impl Iterator<Item = u16> {
+        std::iter::once(self.port).chain(self.extra_ports.iter().copied())
+    }
+
     /// Checks the rules a spec must meet before the manager accepts it.
     ///
-    /// The programs (service and stop command) are absolute, the port is not 0,
-    /// and on Windows the stop method is a command, because Windows has no
-    /// signals. Both timeouts are above 0. A broken rule gives
-    /// [`Error::InvalidSpec`].
+    /// The programs (service and stop command) are absolute, no port is 0, the
+    /// extra ports differ from each other and from the port, and on Windows
+    /// the stop method is a command, because Windows has no signals. Both
+    /// timeouts are above 0, and so are the restart policy's first delay and
+    /// window. A broken rule gives [`Error::InvalidSpec`].
     pub fn validate(&self) -> Result<()> {
         let reason = if !self.program.is_absolute() {
             format!(
@@ -124,10 +138,14 @@ impl ServiceSpec {
             )
         } else if self.port == 0 {
             "the port is 0".to_owned()
+        } else if let Some(reason) = extra_port_problem(self.port, &self.extra_ports) {
+            reason
         } else if self.ready_timeout.is_zero() {
             "the ready timeout is 0".to_owned()
         } else if self.stop_timeout.is_zero() {
             "the stop timeout is 0".to_owned()
+        } else if let Some(reason) = self.restart.problem() {
+            reason.to_owned()
         } else {
             match &self.stop {
                 StopMethod::Signal(_) if cfg!(windows) => {
@@ -145,6 +163,21 @@ impl ServiceSpec {
             reason,
         })
     }
+}
+
+/// Why `extra` cannot sit beside `port`, if it cannot.
+fn extra_port_problem(port: u16, extra: &[u16]) -> Option<String> {
+    extra.iter().enumerate().find_map(|(index, &extra_port)| {
+        if extra_port == 0 {
+            Some("an extra port is 0".to_owned())
+        } else if extra_port == port {
+            Some(format!("the extra port {extra_port} is also the port"))
+        } else if extra[..index].contains(&extra_port) {
+            Some(format!("the extra port {extra_port} is listed twice"))
+        } else {
+            None
+        }
+    })
 }
 
 /// The graceful step of a stop.
@@ -242,5 +275,44 @@ mod tests {
 
         assert!(serde_json::from_str::<ServiceId>(r#""../x""#).is_err());
         assert!(serde_json::from_str::<ServiceId>(r#""nul""#).is_err());
+    }
+
+    #[test]
+    fn extra_ports_are_nonzero_and_distinct() {
+        let program = std::env::current_exe().unwrap();
+        let spec = |extra_ports: Vec<u16>| ServiceSpec {
+            id: ServiceId::new("mail").unwrap(),
+            program: program.clone(),
+            args: vec![],
+            env: vec![],
+            port: 40001,
+            extra_ports,
+            stop: StopMethod::Command {
+                program: program.clone(),
+                args: vec![],
+            },
+            protected: false,
+            ready_timeout: DEFAULT_READY_TIMEOUT,
+            stop_timeout: DEFAULT_STOP_TIMEOUT,
+            restart: RestartPolicy::PRODUCTION,
+        };
+        spec(vec![40002]).validate().unwrap();
+        assert_eq!(
+            spec(vec![40002]).ports().collect::<Vec<_>>(),
+            [40001, 40002]
+        );
+        for (extra, expected) in [
+            (vec![40002, 40002], "40002 is listed twice"),
+            (vec![40001], "40001 is also the port"),
+            (vec![0], "an extra port is 0"),
+        ] {
+            assert!(
+                matches!(
+                    spec(extra.clone()).validate(),
+                    Err(Error::InvalidSpec { reason, .. }) if reason.contains(expected)
+                ),
+                "{extra:?}"
+            );
+        }
     }
 }

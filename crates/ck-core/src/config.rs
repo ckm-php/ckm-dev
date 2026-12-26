@@ -6,7 +6,11 @@
 //! <data>/config/nginx.conf                  Nginx on the web port, loopback only,
 //!                                           with one server block per site (D11)
 //! <data>/config/mysql.cnf                   MySQL on its fixed port, loopback only
-//! <data>/config/phpmyadmin/config.inc.php   phpMyAdmin pointing at MySQL
+//! <data>/config/valkey.conf                 Valkey on its fixed port, loopback only;
+//!                                           only while Valkey is installed
+//! <data>/config/phpmyadmin/config.inc.php   phpMyAdmin pointing at MySQL; our
+//!                                           phpMyAdmin build reads it from the
+//!                                           CK_PMA_CONFIG FastCGI parameter
 //! ```
 //!
 //! The renderer is pure: the same data folder, the same installed runtimes,
@@ -49,18 +53,21 @@
 //!   is skipped with a note; an enabled one that is missing refuses.
 //! - The user's PHP settings (`php_settings`, re-checked here) render only
 //!   what the user set. The ini reads, in order: the typed fields, then
-//!   `date.timezone` (the user's or UTC), then the additional directives,
-//!   then the D24 contract keys and the extension lines. PHP keeps the
-//!   last value of a key, so ours win over a directive.
+//!   `date.timezone` (the user's or UTC), then `sendmail_path` while
+//!   Mailpit is installed (Unix), then the additional directives, then the
+//!   D24 contract keys and the extension lines. PHP keeps the last value of
+//!   a key, so ours win over a directive, and a directive's own
+//!   `sendmail_path` wins over Mailpit's.
 //! - The Nginx and MySQL settings (`service_settings`, re-checked here)
 //!   are numbers and a switch only. Nginx's go into the http block, never
 //!   a listen, name, root or log line; MySQL's come first in `[mysqld]`,
 //!   above the fixed bind address, port and paths. Unset fields render
 //!   nothing, so a profile with no settings gets the same bytes as before.
 //!
-//! The one input that must not be deterministic is phpMyAdmin's cookie key:
+//! The one input that must not be deterministic is phpMyAdmin's
+//! `blowfish_secret`:
 //! 32 random bytes in `<data>/state/phpmyadmin-secret`, created on first
-//! use and reused after that, so regeneration never logs the user out.
+//! use and reused after that, so it is the same across regenerations.
 //!
 //! [`generate`] expects [`layout::ensure`] to have created the data
 //! folders, like the install module does. A failure stops at the file that
@@ -84,6 +91,7 @@ use crate::ports;
 use crate::service::spec::ServiceId;
 use crate::service_settings::{self, MysqlSettings, NginxSettings, Service, invalid_store};
 use crate::site::Site;
+use crate::supervisor::registry;
 
 /// Generates every service config for the installed runtimes and the
 /// user's sites.
@@ -97,15 +105,21 @@ use crate::site::Site;
 /// missing on disk, renders a 503 stub rather than failing the whole
 /// config.
 ///
+/// `valkey.conf` is written only while Valkey is installed, and every PHP
+/// line's ini sends mail to the selected Mailpit while one is installed
+/// (Unix; [`sendmail_command`]). While phpMyAdmin is installed, Nginx's
+/// localhost server serves its selected version ([`render_nginx`]).
+///
 /// Returns one note for each default PHP extension that is not loaded and
-/// why, for the supervisor's log; a skipped extension never fails the call.
+/// why, and one when Mailpit's path cannot be put in `sendmail_path`, for
+/// the supervisor's log; neither ever fails the call.
 pub fn generate(
     paths: &Paths,
     installed: &[InstalledRuntime],
     sites: &[Site],
 ) -> Result<Vec<String>> {
-    let php = php_lines_configured(paths, installed)?;
-    let notes = php
+    let mut php = php_lines_configured(paths, installed)?;
+    let mut notes: Vec<String> = php
         .iter()
         .flat_map(|line| {
             line.extensions
@@ -114,6 +128,18 @@ pub fn generate(
                 .map(|note| format!("PHP {} ({}): {note}", line.line, line.version))
         })
         .collect();
+    let mailpit = registry::selected(paths, installed, "mailpit")?.filter(|_| cfg!(unix));
+    if let Some(mailpit) = mailpit {
+        let program = mailpit_program(&paths.runtime_dir(&mailpit.name, &mailpit.version));
+        match sendmail_command(&program, ports::MAIL_SMTP) {
+            Ok(command) => {
+                for line in &mut php {
+                    line.sendmail = Some(command.clone());
+                }
+            }
+            Err(note) => notes.push(note),
+        }
+    }
     let services = service_stores(paths)?;
     let secret = phpmyadmin_secret(paths)?;
     // The site folders are checked here, at the start, rather than in
@@ -125,7 +151,23 @@ pub fn generate(
         .filter(|site| !site.folders_ready(paths))
         .map(|site| site.slug.as_str())
         .collect();
-    let files = render(paths, &php, &services, &secret, sites, &missing)?;
+    let phpmyadmin = registry::selected(paths, installed, "phpmyadmin")?
+        .map(|selected| paths.runtime_dir(&selected.name, &selected.version));
+    let mut files = render(
+        paths,
+        &php,
+        &services,
+        &secret,
+        phpmyadmin.as_deref(),
+        sites,
+        &missing,
+    )?;
+    if registry::selected(paths, installed, "valkey")?.is_some() {
+        files.push((
+            valkey_conf_path(paths),
+            render_valkey(paths, ports::VALKEY)?,
+        ));
+    }
     // The folders the files land in. Their parents exist ([`layout::ensure`]);
     // a folder that already exists is checked, never repaired.
     for (path, _) in &files {
@@ -170,6 +212,9 @@ pub(crate) struct PhpLine {
     /// before anything renders, so that [`render`] stays pure and the
     /// other callers read no manifest.
     pub(crate) extensions: php_manifest::Extensions,
+    /// The shell command of `sendmail_path` ([`sendmail_command`]) while
+    /// Mailpit is installed; [`generate`] sets it.
+    pub(crate) sendmail: Option<String>,
 }
 
 /// [`php_lines`], each with its stored settings and the extensions they
@@ -253,6 +298,7 @@ pub(crate) fn php_lines(paths: &Paths, installed: &[InstalledRuntime]) -> Result
             root,
             settings: PhpSettings::default(),
             extensions: php_manifest::Extensions::default(),
+            sendmail: None,
         })
         .collect();
     for line in &mut php {
@@ -391,8 +437,10 @@ fn number(text: &str) -> Option<u32> {
     text.parse().ok()
 }
 
-/// Every generated file, in write order: (path, contents). Pure: builds
-/// strings only, so the same inputs give the same bytes on every OS.
+/// Every generated file, in write order: (path, contents), except
+/// `valkey.conf`, which [`generate`] adds while Valkey is installed. Pure:
+/// builds strings only, so the same inputs give the same bytes on every OS.
+/// `phpmyadmin` is the selected phpMyAdmin's folder, when one is installed.
 ///
 /// The service adapters start each service with these exact files, so every
 /// path is built by the helper that also names it for them. A path that is
@@ -403,6 +451,7 @@ fn render(
     php: &[PhpLine],
     services: &ServiceStores,
     secret: &[u8; 32],
+    phpmyadmin: Option<&Path>,
     sites: &[Site],
     missing: &[&str],
 ) -> Result<Vec<(PathBuf, String)>> {
@@ -419,11 +468,11 @@ fn render(
     }
     files.push((
         nginx_conf_path(paths),
-        render_nginx(paths, php, &services.nginx, sites, missing)?,
+        render_nginx(paths, php, &services.nginx, phpmyadmin, sites, missing)?,
     ));
     files.push((mysql_cnf_path(paths), render_mysql(paths, &services.mysql)?));
     files.push((
-        paths.config_dir().join("phpmyadmin").join("config.inc.php"),
+        phpmyadmin_config_path(paths),
         render_phpmyadmin(paths, secret)?,
     ));
     Ok(files)
@@ -453,6 +502,28 @@ pub fn nginx_conf_path(paths: &Paths) -> PathBuf {
 /// `mysqladmin`, its stop helper, shuts it down through.
 pub(crate) fn mysql_cnf_path(paths: &Paths) -> PathBuf {
     paths.config_dir().join("mysql.cnf")
+}
+
+/// `<data>/config/phpmyadmin/config.inc.php`: phpMyAdmin's config, which
+/// our phpMyAdmin build reads from the `CK_PMA_CONFIG` FastCGI parameter.
+pub(crate) fn phpmyadmin_config_path(paths: &Paths) -> PathBuf {
+    paths.config_dir().join("phpmyadmin").join("config.inc.php")
+}
+
+/// `<root>/bin/php` of the PHP runtime at `root`: the command-line PHP.
+pub(crate) fn php_program(root: &Path) -> PathBuf {
+    root.join("bin").join("php")
+}
+
+/// `<data>/config/valkey.conf`: the file `valkey-server` starts with.
+pub(crate) fn valkey_conf_path(paths: &Paths) -> PathBuf {
+    paths.config_dir().join("valkey.conf")
+}
+
+/// `<root>/bin/mailpit` of the Mailpit runtime at `root`: the program the
+/// adapter runs and the one `sendmail_path` names.
+pub(crate) fn mailpit_program(root: &Path) -> PathBuf {
+    root.join("bin").join("mailpit")
 }
 
 /// The state marker that the one-time MySQL initialization completed: the
@@ -892,6 +963,13 @@ fn render_php_ini(paths: &Paths, line: &PhpLine) -> Result<String> {
              date.timezone = UTC\n",
         );
     }
+    // Before the directives, so a user's own sendmail_path wins.
+    if let Some(command) = &line.sendmail {
+        ini.push_str(&format!(
+            "\n; Mail goes to Mailpit while it is installed, even while it is stopped.\n\
+             sendmail_path = \"{command}\"\n"
+        ));
+    }
     // Line by line (`lines` drops each `\r`), trimmed, blank lines left
     // out, each ending in a newline, so the last can never run into the
     // contract keys below.
@@ -1051,6 +1129,14 @@ catch_workers_output = yes
 /// whose folders break a folder rule; each answers 503 with
 /// [`FOLDER_STUB`].
 ///
+/// The localhost server (HTTP only) serves `phpmyadmin`, the selected
+/// phpMyAdmin's folder, on the newest PHP line, and passes that server's
+/// PHP alone the `CK_PMA_CONFIG` parameter naming the generated
+/// `config.inc.php`; phpMyAdmin's `doc`, `examples` and `sql` folders join
+/// the denied ones. With none installed it serves the empty
+/// `<data>/web/phpmyadmin`, and the file is what it was before phpMyAdmin
+/// could be installed.
+///
 /// `settings` are checked again here, so nothing unchecked is rendered.
 /// They are numbers only and reach the http block alone: no listen, name,
 /// root or log line depends on them.
@@ -1058,6 +1144,7 @@ fn render_nginx(
     paths: &Paths,
     php: &[PhpLine],
     settings: &NginxSettings,
+    phpmyadmin: Option<&Path>,
     sites: &[Site],
     missing: &[&str],
 ) -> Result<String> {
@@ -1119,10 +1206,25 @@ fn render_nginx(
             tls = ports::HTTPS,
         ));
     }
+    let (root, extra_params, denied) = match phpmyadmin {
+        Some(folder) => (
+            ConfigPath::new(folder)?.nginx()?,
+            format!(
+                "            fastcgi_param CK_PMA_CONFIG {};\n",
+                ConfigPath::new(&phpmyadmin_config_path(paths))?.nginx()?
+            ),
+            "libraries|templates|vendor|setup|doc|examples|sql",
+        ),
+        None => (
+            ConfigPath::new(&phpmyadmin_web_dir(paths))?.nginx()?,
+            String::new(),
+            "libraries|templates|vendor|setup",
+        ),
+    };
     let php_location = match php.last() {
         Some(newest) => format!(
             "        # phpMyAdmin runs on the newest installed PHP line.\n        {}",
-            php_fastcgi_location(&upstream_name(&newest.line))
+            php_fastcgi_location(&upstream_name(&newest.line), &extra_params)
         ),
         None => r#"        # Never serve PHP source as a static file.
         location ~* \.php(?:/|$) {
@@ -1134,7 +1236,6 @@ fn render_nginx(
     let id = ServiceId::new("nginx").expect("\"nginx\" is a valid service id");
     let pid = ConfigPath::new(&paths.run_dir().join(format!("{id}.pid")))?.nginx()?;
     let log = ConfigPath::new(&paths.service_log(&id))?.nginx()?;
-    let phpmyadmin = ConfigPath::new(&phpmyadmin_web_dir(paths))?.nginx()?;
     Ok(format!(
         r#"# Generated by CK Dev. Do not edit: this file is regenerated from the
 # installed runtimes at every start. The adapter starts nginx with this file
@@ -1183,7 +1284,7 @@ http {{
     server {{
         listen 127.0.0.1:{web};
         server_name localhost 127.0.0.1;
-        root {phpmyadmin};
+        root {root};
         index index.php index.html;
 
         # phpMyAdmin's own files must never be served.
@@ -1194,7 +1295,7 @@ http {{
         location ~* ^/tmp(?:/|$) {{
             deny all;
         }}
-        location ~* ^/(libraries|templates|vendor|setup)(?:/|$) {{
+        location ~* ^/({denied})(?:/|$) {{
             deny all;
         }}
         location ~ /\. {{
@@ -1222,7 +1323,8 @@ http {{
         web = ports::WEB,
         upstreams = upstreams,
         php_location = php_location,
-        phpmyadmin = phpmyadmin,
+        root = root,
+        denied = denied,
         site_servers = site_servers,
         http_limits = http_limits,
         read_timeout = FASTCGI_READ_TIMEOUT,
@@ -1383,7 +1485,7 @@ fn render_site_server(
         );
     }
     block.push_str("        ");
-    block.push_str(&php_fastcgi_location(&upstream_name(&site.php_line)));
+    block.push_str(&php_fastcgi_location(&upstream_name(&site.php_line), ""));
     block.push_str(
         r#"        # Deny alternate source extensions and script backups even if their
         # final extension would otherwise be served as a public asset.
@@ -1446,9 +1548,11 @@ fn site_php_limits(line: &str, ini: &PhpIni) -> String {
 
 /// The PHP-FPM location every PHP-serving server block shares — the
 /// phpMyAdmin default server and each site's server — so the parameter list
-/// can never drift between them. The caller owns the comment above the
-/// block and the block's first-line indent; the lines here carry their own.
-fn php_fastcgi_location(upstream: &str) -> String {
+/// can never drift between them. `extra` is lines the block adds after the
+/// shared ones (phpMyAdmin's `CK_PMA_CONFIG`; nothing for a site). The
+/// caller owns the comment above the block and the block's first-line
+/// indent; the lines here carry their own.
+fn php_fastcgi_location(upstream: &str, extra: &str) -> String {
     format!(
         r#"location ~* \.php(?:/|$) {{
             try_files $uri =404;
@@ -1473,9 +1577,10 @@ fn php_fastcgi_location(upstream: &str) -> String {
             fastcgi_param SERVER_PORT $server_port;
             fastcgi_param SERVER_NAME $server_name;
             fastcgi_param REDIRECT_STATUS 200;
-        }}
+{extra}        }}
 "#,
-        upstream = upstream
+        upstream = upstream,
+        extra = extra,
     )
 }
 
@@ -1559,8 +1664,73 @@ fn mysql_settings_lines(settings: &MysqlSettings) -> String {
     format!("# Set in CK Dev. They come first, so the fixed lines below win.\n{lines}")
 }
 
+/// `<data>/config/valkey.conf`: Valkey on `port` (the fixed
+/// [`ports::VALKEY`]; a test passes a free one), loopback only (D20), in
+/// the foreground with its log on standard output, which the manager
+/// writes to the service log. Its data sits in `<data>/db/valkey`, outside
+/// `runtimes/`, so upgrades and uninstalls keep it. The three `enable-*`
+/// lines refuse, at run time, the commands that change where files land,
+/// load code or debug the server.
+pub(crate) fn render_valkey(paths: &Paths, port: u16) -> Result<String> {
+    let dir = ConfigPath::new(&paths.valkey_data_dir())?.valkey();
+    Ok(format!(
+        r#"# Generated by CK Dev. Do not edit: this file is regenerated from the
+# installed runtimes at every start. The adapter starts valkey-server with
+# this file.
+
+# Loopback only (D20). There is no password, so protected mode stays on.
+bind 127.0.0.1
+protected-mode yes
+port {port}
+daemonize no
+# The data lives outside runtimes/, so upgrades and uninstalls never touch it.
+dir {dir}
+logfile ""
+save 3600 1 300 100 60 10000
+appendonly no
+enable-protected-configs no
+enable-debug-command no
+enable-module-command no
+"#
+    ))
+}
+
+/// The shell command PHP's `sendmail_path` runs to hand a message to the
+/// Mailpit at `program` on `smtp`. PHP runs the value through `/bin/sh`,
+/// so the path is single-quoted for the shell, and the ini double-quotes
+/// the whole command.
+///
+/// A path neither quoting can hold as written — a `'`, `"`, `\`, `$` or a
+/// control character, or one that is not valid UTF-8 — gets no command:
+/// the error is the note for the log, and PHP keeps its own default.
+pub(crate) fn sendmail_command(program: &Path, smtp: u16) -> std::result::Result<String, String> {
+    let skip = |why: String| {
+        format!("PHP's sendmail_path is left unset, so mail does not reach Mailpit: {why}")
+    };
+    let text = program.to_str().ok_or_else(|| {
+        skip(format!(
+            "the Mailpit path {} is not valid UTF-8",
+            escape_untrusted(&program.to_string_lossy())
+        ))
+    })?;
+    if let Some(c) = text
+        .chars()
+        .find(|c| matches!(c, '\'' | '"' | '\\' | '$') || c.is_control())
+    {
+        return Err(skip(format!(
+            "the Mailpit path {} holds {c:?}, which cannot be quoted safely",
+            escape_untrusted(text)
+        )));
+    }
+    Ok(format!("'{text}' sendmail -S 127.0.0.1:{smtp}"))
+}
+
 /// `<data>/config/phpmyadmin/config.inc.php`: phpMyAdmin pointing at
-/// MySQL. Cookie login, with the profile's stored key, and no call home.
+/// MySQL, logged in as the passwordless `root@127.0.0.1` the MySQL
+/// initialization creates (config auth, XAMPP style: the account is already
+/// open to anything on loopback, so the page adds no exposure, and Nginx's
+/// host allow-list keeps other names out). It keeps the profile's stored
+/// key, reports no errors and makes no call home.
 fn render_phpmyadmin(paths: &Paths, secret: &[u8; 32]) -> Result<String> {
     let temp = ConfigPath::new(&phpmyadmin_tmp_dir(paths))?.php_code();
     Ok(format!(
@@ -1568,18 +1738,24 @@ fn render_phpmyadmin(paths: &Paths, secret: &[u8; 32]) -> Result<String> {
 // Generated by CK Dev. Do not edit: this file is regenerated from the
 // installed runtimes at every start.
 
-// The cookie login key: random once per profile, stored in
-// <data>/state/phpmyadmin-secret, and reused, so logins survive it.
+// phpMyAdmin's encryption key: random once per profile, stored in
+// <data>/state/phpmyadmin-secret, and reused across regenerations.
 $cfg['blowfish_secret'] = '{secret}';
 $i = 1;
-$cfg['Servers'][$i]['auth_type'] = 'cookie';
+// MySQL's root@127.0.0.1 has no password and answers on loopback only.
+$cfg['Servers'][$i]['auth_type'] = 'config';
 $cfg['Servers'][$i]['host'] = '127.0.0.1';
 $cfg['Servers'][$i]['port'] = '{port}';
-$cfg['Servers'][$i]['AllowNoPassword'] = false;
+$cfg['Servers'][$i]['user'] = 'root';
+$cfg['Servers'][$i]['password'] = '';
+$cfg['Servers'][$i]['AllowNoPassword'] = true;
 // phpMyAdmin's scratch folder; Nginx refuses /tmp/.
 $cfg['TempDir'] = {temp};
-// No version-check call home: the app makes no unrequested network calls.
+// No calls home: the app makes no unrequested network calls.
 $cfg['VersionCheck'] = false;
+$cfg['SendErrorReports'] = 'never';
+// No configuration storage database is set up, so its notice is noise.
+$cfg['PmaNoRelation_DisableWarning'] = true;
 "#,
         secret = hex(secret),
         port = ports::MYSQL,
@@ -1600,8 +1776,9 @@ fn upstream_name(line: &str) -> String {
     format!("php_{}", line.replace('.', "_"))
 }
 
-/// `<data>/web/phpmyadmin`: the web root Nginx serves phpMyAdmin from.
-/// M3b installs the application's files here.
+/// `<data>/web/phpmyadmin`: the empty root Nginx's localhost server
+/// serves while phpMyAdmin is not installed, and the parent of its
+/// scratch folder.
 fn phpmyadmin_web_dir(paths: &Paths) -> PathBuf {
     paths.web_dir().join("phpmyadmin")
 }
@@ -1683,6 +1860,12 @@ impl ConfigPath {
         self.double_quoted(&[])
     }
 
+    /// Double-quoted for valkey.conf, whose parser reads `\\` and `\"` as
+    /// escapes and expands nothing: `\` and `"` are escaped.
+    fn valkey(&self) -> String {
+        self.double_quoted(&[])
+    }
+
     /// Double-quoted for PHP-FPM conf and php.ini: `\`, `"` and `$` are
     /// escaped.
     fn php(&self) -> String {
@@ -1720,15 +1903,15 @@ impl ConfigPath {
     }
 }
 
-/// The phpMyAdmin cookie key: `<data>/state/phpmyadmin-secret`, 32 random
-/// bytes, created once and reused, so regeneration never logs the user out.
+/// phpMyAdmin's `blowfish_secret`: `<data>/state/phpmyadmin-secret`, 32
+/// random bytes, created once and reused across regenerations.
 /// A secret file of any other length is refused, not replaced.
 fn phpmyadmin_secret(paths: &Paths) -> Result<[u8; 32]> {
     let path = paths.phpmyadmin_secret_file();
     match fs::read(&path) {
         Ok(bytes) => bytes.try_into().map_err(|bytes: Vec<u8>| {
             Error::Internal(format!(
-                "{} holds {} bytes, not the 32 of phpMyAdmin's cookie key",
+                "{} holds {} bytes, not the 32 of phpMyAdmin's blowfish_secret",
                 path.display(),
                 bytes.len()
             ))
@@ -1744,7 +1927,7 @@ fn phpmyadmin_secret(paths: &Paths) -> Result<[u8; 32]> {
     }
 }
 
-/// `bytes` as lower-case hex, the form phpMyAdmin's cookie key takes.
+/// `bytes` as lower-case hex, the form phpMyAdmin's `blowfish_secret` takes.
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
@@ -2074,6 +2257,7 @@ esac
             &php,
             &ServiceStores::default(),
             &test_secret(),
+            None,
             &[],
             &[],
         )
@@ -2317,18 +2501,24 @@ skip-name-resolve
 // Generated by CK Dev. Do not edit: this file is regenerated from the
 // installed runtimes at every start.
 
-// The cookie login key: random once per profile, stored in
-// <data>/state/phpmyadmin-secret, and reused, so logins survive it.
+// phpMyAdmin's encryption key: random once per profile, stored in
+// <data>/state/phpmyadmin-secret, and reused across regenerations.
 $cfg['blowfish_secret'] = '000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f';
 $i = 1;
-$cfg['Servers'][$i]['auth_type'] = 'cookie';
+// MySQL's root@127.0.0.1 has no password and answers on loopback only.
+$cfg['Servers'][$i]['auth_type'] = 'config';
 $cfg['Servers'][$i]['host'] = '127.0.0.1';
 $cfg['Servers'][$i]['port'] = '13306';
-$cfg['Servers'][$i]['AllowNoPassword'] = false;
+$cfg['Servers'][$i]['user'] = 'root';
+$cfg['Servers'][$i]['password'] = '';
+$cfg['Servers'][$i]['AllowNoPassword'] = true;
 // phpMyAdmin's scratch folder; Nginx refuses /tmp/.
 $cfg['TempDir'] = '/ck-fixture/Application Support/web/phpmyadmin/tmp';
-// No version-check call home: the app makes no unrequested network calls.
+// No calls home: the app makes no unrequested network calls.
 $cfg['VersionCheck'] = false;
+$cfg['SendErrorReports'] = 'never';
+// No configuration storage database is set up, so its notice is noise.
+$cfg['PmaNoRelation_DisableWarning'] = true;
 "#,
             ),
         ];
@@ -2350,6 +2540,7 @@ $cfg['VersionCheck'] = false;
             &php,
             &ServiceStores::default(),
             &test_secret(),
+            None,
             &[],
             &[],
         )
@@ -2393,6 +2584,7 @@ $cfg['VersionCheck'] = false;
             &php,
             &ServiceStores::default(),
             &test_secret(),
+            None,
             &[],
             &[],
         )
@@ -2461,6 +2653,7 @@ $cfg['VersionCheck'] = false;
             &php,
             &ServiceStores::default(),
             &test_secret(),
+            None,
             &[],
             &[],
         )
@@ -2501,6 +2694,7 @@ $cfg['VersionCheck'] = false;
             &php,
             &ServiceStores::default(),
             &test_secret(),
+            None,
             &sites,
             &[],
         )
@@ -2627,6 +2821,7 @@ $cfg['VersionCheck'] = false;
             &php,
             &ServiceStores::default(),
             &test_secret(),
+            None,
             &sites,
             &[],
         )
@@ -2761,6 +2956,7 @@ $cfg['VersionCheck'] = false;
             &php,
             &ServiceStores::default(),
             &test_secret(),
+            None,
             &[],
             &[],
         )
@@ -2836,6 +3032,7 @@ $cfg['VersionCheck'] = false;
             &php,
             &ServiceStores::default(),
             &test_secret(),
+            None,
             &sites,
             &[],
         )
@@ -2884,6 +3081,63 @@ $cfg['VersionCheck'] = false;
             .nginx()
             .unwrap();
         assert_eq!(nginx.matches(&format!("access_log {access};")).count(), 2);
+    }
+
+    /// While phpMyAdmin is installed, the localhost server serves its
+    /// selected folder, passes `CK_PMA_CONFIG` there and nowhere else, and
+    /// denies its doc, examples and sql folders; nothing else in the file
+    /// changes. With none installed the file stays as it was (the golden
+    /// bytes above).
+    #[test]
+    fn an_installed_phpmyadmin_is_served_with_its_config_on_localhost_only() {
+        let (root, paths) = profile("config-phpmyadmin");
+        let php = installed("php", &["8.5.13-ck1"]);
+        // A real folder, so the site renders its own PHP location for the
+        // parameter to stay out of.
+        let alpha = root.path().join("alpha");
+        fs::create_dir_all(&alpha).unwrap();
+        let sites = [site("alpha", alpha.to_str().unwrap(), "8.5", false)];
+        let nginx = |installed: &[InstalledRuntime]| {
+            generate(&paths, installed, &sites).unwrap();
+            fs::read_to_string(nginx_conf_path(&paths)).unwrap()
+        };
+        let plain = nginx(&php);
+        let served = nginx(&[php.clone(), installed("phpmyadmin", &["5.2.3-ck1"])].concat());
+
+        let quoted = |path: &Path| ConfigPath::new(path).unwrap().nginx().unwrap();
+        let folder = paths.runtime_dir(
+            &RuntimeName::new("phpmyadmin").unwrap(),
+            &RuntimeVersion::new("5.2.3-ck1").unwrap(),
+        );
+        let param = format!(
+            "            fastcgi_param CK_PMA_CONFIG {};\n",
+            quoted(&phpmyadmin_config_path(&paths))
+        );
+        assert_eq!(
+            served.matches("fastcgi_pass php_8_5;").count(),
+            2,
+            "{served}"
+        );
+        assert_eq!(served.matches("CK_PMA_CONFIG").count(), 1, "{served}");
+        let start = served.find("server_name localhost 127.0.0.1;").unwrap();
+        let end = start + served[start..].find("\n    }\n").unwrap();
+        assert!(served[start..end].contains(&param), "{served}");
+        // The localhost server comes before every site's, so the first PHP
+        // location is phpMyAdmin's.
+        let last_param = "            fastcgi_param REDIRECT_STATUS 200;\n";
+        let expected = plain
+            .replacen(
+                &format!("root {};", quoted(&phpmyadmin_web_dir(&paths))),
+                &format!("root {};", quoted(&folder)),
+                1,
+            )
+            .replacen(
+                "(libraries|templates|vendor|setup)",
+                "(libraries|templates|vendor|setup|doc|examples|sql)",
+                1,
+            )
+            .replacen(last_param, &format!("{last_param}{param}"), 1);
+        assert_eq!(served, expected);
     }
 
     #[test]
@@ -3434,7 +3688,8 @@ extension=soap
             site("zulu", "/ck-fixture/projects/zulu", "8.5", false),
         ];
         let block = |php: &[PhpLine], slug: &str| {
-            let nginx = render_nginx(&paths, php, &NginxSettings::default(), &sites, &[]).unwrap();
+            let nginx =
+                render_nginx(&paths, php, &NginxSettings::default(), None, &sites, &[]).unwrap();
             let start = nginx.find(&format!("server_name {slug}.test;")).unwrap();
             let end = start + nginx[start..].find("location ~ /\\.").unwrap();
             nginx[start..end].to_owned()
@@ -3501,8 +3756,9 @@ extension=soap
             client_max_body_size_mb: Some(512),
             keepalive_timeout: Some(15),
         };
-        let nginx = render_nginx(&paths, &php, &settings, &sites, &[]).unwrap();
-        let unset = render_nginx(&paths, &php, &NginxSettings::default(), &sites, &[]).unwrap();
+        let nginx = render_nginx(&paths, &php, &settings, None, &sites, &[]).unwrap();
+        let unset =
+            render_nginx(&paths, &php, &NginxSettings::default(), None, &sites, &[]).unwrap();
 
         let http = "    access_log off;\n    client_max_body_size 512m;\n    keepalive_timeout 15s;\n    # phpMyAdmin's imports run long.\n";
         assert!(nginx.contains(http), "{nginx}");
@@ -3536,6 +3792,7 @@ extension=soap
                 keepalive_timeout: Some(99_999),
                 ..NginxSettings::default()
             },
+            None,
             &sites,
             &[],
         )
@@ -3635,6 +3892,7 @@ extension=soap
             &php,
             &ServiceStores::default(),
             &test_secret(),
+            None,
             &[],
             &[],
         )
@@ -3654,5 +3912,140 @@ extension=soap
             }
         }
         assert_eq!(viewed.len(), rendered.len() - 1);
+        // valkey.conf is added by `generate`, outside `render`.
+        assert_eq!(ConfigId::Valkey.path(&paths), valkey_conf_path(&paths));
+    }
+
+    #[test]
+    fn valkey_conf_binds_loopback_and_quotes_a_data_path_with_a_space() {
+        let paths = fixture_paths();
+        assert_eq!(
+            render_valkey(&paths, 16_379).unwrap(),
+            r#"# Generated by CK Dev. Do not edit: this file is regenerated from the
+# installed runtimes at every start. The adapter starts valkey-server with
+# this file.
+
+# Loopback only (D20). There is no password, so protected mode stays on.
+bind 127.0.0.1
+protected-mode yes
+port 16379
+daemonize no
+# The data lives outside runtimes/, so upgrades and uninstalls never touch it.
+dir "/ck-fixture/Application Support/db/valkey"
+logfile ""
+save 3600 1 300 100 60 10000
+appendonly no
+enable-protected-configs no
+enable-debug-command no
+enable-module-command no
+"#
+        );
+        // The port comes from the caller, so a test can pick a free one.
+        assert!(
+            render_valkey(&paths, 40_001)
+                .unwrap()
+                .contains("\nport 40001\n")
+        );
+    }
+
+    /// valkey.conf exists only while Valkey is installed.
+    #[test]
+    fn valkey_conf_is_generated_only_while_valkey_is_installed() {
+        let (_root, paths) = profile("config-valkey");
+        generate(&paths, &[], &[]).unwrap();
+        assert!(!valkey_conf_path(&paths).exists());
+        generate(&paths, &installed("valkey", &["9.2.2-ck1"]), &[]).unwrap();
+        assert_eq!(
+            fs::read_to_string(valkey_conf_path(&paths)).unwrap(),
+            render_valkey(&paths, ports::VALKEY).unwrap()
+        );
+    }
+
+    /// Every line's ini sends mail to the selected Mailpit while one is
+    /// installed, before the user's directives so their own value wins.
+    #[cfg(unix)]
+    #[test]
+    fn sendmail_path_names_mailpit_only_while_it_is_installed() {
+        let (_root, paths) = profile("config-sendmail");
+        let settings = PhpSettings {
+            directives: "sendmail_path = /usr/sbin/sendmail -t -i".to_owned(),
+            ..PhpSettings::default()
+        };
+        php_settings::save(&paths, "8.4", &settings).unwrap();
+        let php = installed("php", &["8.4.8", "8.5.13-ck1"]);
+        let ini = |line: &str| fs::read_to_string(php_ini_path(&paths, line)).unwrap();
+
+        generate(&paths, &php, &[]).unwrap();
+        assert!(!ini("8.5").contains("sendmail_path"), "{}", ini("8.5"));
+
+        let with_mailpit = [php.clone(), installed("mailpit", &["1.35.1-ck1"])].concat();
+        let notes = generate(&paths, &with_mailpit, &[]).unwrap();
+        assert!(
+            !notes.iter().any(|note| note.contains("sendmail_path")),
+            "{notes:?}"
+        );
+        let program = paths.data.join("runtimes/mailpit/1.35.1-ck1/bin/mailpit");
+        let line = format!(
+            "\nsendmail_path = \"'{}' sendmail -S 127.0.0.1:{}\"\n",
+            program.display(),
+            ports::MAIL_SMTP
+        );
+        for php_line in ["8.4", "8.5"] {
+            assert!(ini(php_line).contains(&line), "{}", ini(php_line));
+        }
+        let ours = ini("8.4").find(&line).unwrap();
+        let theirs = ini("8.4")
+            .find("\nsendmail_path = /usr/sbin/sendmail -t -i\n")
+            .unwrap();
+        assert!(ours < theirs, "the user's directive must come last");
+    }
+
+    #[test]
+    fn sendmail_command_quotes_a_space_and_skips_what_it_cannot_quote() {
+        assert_eq!(
+            sendmail_command(Path::new("/Users/a b/ck-dev/bin/mailpit"), 11_025).unwrap(),
+            "'/Users/a b/ck-dev/bin/mailpit' sendmail -S 127.0.0.1:11025"
+        );
+        for path in [
+            "/it's/mailpit",
+            "/a\"b/mailpit",
+            "/a\\b/mailpit",
+            "/a$b/mailpit",
+            "/a\nb",
+        ] {
+            let note = sendmail_command(Path::new(path), 11_025).unwrap_err();
+            assert!(
+                note.contains("sendmail_path is left unset"),
+                "{path:?}: {note}"
+            );
+        }
+    }
+
+    /// A Mailpit path with a `'` leaves sendmail_path out, notes why and
+    /// still renders everything else.
+    #[cfg(unix)]
+    #[test]
+    fn a_mailpit_path_with_a_quote_is_skipped_with_a_note() {
+        let root = TempDir::new("config-sendmail-quote");
+        let paths = Paths {
+            home: root.path().to_path_buf(),
+            data: root.path().join("it's data"),
+            profile: Profile::Isolated,
+        };
+        layout::ensure(&paths).unwrap();
+        let runtimes = [
+            installed("php", &["8.5.13-ck1"]),
+            installed("mailpit", &["1.35.1-ck1"]),
+        ]
+        .concat();
+        let notes = generate(&paths, &runtimes, &[]).unwrap();
+        let skipped: Vec<_> = notes
+            .iter()
+            .filter(|note| note.contains("sendmail_path"))
+            .collect();
+        assert_eq!(skipped.len(), 1, "{notes:?}");
+        assert!(skipped[0].contains("cannot be quoted safely"), "{notes:?}");
+        let ini = fs::read_to_string(php_ini_path(&paths, "8.5")).unwrap();
+        assert!(!ini.contains("sendmail_path"), "{ini}");
     }
 }

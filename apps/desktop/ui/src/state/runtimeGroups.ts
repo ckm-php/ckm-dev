@@ -1,5 +1,5 @@
 import type { CatalogRow, CatalogUpdate } from '../bridge';
-import { phpSlot } from '../nav';
+import { TOOL_SLOTS, phpSlot } from '../nav';
 import { compareVersions } from '../operation';
 
 export type RuntimeFilter = 'installed' | 'all';
@@ -9,13 +9,17 @@ export type SlotAction =
   { kind: 'install'; version: string } | { kind: 'update'; update: CatalogUpdate } | null;
 
 /**
- * One row of the Runtimes store: a slot holds one version (Nginx, MySQL, each PHP line). Its id is
- * the id of the service it runs (`php-8-5`, `nginx`, `mysql`), so the dialog's route, Service tab
- * and log (`service:<slot>`) all use it as is.
+ * One row of the Runtimes store: a slot holds one version (Nginx, MySQL, Valkey, Mailpit,
+ * phpMyAdmin, each PHP line), and Composer's row its newest installed version. A service row's id
+ * is the id of the service it runs (`php-8-5`, `nginx`, `mysql`, `valkey`, `mailpit`), so the
+ * dialog's route, Service tab and log (`service:<slot>`) all use it as is; a tool row's id is its
+ * name (`phpmyadmin`, `composer`).
  */
 export interface RuntimeSlot {
   slot: string;
   name: string;
+  /** `tool`: no service of its own (phpMyAdmin is Nginx's, Composer is a command), so no state. */
+  kind: 'service' | 'tool';
   /** `PHP 8.5`, `Nginx`, `MySQL`: the row and the dialog. */
   title: string;
   /** `PHP`, `Nginx`, `MySQL`: before a version in messages. */
@@ -34,9 +38,36 @@ const DESCRIPTIONS: Record<string, string> = {
   php: 'Runs your sites’ PHP code.',
   nginx: 'The web server in front of every site.',
   mysql: 'The database server for your sites.',
+  valkey: 'Redis-compatible cache and queue server.',
+  mailpit: 'Catches the mail your sites send.',
+  phpmyadmin: 'Manage your MySQL databases in the browser.',
+  composer: 'PHP’s dependency manager.',
 };
 
-const NAME_ORDER = ['php', 'nginx', 'mysql'];
+const NAME_ORDER = ['php', 'nginx', 'mysql', 'valkey', 'mailpit', 'phpmyadmin', 'composer'];
+
+/** What Composer's About tab offers to copy: run in a project folder, on that project's line. */
+export const COMPOSER_EXAMPLE = 'ck composer install';
+
+/** Whether installing or updating `name` stops the services briefly; Composer runs none. */
+export function restartsServices(name: string): boolean {
+  return name !== 'composer';
+}
+
+/** The Redis client an app should use: CK Dev's PHP builds load phpredis by default. */
+const REDIS_CLIENT = 'phpredis';
+
+/** The `.env` lines that point an app at a slot's service; empty when the slot has none. */
+export function connectionLines(name: string): readonly string[] {
+  switch (name) {
+    case 'valkey':
+      return ['REDIS_HOST=127.0.0.1', 'REDIS_PORT=16379', `REDIS_CLIENT=${REDIS_CLIENT}`];
+    case 'mailpit':
+      return ['MAIL_MAILER=smtp', 'MAIL_HOST=127.0.0.1', 'MAIL_PORT=11025'];
+    default:
+      return [];
+  }
+}
 
 /** The PHP line of a version: `8.5` of `8.5.13-ck1`. */
 function phpLine(version: string): string {
@@ -47,7 +78,7 @@ function slotOf(row: Pick<CatalogRow, 'name' | 'version'>): string {
   return row.name === 'php' ? phpSlot(phpLine(row.version)) : row.name;
 }
 
-/** The display name of a runtime: `php` is `PHP`. */
+/** The display name of a runtime: `php` is `PHP`, `valkey` is `Redis (Valkey)`. */
 export function productOf(name: string): string {
   switch (name) {
     case 'php':
@@ -56,6 +87,14 @@ export function productOf(name: string): string {
       return 'Nginx';
     case 'mysql':
       return 'MySQL';
+    case 'valkey':
+      return 'Redis (Valkey)';
+    case 'mailpit':
+      return 'Mailpit';
+    case 'phpmyadmin':
+      return 'phpMyAdmin';
+    case 'composer':
+      return 'Composer';
     default:
       return name;
   }
@@ -70,10 +109,10 @@ function newestOf(rows: CatalogRow[]): CatalogRow {
 }
 
 /**
- * The catalog's rows as one row per slot: PHP lines newest first, then Nginx, then MySQL, then
- * anything else in catalog order. The slot's version is its selected installed row (else its
- * newest installed one); an update comes only from the catalog's own update notice for exactly
- * that version, so the window never offers what `ck update` would refuse.
+ * The catalog's rows as one row per slot: PHP lines newest first, then Nginx, MySQL, Valkey,
+ * Mailpit, phpMyAdmin and Composer, then anything else in catalog order. The slot's version is its selected installed row
+ * (else its newest installed one); an update comes only from the catalog's own update notice for
+ * exactly that version, so the window never offers what `ck update` would refuse.
  */
 export function runtimeSlots(
   rows: readonly CatalogRow[],
@@ -100,6 +139,7 @@ export function runtimeSlots(
     return {
       slot,
       name: newest.name,
+      kind: TOOL_SLOTS.includes(slot) ? 'tool' : 'service',
       title: titleOf(newest),
       product: productOf(newest.name),
       description: DESCRIPTIONS[newest.name] ?? '',

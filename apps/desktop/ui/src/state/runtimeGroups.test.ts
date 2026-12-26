@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { CatalogRow, CatalogUpdate } from '../bridge';
-import { filterCounts, filterSlots, runtimeSlots } from './runtimeGroups';
+import { runtimeTabs } from '../nav';
+import { connectionLines, filterCounts, filterSlots, runtimeSlots } from './runtimeGroups';
 
 const row = (name: string, version: string, installed = false, selected = false): CatalogRow => {
   const match = /^(.*)-ck(\d+)$/.exec(version);
@@ -82,5 +83,59 @@ describe('runtimeSlots', () => {
   it('filters and counts slots', () => {
     expect(filterSlots(slots, 'installed').map((item) => item.slot)).toEqual(['php-8-5', 'nginx']);
     expect(filterCounts(slots)).toEqual({ installed: 2, all: 4 });
+  });
+
+  it('puts Valkey and Mailpit after MySQL, each with its own dialog tabs', () => {
+    const all = runtimeSlots(
+      [row('mailpit', '1.35.1-ck1'), row('valkey', '9.2.2-ck1'), ...rows],
+      updates,
+    );
+    expect(all.slice(-3).map((item) => [item.slot, item.title, item.description])).toEqual([
+      ['mysql', 'MySQL', 'The database server for your sites.'],
+      ['valkey', 'Redis (Valkey)', 'Redis-compatible cache and queue server.'],
+      ['mailpit', 'Mailpit', 'Catches the mail your sites send.'],
+    ]);
+    // Neither has a settings form; only Valkey has a generated config to show.
+    expect(runtimeTabs('valkey')).toEqual(['service', 'config', 'logs', 'about']);
+    expect(runtimeTabs('mailpit')).toEqual(['service', 'logs', 'about']);
+    expect(runtimeTabs('mysql')).toEqual(['service', 'settings', 'config', 'logs', 'about']);
+  });
+
+  it('puts phpMyAdmin and Composer last, as tool rows with an About tab only', () => {
+    const all = runtimeSlots(
+      [
+        row('composer', '2.11.4-ck1', true, true),
+        row('phpmyadmin', '5.2.3-ck1'),
+        row('mailpit', '1.35.1-ck1'),
+        ...rows,
+      ],
+      updates,
+    );
+    expect(
+      all.slice(-3).map((item) => [item.slot, item.kind, item.title, item.description]),
+    ).toEqual([
+      ['mailpit', 'service', 'Mailpit', 'Catches the mail your sites send.'],
+      ['phpmyadmin', 'tool', 'phpMyAdmin', 'Manage your MySQL databases in the browser.'],
+      ['composer', 'tool', 'Composer', 'PHP’s dependency manager.'],
+    ]);
+    expect(all.find((item) => item.slot === 'composer')?.current?.version).toBe('2.11.4-ck1');
+    expect(all.find((item) => item.slot === 'nginx')?.kind).toBe('service');
+    // phpMyAdmin is served by Nginx: a Service or Logs tab would act on Nginx for every site.
+    expect(runtimeTabs('phpmyadmin')).toEqual(['about']);
+    expect(runtimeTabs('composer')).toEqual(['about']);
+  });
+
+  it('gives Valkey and Mailpit the lines an app’s .env needs, and nothing to the rest', () => {
+    expect(connectionLines('valkey')).toEqual([
+      'REDIS_HOST=127.0.0.1',
+      'REDIS_PORT=16379',
+      'REDIS_CLIENT=phpredis',
+    ]);
+    expect(connectionLines('mailpit')).toEqual([
+      'MAIL_MAILER=smtp',
+      'MAIL_HOST=127.0.0.1',
+      'MAIL_PORT=11025',
+    ]);
+    expect(connectionLines('mysql')).toEqual([]);
   });
 });

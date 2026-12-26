@@ -12,11 +12,11 @@ import {
   useConfirm,
   useToast,
 } from '../../components';
-import { Pause, Play, RotateCw, Square, Trash } from '../../components/icons';
+import { Copy, ExternalLink, Pause, Play, RotateCw, Square, Trash } from '../../components/icons';
 import { runtimeTabs, type RuntimeTab } from '../../nav';
 import { mapError, type MappedError } from '../../state/errorMap';
-import type { RuntimeSlot } from '../../state/runtimeGroups';
-import { toStatus } from '../../state/serviceStatus';
+import { COMPOSER_EXAMPLE, connectionLines, type RuntimeSlot } from '../../state/runtimeGroups';
+import { servicePill } from '../../state/serviceStatus';
 import { useLogFollow } from '../../state/useLogFollow';
 import type { StatusState } from '../../state/useStatus';
 import { phpLineOf } from '../../state/siteForm';
@@ -49,6 +49,8 @@ interface RuntimeDialogProps {
   busy: boolean;
   /** Asks, then uninstalls `row`; the page owns the confirm and the progress. */
   onUninstall: (row: CatalogRow) => void;
+  /** phpMyAdmin is installed, so MySQL's Service tab offers to open it. */
+  phpMyAdmin: boolean;
 }
 
 /** One runtime's dialog: its service, settings, generated config, log and what is installed. */
@@ -62,6 +64,7 @@ export function RuntimeDialog({
   run,
   busy,
   onUninstall,
+  phpMyAdmin,
 }: RuntimeDialogProps) {
   const idPrefix = `runtime-${slot.slot}`;
   const tabs = runtimeTabs(slot.slot);
@@ -94,12 +97,21 @@ export function RuntimeDialog({
         )}
         {current === 'config' && <ConfigTab bridge={bridge} name={slot.name} line={line} />}
         {current === 'service' && (
-          <ServiceTab bridge={bridge} slot={slot} status={status} run={run} busy={busy} />
+          <ServiceTab
+            bridge={bridge}
+            slot={slot}
+            status={status}
+            run={run}
+            busy={busy}
+            phpMyAdmin={phpMyAdmin}
+          />
         )}
         {current === 'logs' && (
           <ServiceLog key={slot.slot} bridge={bridge} id={`service:${slot.slot}`} />
         )}
-        {current === 'about' && <AboutTab slot={slot} busy={busy} onUninstall={onUninstall} />}
+        {current === 'about' && (
+          <AboutTab bridge={bridge} slot={slot} run={run} busy={busy} onUninstall={onUninstall} />
+        )}
       </TabPanel>
     </Modal>
   );
@@ -111,7 +123,8 @@ function ServiceTab({
   status,
   run,
   busy,
-}: Pick<RuntimeDialogProps, 'bridge' | 'slot' | 'status' | 'run' | 'busy'>) {
+  phpMyAdmin,
+}: Pick<RuntimeDialogProps, 'bridge' | 'slot' | 'status' | 'run' | 'busy' | 'phpMyAdmin'>) {
   const toast = useToast();
   const confirm = useConfirm();
   const [error, setError] = useState<MappedError | null>(null);
@@ -119,6 +132,7 @@ function ServiceTab({
   const service = status?.services.find((item) => item.id === id) ?? null;
   // With the engine off there is no service entry; Start brings the engine up first.
   const state = service?.state ?? 'stopped';
+  const lines = connectionLines(slot.name);
 
   const act = (action: () => Promise<unknown>, success: string) => {
     setError(null);
@@ -144,7 +158,11 @@ function ServiceTab({
       <dl className="runtime-facts">
         <dt>State</dt>
         <dd>
-          <StatusPill status={status === null ? 'unknown' : toStatus(state)} />
+          {status === null ? (
+            <StatusPill status="unknown" />
+          ) : (
+            <StatusPill {...servicePill(service)} />
+          )}
         </dd>
         <dt>PID</dt>
         <dd>{service?.pid ?? '—'}</dd>
@@ -173,7 +191,79 @@ function ServiceTab({
         >
           Restart
         </Button>
+        {slot.name === 'mailpit' && (
+          <Button
+            icon={ExternalLink}
+            disabled={state !== 'running'}
+            onClick={() => {
+              setError(null);
+              bridge.openMailInbox().catch((reason: unknown) => setError(mapError(reason)));
+            }}
+          >
+            Open inbox
+          </Button>
+        )}
+        {slot.name === 'mysql' && phpMyAdmin && (
+          <Button
+            icon={ExternalLink}
+            disabled={busy}
+            onClick={() =>
+              act(() => bridge.openPhpMyAdmin(), 'phpMyAdmin is open in your browser.')
+            }
+          >
+            Open phpMyAdmin
+          </Button>
+        )}
       </div>
+      {lines.length > 0 && (
+        <CopyLines
+          lines={lines}
+          caption="For your app’s .env"
+          label="Connection lines, read-only"
+          copied="Copied the connection lines."
+        />
+      )}
+    </>
+  );
+}
+
+interface CopyLinesProps {
+  lines: readonly string[];
+  /** What the lines are for, above them. */
+  caption: string;
+  /** The read-only block's accessible name. */
+  label: string;
+  /** The toast after a copy. */
+  copied: string;
+}
+
+/** Read-only lines with one Copy for all of them. */
+function CopyLines({ lines, caption, label, copied }: CopyLinesProps) {
+  const toast = useToast();
+  const text = lines.join('\n');
+  const copy = async () => {
+    try {
+      if (!navigator.clipboard) throw new Error('no clipboard');
+      await navigator.clipboard.writeText(`${text}\n`);
+      toast.show({ kind: 'success', text: copied });
+    } catch {
+      toast.show({
+        kind: 'warning',
+        text: 'Could not copy. Select the lines and copy them instead.',
+      });
+    }
+  };
+  return (
+    <>
+      <div className="config-toolbar">
+        <span className="config-picker">{caption}</span>
+        <Button size="sm" icon={Copy} onClick={() => void copy()}>
+          Copy
+        </Button>
+      </div>
+      <pre className="config-text" tabIndex={0} aria-label={label}>
+        {text}
+      </pre>
     </>
   );
 }
@@ -206,14 +296,27 @@ function ServiceLog({ bridge, id }: { bridge: Bridge; id: string }) {
 }
 
 function AboutTab({
+  bridge,
   slot,
+  run,
   busy,
   onUninstall,
-}: Pick<RuntimeDialogProps, 'slot' | 'busy' | 'onUninstall'>) {
+}: Pick<RuntimeDialogProps, 'bridge' | 'slot' | 'run' | 'busy' | 'onUninstall'>) {
+  const toast = useToast();
+  const [error, setError] = useState<MappedError | null>(null);
   const current = slot.current;
   if (!current) return null;
+  // It starts MySQL, PHP and Nginx when they are stopped, so it runs as a service action.
+  const openPhpMyAdmin = () => {
+    setError(null);
+    run(() => bridge.openPhpMyAdmin()).then(
+      () => toast.show({ kind: 'success', text: 'phpMyAdmin is open in your browser.' }),
+      (reason: unknown) => setError(mapError(reason)),
+    );
+  };
   return (
     <>
+      {error && <ErrorBanner error={error} onDismiss={() => setError(null)} />}
       <dl className="runtime-facts">
         <dt>Version</dt>
         <dd>{versionText(current.version)}</dd>
@@ -222,7 +325,26 @@ function AboutTab({
         <dt>Licence</dt>
         <dd>{current.license}</dd>
       </dl>
+      {slot.name === 'composer' && (
+        <>
+          <p className="muted">
+            Run it in a project folder. It uses that project’s PHP line: its .php-version file, else
+            the site that holds the folder, else the newest PHP installed.
+          </p>
+          <CopyLines
+            lines={[COMPOSER_EXAMPLE]}
+            caption="In a terminal"
+            label="Composer command, read-only"
+            copied="Copied the command."
+          />
+        </>
+      )}
       <div className="runtime-actions">
+        {slot.name === 'phpmyadmin' && (
+          <Button variant="primary" icon={ExternalLink} disabled={busy} onClick={openPhpMyAdmin}>
+            Open phpMyAdmin
+          </Button>
+        )}
         <Button variant="danger" icon={Trash} disabled={busy} onClick={() => onUninstall(current)}>
           Uninstall
         </Button>

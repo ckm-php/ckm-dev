@@ -4,14 +4,14 @@
 
 ## Files
 
-| File                       | Holds                                                               |
-| -------------------------- | ------------------------------------------------------------------- |
-| `<component>.gpg`          | The pinned OpenPGP keyring: the upstream public keys, as downloaded |
-| `<component>.fingerprints` | The allow-list: which keys in that keyring may sign the component   |
-| `libsodium.minisign.pub`   | libsodium's minisign public key, in minisign's own two-line format  |
-| `<component>.unsigned`     | Instead of the two above: why no keyring is pinned for a component  |
+| File                       | Holds                                                                                         |
+| -------------------------- | --------------------------------------------------------------------------------------------- |
+| `<component>.gpg`          | The pinned OpenPGP keyring: the upstream public keys (for `phpmyadmin`, only its release key) |
+| `<component>.fingerprints` | The allow-list: which keys in that keyring may sign the component                             |
+| `libsodium.minisign.pub`   | libsodium's minisign public key, in minisign's own two-line format                            |
+| `<component>.unsigned`     | Instead of the two above: why no keyring is pinned for a component                            |
 
-GPG components: `php`, `openssl`, `curl`, `icu` and `zlib`. Each needs both its `.gpg` and its `.fingerprints` file, or else a `.unsigned` note. A component with none of these, or with no listed fingerprint, cannot be pinned: `refresh-pins.sh` stops rather than record a weaker check.
+GPG components: `php`, `openssl`, `curl`, `icu`, `zlib`, `phpmyadmin` and `composer`. Each needs both its `.gpg` and its `.fingerprints` file, or else a `.unsigned` note. A component with none of these, or with no listed fingerprint, cannot be pinned: `refresh-pins.sh` stops rather than record a weaker check.
 
 A `.unsigned` note is for a component whose signing key is not published on an approved host. Its lines, without `#` comments, give the reason, which must not be empty. `refresh-pins.sh` then skips the signature with a warning and records only what it did check (`sha256-file` or `none`). A note next to a keyring stops the script. The owner reviews each note in the diff.
 
@@ -46,16 +46,18 @@ The keys are pinned by a person, never by a script or CI:
 
 The owner reviews these files in the diff, like the lock.
 
-Pinned on 2026-11-19. PHP's allow-list was extended on 2026-11-28 with the 8.2, 8.3 and 8.4 signers and re-cross-checked against the existing 8.5 signer. Each `.fingerprints` file repeats its sources.
+Pinned on 2026-11-19. PHP's allow-list was extended on 2026-11-28 with the 8.2, 8.3 and 8.4 signers and re-cross-checked against the existing 8.5 signer. phpMyAdmin's key and Composer's note were added on 2026-12-25. Each `.fingerprints` file repeats its sources.
 
-| Component   | Key source (file as downloaded)                                                                                                           | Second source for the fingerprints                                                                                                                                                  |
-| ----------- | ----------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `php`       | `https://www.php.net/distributions/php-keyring.gpg`                                                                                       | `https://www.php.net/gpg-keys.php`                                                                                                                                                  |
-| `openssl`   | `packaging/common/openssl-release-keys.asc` in `https://github.com/openssl/packages`, commit `4de93290fbaaf299701a6511dab30e7bc6b3baae`   | `https://openssl-library.org/source/` and `doc/fingerprints.txt` in `https://github.com/openssl/openssl`                                                                            |
-| `curl`      | `mykey.asc` in `https://github.com/bagder/daniel.haxx.se`, commit `fc396d15ec73e9f7b75f62c60349d36e8f3ca8f3`                              | `docs/VERIFY.md` in `https://github.com/curl/curl`                                                                                                                                  |
-| `icu`       | `KEYS` in `https://github.com/unicode-org/icu`, commit `9e68dceba9994dfc5b11d8e9c4987b0d323f6d46`                                         | None: ICU publishes no fingerprint outside `KEYS`                                                                                                                                   |
-| `zlib`      | None on an approved host: `zlib.unsigned`                                                                                                 | —                                                                                                                                                                                   |
-| `libsodium` | `installation/README.md` in `https://github.com/jedisct1/libsodium-doc`, commit `38a790805a1848fd7badb02c109e146cac6755ac` (minisign key) | `README.md` in `https://github.com/jedisct1/minisign` and `https://doc.libsodium.org/installation`. `minisign` was not installed for the 1.0.22 refresh, so that pin records `none` |
+| Component    | Key source (file as downloaded)                                                                                                                           | Second source for the fingerprints                                                                                                                                                  |
+| ------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `php`        | `https://www.php.net/distributions/php-keyring.gpg`                                                                                                       | `https://www.php.net/gpg-keys.php`                                                                                                                                                  |
+| `openssl`    | `packaging/common/openssl-release-keys.asc` in `https://github.com/openssl/packages`, commit `4de93290fbaaf299701a6511dab30e7bc6b3baae`                   | `https://openssl-library.org/source/` and `doc/fingerprints.txt` in `https://github.com/openssl/openssl`                                                                            |
+| `curl`       | `mykey.asc` in `https://github.com/bagder/daniel.haxx.se`, commit `fc396d15ec73e9f7b75f62c60349d36e8f3ca8f3`                                              | `docs/VERIFY.md` in `https://github.com/curl/curl`                                                                                                                                  |
+| `icu`        | `KEYS` in `https://github.com/unicode-org/icu`, commit `9e68dceba9994dfc5b11d8e9c4987b0d323f6d46`                                                         | None: ICU publishes no fingerprint outside `KEYS`                                                                                                                                   |
+| `zlib`       | None on an approved host: `zlib.unsigned`                                                                                                                 | —                                                                                                                                                                                   |
+| `phpmyadmin` | `https://files.phpmyadmin.net/phpmyadmin.keyring`; only the release manager's key (Isaac Bennetch, `3D06A59E…8259BD92`) is exported into `phpmyadmin.gpg` | "Verifying phpMyAdmin releases" in `https://docs.phpmyadmin.net/en/latest/setup.html`                                                                                               |
+| `composer`   | None on a channel we could confirm: `composer.unsigned`                                                                                                   | —                                                                                                                                                                                   |
+| `libsodium`  | `installation/README.md` in `https://github.com/jedisct1/libsodium-doc`, commit `38a790805a1848fd7badb02c109e146cac6755ac` (minisign key)                 | `README.md` in `https://github.com/jedisct1/minisign` and `https://doc.libsodium.org/installation`. `minisign` was not installed for the 1.0.22 refresh, so that pin records `none` |
 
 PHP's release managers change per line. The `php` list must hold the managers of every line in `catalog/php-lines.json`.
 
@@ -63,4 +65,6 @@ PHP's release managers change per line. The `php` list must hold the managers of
 
 - **libsodium:** signed with minisign. When `minisign` is not installed, `refresh-pins.sh` prints a warning and records the pin with signature `none`, because the lock records only what was really checked. Install `minisign` and run the refresh again to record `minisig`.
 - **zlib:** see `zlib.unsigned`. The pin records `none`.
-- **sqlite, pkgconf and patchelf:** nothing upstream is checked besides the download. The pin records `none`, and the owner reviews the hash.
+- **Composer:** see `composer.unsigned`. The pin records `none`; whoever refreshes it compares the SHA-256 with the `digest` GitHub's API gives for the release asset (`https://api.github.com/repos/composer/composer/releases/tags/<version>`).
+- **phpredis:** like Valkey and Mailpit, a GitHub archive with no upstream signature or checksum file. The pin records `none`, and the owner reviews the hash.
+- **sqlite, pkgconf, patchelf, valkey and mailpit:** nothing upstream is checked besides the download. The pin records `none`, and the owner reviews the hash.

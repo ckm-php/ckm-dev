@@ -7,8 +7,8 @@
 //! any catalog request, so installed runtimes keep working when the catalog is
 //! expired or no longer lists them.
 //!
-//! **One version per slot (round 25, D32 draft).** A slot is Nginx, MySQL or
-//! one PHP line. On Linux and macOS a slot holds one version: a second
+//! **One version per slot (round 25, D32 draft).** A slot is Nginx, MySQL,
+//! Valkey, Mailpit, phpMyAdmin or one PHP line. On Linux and macOS a slot holds one version: a second
 //! install is refused ("update it instead"), and an update replaces the old
 //! version in two steps around a check the caller runs:
 //!
@@ -22,14 +22,20 @@
 //! The selection is always written before anything is deleted, so an
 //! interrupted step never leaves a selection naming a missing folder.
 //! [`pending`] lists the markers a crash left, for the next launch to
-//! resolve. At launch, Nginx and MySQL keep their newest installed version
-//! (MySQL within its line): [`switch_targets`] names a slot whose newest
-//! allowed version is not the selected one, [`begin_switch`] is the
-//! offline first half of the update to it, and [`prune_extras`] then
-//! removes only versions older than the selection, never a newer one. PHP
+//! resolve. At launch, each single slot (`SINGLE_SLOTS`) keeps its newest
+//! installed version (MySQL and Valkey within their line):
+//! [`switch_targets`] names a slot whose newest allowed version is not the
+//! selected one, [`begin_switch`] is the offline first half of the update
+//! to it, and [`prune_extras`] then removes only versions older than the
+//! selection, never a newer one. PHP
 //! patches already on disk are left for the user. Windows has no slots
 //! this round (D26): installs there are not refused and the launch rule
 //! does nothing.
+//!
+//! **Tools (`TOOLS`: Composer)** have no slot and no service. Installing
+//! one never stops the engine; [`RuntimeService::update_tool`] installs the
+//! newest catalog version, then removes the older ones, with no marker.
+//! The version in use is the newest installed one.
 
 use std::path::PathBuf;
 use std::time::SystemTime;
@@ -75,7 +81,8 @@ pub struct PendingUpdate {
 }
 
 impl PendingUpdate {
-    /// The service that runs this slot: `nginx`, `mysql` or `php-<line>`.
+    /// The service that checks this slot: `nginx`, `mysql`, `valkey`,
+    /// `mailpit` or `php-<line>`; `nginx` for phpMyAdmin, which it serves.
     pub fn service_id(&self) -> Result<ServiceId> {
         self.slot()?.service_id()
     }
@@ -147,7 +154,7 @@ impl<'a> RuntimeService<'a> {
     ///
     /// A version already on disk returns [`InstallOutcome::AlreadyPresent`]
     /// without fetching the catalog. On Linux and macOS a slot that already
-    /// holds another version (Nginx, MySQL, or the same PHP line) is refused
+    /// holds another version (a single slot, or the same PHP line) is refused
     /// before any request: "… is already installed; update it instead".
     /// Another PHP line is a slot of its own (D11). `clock` is sampled once
     /// after the fetch, for the catalog's expiry check, and again before the
@@ -163,9 +170,10 @@ impl<'a> RuntimeService<'a> {
         self.install_checked(&name, &version, None, clock)
     }
 
-    /// Installs the newest Nginx or MySQL version the signed catalog offers
-    /// this computer, and returns it with the outcome. PHP and every other
-    /// runtime need an explicit version: a PHP line is the user's choice.
+    /// Installs the newest version of a single slot (`SINGLE_SLOTS`) or a
+    /// tool (`TOOLS`) the signed catalog offers this computer, and returns
+    /// it with the outcome. PHP and every other runtime need an explicit
+    /// version: a PHP line is the user's choice.
     pub fn install_newest<F>(
         &self,
         name: &str,
@@ -175,7 +183,7 @@ impl<'a> RuntimeService<'a> {
         F: Fn() -> SystemTime,
     {
         let name = RuntimeName::new(name)?;
-        if !matches!(name.as_str(), "nginx" | "mysql") {
+        if !SINGLE_SLOTS.contains(&name.as_str()) && !is_tool(name.as_str()) {
             return Err(Error::Internal(format!(
                 "{name} needs a version; name one, as in `ck install {name} <version>`"
             )));
@@ -238,8 +246,8 @@ impl<'a> RuntimeService<'a> {
     /// without the install).
     ///
     /// Refused unless `version` is newer than the selected version of its
-    /// slot. PHP and MySQL stay within their line (MySQL 8.4 moves only to
-    /// a newer 8.4); Nginx moves to any newer version. An update already
+    /// slot. PHP, MySQL and Valkey stay within their line (MySQL 8.4 moves
+    /// only to a newer 8.4); Nginx, Mailpit and phpMyAdmin move to any newer version. An update already
     /// pending for the slot is refused until it is finished or rolled back.
     ///
     /// Order: the old selection is pinned, the marker is written, the new
@@ -297,6 +305,44 @@ impl<'a> RuntimeService<'a> {
     /// The installed versions, sorted. This touches no catalog and no network.
     pub fn installed(&self) -> Result<Vec<InstalledRuntime>> {
         install::installed(self.paths)
+    }
+
+    /// Brings a tool (`TOOLS`) to the newest version the signed catalog
+    /// offers this computer: installs it (verified like every install),
+    /// then removes every installed version older than it, and returns the
+    /// version with what was removed. A version newer than the catalog's is
+    /// left. The engine is never stopped and no marker is written: no
+    /// service runs a tool, and a removal that fails leaves an older
+    /// version that the newest one still wins over.
+    pub fn update_tool<F>(
+        &self,
+        name: &str,
+        clock: F,
+    ) -> Result<(RuntimeVersion, Vec<InstalledRuntime>)>
+    where
+        F: Fn() -> SystemTime,
+    {
+        let name = RuntimeName::new(name)?;
+        if !is_tool(name.as_str()) {
+            return Err(Error::Internal(format!("{name} is not a tool")));
+        }
+        let catalog = self.refresh(&clock)?;
+        let newest = catalog::listing::newest(&catalog, &name).ok_or_else(|| {
+            Error::Internal(format!("the catalog offers no {name} for this computer"))
+        })?;
+        self.install_version(&name, &newest, Some(catalog), clock)?;
+        let kept = version_number(&name, &newest)?;
+        let mut removed = Vec::new();
+        for runtime in install::installed(self.paths)? {
+            let older = runtime.name == name
+                && PatchVersion::parse(runtime.version.as_str())
+                    .is_some_and(|version| version < kept);
+            if older {
+                remove_version(self.paths, &runtime.name, &runtime.version)?;
+                removed.push(runtime);
+            }
+        }
+        Ok((newest, removed))
     }
 }
 
@@ -461,7 +507,7 @@ pub fn pending(paths: &Paths) -> Result<Vec<PendingUpdate>> {
     Ok(found)
 }
 
-/// Removes the Nginx and MySQL versions older than the selected one, and
+/// Removes the single slots' versions older than the selected one, and
 /// returns what it removed. A version newer than the selected one is never
 /// removed, and a slot that still holds a newer version its update rule
 /// allows ([`switch_targets`]) is left whole: the launch switches to that
@@ -473,15 +519,15 @@ pub fn pending(paths: &Paths) -> Result<Vec<PendingUpdate>> {
 /// stopping) is skipped too: it may still run a version that was selected
 /// before, and its folder is not removed under it. The selection is read
 /// again just before each removal, so a version selected in the meantime
-/// stays. A slot without a selection file is left whole. Does nothing on Windows, which has no selection files this round
-/// (D26).
+/// stays. A slot without a selection file is left whole. Does nothing on
+/// Windows, which has no selection files this round (D26).
 pub fn prune_extras(paths: &Paths, active: &[ServiceId]) -> Result<Vec<InstalledRuntime>> {
     let mut removed = Vec::new();
     if !cfg!(unix) {
         return Ok(removed);
     }
     let installed = install::installed(paths)?;
-    for slot in [VersionSlot::Nginx, VersionSlot::Mysql] {
+    for slot in VersionSlot::singles() {
         if active.contains(&slot.service_id()?) || read_marker(paths, &slot)?.is_some() {
             continue;
         }
@@ -523,9 +569,10 @@ pub fn prune_extras(paths: &Paths, active: &[ServiceId]) -> Result<Vec<Installed
     Ok(removed)
 }
 
-/// The launch's switches: for each Nginx and MySQL slot, the newest
-/// installed version the update rule allows from the selected one, when it
-/// is newer (any newer Nginx; MySQL within its line), compared as numbers.
+/// The launch's switches: for each single slot, the newest installed
+/// version the update rule allows from the selected one, when it is newer
+/// (any newer Nginx, Mailpit or phpMyAdmin; MySQL and Valkey within their line),
+/// compared as numbers.
 /// A slot whose service is in `skip` (it is up, so the Update action does
 /// this on request) or that has an unfinished update has none. Reads only;
 /// nothing on Windows (D26).
@@ -535,7 +582,7 @@ pub fn switch_targets(paths: &Paths, skip: &[ServiceId]) -> Result<Vec<Installed
         return Ok(targets);
     }
     let installed = install::installed(paths)?;
-    for slot in [VersionSlot::Nginx, VersionSlot::Mysql] {
+    for slot in VersionSlot::singles() {
         if skip.contains(&slot.service_id()?) || read_marker(paths, &slot)?.is_some() {
             continue;
         }
@@ -585,7 +632,7 @@ pub fn install_changes_slot(paths: &Paths, name: &str, version: Option<&str>) ->
     }
     let installed = install::installed(paths)?;
     let Some(version) = version else {
-        return Ok(matches!(name.as_str(), "nginx" | "mysql")
+        return Ok(SINGLE_SLOTS.contains(&name.as_str())
             && !installed.iter().any(|runtime| runtime.name == name));
     };
     let Ok(version) = RuntimeVersion::new(version) else {
@@ -598,13 +645,13 @@ pub fn install_changes_slot(paths: &Paths, name: &str, version: Option<&str>) ->
 }
 
 /// Whether `name` has version slots here, so selecting, uninstalling or
-/// updating it changes what the engine runs: PHP, Nginx and MySQL on Linux
-/// and macOS.
+/// updating it changes what the engine runs: PHP and the single slots on
+/// Linux and macOS.
 pub fn has_version_slots(name: &str) -> bool {
     RuntimeName::new(name).is_ok_and(|name| has_slots(&name))
 }
 
-/// Selects an installed PHP patch or Nginx version without using the catalog.
+/// Selects an installed version of a slot without using the catalog.
 pub fn select(paths: &Paths, name: &str, version: &str) -> Result<()> {
     let name = RuntimeName::new(name)?;
     let version = RuntimeVersion::new(version)?;
@@ -623,12 +670,16 @@ pub fn select(paths: &Paths, name: &str, version: &str) -> Result<()> {
     write_selection(paths, &slot, &version)
 }
 
-/// Removes a PHP patch or Nginx version offline. Removing a selected version
+/// Removes an installed version of a slot offline. Removing a selected version
 /// with siblings requires an explicit switch first, and a version an
-/// unfinished update names stays until that update is resolved.
+/// unfinished update names stays until that update is resolved. A tool's
+/// version is removed directly: no service runs it.
 pub fn uninstall(paths: &Paths, name: &str, version: &str) -> Result<()> {
     let name = RuntimeName::new(name)?;
     let version = RuntimeVersion::new(version)?;
+    if is_tool(name.as_str()) {
+        return install::uninstall(paths, &name, &version);
+    }
     let (slot, _) = VersionSlot::new(&name, &version)?;
     let _lock = maintenance_lock(paths, &slot)?;
     if let Some(update) = read_marker(paths, &slot)?
@@ -668,11 +719,12 @@ pub fn uninstall(paths: &Paths, name: &str, version: &str) -> Result<()> {
     install::uninstall(paths, &name, &version)
 }
 
-/// Lists installed versions, marking the selected PHP patches and the
-/// selected Nginx and MySQL versions.
+/// Lists installed versions, marking the selected PHP patches, the
+/// selected version of each single slot and the newest version of each
+/// tool.
 pub fn installed_with_selection(paths: &Paths) -> Result<Vec<(InstalledRuntime, bool)>> {
     let mut installed = install::installed(paths)?;
-    let (php, nginx, mysql) = match selected_versions(paths, &installed) {
+    let (php, singles) = match selected_versions(paths, &installed) {
         Ok(selected) => selected,
         Err(error) => {
             // An update can publish its new selection just after the first
@@ -690,58 +742,110 @@ pub fn installed_with_selection(paths: &Paths) -> Result<Vec<(InstalledRuntime, 
         .map(|runtime| {
             let active = match runtime.name.as_str() {
                 "php" => php.iter().any(|line| line.version == runtime.version),
-                "nginx" => nginx.as_ref() == Some(&runtime.version),
-                "mysql" => mysql.as_ref() == Some(&runtime.version),
-                _ => false,
+                name => singles
+                    .iter()
+                    .any(|(single, version)| *single == name && *version == runtime.version),
             };
             (runtime, active)
         })
         .collect())
 }
 
-fn selected_versions(
-    paths: &Paths,
-    installed: &[InstalledRuntime],
-) -> Result<(
-    Vec<config::PhpLine>,
-    Option<RuntimeVersion>,
-    Option<RuntimeVersion>,
-)> {
+/// The selected PHP patch of each line, and the selected version of each
+/// single slot and the newest of each tool that has one installed.
+type Selections = (Vec<config::PhpLine>, Vec<(&'static str, RuntimeVersion)>);
+
+fn selected_versions(paths: &Paths, installed: &[InstalledRuntime]) -> Result<Selections> {
     if !cfg!(unix) {
-        return Ok((Vec::new(), None, None));
+        return Ok((Vec::new(), Vec::new()));
     }
-    Ok((
-        config::php_lines(paths, installed)?,
-        registry::selected(paths, installed, "nginx")?.map(|r| r.version.clone()),
-        registry::selected(paths, installed, "mysql")?.map(|r| r.version.clone()),
-    ))
+    let mut singles = Vec::new();
+    for name in SINGLE_SLOTS {
+        if let Some(selected) = registry::selected(paths, installed, name)? {
+            singles.push((name, selected.version.clone()));
+        }
+    }
+    for name in TOOLS {
+        if let Some(newest) = registry::newest(installed, name) {
+            singles.push((name, newest.version.clone()));
+        }
+    }
+    Ok((config::php_lines(paths, installed)?, singles))
+}
+
+/// The runtimes that hold one version in one slot, beside the PHP lines, in
+/// the order the launch handles them. Each installs its newest catalog
+/// version when none is named, and selects it in `state/<name>.active`.
+pub(crate) const SINGLE_SLOTS: [&str; 5] = ["nginx", "mysql", "valkey", "mailpit", "phpmyadmin"];
+
+/// The runtimes that are tools: no slot, no service, no selection file.
+/// The newest installed version is the one in use.
+pub const TOOLS: [&str; 1] = ["composer"];
+
+/// Whether `name` is a tool (`TOOLS`): a change to it never stops the
+/// engine.
+pub fn is_tool(name: &str) -> bool {
+    TOOLS.contains(&name)
 }
 
 enum VersionSlot {
     Php(String),
     Nginx,
     Mysql,
+    Valkey,
+    Mailpit,
+    Phpmyadmin,
 }
 
 impl VersionSlot {
     fn new(name: &RuntimeName, version: &RuntimeVersion) -> Result<(Self, PatchVersion)> {
-        if !cfg!(unix) || !matches!(name.as_str(), "php" | "nginx" | "mysql") {
+        let single = Self::single(name.as_str());
+        if !cfg!(unix) || (name.as_str() != "php" && single.is_none()) {
             return Err(Error::Internal(
-                "this operation is available only for PHP, Nginx and MySQL on Linux and macOS"
+                "this operation is available only for PHP, Nginx, MySQL, Valkey, Mailpit \
+                 and phpMyAdmin on Linux and macOS"
                     .to_owned(),
             ));
         }
         let parsed = version_number(name, version)?;
-        let slot = if name.as_str() == "php" {
-            let line = parsed.line();
-            config::check_php_port(&line)?;
-            Self::Php(line)
-        } else if name.as_str() == "mysql" {
-            Self::Mysql
-        } else {
-            Self::Nginx
+        let slot = match single {
+            Some(slot) => slot,
+            None => {
+                let line = parsed.line();
+                config::check_php_port(&line)?;
+                Self::Php(line)
+            }
         };
         Ok((slot, parsed))
+    }
+
+    /// The single slot named `name`; `None` for PHP and every other runtime.
+    fn single(name: &str) -> Option<Self> {
+        match name {
+            "nginx" => Some(Self::Nginx),
+            "mysql" => Some(Self::Mysql),
+            "valkey" => Some(Self::Valkey),
+            "mailpit" => Some(Self::Mailpit),
+            "phpmyadmin" => Some(Self::Phpmyadmin),
+            _ => None,
+        }
+    }
+
+    /// Every single slot, in [`SINGLE_SLOTS`] order.
+    fn singles() -> impl Iterator<Item = Self> {
+        SINGLE_SLOTS.into_iter().filter_map(Self::single)
+    }
+
+    /// The runtime the slot holds.
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Php(_) => "php",
+            Self::Nginx => "nginx",
+            Self::Mysql => "mysql",
+            Self::Valkey => "valkey",
+            Self::Mailpit => "mailpit",
+            Self::Phpmyadmin => "phpmyadmin",
+        }
     }
 
     fn includes(&self, runtime: &InstalledRuntime) -> bool {
@@ -751,8 +855,7 @@ impl VersionSlot {
                     && PatchVersion::parse(runtime.version.as_str())
                         .is_some_and(|version| version.line() == *line)
             }
-            Self::Nginx => runtime.name.as_str() == "nginx",
-            Self::Mysql => runtime.name.as_str() == "mysql",
+            _ => runtime.name.as_str() == self.name(),
         }
     }
 
@@ -766,36 +869,36 @@ impl VersionSlot {
                 .into_iter()
                 .find(|selected| selected.line == *line)
                 .map(|selected| selected.version)),
-            Self::Nginx => Ok(registry::selected(paths, installed, "nginx")?
-                .map(|selected| selected.version.clone())),
-            Self::Mysql => Ok(registry::selected(paths, installed, "mysql")?
+            _ => Ok(registry::selected(paths, installed, self.name())?
                 .map(|selected| selected.version.clone())),
         }
     }
 
-    /// The slot's file stem in `state/`: `nginx`, `mysql` or `php-<line>`,
-    /// shared by its `.active` selection and its `.pending` marker.
+    /// The slot's file stem in `state/`: a single slot's runtime name or
+    /// `php-<line>`, shared by its `.active` selection and its `.pending`
+    /// marker.
     fn stem(&self) -> String {
         match self {
             Self::Php(line) => format!("php-{line}"),
-            Self::Nginx => "nginx".to_owned(),
-            Self::Mysql => "mysql".to_owned(),
+            _ => self.name().to_owned(),
         }
     }
 
     fn selection_path(&self, paths: &Paths) -> PathBuf {
         match self {
             Self::Php(line) => config::php_selection_path(paths, line),
-            Self::Nginx => registry::selection_path(paths, "nginx"),
-            Self::Mysql => registry::selection_path(paths, "mysql"),
+            _ => registry::selection_path(paths, self.name()),
         }
     }
 
+    /// The service that runs the slot, whose record the maintenance lock
+    /// checks and whose start an update checks: a single slot's service id
+    /// is its runtime name, except phpMyAdmin's, which Nginx serves.
     fn service_id(&self) -> Result<ServiceId> {
         match self {
             Self::Php(line) => ServiceId::new(format!("php-{}", line.replace('.', "-"))),
-            Self::Nginx => ServiceId::new("nginx"),
-            Self::Mysql => ServiceId::new("mysql"),
+            Self::Phpmyadmin => ServiceId::new("nginx"),
+            _ => ServiceId::new(self.name()),
         }
     }
 }
@@ -852,17 +955,22 @@ fn refuse_occupied(paths: &Paths, name: &RuntimeName, slot: &VersionSlot) -> Res
     )))
 }
 
-/// Whether `name` has version slots here: PHP, Nginx and MySQL on Linux and
-/// macOS. Windows keeps round 24's behaviour (D26).
+/// Whether `name` has version slots here: PHP and the single slots, on
+/// Linux and macOS. Windows keeps round 24's behaviour (D26).
 fn has_slots(name: &RuntimeName) -> bool {
-    cfg!(unix) && matches!(name.as_str(), "php" | "nginx" | "mysql")
+    cfg!(unix) && (name.as_str() == "php" || SINGLE_SLOTS.contains(&name.as_str()))
 }
 
-/// The update rule `begin_update` and the Runtimes listing share: a newer
-/// version, within the same line for PHP and MySQL (MySQL 8.4 moves only to
-/// a newer 8.4), any newer version for Nginx.
+/// The update rule `begin_update`, `update_tool` and the Runtimes listing
+/// share: a newer version, within the same line for PHP, MySQL and Valkey
+/// (MySQL 8.4 moves only to a newer 8.4; a newer Valkey may write a
+/// snapshot the older one cannot read, which would break a rollback), any
+/// newer version for Nginx, Mailpit, phpMyAdmin and the tools.
 pub(crate) fn update_allowed(name: &str, current: &PatchVersion, candidate: &PatchVersion) -> bool {
-    candidate > current && (name == "nginx" || candidate.line() == current.line())
+    candidate > current
+        && (matches!(name, "nginx" | "mailpit" | "phpmyadmin")
+            || is_tool(name)
+            || candidate.line() == current.line())
 }
 
 /// Selects `previous` again, then removes `next` when the update installed
@@ -1154,11 +1262,12 @@ mod tests {
         assert!(prune_extras(&paths, &[]).unwrap().is_empty());
     }
 
-    /// The launch's switch targets: for Nginx and MySQL, the newest
+    /// The launch's switch targets: for each single slot, the newest
     /// installed version the update rule allows from the selection,
-    /// compared as numbers (`1.30.10` beats `1.30.9`), MySQL within its
-    /// line. A slot whose service is up or that has an unfinished update
-    /// has none, and PHP never has one.
+    /// compared as numbers (`1.30.10` beats `1.30.9`), MySQL and Valkey
+    /// within their line, Mailpit and phpMyAdmin across lines. A slot whose
+    /// service is up or that has an unfinished update has none (Nginx's,
+    /// for phpMyAdmin), and PHP never has one.
     #[cfg(unix)]
     #[test]
     fn the_launch_targets_the_newest_version_the_update_rule_allows() {
@@ -1171,12 +1280,26 @@ mod tests {
                 ("mysql", "8.4.13-ck1"),
                 ("mysql", "8.4.14-ck1"),
                 ("mysql", "9.1.0-ck1"),
+                ("valkey", "9.2.2-ck1"),
+                ("valkey", "9.2.3-ck1"),
+                ("valkey", "9.3.0-ck1"),
+                ("mailpit", "1.35.1-ck1"),
+                ("mailpit", "1.36.0-ck1"),
+                ("phpmyadmin", "5.2.3-ck1"),
+                ("phpmyadmin", "6.0.0-ck1"),
                 ("php", "8.5.12-ck1"),
                 ("php", "8.5.13-ck1"),
             ],
         );
+        fs::write(
+            registry::selection_path(&paths, "phpmyadmin"),
+            "5.2.3-ck1\n",
+        )
+        .unwrap();
         fs::write(registry::selection_path(&paths, "nginx"), "1.30.9-ck1\n").unwrap();
         fs::write(registry::selection_path(&paths, "mysql"), "8.4.13-ck1\n").unwrap();
+        fs::write(registry::selection_path(&paths, "valkey"), "9.2.2-ck1\n").unwrap();
+        fs::write(registry::selection_path(&paths, "mailpit"), "1.35.1-ck1\n").unwrap();
         select(&paths, "php", "8.5.12-ck1").unwrap();
         let targets = |skip: &[ServiceId]| -> Vec<String> {
             switch_targets(&paths, skip)
@@ -1186,9 +1309,23 @@ mod tests {
                 .collect()
         };
 
-        assert_eq!(targets(&[]), ["nginx 1.30.10-ck1", "mysql 8.4.14-ck1"]);
-        let nginx = ServiceId::new("nginx").unwrap();
-        assert_eq!(targets(std::slice::from_ref(&nginx)), ["mysql 8.4.14-ck1"]);
+        assert_eq!(
+            targets(&[]),
+            [
+                "nginx 1.30.10-ck1",
+                "mysql 8.4.14-ck1",
+                "valkey 9.2.3-ck1",
+                "mailpit 1.36.0-ck1",
+                "phpmyadmin 6.0.0-ck1",
+            ]
+        );
+        // Nginx serves phpMyAdmin, so a running Nginx holds both slots.
+        let up = [
+            ServiceId::new("nginx").unwrap(),
+            ServiceId::new("valkey").unwrap(),
+            ServiceId::new("mailpit").unwrap(),
+        ];
+        assert_eq!(targets(&up), ["mysql 8.4.14-ck1"]);
         let unfinished = PendingUpdate {
             name: RuntimeName::new("mysql").unwrap(),
             previous: RuntimeVersion::new("8.4.13-ck1").unwrap(),
@@ -1196,11 +1333,21 @@ mod tests {
             installed_next: true,
         };
         write_marker(&paths, &VersionSlot::Mysql, &unfinished).unwrap();
-        assert_eq!(targets(&[]), ["nginx 1.30.10-ck1"]);
+        assert_eq!(
+            targets(&up[1..]),
+            ["nginx 1.30.10-ck1", "phpmyadmin 6.0.0-ck1"]
+        );
         // Already on the newest: nothing to switch.
         fs::write(registry::selection_path(&paths, "nginx"), "1.30.10-ck1\n").unwrap();
         remove_marker(&paths, &VersionSlot::Mysql).unwrap();
         fs::write(registry::selection_path(&paths, "mysql"), "8.4.14-ck1\n").unwrap();
+        fs::write(registry::selection_path(&paths, "valkey"), "9.2.3-ck1\n").unwrap();
+        fs::write(registry::selection_path(&paths, "mailpit"), "1.36.0-ck1\n").unwrap();
+        fs::write(
+            registry::selection_path(&paths, "phpmyadmin"),
+            "6.0.0-ck1\n",
+        )
+        .unwrap();
         assert!(targets(&[]).is_empty());
         // A first launch has nothing on disk.
         let root = TempDir::new("switch-targets-fresh");
@@ -1225,11 +1372,19 @@ mod tests {
         let changes =
             |name: &str, version: Option<&str>| install_changes_slot(paths, name, version).unwrap();
         assert!(changes("nginx", None));
+        assert!(changes("valkey", None));
+        assert!(changes("mailpit", None));
+        assert!(changes("phpmyadmin", None), "Nginx's config names it");
+        assert!(!changes("composer", None), "a tool runs no service");
         assert!(changes("php", Some("8.5.12-ck1")));
         assert!(!changes("php", None), "PHP needs a version");
         assert!(!changes("demo", Some("1.0.0")), "no slots");
 
-        for (name, version) in [("nginx", "1.30.8-ck1"), ("php", "8.5.12-ck1")] {
+        for (name, version) in [
+            ("nginx", "1.30.8-ck1"),
+            ("valkey", "9.2.2-ck1"),
+            ("php", "8.5.12-ck1"),
+        ] {
             let name = RuntimeName::new(name).unwrap();
             let version = RuntimeVersion::new(version).unwrap();
             fs::create_dir_all(paths.runtime_dir(&name, &version)).unwrap();
@@ -1237,6 +1392,8 @@ mod tests {
         assert!(!changes("nginx", None));
         assert!(!changes("nginx", Some("1.30.8-ck1")), "already present");
         assert!(!changes("nginx", Some("1.30.8-ck2")), "refused");
+        assert!(!changes("valkey", None));
+        assert!(changes("mailpit", None), "a slot of its own");
         assert!(!changes("php", Some("8.5.13-ck1")), "refused");
         assert!(changes("php", Some("8.4.2-ck1")), "another line");
 
@@ -1255,6 +1412,16 @@ mod tests {
             service.install("nginx", "1.30.8-ck1", || at(NOW)),
             Ok(InstallOutcome::AlreadyPresent(_))
         ));
+        // One Valkey too, even within its line.
+        let refused = service
+            .install("valkey", "9.2.3-ck1", || at(NOW))
+            .unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .contains("valkey 9.2.2-ck1 is already installed; update it instead"),
+            "{refused}"
+        );
         assert!(fixture.transport.requests().is_empty());
     }
 

@@ -1,0 +1,1 @@
+Redis-compatible cache and queue server (Valkey 9.2.2), on 127.0.0.1:16379. Updates stay within 9.2.x.

@@ -1,9 +1,9 @@
 //! Which services the supervisor manages.
 //!
 //! A standard profile registers the real web stack: the installed
-//! `nginx`, the installed `mysql` and one `php-<line>` service per
-//! installed PHP line — on Unix only, because PHP-FPM is not built on
-//! Windows. The specs come from the service adapters and the installed
+//! `nginx`, the installed `mysql`, and on Unix the installed `valkey` and
+//! `mailpit` and one `php-<line>` service per installed PHP line — PHP-FPM,
+//! Valkey and Mailpit are not built for Windows. The specs come from the service adapters and the installed
 //! layout alone: no catalog, no network, and the IPC still carries
 //! service ids only.
 //!
@@ -20,6 +20,7 @@ use crate::config;
 use crate::error::{Error, Result};
 use crate::install::{self, InstalledRuntime};
 use crate::paths::{Paths, Profile};
+use crate::runtime;
 use crate::service::adapters;
 use crate::service::spec::{ServiceId, ServiceSpec, StopSignal};
 use crate::site;
@@ -32,13 +33,18 @@ use crate::site;
 ///   "stop": {"signal": "term"},
 ///   "protected": false, "ready_timeout_ms": 5000, "stop_timeout_ms": 2000}]}
 /// ```
+///
+/// An entry may add `"restart": {"min_uptime_ms": 300, "first_delay_ms": 200,
+/// "max_in_window": 2, "window_ms": 60000}`, so tests of restart on crash
+/// run in seconds; without it the service has the production policy.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DevServicesFile {
     pub services: Vec<DevService>,
 }
 
-/// One entry of [`DevServicesFile`]. Every field is required.
+/// One entry of [`DevServicesFile`]. Every field is required except `env`
+/// and `restart`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DevService {
@@ -54,6 +60,19 @@ pub struct DevService {
     pub protected: bool,
     pub ready_timeout_ms: u64,
     pub stop_timeout_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart: Option<DevRestart>,
+}
+
+/// A restart on crash policy for a test service (`RestartPolicy`, in
+/// milliseconds).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DevRestart {
+    pub min_uptime_ms: u64,
+    pub first_delay_ms: u64,
+    pub max_in_window: u32,
+    pub window_ms: u64,
 }
 
 /// `{"signal": "term"}` (Unix only) or `{"command": {"program": …, "args": […]}}`.
@@ -114,8 +133,9 @@ pub fn preflight_with_ca(paths: &Paths, validate_ca: Option<CaValidator>) -> Res
     match paths.profile {
         Profile::Standard => {
             let installed = install::installed(paths)?;
-            selected(paths, &installed, "mysql")?;
-            selected(paths, &installed, "nginx")?;
+            for name in runtime::SINGLE_SLOTS {
+                selected(paths, &installed, name)?;
+            }
             // The PHP lines with their settings store and extension
             // choices, and the Nginx and MySQL settings, as
             // `config::generate` reads them on every OS.
@@ -160,10 +180,10 @@ fn check_ca(paths: &Paths, validate: Option<CaValidator>) -> Result<()> {
 ///    runtime from running, and nothing is fetched here.
 /// 2. [`config::generate`] writes the configs those services run with,
 ///    and its notes on skipped PHP extensions go to the log.
-/// 3. One adapter builds each spec: the newest installed `nginx` and
-///    `mysql` ([`newest`]), and one `php-<line>` per installed PHP line on
-///    Unix — PHP-FPM is not built on Windows, so no PHP service is
-///    registered there.
+/// 3. One adapter builds each spec: the selected or newest installed
+///    `nginx` and `mysql` ([`selected`]), and on Unix the selected
+///    `valkey` and `mailpit` and one `php-<line>` per installed PHP line —
+///    none of those is built for Windows, so none is registered there.
 ///
 /// The specs are registered in reverse stop order: the manager's
 /// `stop_all` walks them backwards, so the front door (nginx) stops first
@@ -199,6 +219,20 @@ fn real(paths: &Paths) -> Result<Vec<ServiceSpec>> {
         )?);
     }
     #[cfg(unix)]
+    if let Some(valkey) = selected(paths, &installed, "valkey")? {
+        specs.push(adapters::valkey(
+            paths,
+            &paths.runtime_dir(&valkey.name, &valkey.version),
+        )?);
+    }
+    #[cfg(unix)]
+    if let Some(mailpit) = selected(paths, &installed, "mailpit")? {
+        specs.push(adapters::mailpit(
+            paths,
+            &paths.runtime_dir(&mailpit.name, &mailpit.version),
+        )?);
+    }
+    #[cfg(unix)]
     for line in config::php_lines(paths, &installed)? {
         specs.push(adapters::php_fpm(paths, &line.line, &line.root)?);
     }
@@ -218,8 +252,9 @@ pub(crate) fn selection_path(paths: &Paths, name: &str) -> PathBuf {
     paths.state_dir().join(format!("{name}.active"))
 }
 
-/// The installed version of `name` (`nginx` or `mysql`) to register: the
-/// recorded selection when one exists, else the newest. The selection file
+/// The installed version of a single slot `name` (`nginx`, `mysql`,
+/// `valkey`, `mailpit` or `phpmyadmin`) to register or serve: the recorded selection when one
+/// exists, else the newest. The selection file
 /// is a Linux/macOS convention (D26 keeps Windows as it stands), so on
 /// Windows this is just the newest.
 pub(crate) fn selected<'a>(
@@ -254,7 +289,10 @@ pub(crate) fn selected<'a>(
 /// Versions compare numerically, never as strings: `1.25.10` is newer than
 /// `1.25.9` ([`version_rank`]). Ties break by the folder name, so the
 /// choice never depends on the order of the list.
-fn newest<'a>(installed: &'a [InstalledRuntime], name: &str) -> Option<&'a InstalledRuntime> {
+pub(crate) fn newest<'a>(
+    installed: &'a [InstalledRuntime],
+    name: &str,
+) -> Option<&'a InstalledRuntime> {
     installed
         .iter()
         .filter(|runtime| runtime.name.as_str() == name)
@@ -296,6 +334,7 @@ mod dev {
     use crate::error::{Error, Result};
     use crate::paths::{Paths, Profile};
     use crate::service::spec::{ServiceSpec, StopMethod};
+    use crate::service::supervise::RestartPolicy;
 
     pub(super) fn load(paths: &Paths) -> Result<Vec<ServiceSpec>> {
         if paths.profile != Profile::Isolated {
@@ -337,10 +376,19 @@ mod dev {
                 .map(|(name, value)| (OsString::from(name), OsString::from(value)))
                 .collect(),
             port: service.port,
+            extra_ports: Vec::new(),
             stop,
             protected: service.protected,
             ready_timeout: Duration::from_millis(service.ready_timeout_ms),
             stop_timeout: Duration::from_millis(service.stop_timeout_ms),
+            restart: service
+                .restart
+                .map_or(RestartPolicy::PRODUCTION, |restart| RestartPolicy {
+                    min_uptime: Duration::from_millis(restart.min_uptime_ms),
+                    first_delay: Duration::from_millis(restart.first_delay_ms),
+                    max_in_window: restart.max_in_window,
+                    window: Duration::from_millis(restart.window_ms),
+                }),
         }
     }
 }
@@ -439,6 +487,7 @@ mod tests {
                 protected: false,
                 ready_timeout_ms: 5000,
                 stop_timeout_ms: 2000,
+                restart: None,
             }],
         };
         let standard = Paths {
@@ -479,12 +528,18 @@ mod tests {
         plant(&paths, "mysql", "8.4.3");
         plant(&paths, "php", "8.5.13-ck1");
         plant(&paths, "php", "8.4.8");
+        plant(&paths, "valkey", "9.2.2-ck1");
+        plant(&paths, "mailpit", "1.35.1-ck1");
         // A runtime no adapter serves is installed but never registered.
         plant(&paths, "node", "22.11.0");
 
         let specs = load(&paths).unwrap();
         if cfg!(unix) {
-            assert_eq!(ids(&specs), ["mysql", "php-8-4", "php-8-5", "nginx"]);
+            // The backing services, then the PHP lines, then the front door.
+            assert_eq!(
+                ids(&specs),
+                ["mysql", "valkey", "mailpit", "php-8-4", "php-8-5", "nginx"]
+            );
         } else {
             assert_eq!(ids(&specs), ["mysql", "nginx"]);
         }
@@ -516,6 +571,7 @@ mod tests {
                 .unwrap();
             assert_eq!(php.program, program(&paths, "php", "8.5.13-ck1", "php-fpm"));
             assert_eq!(php.port, ports::php_fpm("8.5").unwrap());
+            assert!(config::valkey_conf_path(&paths).exists());
         }
 
         // The same layout gives the same specs on a second load, and the

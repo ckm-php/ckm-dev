@@ -19,6 +19,8 @@ function configChoices(name: string, line: string | null): { id: ConfigId; label
       return [{ id: 'nginx', label: 'nginx.conf' }];
     case 'mysql':
       return [{ id: 'mysql', label: 'mysql.cnf' }];
+    case 'valkey':
+      return [{ id: 'valkey', label: 'valkey.conf' }];
     default:
       return [];
   }
@@ -26,9 +28,9 @@ function configChoices(name: string, line: string | null): { id: ConfigId; label
 
 interface ConfigTabProps {
   bridge: Bridge;
-  /** `php`, `nginx` or `mysql`. */
+  /** `php`, `nginx`, `mysql` or `valkey`. */
   name: string;
-  /** The PHP line (`8.5`); null for Nginx and MySQL. */
+  /** The PHP line (`8.5`); null for every other runtime. */
   line: string | null;
 }
 

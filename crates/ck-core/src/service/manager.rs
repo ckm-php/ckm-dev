@@ -29,6 +29,16 @@
 //! A start that fails after the spawn uses the stop sequence, keeping the
 //! record and staying `stopping` if the process cannot be cleaned up.
 //!
+//! **Restart on crash (D39).** An owned child that was `running` for the
+//! spec's `restart.min_uptime`, with no stop in progress, and that exits
+//! non-zero or by a signal while its id is in `desired-services.json` is
+//! started again after the policy's delay ([`supervise`]), by the same
+//! start path a user start takes: the port is checked and never changed,
+//! nothing is killed, and the desired list is never written. A user start
+//! or stop replaces a restart that waits; `stop_all` turns restarts off.
+//! A clean exit, a failed start, an adopted or blocked service are never
+//! restarted. Too many crashes in the window leave the service `failed`.
+//!
 //! The manager expects `layout::ensure` to have created the data folders.
 
 use std::collections::BTreeSet;
@@ -37,13 +47,12 @@ use std::collections::HashMap;
 #[cfg(unix)]
 use std::io;
 use std::path::PathBuf;
-#[cfg(unix)]
-use std::sync::Weak;
-use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard, OnceLock, PoisonError, Weak};
+use std::time::{Duration, Instant};
 
-use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
+use time::{OffsetDateTime, SignedDuration};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio::task::JoinHandle;
 
@@ -53,15 +62,17 @@ use ck_sys::unix::{self, Owner, Pid};
 use crate::error::{Error, Result};
 use crate::ipc::protocol::ServiceStatus;
 use crate::paths::Paths;
+use crate::service::desired;
 use crate::service::identity::ProcessIdentity;
 #[cfg(unix)]
 use crate::service::identity::{self, IdentityCheck};
-use crate::service::process::{self, Handle, LaunchFailure, Readiness, Spawned};
+use crate::service::process::{self, Exit, Handle, LaunchFailure, Readiness, Spawned};
 #[cfg(unix)]
 use crate::service::record::ScannedRecord;
 use crate::service::record::{self, RECORD_SCHEMA, ServiceRecord};
 use crate::service::spec::{ServiceId, ServiceSpec};
 use crate::service::state::ServiceState;
+use crate::service::supervise::{self, Decision};
 
 /// How often readiness is tried while a service starts.
 pub const READY_POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -92,6 +103,7 @@ mod windows_tests {
     use crate::paths::Profile;
     use crate::service::process::windows_test_support::launch_with_refusing_wait;
     use crate::service::spec::{DEFAULT_READY_TIMEOUT, DEFAULT_STOP_TIMEOUT, StopMethod};
+    use crate::service::supervise::RestartPolicy;
     use crate::test_support::TempDir;
 
     #[tokio::test]
@@ -110,6 +122,7 @@ mod windows_tests {
             args: vec![],
             env: vec![],
             port: listener.local_addr().unwrap().port(),
+            extra_ports: Vec::new(),
             stop: StopMethod::Command {
                 program,
                 args: vec![],
@@ -117,6 +130,7 @@ mod windows_tests {
             protected: false,
             ready_timeout: DEFAULT_READY_TIMEOUT,
             stop_timeout: DEFAULT_STOP_TIMEOUT,
+            restart: RestartPolicy::PRODUCTION,
         };
         let manager = Manager::new(paths, vec![spec]).unwrap();
         let service = manager.find("test").unwrap();
@@ -169,12 +183,25 @@ pub struct Manager {
     paths: Arc<Paths>,
     /// In the order of the specs; `stop_all` walks it backwards.
     services: Vec<Arc<Service>>,
+    supervision: Arc<Supervision>,
+}
+
+impl Drop for Manager {
+    /// A restart that still waits must not start a service of a manager
+    /// that is gone.
+    fn drop(&mut self) {
+        self.supervision.enabled.store(false, Ordering::SeqCst);
+    }
 }
 
 impl Manager {
     /// Registers `specs`, each validated, with unique ids. Every service
     /// starts `stopped`.
     pub fn new(paths: Paths, specs: Vec<ServiceSpec>) -> Result<Self> {
+        let supervision = Arc::new(Supervision {
+            enabled: AtomicBool::new(true),
+            log: OnceLock::new(),
+        });
         let mut ids = BTreeSet::new();
         let mut services = Vec::with_capacity(specs.len());
         for spec in specs {
@@ -185,12 +212,25 @@ impl Manager {
                     reason: "it is registered twice".to_owned(),
                 });
             }
-            services.push(Arc::new(Service::new(spec)));
+            services.push(Arc::new(Service::new(spec, Arc::clone(&supervision))));
         }
         Ok(Self {
             paths: Arc::new(paths),
             services,
+            supervision,
         })
+    }
+
+    /// Sends restart on crash's lines (one per scheduled restart, and the
+    /// give-up) to `log`. Only the first call counts.
+    pub fn set_log(&self, log: fn(&str)) {
+        let _ = self.supervision.log.set(log);
+    }
+
+    /// Turns restart on crash back on after [`Manager::stop_all`] turned it
+    /// off, for a shutdown that failed and left the supervisor running.
+    pub fn resume_restarts(&self) {
+        self.supervision.enabled.store(true, Ordering::SeqCst);
     }
 
     /// Reads the identity records once, at supervisor start.
@@ -304,10 +344,12 @@ impl Manager {
             .collect()
     }
 
-    /// Starts `service`, or reports it as it is when it already runs.
+    /// Starts `service`, or reports it as it is when it already runs. It
+    /// replaces a restart on crash that waits, and clears the restart count.
     pub async fn start(&self, service: &str) -> Result<ServiceStatus> {
         let service = Arc::clone(self.find(service)?);
         let op = service.try_begin()?;
+        service.lock().cancel_restart();
         join_op(tokio::spawn(start_service(
             service,
             Arc::clone(&self.paths),
@@ -317,6 +359,7 @@ impl Manager {
     }
 
     /// Stops `service`, or reports it as it is when it is already stopped.
+    /// A service waiting to restart after a crash is `stopped` instead.
     pub async fn stop(&self, service: &str) -> Result<ServiceStatus> {
         let service = Arc::clone(self.find(service)?);
         let op = service.try_begin()?;
@@ -329,8 +372,10 @@ impl Manager {
     }
 
     /// Stops every service, for shutdown. If one fails to stop, the others
-    /// are still stopped before returning the error.
+    /// are still stopped before returning the error. Restart on crash is off
+    /// from here on ([`Manager::resume_restarts`]).
     pub async fn stop_all(&self) -> Result<()> {
+        self.supervision.enabled.store(false, Ordering::SeqCst);
         let mut first_error = None;
         for service in self.services.iter().rev() {
             // Shutdown waits for an operation in progress instead of failing
@@ -577,10 +622,33 @@ struct Service {
     /// The status snapshot and the current process. Every transition is made
     /// under this lock, and it is never held across an `.await`.
     inner: StdMutex<Inner>,
+    supervision: Arc<Supervision>,
+}
+
+/// What restart on crash shares between the manager and its services.
+#[derive(Debug)]
+struct Supervision {
+    /// Off from the start of `stop_all` (and when the manager is dropped);
+    /// the supervisor turns it back on when a shutdown fails.
+    enabled: AtomicBool,
+    /// Where the restart lines go: the supervisor's log, once it sets it.
+    log: OnceLock<fn(&str)>,
+}
+
+impl Supervision {
+    fn enabled(&self) -> bool {
+        self.enabled.load(Ordering::SeqCst)
+    }
+
+    fn log(&self, line: &str) {
+        if let Some(log) = self.log.get() {
+            log(line);
+        }
+    }
 }
 
 impl Service {
-    fn new(spec: ServiceSpec) -> Self {
+    fn new(spec: ServiceSpec, supervision: Arc<Supervision>) -> Self {
         let status = ServiceStatus {
             id: spec.id.clone(),
             state: ServiceState::Stopped,
@@ -590,6 +658,8 @@ impl Service {
             adopted: false,
             protected: spec.protected,
             last_error: None,
+            restarts: 0,
+            restart_at: None,
         };
         Self {
             spec,
@@ -599,7 +669,10 @@ impl Service {
                 process: None,
                 blocked: false,
                 generations: 0,
+                running_since: None,
+                restarts: Restarts::default(),
             }),
+            supervision,
         }
     }
 
@@ -618,7 +691,10 @@ impl Service {
     }
 
     /// Called by the watcher task when the owned child `generation` exits.
-    fn child_exited(&self, paths: &Paths, generation: u64, description: &str) {
+    /// A crash (see the module's restart on crash) schedules a restart.
+    fn child_exited(self: &Arc<Self>, paths: &Arc<Paths>, generation: u64, exit: &Exit) {
+        // Read before the lock is taken: it is a file.
+        let wanted = !exit.success && self.supervision.enabled() && self.desired(paths);
         let mut inner = self.lock();
         if !inner.is_current(generation) {
             return;
@@ -626,10 +702,82 @@ impl Service {
         if inner.status.state == ServiceState::Starting {
             // The start in progress sees this and ends the transition itself.
             if let Some(process) = inner.process.as_mut() {
-                process.exited = Some(description.to_owned());
+                process.exited = Some(exit.description.clone());
             }
-        } else {
-            inner.process_gone(paths, format!("it exited unexpectedly ({description})"));
+            return;
+        }
+        let crashed = wanted
+            && inner.status.state == ServiceState::Running
+            && !inner.blocked
+            && inner
+                .running_since
+                .is_some_and(|since| since.elapsed() >= self.spec.restart.min_uptime);
+        let what = format!("exited unexpectedly ({})", exit.description);
+        inner.process_gone(paths, format!("it {what}"));
+        if crashed {
+            let line = self.after_crash(&mut inner, paths, &what);
+            drop(inner);
+            self.supervision.log(&line);
+        }
+    }
+
+    /// Whether the user wants this service running: its id is in
+    /// `desired-services.json`. An unreadable file says no.
+    fn desired(&self, paths: &Paths) -> bool {
+        matches!(desired::load(paths), Ok(Some(running)) if running.contains(&self.spec.id))
+    }
+
+    /// Restart on crash's decision after `what` happened (a crash, or a
+    /// restart that did not start): schedule the next restart, or give up
+    /// and leave the service `failed`. Returns the line for the log.
+    fn after_crash(self: &Arc<Self>, inner: &mut Inner, paths: &Arc<Paths>, what: &str) -> String {
+        let policy = self.spec.restart;
+        let now = Instant::now();
+        inner
+            .restarts
+            .history
+            .retain(|at| now.saturating_duration_since(*at) < policy.window);
+        let id = &self.spec.id;
+        match policy.decide(&inner.restarts.history, now) {
+            Decision::GiveUp => {
+                let reason = format!(
+                    "it crashed {} times in {} and was not restarted again (last: {what})",
+                    inner.restarts.history.len() + 1,
+                    supervise::describe(policy.window),
+                );
+                inner.restarts.waiting = false;
+                inner.status.restart_at = None;
+                inner.status.last_error = Some(reason.clone());
+                if inner.status.state != ServiceState::Failed {
+                    inner.enter(ServiceState::Failed);
+                }
+                format!("{id}: {reason}")
+            }
+            Decision::Wait(delay) => {
+                inner.restarts.history.push(now);
+                inner.restarts.ticket += 1;
+                let ticket = inner.restarts.ticket;
+                inner.restarts.waiting = true;
+                inner.status.restarts = inner.status.restarts.saturating_add(1);
+                inner.status.restart_at = due_in(delay);
+                // A restart that did not start can leave it `stopped`; one
+                // that waits to restart is `failed`, so it reads as such.
+                if inner.status.state != ServiceState::Failed {
+                    inner.enter(ServiceState::Failed);
+                }
+                tokio::spawn(restart_later(
+                    Arc::downgrade(self),
+                    Arc::clone(paths),
+                    ticket,
+                    delay,
+                ));
+                format!(
+                    "{id} {what}; restart {} of {} in {}",
+                    inner.restarts.history.len(),
+                    policy.max_in_window,
+                    supervise::describe(delay),
+                )
+            }
         }
     }
 
@@ -661,6 +809,25 @@ struct Inner {
     blocked: bool,
     /// The last generation handed out.
     generations: u64,
+    /// When the owned child last became `running`, for the crash rule's
+    /// minimum uptime. `None` for an adopted process, which is never
+    /// restarted.
+    running_since: Option<Instant>,
+    restarts: Restarts,
+}
+
+/// Restart on crash's bookkeeping since the user last started or stopped
+/// the service. `status.restarts` counts the restarts and
+/// `status.restart_at` is set while one waits.
+#[derive(Debug, Default)]
+struct Restarts {
+    /// When each restart was scheduled, oldest first, within the window.
+    history: Vec<Instant>,
+    /// Handed out with each scheduled restart and moved on by every user
+    /// start or stop, so a restart task acts only while nothing replaced it.
+    ticket: u64,
+    /// A restart is scheduled and has not begun.
+    waiting: bool,
 }
 
 #[derive(Debug)]
@@ -683,6 +850,16 @@ impl Inner {
     fn enter(&mut self, state: ServiceState) {
         self.status.state = state;
         self.status.since = now();
+    }
+
+    /// A user start or stop: forgets restart on crash's history and
+    /// replaces a restart that waits. True when one waited.
+    fn cancel_restart(&mut self) -> bool {
+        self.restarts.ticket += 1;
+        self.restarts.history.clear();
+        self.status.restarts = 0;
+        self.status.restart_at = None;
+        std::mem::take(&mut self.restarts.waiting)
     }
 
     fn is_current(&self, generation: u64) -> bool {
@@ -744,6 +921,7 @@ impl Inner {
         // live process, so the next adoption deletes it.
         let _ = record::remove(paths, &self.status.id);
         self.process = None;
+        self.running_since = None;
         self.status.pid = None;
         self.status.adopted = false;
         if error.is_some() {
@@ -756,6 +934,83 @@ impl Inner {
 /// The current time in RFC 3339 UTC, for `since`.
 fn now() -> Option<String> {
     OffsetDateTime::now_utc().format(&Rfc3339).ok()
+}
+
+/// The time `delay` from now in RFC 3339 UTC, for `restart_at`.
+fn due_in(delay: Duration) -> Option<String> {
+    let delay = SignedDuration::try_from(delay).ok()?;
+    OffsetDateTime::now_utc()
+        .checked_add(delay)?
+        .format(&Rfc3339)
+        .ok()
+}
+
+/// Restart on crash's start, `delay` after the crash. It starts the service
+/// only while nothing replaced this restart (`ticket`), restarts are still
+/// on, the user still wants the service running and it is not blocked. A
+/// user operation in progress wins: this restart is dropped.
+async fn restart_later(service: Weak<Service>, paths: Arc<Paths>, ticket: u64, delay: Duration) {
+    tokio::time::sleep(delay).await;
+    let Some(service) = service.upgrade() else {
+        return;
+    };
+    // No `.await` from these checks until the operation lock is taken, as
+    // in the supervisor's own start: on its one thread nothing interleaves.
+    let wanted = service.supervision.enabled() && service.desired(&paths);
+    let op = match service.try_begin() {
+        Ok(op) => op,
+        Err(_) => {
+            let mut inner = service.lock();
+            if inner.restarts.ticket == ticket {
+                inner.restarts.waiting = false;
+                inner.status.restart_at = None;
+            }
+            return;
+        }
+    };
+    {
+        let mut inner = service.lock();
+        if inner.restarts.ticket != ticket || !inner.restarts.waiting {
+            return;
+        }
+        inner.restarts.waiting = false;
+        inner.status.restart_at = None;
+        if !wanted || inner.blocked || inner.process.is_some() {
+            return;
+        }
+    }
+    let started = join_op(tokio::spawn(start_service(
+        Arc::clone(&service),
+        Arc::clone(&paths),
+        op,
+    )))
+    .await;
+    let Err(error) = started else {
+        return;
+    };
+    // A restart that did not start (a busy port too) counts as an attempt.
+    // Between the start's end and here a user operation may have run: the
+    // ticket tells.
+    let line = {
+        let mut inner = service.lock();
+        let retry = inner.restarts.ticket == ticket
+            && service.supervision.enabled()
+            && !inner.blocked
+            && inner.process.is_none()
+            && matches!(
+                inner.status.state,
+                ServiceState::Failed | ServiceState::Stopped
+            );
+        if !retry {
+            return;
+        }
+        service.after_crash(
+            &mut inner,
+            &paths,
+            &format!("did not start again ({error})"),
+        )
+    };
+    service.supervision.log(&line);
 }
 
 fn start_failed(spec: &ServiceSpec, reason: String) -> Error {
@@ -825,8 +1080,8 @@ async fn start_service(
         let watcher_paths = Arc::clone(&paths);
         // The exit callback takes this lock, so it runs only after the
         // process is installed below.
-        let link = process::start_watcher(spawned, move |description| {
-            watcher.child_exited(&watcher_paths, generation, description);
+        let link = process::start_watcher(spawned, move |exit| {
+            watcher.child_exited(&watcher_paths, generation, exit);
         });
         inner.install(generation, Handle::Owned(link.clone()), pid);
         link
@@ -854,10 +1109,10 @@ async fn start_service(
             &paths,
             exited_while_starting(spec, &paths, &description),
         ),
-        Readiness::TimedOut => {
+        Readiness::TimedOut(port) => {
             let reason = format!(
-                "it did not accept connections on port {} within {:?}",
-                spec.port, spec.ready_timeout
+                "it did not accept connections on port {port} within {:?}",
+                spec.ready_timeout
             );
             abort_start(&service, &paths, &handle, reason).await
         }
@@ -867,7 +1122,7 @@ async fn start_service(
 /// The steps up to and including the spawn.
 async fn launch(spec: &ServiceSpec, paths: &Paths) -> std::result::Result<Spawned, LaunchFailure> {
     spec.validate()?;
-    process::check_port(spec).await?;
+    process::check_ports(spec).await?;
     process::spawn(spec, paths).await
 }
 
@@ -938,6 +1193,7 @@ fn promote(service: &Service, paths: &Paths) -> Result<ServiceStatus> {
     match exited {
         None => {
             inner.status.last_error = None;
+            inner.running_since = Some(Instant::now());
             inner.enter(ServiceState::Running);
             Ok(inner.status.clone())
         }
@@ -993,6 +1249,11 @@ async fn stop_service(
 ) -> Result<ServiceStatus> {
     let (generation, handle) = {
         let mut inner = service.lock();
+        // The user's stop, or shutdown's, replaces a restart on crash that
+        // waits; the service it would have started is stopped.
+        if inner.cancel_restart() && inner.process.is_none() {
+            inner.enter(ServiceState::Stopped);
+        }
         let Some(process) = &inner.process else {
             #[cfg(windows)]
             if inner.blocked
@@ -1047,6 +1308,7 @@ mod tests {
     use crate::service::spec::{
         DEFAULT_READY_TIMEOUT, DEFAULT_STOP_TIMEOUT, StopMethod, StopSignal,
     };
+    use crate::service::supervise::RestartPolicy;
     use crate::test_support::TempDir;
 
     /// Kills and reaps the test's own child, even when an assertion fails.
@@ -1131,10 +1393,12 @@ mod tests {
                 args: Vec::new(),
                 env: Vec::new(),
                 port,
+                extra_ports: Vec::new(),
                 stop: StopMethod::Signal(StopSignal::Term),
                 protected: name.ends_with("protected"),
                 ready_timeout: DEFAULT_READY_TIMEOUT,
                 stop_timeout: DEFAULT_STOP_TIMEOUT,
+                restart: RestartPolicy::PRODUCTION,
             });
         }
         drop(_spawns);
@@ -1228,6 +1492,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_busy_extra_port_refuses_the_start_and_names_that_port() {
+        let root = TempDir::new("extra-port");
+        let paths = Paths {
+            home: root.path().to_path_buf(),
+            data: root.path().join("data"),
+            profile: Profile::Isolated,
+        };
+        crate::layout::ensure(&paths).unwrap();
+        let free = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let busy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let busy_port = busy.local_addr().unwrap().port();
+        let spec = ServiceSpec {
+            id: ServiceId::new("mail").unwrap(),
+            program: PathBuf::from("/bin/sleep"),
+            args: vec!["30".into()],
+            env: vec![],
+            port: free,
+            extra_ports: vec![busy_port],
+            stop: StopMethod::Signal(StopSignal::Term),
+            protected: false,
+            ready_timeout: DEFAULT_READY_TIMEOUT,
+            stop_timeout: DEFAULT_STOP_TIMEOUT,
+            restart: RestartPolicy::PRODUCTION,
+        };
+        let manager = Manager::new(paths.clone(), vec![spec]).unwrap();
+
+        let start = manager.start("mail").await;
+
+        assert!(
+            matches!(&start, Err(Error::PortInUse { port, .. }) if *port == busy_port),
+            "{start:?}"
+        );
+        let message = start.unwrap_err().to_string();
+        assert!(message.contains(&busy_port.to_string()), "{message}");
+        let status = manager.status();
+        assert_eq!(status[0].state, ServiceState::Stopped);
+        assert_eq!(status[0].pid, None);
+        assert!(!paths.record_file(&ServiceId::new("mail").unwrap()).exists());
+    }
+
+    #[tokio::test]
     async fn adopted_stop_command_is_not_launched_if_credentials_do_not_verify() {
         let root = TempDir::new("adopted-stop");
         let paths = Paths {
@@ -1259,6 +1568,7 @@ mod tests {
             args: vec![],
             env: vec![],
             port: listener.local_addr().unwrap().port(),
+            extra_ports: Vec::new(),
             stop: StopMethod::Command {
                 program: PathBuf::from("/usr/bin/true"),
                 args: vec![],
@@ -1266,6 +1576,7 @@ mod tests {
             protected: false,
             ready_timeout: DEFAULT_READY_TIMEOUT,
             stop_timeout: DEFAULT_STOP_TIMEOUT,
+            restart: RestartPolicy::PRODUCTION,
         };
         let owner = unix::process_owner(pid).unwrap().unwrap();
         let different = Owner {
@@ -1341,10 +1652,12 @@ mod tests {
             args: Vec::new(),
             env: Vec::new(),
             port,
+            extra_ports: Vec::new(),
             stop: StopMethod::Signal(StopSignal::Term),
             protected: false,
             ready_timeout: DEFAULT_READY_TIMEOUT,
             stop_timeout: DEFAULT_STOP_TIMEOUT,
+            restart: RestartPolicy::PRODUCTION,
         };
         let manager = Manager::new(paths.clone(), vec![spec]).unwrap();
 

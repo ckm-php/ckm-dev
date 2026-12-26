@@ -368,6 +368,19 @@ t_sh "$REFRESH" 'ck_unsigned_reason "$@"' "$T_ROOT/c.unsigned" "$T_ROOT/c.gpg"
 t_expect_fail "unsigned note next to a keyring" "remove one"
 t_ok "an unsigned note needs a reason and no keyring beside it"
 
+# The refresh's host list repeats ck-release's: every host the lock accepts
+# must pass here too, or a pin could be refused only at `lock set`.
+T_HOSTS=$(sed -n '/^pub const APPROVED_HOSTS/,/^];/s/^ *"\([^"]*\)",$/\1/p' \
+  "$PHP_DIR/../../crates/ck-release/src/lock.rs")
+[ "$(printf '%s\n' "$T_HOSTS" | grep -c .)" -ge 16 ] || t_fail "could not read APPROVED_HOSTS from lock.rs"
+for host in $T_HOSTS; do
+  t_sh "$REFRESH" 'ck_refresh_check_host "$@"' "https://$host/a.tar.gz"
+  t_expect_ok "approved host $host"
+done
+t_sh "$REFRESH" 'ck_refresh_check_host "$@"' "https://www.phpmyadmin.net/a.tar.xz"
+t_expect_fail "a host the lock does not approve" "host not approved for pins"
+t_ok "the refresh accepts every host the lock approves, and refuses another"
+
 if command -v jq >/dev/null 2>&1; then
   printf '{"version":"8.5.12","source":[{"filename":"php-8.5.12.tar.gz","sha256":"%s"},{"filename":"php-8.5.12.tar.xz","sha256":"%s"}]}' \
     "$WRONG_SHA" "$GOOD_SHA" >"$T_ROOT/release.json"

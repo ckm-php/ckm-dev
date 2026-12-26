@@ -544,8 +544,14 @@ mod tests {
 
         assert!(check_hello(&reply(PROTOCOL, data.clone()), &endpoint).is_ok());
         assert!(matches!(
-            check_hello(&reply(PROTOCOL + 1, data), &endpoint),
+            check_hello(&reply(PROTOCOL + 1, data.clone()), &endpoint),
             Err(Error::VersionMismatch { ours: PROTOCOL, theirs }) if theirs == PROTOCOL + 1
+        ));
+        // A protocol 1 engine (v0.1.0) has a `ServiceStatus` without the
+        // restart fields, so it must read as another version.
+        assert!(matches!(
+            check_hello(&reply(1, data), &endpoint),
+            Err(Error::VersionMismatch { theirs: 1, .. })
         ));
         // Another data folder wins over another version.
         let other = std::env::temp_dir().join("ck-dev-other");

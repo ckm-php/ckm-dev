@@ -34,11 +34,15 @@ PHP_TAG='php-8.5.14-ck1'
 PHP84_TAG='php-8.4.29-ck1'
 NGINX_TAG='nginx-1.31.0-ck1'
 MYSQL_TAG='mysql-8.4.14.1-ck1'
+VALKEY_TAG='valkey-9.2.3-ck1'
+MAILPIT_TAG='mailpit-1.35.2-ck1'
+COMPOSER_TAG='composer-2.11.5-ck1'
+PHPMYADMIN_TAG='phpmyadmin-5.2.4-ck1'
 HEAD_C=3333333333333333333333333333333333333333
 FAKE_APP_VERSION='0.3.0'
 APP_DEB="ck-dev_${FAKE_APP_VERSION}_amd64.deb"
 FAKE_REPO=$repo
-export FAKE FAKE_REPO PHP_TAG NGINX_TAG MYSQL_TAG FAKE_APP_VERSION
+export FAKE FAKE_REPO PHP_TAG NGINX_TAG MYSQL_TAG VALKEY_TAG MAILPIT_TAG COMPOSER_TAG PHPMYADMIN_TAG FAKE_APP_VERSION
 
 ok_count=0
 fail_count=0
@@ -194,9 +198,27 @@ title_of() {
     nginx-publish.yml) echo 'Nginx publish' ;;
     mysql-build.yml) echo 'MySQL build' ;;
     mysql-publish.yml) echo 'MySQL publish' ;;
+    valkey-build.yml) echo 'Valkey build' ;;
+    valkey-publish.yml) echo 'Valkey publish' ;;
+    repack-build.yml) echo 'Repack build' ;;
+    repack-publish.yml) echo 'Repack publish' ;;
     catalog-check.yml) echo 'Catalog check' ;;
     desktop-build.yml) echo 'Desktop build' ;;
     *) fail "unknown workflow $1" ;;
+  esac
+}
+
+# The release title release-drafts.sh gives a tag's runtime.
+release_title() { # <tag>
+  case ${1%%-*} in
+    php) echo PHP ;;
+    nginx) echo Nginx ;;
+    mysql) echo MySQL ;;
+    valkey) echo Valkey ;;
+    mailpit) echo Mailpit ;;
+    composer) echo Composer ;;
+    phpmyadmin) echo phpMyAdmin ;;
+    *) fail "no release title for $1" ;;
   esac
 }
 
@@ -212,12 +234,13 @@ php_version() { # <line>
 }
 
 # The platforms a tag's release holds: $FAKE/platforms/<tag> when the test
-# wrote one (the old two-archive tags), else MySQL's Linux, else the new
-# builds' set. Kept in step with tag_platforms in the test.
+# wrote one (the old two-archive tags), else Linux for the Linux-only
+# runtimes, else the new builds' set. Kept in step with tag_platforms in the
+# test.
 tag_platforms() { # <tag>
   if [[ -f $FAKE/platforms/$1 ]]; then
     cat "$FAKE/platforms/$1"
-  elif [[ $1 == mysql-* ]]; then
+  elif [[ $1 =~ ^(mysql|valkey|mailpit|composer|phpmyadmin)- ]]; then
     echo linux-x86_64
   else
     echo "${FAKE_NEW_PLATFORMS:-linux-x86_64}"
@@ -342,19 +365,19 @@ desktop_outcome() { # <run json>
 }
 
 # A finished publish run leaves what the real workflow would: a published
-# release with its tag at the run's commit, or (on failure, when asked) a
-# leftover draft with a temporary tag.
+# release with its tag at the run's commit, attested by that run's workflow,
+# or (on failure, when asked) a leftover draft with a temporary tag.
 publish_outcome() { # <run json> <conclusion>
   local run=$1 conclusion=$2 tag title version id
   tag=$(jq -r .tag <<<"$run")
-  title=$(title_of "$(jq -r .workflow <<<"$run")")
-  title=${title% publish}
+  title=$(release_title "$tag")
   version=${tag#*-}
   if [[ $conclusion == success ]]; then
     id=$(next_id)
     update "$FAKE/releases.json" '. + [{id: $id, tag_name: $tag, name: $name, draft: false}]' \
       --argjson id "$id" --arg tag "$tag" --arg name "$title $version"
     jq -r .headSha <<<"$run" >"$FAKE/tags/$tag"
+    jq -r .workflow <<<"$run" >"$FAKE/signers/$tag"
     if [[ -n ${FAKE_SWITCH_ON_PUBLISH:-} ]]; then
       # The owner edits the switch while the publish runs.
       printf '{"schema":1,"active":%s}\n' "$FAKE_SWITCH_ON_PUBLISH" >"$FAKE_REPO/catalog/platforms.json"
@@ -432,13 +455,33 @@ case $1 in
       php-build.yml) tag="php-$(php_version "$(fval lines "$@")")" ;;
       nginx-build.yml) tag=$NGINX_TAG ;;
       mysql-build.yml) tag=$MYSQL_TAG ;;
+      valkey-build.yml) tag=$VALKEY_TAG ;;
+      repack-build.yml)
+        name=$(fval name "$@") || fail 'repack-build.yml dispatched without a name'
+        case $name in
+          mailpit) tag=$MAILPIT_TAG ;;
+          composer) tag=$COMPOSER_TAG ;;
+          phpmyadmin) tag=$PHPMYADMIN_TAG ;;
+          *) fail "repack-build.yml has no name $name" ;;
+        esac
+        ;;
       desktop-build.yml) tag="v$FAKE_APP_VERSION" ;;
       *-publish.yml)
         build=$(fval run_id "$@")
         tag=$(run_record "$build" | jq -r .tag)
+        if [[ $wf == repack-publish.yml ]]; then
+          name=$(fval name "$@") || fail 'repack-publish.yml dispatched without a name'
+          [[ $name == "${tag%%-*}" ]] || fail "repack-publish.yml dispatched for $name, but build run $build made $tag"
+        elif fval name "$@" >/dev/null; then
+          fail "$wf takes no name"
+        fi
         ;;
     esac
-    title="$(title_of "$wf") $request"
+    if [[ $wf == repack-* ]]; then
+      title="$(title_of "$wf") $(fval name "$@") $request"
+    else
+      title="$(title_of "$wf") $request"
+    fi
     if [[ ${FAKE_DISPATCH_AT:-} == "$wf="* ]]; then
       # main moved between the head check and the dispatch
       FAKE_HEAD=${FAKE_DISPATCH_AT#*=}
@@ -519,6 +562,8 @@ case $1 in
           php-build.yml) want='release-set' ;;
           nginx-build.yml) want='nginx-release-set-1' ;;
           mysql-build.yml) want='mysql-release-set-1' ;;
+          valkey-build.yml) want='valkey-release-set-1' ;;
+          repack-build.yml) want="$(jq -r '.tag | split("-")[0]' <<<"$run")-release-set-1" ;;
           desktop-build.yml) want='ck-dev-linux-deb' ;;
           *) fail "run $id has no release set" ;;
         esac
@@ -584,6 +629,12 @@ case $1 in
     fi
     if [[ ${FAKE_ATTEST_FAIL:-} == 1 ]]; then
       fail 'attestation verify failed'
+    fi
+    # A release whose publish workflow is known verifies only against it.
+    tag=$(basename "$(dirname "$file")")
+    if [[ -f $FAKE/signers/$tag ]]; then
+      want="ckm-php/ckm-dev/.github/workflows/$(cat "$FAKE/signers/$tag")"
+      [[ $(opt --signer-workflow "$@") == "$want" ]] || fail "attestation verify failed: $tag was attested by $want"
     fi
     ;;
   *) fail "unhandled: $*" ;;
@@ -736,7 +787,7 @@ STUB
 tag_platforms() { # <tag>
   if [[ -f $FAKE/platforms/$1 ]]; then
     cat "$FAKE/platforms/$1"
-  elif [[ $1 == mysql-* ]]; then
+  elif [[ $1 =~ ^(mysql|valkey|mailpit|composer|phpmyadmin)- ]]; then
     echo linux-x86_64
   else
     echo "${FAKE_NEW_PLATFORMS:-linux-x86_64}"
@@ -798,8 +849,10 @@ write_baseline() {
 
 reset() {
   rm -rf -- "$state" "$repo" "$FAKE" "$work/home/.ck-dev-keys"
-  mkdir -p "$state" "$FAKE/tags" "$FAKE/assets" "$FAKE/platforms" "$FAKE/history" "$repo/catalog/notes" "$repo/build/php" \
-    "$repo/build/nginx" "$repo/build/mysql" "$repo/target/debug" "$repo/crates/ck-core/src/catalog"
+  mkdir -p "$state" "$FAKE/tags" "$FAKE/assets" "$FAKE/platforms" "$FAKE/signers" "$FAKE/history" "$repo/catalog/notes" \
+    "$repo/build/php" "$repo/build/nginx" "$repo/build/mysql" "$repo/build/valkey" "$repo/build/mailpit" \
+    "$repo/build/composer" "$repo/build/phpmyadmin" \
+    "$repo/target/debug" "$repo/crates/ck-core/src/catalog"
   cp "$REPO_ROOT/release.sh" "$repo/release.sh"
   # The real files, so the version and MIN_SEQUENCE are read from their real
   # layout; only the version is changed, to prove it is the one read.
@@ -815,11 +868,16 @@ reset() {
   cp -R "$REPO_ROOT/build/php/lib" "$repo/build/php/lib"
   cp "$REPO_ROOT/catalog/php-lines.json" "$REPO_ROOT/catalog/sources.lock.json" "$repo/catalog/"
   cp "$REPO_ROOT/catalog/notes/README.md" "$repo/catalog/notes/"
-  for tag in "$PHP_TAG" "$PHP84_TAG" "$NGINX_TAG" "$MYSQL_TAG"; do
+  for tag in "$PHP_TAG" "$PHP84_TAG" "$NGINX_TAG" "$MYSQL_TAG" "$VALKEY_TAG" "$MAILPIT_TAG" "$COMPOSER_TAG" \
+    "$PHPMYADMIN_TAG"; do
     printf 'Test notes for %s.\n' "$tag" >"$repo/catalog/notes/$tag.txt"
   done
   printf '%s\n' "${NGINX_TAG#nginx-}" >"$repo/build/nginx/version"
   printf '%s\n' "${MYSQL_TAG#mysql-}" >"$repo/build/mysql/version"
+  printf '%s\n' "${VALKEY_TAG#valkey-}" >"$repo/build/valkey/version"
+  printf '%s\n' "${MAILPIT_TAG#mailpit-}" >"$repo/build/mailpit/version"
+  printf '%s\n' "${COMPOSER_TAG#composer-}" >"$repo/build/composer/version"
+  printf '%s\n' "${PHPMYADMIN_TAG#phpmyadmin-}" >"$repo/build/phpmyadmin/version"
   write_ck_stub
   : >"$FAKE/gh.log"
   : >"$FAKE/ck.log"
@@ -1033,6 +1091,96 @@ assert_equals "five archives attest in the mysql set" "$(log_count 'attest ')" 5
 assert_equals "every attestation check requires the main ref" "$(log_count '.yml refs/heads/main')" 5
 assert_equals "the mysql payload holds the whole set" "$(payload_runtimes)" \
   "$MYSQL_TAG,nginx-1.30.8-ck1,php-8.5.13-ck1"
+
+# --- Valkey: its own build and publish pair, Linux only.
+reset
+plant_key
+must_pass "valkey runs to the checked catalog" valkey
+nonce=$(jstate valkey .build_nonce)
+assert_contains "the valkey build carries only the request" "$(gh_log)" \
+  "workflow run valkey-build.yml -R ckm-php/ckm-dev --ref main -f request=$nonce"
+build_run=$(jstate valkey .build_run_id)
+assert_contains "valkey's candidate is named by run attempt" "$(gh_log)" "run download $build_run -n valkey-release-set-1"
+assert_contains "the valkey publish gets that build and commit" "$(gh_log)" \
+  "workflow run valkey-publish.yml -R ckm-php/ckm-dev --ref main -f run_id=$build_run -f commit=$HEAD_A -f request="
+assert_contains "the new valkey attests against valkey-publish" "$(gh_log)" \
+  "attest $VALKEY_TAG-linux-x86_64.tar.gz ckm-php/ckm-dev/.github/workflows/valkey-publish.yml refs/heads/main"
+assert_equals "the valkey payload holds the whole set" "$(payload_runtimes)" \
+  "nginx-1.30.8-ck1,php-8.5.13-ck1,$VALKEY_TAG"
+assert_equals "the new valkey holds Linux only" \
+  "$(jq -r '.runtimes[] | select(.name == "valkey") | [.artifacts[] | "\(.os)-\(.arch)"] | join(" ")' \
+    "$repo/catalog/payload-v1.json")" linux-x86_64
+assert_contains "the valkey commit hint" "$OUT" "catalog sequence 3 (valkey ${VALKEY_TAG#valkey-})"
+
+# --- Mailpit: the shared repack pair, with the runtime's name on both
+# dispatches; its release attests against repack-publish.yml only.
+reset
+plant_key
+must_pass "mailpit runs to the checked catalog" mailpit
+nonce=$(jstate mailpit .build_nonce)
+assert_contains "the repack build names mailpit" "$(gh_log)" \
+  "workflow run repack-build.yml -R ckm-php/ckm-dev --ref main -f name=mailpit -f request=$nonce"
+build_run=$(jstate mailpit .build_run_id)
+assert_contains "mailpit's candidate is named by its name and run attempt" "$(gh_log)" \
+  "run download $build_run -n mailpit-release-set-1"
+assert_contains "the repack publish names mailpit and gets that build" "$(gh_log)" \
+  "workflow run repack-publish.yml -R ckm-php/ckm-dev --ref main -f name=mailpit -f run_id=$build_run -f commit=$HEAD_A -f request="
+assert_contains "the new mailpit attests against repack-publish" "$(gh_log)" \
+  "attest $MAILPIT_TAG-linux-x86_64.tar.gz ckm-php/ckm-dev/.github/workflows/repack-publish.yml refs/heads/main"
+assert_equals "the mailpit payload holds the whole set" "$(payload_runtimes)" \
+  "$MAILPIT_TAG,nginx-1.30.8-ck1,php-8.5.13-ck1"
+assert_contains "the mailpit commit hint" "$OUT" "catalog sequence 3 (mailpit ${MAILPIT_TAG#mailpit-})"
+publish_payload
+export FAKE_HEAD=$HEAD_B
+must_pass "a re-sign attests the listed mailpit against repack-publish" re-sign
+assert_equals "the re-sign keeps mailpit" "$(payload_runtimes)" "$MAILPIT_TAG,nginx-1.30.8-ck1,php-8.5.13-ck1"
+publish_payload
+export FAKE_HEAD=$HEAD_C
+printf 'mailpit-publish.yml\n' >"$FAKE/signers/$MAILPIT_TAG"
+must_refuse "a mailpit release attested by another workflow is refused" \
+  "the attestation of $MAILPIT_TAG-linux-x86_64.tar.gz does not verify against repack-publish.yml" re-sign
+assert_equals "nothing more is uploaded" "$(log_count 'release upload')" 2
+
+# --- Composer and phpMyAdmin: the same repack pair under their own names;
+# each catalog entry is one Linux archive attested against repack-publish.
+for name in composer phpmyadmin; do
+  reset
+  plant_key
+  # Read after reset, which loops over the tags in its own `tag`.
+  case $name in
+    composer) repack_tag=$COMPOSER_TAG ;;
+    phpmyadmin) repack_tag=$PHPMYADMIN_TAG ;;
+  esac
+  must_pass "$name runs to the checked catalog" "$name"
+  nonce=$(jstate "$name" .build_nonce)
+  assert_contains "the repack build names $name" "$(gh_log)" \
+    "workflow run repack-build.yml -R ckm-php/ckm-dev --ref main -f name=$name -f request=$nonce"
+  build_run=$(jstate "$name" .build_run_id)
+  assert_contains "$name's candidate is named by its name and run attempt" "$(gh_log)" \
+    "run download $build_run -n $name-release-set-1"
+  assert_contains "the repack publish names $name and gets that build" "$(gh_log)" \
+    "workflow run repack-publish.yml -R ckm-php/ckm-dev --ref main -f name=$name -f run_id=$build_run -f commit=$HEAD_A -f request="
+  assert_contains "the new $name attests against repack-publish" "$(gh_log)" \
+    "attest $repack_tag-linux-x86_64.tar.gz ckm-php/ckm-dev/.github/workflows/repack-publish.yml refs/heads/main"
+  assert_equals "the $name payload holds the whole set" "$(payload_runtimes)" \
+    "$(printf '%s\n' "$repack_tag" nginx-1.30.8-ck1 php-8.5.13-ck1 | LC_ALL=C sort | paste -sd ,)"
+  assert_equals "the new $name holds Linux only" \
+    "$(jq -r --arg name "$name" '.runtimes[] | select(.name == $name) | [.artifacts[] | "\(.os)-\(.arch)"] | join(" ")' \
+      "$repo/catalog/payload-v1.json")" linux-x86_64
+  assert_contains "the $name commit hint" "$OUT" "catalog sequence 3 ($name ${repack_tag#"$name"-})"
+  publish_payload
+  export FAKE_HEAD=$HEAD_B
+  printf '%s-publish.yml\n' "$name" >"$FAKE/signers/$repack_tag"
+  must_refuse "a $name release attested by another workflow is refused" \
+    "the attestation of $repack_tag-linux-x86_64.tar.gz does not verify against repack-publish.yml" re-sign
+done
+
+reset
+set_active '["linux","macos"]'
+must_pass "with macOS active, mailpit still builds Linux only" mailpit --build-only
+must_pass "and valkey too" valkey --build-only
+must_pass "and composer too" composer --build-only
+must_pass "and phpmyadmin too" phpmyadmin --build-only
 
 # --- The platform switch (D37). A new release holds exactly the active
 # platforms; a release already in the catalog keeps the archives it was

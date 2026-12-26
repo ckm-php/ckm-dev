@@ -4,7 +4,7 @@ The runtime catalog lists every file ckm-dev downloads: the exact URL, SHA256, s
 
 Where everything lives:
 
-- **Runtime releases.** Each runtime version is one release, tagged `<name>-<version>`, for example `php-8.5.12-ck1`. It holds one archive per OS, each archive's descriptor (`.json`) and `SHA256SUMS`. The component's publish workflow attests the archives from a clean CI candidate and publishes the immutable release. See the PHP runbook below or the [Nginx release sequence](../build/nginx/README.md).
+- **Runtime releases.** Each runtime version is one release, tagged `<name>-<version>`, for example `php-8.5.12-ck1`. It holds one archive per OS, each archive's descriptor (`.json`) and `SHA256SUMS`. The component's publish workflow attests the archives from a clean CI candidate and publishes the immutable release. See the PHP runbook below or the release sequence of [Nginx](../build/nginx/README.md), [MySQL](../build/mysql/README.md), [Valkey](../build/valkey/README.md), [Mailpit](../build/mailpit/README.md), [Composer](../build/composer/README.md) or [phpMyAdmin](../build/phpmyadmin/README.md). Runtimes we build have their own build and publish pair; runtimes we repack from a pinned upstream release (Mailpit, Composer and phpMyAdmin) share one pair, `repack-build.yml` and `repack-publish.yml`, chosen by its `name` input.
 - **The catalog.** `catalog-v1.json` lives on the fixed release `catalog-v1` and is replaced in place at each re-signing. Its URL is compiled into the app (`CATALOG_URL` in `crates/ck-core/src/catalog/trust.rs`): `https://github.com/ckm-php/ckm-dev/releases/download/catalog-v1/catalog-v1.json`.
 - **The keys.** Two Ed25519 release keys (A, the primary, and B, the backup) have their public halves compiled into the app. Their private halves stay with the owner, always encrypted.
 
@@ -90,6 +90,10 @@ From a clean checkout of `main`, a release is one command (D34):
 ./release.sh php 8.5             # one PHP line
 ./release.sh nginx               # the version in build/nginx/version
 ./release.sh mysql               # the version in build/mysql/version (Linux only, D26)
+./release.sh valkey              # the version in build/valkey/version (Linux only)
+./release.sh mailpit             # the version in build/mailpit/version, through the repack pair (Linux only)
+./release.sh composer            # the version in build/composer/version, through the repack pair (Linux only)
+./release.sh phpmyadmin          # the version in build/phpmyadmin/version, through the repack pair (Linux only)
 ./release.sh re-sign             # the 60-day expiry refresh, no new runtime
 ./release.sh withdraw <name> <version> [--last]   # next sequence without that version
 ./release.sh restore <name> <version>             # next sequence with it back
@@ -97,11 +101,13 @@ From a clean checkout of `main`, a release is one command (D34):
 ./release.sh status              # every job's phase and next action; read-only
 ```
 
+**A new runtime needs an app that knows it.** Publish the app release that adds a runtime before that runtime's first release enters the catalog: an older app lists it as a row that installs but never runs. For Valkey, Mailpit, Composer and phpMyAdmin that is deb 0.2.0, so the order is `./release.sh desktop --release` and publishing its draft, then `./release.sh valkey`, `./release.sh mailpit`, `./release.sh composer` and `./release.sh phpmyadmin`, pushing the two catalog files after each.
+
 **Before a runtime release, write its notes:** `catalog/notes/<name>-<version>.txt` (rules in `catalog/notes/README.md`), committed with the version bump. `cargo run -p ck-release --locked -- notes check` checks the folder, and the command refuses a new runtime that has no notes file. The note is signed into the catalog and shown in the window before Update.
 
 A runtime job checks CI, dispatches the clean build, waits for it, verifies the candidate's release set, dispatches the component's publish workflow and waits for that too (D27: the `release` environment has no required reviewers, so nothing pauses in the GitHub UI; `RELEASE_GATE=armed` is the standing switch), prepares the catalog payload with the notes, **signs and uploads it with the default key A** (D28: `~/.ck-dev-keys/ck-catalog-key-a.pem`, passphrase-free), dispatches the final `Catalog check · mode=run`, waits for it, and prints the data-only commit line for the two catalog files. `--build-only` stops once the candidate is built and checked. Without a passphrase-free default key it stops at the printed sign block and waits for your offline sign, continuing on its own the moment the signed envelope lands.
 
-The catalog payload is always built over the **whole** published set at one sequence higher, each archive attested against its own publish workflow. `withdraw` leaves a version out of the next catalog and `restore` signs it back from its still-published release; neither deletes a release.
+The catalog payload is always built over the **whole** published set at one sequence higher, each archive attested against the workflow that published it: `php-*` against `php-publish.yml`, `nginx-*` against `nginx-publish.yml`, `mysql-*` against `mysql-publish.yml`, `valkey-*` against `valkey-publish.yml`, and the repacked runtimes (`mailpit-*`, `composer-*` and `phpmyadmin-*`) against `repack-publish.yml`. A runtime's signer is permanent once its first release is published. `withdraw` leaves a version out of the next catalog and `restore` signs it back from its still-published release; neither deletes a release.
 
 - **Withdraw:** the last version of a name (PHP: of a line) goes only with `--last`. So does the last one that carries an active platform of `catalog/platforms.json`: withdrawing the only PHP 8.5 with a macOS archive while macOS is active needs `--last`, even with a Linux-only 8.5 left. A platform the withdrawn version does not carry is not counted.
 - **Restore:** only a version that a signed catalog committed on `main` listed can come back, and only as it was listed (owner, 2026-12-11). The command reads `catalog/catalog-v1.json` at each commit of `main`'s history (read-only git), keeps only envelopes that verify under the compiled keys (`ck-release verify`, which also refuses an expired one), and takes the newest one that lists the tag. The rebuilt entry must equal that listing: the url, sha256 and size of every archive, none more or less. A version that was never listed gets a normal release instead. Because `verify` refuses an expired envelope, a version whose last listing has expired (90 days after its signing) can no longer be restored either; release it again under a new `-ckN`.
@@ -497,13 +503,13 @@ CI, the weekly catalog check, clean PHP builds, the Nginx build and `release.sh`
 
 1. Edit `catalog/platforms.json`, for example `"active":["linux","macos"]`. `build/platforms.sh active` must print the list you meant. Check that each runtime supports the OS (`build/platforms.sh runtime php`).
 2. Push it. `ci.yml` now gates on the new OS, and the weekly catalog check covers it.
-3. The next release of each runtime carries every active platform: `./release.sh php <line>`, `./release.sh nginx` (MySQL stays Linux only). A release of a version that is already published needs a new `-ckN` (a new `build_revision` or upstream version), as always.
+3. The next release of each runtime carries every active platform: `./release.sh php <line>`, `./release.sh nginx` (MySQL, Valkey, Mailpit, Composer and phpMyAdmin stay Linux only). A release of a version that is already published needs a new `-ckN` (a new `build_revision` or upstream version), as always.
 4. The Linux-only tags already in the catalog stay valid. Re-signs, withdraws and other releases keep working while they are listed; they go when a newer version replaces them or you withdraw them as usual (`./release.sh withdraw <name> <version>`).
 
 Order matters:
 
 1. Edit `catalog/platforms.json` only when no release job is between build and catalog (`./release.sh status`).
-2. Release each runtime (every PHP line, Nginx, MySQL where it supports the OS), so each has an archive for the returning OS.
+2. Release each runtime (every PHP line, Nginx, and MySQL, Valkey, Mailpit, Composer or phpMyAdmin where it supports the OS), so each has an archive for the returning OS.
 3. Only then re-sign, or rely on the weekly check.
 
 Until step 2 is done, Catalog check on that OS fails with "nothing for this platform". That is by design: `published.rs` stays strict.

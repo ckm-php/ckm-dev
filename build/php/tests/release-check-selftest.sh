@@ -7,9 +7,11 @@
 #     nothing extra, and exact SHA256SUMS.
 #   - release-drafts.sh publishes by draft ID and names only the platforms its
 #     set holds.
+#   - release-drafts.sh names the workflow that attests each runtime: its own
+#     publish workflow, or the shared repack pair's.
 #   - build/nginx/check-release.sh accepts exactly the active Nginx platforms,
-#     and build/mysql/check-release.sh only Linux x86_64; both fail closed on
-#     an unreadable switch (Linux only, as on their runners).
+#     and the MySQL, Valkey and repack checks only Linux x86_64; all fail
+#     closed on an unreadable switch (Linux only, as on their runners).
 #
 # Usage: build/php/tests/release-check-selftest.sh
 
@@ -318,7 +320,7 @@ gh() {
   shift
   case "$endpoint" in
     "$repo/releases")
-      [ "$*" = "--method POST -F draft=true -f make_latest=false -f tag_name=$T_TAG -f target_commitish=$T_SHA -f name=PHP $T_V85 -F body=@$RUNNER_TEMP/notes-$T_TAG.md" ] ||
+      [ "$*" = "--method POST -F draft=true -f make_latest=false -f tag_name=$T_TAG -f target_commitish=$T_SHA -f name=${T_TITLE:-PHP} ${T_TAG#*-} -F body=@$RUNNER_TEMP/notes-$T_TAG.md" ] ||
         return 1
       jq -n --arg target "$T_SHA" --rawfile body "$RUNNER_TEMP/notes-$T_TAG.md" \
         '{id: 42, tag_name: "untagged-d4b97137932eb183d68d", draft: true, target_commitish: $target, body: $body}' |
@@ -457,29 +459,61 @@ t_draft create || t_fail "create a two-OS draft"
   t_fail "the release text does not name both platforms"
 t_ok "a two-OS set's release text names both platforms"
 
+# t_one_set <dir> <tag>: a release set with the tag's one Linux archive.
+t_one_set() {
+  local dir=$1/$2 stem=$2-linux-x86_64
+  mkdir -p "$dir"
+  printf '%s for linux\n' "$2" >"$dir/$stem.tar.gz"
+  printf '{}\n' >"$dir/$stem.json"
+  (cd "$dir" && sha256sum "$stem.tar.gz" >SHA256SUMS)
+}
+
+# t_signer <runtime> <title> <publish workflow>: the runtime's draft text
+# tells how to verify its archives against the workflow that attests them.
+t_signer() {
+  export RUNNER_TEMP="$T_ROOT/runner-$1" RELEASE_RUNTIME=$1 T_TITLE=$2
+  T_TAG="$1-$(cat "$PHP_DIR/../$1/version")"
+  export T_TAG TAGS=$T_TAG
+  mkdir -p "$RUNNER_TEMP/release-set"
+  t_one_set "$RUNNER_TEMP/release-set" "$T_TAG"
+  t_draft create || t_fail "create a $1 draft"
+  [ "$(head -n 1 "$RUNNER_TEMP/notes-$T_TAG.md")" = \
+    "$2 ${T_TAG#*-} for Linux x86_64, built by CK Dev's CI." ] || t_fail "the $1 release text is wrong"
+  grep -qF -- "--signer-workflow ckm-php/ckm-dev/.github/workflows/$3 " "$RUNNER_TEMP/notes-$T_TAG.md" ||
+    t_fail "the $1 release text does not name $3"
+  t_ok "a $1 draft names $3 as its signer"
+}
+t_signer valkey Valkey valkey-publish.yml
+t_signer mailpit Mailpit repack-publish.yml
+t_signer composer Composer repack-publish.yml
+t_signer phpmyadmin phpMyAdmin repack-publish.yml
+unset RELEASE_RUNTIME T_TITLE
+
 # build/nginx/check-release.sh and build/mysql/check-release.sh, in temporary
 # copies with their own switch. A stub stands in for ck-release and records
 # that the payload check was reached.
 T_NGINX_TAG="nginx-$(cat "$PHP_DIR/../nginx/version")"
 T_MYSQL_TAG="mysql-$(cat "$PHP_DIR/../mysql/version")"
+T_VALKEY_TAG="valkey-$(cat "$PHP_DIR/../valkey/version")"
+T_MAILPIT_TAG="mailpit-$(cat "$PHP_DIR/../mailpit/version")"
+T_COMPOSER_TAG="composer-$(cat "$PHP_DIR/../composer/version")"
+T_PHPMYADMIN_TAG="phpmyadmin-$(cat "$PHP_DIR/../phpmyadmin/version")"
 
-# t_nginx_tree <dir> <switch file contents>: a copy holding both checks.
+# t_nginx_tree <dir> <switch file contents>: a copy holding every check.
 t_nginx_tree() {
-  mkdir -p "$1/build/nginx" "$1/build/mysql" "$1/build/php" "$1/catalog"
+  mkdir -p "$1/build/nginx" "$1/build/mysql" "$1/build/valkey" "$1/build/mailpit" "$1/build/composer" \
+    "$1/build/phpmyadmin" "$1/build/repack" \
+    "$1/build/php" "$1/catalog"
   cp "$PHP_DIR/../nginx/check-release.sh" "$PHP_DIR/../nginx/version" "$1/build/nginx/"
   cp "$PHP_DIR/../mysql/check-release.sh" "$PHP_DIR/../mysql/version" "$1/build/mysql/"
+  cp "$PHP_DIR/../valkey/check-release.sh" "$PHP_DIR/../valkey/version" "$1/build/valkey/"
+  cp "$PHP_DIR/../mailpit/version" "$1/build/mailpit/"
+  cp "$PHP_DIR/../composer/version" "$1/build/composer/"
+  cp "$PHP_DIR/../phpmyadmin/version" "$1/build/phpmyadmin/"
+  cp "$PHP_DIR/../repack/check-release.sh" "$1/build/repack/"
   cp -R "$PHP_DIR/lib" "$1/build/php/lib"
   cp "$PHP_DIR/../platforms.sh" "$1/build/"
   printf '%s\n' "$2" >"$1/catalog/platforms.json"
-}
-
-# t_mysql_set <dir>: a MySQL release set with its one Linux archive.
-t_mysql_set() {
-  local dir=$1/$T_MYSQL_TAG stem=$T_MYSQL_TAG-linux-x86_64
-  mkdir -p "$dir"
-  printf 'mysql for linux\n' >"$dir/$stem.tar.gz"
-  printf '{}\n' >"$dir/$stem.json"
-  (cd "$dir" && sha256sum "$stem.tar.gz" >SHA256SUMS)
 }
 
 # t_nginx_set <dir> <platform...>: a release set with those archives, their
@@ -496,11 +530,17 @@ t_nginx_set() {
   (cd "$dir" && sha256sum "${archives[@]}" >SHA256SUMS)
 }
 
-# t_nginx <what> <tree> <set> <expected reason, or empty> [runtime]
+# t_nginx <what> <tree> <set> <expected reason, or empty> [runtime, or
+# repack/<name>]
 t_nginx() {
   local what=$1 tree=$2 set=$3 reason=$4 runtime=${5:-nginx} status=0
+  local -a check
+  case "$runtime" in
+    repack/*) check=("$tree/build/repack/check-release.sh" "${runtime#repack/}" "$set") ;;
+    *) check=("$tree/build/$runtime/check-release.sh" "$set") ;;
+  esac
   : >"$T_ROOT/ck-release-calls"
-  CK_RELEASE_BIN="$T_ROOT/bin/ck-release" bash "$tree/build/$runtime/check-release.sh" "$set" \
+  CK_RELEASE_BIN="$T_ROOT/bin/ck-release" bash "${check[@]}" \
     >"$T_ROOT/stdout" 2>"$T_ROOT/stderr" || status=$?
   if [ -z "$reason" ]; then
     [ "$status" -eq 0 ] || t_fail "$what: refused (exit $status)"
@@ -534,7 +574,7 @@ if [ "$(uname -s)" = Linux ]; then
   t_nginx "an unreadable switch refuses the Nginx set" \
     "$T_ROOT/nginx-bad" "$T_ROOT/nginx-set-linux" "cannot read the active Nginx platforms"
   t_nginx_tree "$T_ROOT/nginx-macos" '{"schema": 1, "active": ["macos"]}'
-  t_mysql_set "$T_ROOT/mysql-set"
+  t_one_set "$T_ROOT/mysql-set" "$T_MYSQL_TAG"
   t_nginx "the MySQL set passes under a Linux-only switch" \
     "$T_ROOT/nginx-linux" "$T_ROOT/mysql-set" "" mysql
   t_nginx "the MySQL set passes with macOS active too" \
@@ -543,6 +583,38 @@ if [ "$(uname -s)" = Linux ]; then
     "$T_ROOT/nginx-macos" "$T_ROOT/mysql-set" "cannot read the active MySQL platforms" mysql
   t_nginx "an unreadable switch refuses the MySQL set" \
     "$T_ROOT/nginx-bad" "$T_ROOT/mysql-set" "cannot read the active MySQL platforms" mysql
+  t_one_set "$T_ROOT/valkey-set" "$T_VALKEY_TAG"
+  t_one_set "$T_ROOT/valkey-set-extra" "$T_VALKEY_TAG"
+  printf 'valkey for macos\n' >"$T_ROOT/valkey-set-extra/$T_VALKEY_TAG/$T_VALKEY_TAG-macos-aarch64.tar.gz"
+  t_nginx "the Valkey set passes under a Linux-only switch" \
+    "$T_ROOT/nginx-linux" "$T_ROOT/valkey-set" "" valkey
+  t_nginx "the Valkey set passes with macOS active too" \
+    "$T_ROOT/nginx-both" "$T_ROOT/valkey-set" "" valkey
+  t_nginx "a stray macOS Valkey archive is refused" \
+    "$T_ROOT/nginx-both" "$T_ROOT/valkey-set-extra" "unexpected files for $T_VALKEY_TAG" valkey
+  t_nginx "a switch without Linux refuses the Valkey set" \
+    "$T_ROOT/nginx-macos" "$T_ROOT/valkey-set" "cannot read the active Valkey platforms" valkey
+  t_one_set "$T_ROOT/mailpit-set" "$T_MAILPIT_TAG"
+  t_nginx "the Mailpit set passes the repack check under a Linux-only switch" \
+    "$T_ROOT/nginx-linux" "$T_ROOT/mailpit-set" "" repack/mailpit
+  t_nginx "a switch without Linux refuses the Mailpit set" \
+    "$T_ROOT/nginx-macos" "$T_ROOT/mailpit-set" "cannot read the active Mailpit platforms" repack/mailpit
+  t_nginx "an unreadable switch refuses the Mailpit set" \
+    "$T_ROOT/nginx-bad" "$T_ROOT/mailpit-set" "cannot read the active Mailpit platforms" repack/mailpit
+  t_nginx "the repack check refuses another runtime's set under Mailpit's name" \
+    "$T_ROOT/nginx-linux" "$T_ROOT/valkey-set" "unexpected Mailpit release set" repack/mailpit
+  t_nginx "the repack check refuses a name it does not repack, before any path" \
+    "$T_ROOT/nginx-linux" "$T_ROOT/mysql-set" "not a repacked runtime: ../mysql" repack/../mysql
+  t_one_set "$T_ROOT/composer-set" "$T_COMPOSER_TAG"
+  t_one_set "$T_ROOT/phpmyadmin-set" "$T_PHPMYADMIN_TAG"
+  t_nginx "the Composer set passes the repack check under a Linux-only switch" \
+    "$T_ROOT/nginx-linux" "$T_ROOT/composer-set" "" repack/composer
+  t_nginx "the phpMyAdmin set passes the repack check with macOS active too" \
+    "$T_ROOT/nginx-both" "$T_ROOT/phpmyadmin-set" "" repack/phpmyadmin
+  t_nginx "a switch without Linux refuses the phpMyAdmin set" \
+    "$T_ROOT/nginx-macos" "$T_ROOT/phpmyadmin-set" "cannot read the active phpMyAdmin platforms" repack/phpmyadmin
+  t_nginx "the repack check refuses Composer's set under phpMyAdmin's name" \
+    "$T_ROOT/nginx-linux" "$T_ROOT/composer-set" "unexpected phpMyAdmin release set" repack/phpmyadmin
 else
   printf 'skip - the Nginx release check runs on Linux only\n'
 fi

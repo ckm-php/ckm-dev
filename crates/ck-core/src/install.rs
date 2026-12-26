@@ -517,6 +517,12 @@ mod tests {
     #[cfg(unix)]
     mod mysql;
 
+    #[cfg(unix)]
+    mod valkey;
+
+    #[cfg(unix)]
+    mod mailpit;
+
     use std::sync::Barrier;
     use std::thread;
     use std::time::{Duration, UNIX_EPOCH};
@@ -674,6 +680,16 @@ mod tests {
             name_of(&self.paths.runtime_lock_file(&php(), &ver(version)))
         }
 
+        /// The same paths as the standard profile, whose registry runs the
+        /// real services.
+        #[cfg(unix)]
+        fn standard(&self) -> Paths {
+            Paths {
+                profile: Profile::Standard,
+                ..self.paths.clone()
+            }
+        }
+
         #[cfg(unix)]
         fn runtime_service(&self) -> crate::runtime::RuntimeService<'_> {
             crate::runtime::RuntimeService::new(
@@ -683,6 +699,101 @@ mod tests {
                 CATALOG_URL,
             )
             .unwrap()
+        }
+    }
+
+    /// A locally or CI-built candidate archive named by `CK_<NAME>_ARCHIVE`:
+    /// its version and bytes, after its descriptor (`CK_<NAME>_DESCRIPTOR`,
+    /// else the `.json` beside the archive) names the same runtime, this
+    /// computer and the archive's exact SHA-256 and size.
+    #[cfg(unix)]
+    fn candidate(name: &str) -> (String, Vec<u8>) {
+        use crate::catalog::schema::Sha256Digest;
+
+        let upper = name.to_ascii_uppercase();
+        let archive = std::env::var_os(format!("CK_{upper}_ARCHIVE"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| panic!("set CK_{upper}_ARCHIVE"));
+        let descriptor = std::env::var_os(format!("CK_{upper}_DESCRIPTOR"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                let file = archive.file_name().unwrap().to_str().unwrap();
+                archive.with_file_name(format!("{}.json", file.strip_suffix(".tar.gz").unwrap()))
+            });
+        let descriptor: Value = serde_json::from_slice(&fs::read(&descriptor).unwrap()).unwrap();
+        let bytes = fs::read(&archive).unwrap();
+        let platform = Platform::current().unwrap();
+        assert_eq!(descriptor["name"], name);
+        assert_eq!(descriptor["os"], platform.os.as_str());
+        assert_eq!(descriptor["cpu"], platform.arch.as_str());
+        assert_eq!(descriptor["size"].as_u64().unwrap(), bytes.len() as u64);
+        assert_eq!(descriptor["sha256"], Sha256Digest::of(&bytes).to_string());
+        (descriptor["version"].as_str().unwrap().to_owned(), bytes)
+    }
+
+    /// A loopback port free now and not one of the fixed ones, so a
+    /// contract test never touches a port a real CK Dev may hold.
+    #[cfg(unix)]
+    fn free_port() -> u16 {
+        loop {
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            if ![
+                crate::ports::VALKEY,
+                crate::ports::MAIL_SMTP,
+                crate::ports::MAIL_UI,
+            ]
+            .contains(&port)
+            {
+                return port;
+            }
+        }
+    }
+
+    /// Stops a service a failed contract test left running: on drop, the
+    /// pid in its record gets `SIGTERM` (a protected store saves and
+    /// exits), and the guard waits for it to go. Only that pid is
+    /// signalled, never a name.
+    #[cfg(unix)]
+    struct Reaper {
+        record: PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl Reaper {
+        fn new(paths: &Paths, id: &str) -> Self {
+            let id = crate::service::ServiceId::new(id).unwrap();
+            Self {
+                record: paths.record_file(&id),
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for Reaper {
+        fn drop(&mut self) {
+            let Ok(text) = fs::read(&self.record) else {
+                return;
+            };
+            let Ok(record) = serde_json::from_slice::<Value>(&text) else {
+                return;
+            };
+            let Some(pid) = record["pid"].as_u64() else {
+                return;
+            };
+            let _ = std::process::Command::new("kill")
+                .arg("-TERM")
+                .arg(pid.to_string())
+                .status();
+            // Gone, or exited and waiting for its parent (this test) to reap it.
+            let stat = PathBuf::from(format!("/proc/{pid}/stat"));
+            for _ in 0..150 {
+                match fs::read_to_string(&stat) {
+                    Ok(stat) if !stat.contains(") Z ") => {}
+                    _ => return,
+                }
+                thread::sleep(Duration::from_millis(200));
+            }
         }
     }
 
@@ -967,11 +1078,12 @@ mod tests {
         assert!(pending(&setup.paths).unwrap().is_empty());
     }
 
-    /// Nginx and MySQL install their newest catalog version when none is
-    /// named; PHP needs a version, refused before any request.
+    /// Nginx, MySQL, Valkey, Mailpit, phpMyAdmin and Composer install their
+    /// newest catalog version when none is named; PHP needs a version,
+    /// refused before any request.
     #[cfg(unix)]
     #[test]
-    fn a_version_less_install_takes_the_newest_nginx_and_refuses_php() {
+    fn a_version_less_install_takes_the_newest_single_slot_and_refuses_php() {
         let _spawns = test_support::spawn_guard();
         let setup = Setup::for_runtime(
             "nginx",
@@ -991,31 +1103,151 @@ mod tests {
             matches!(outcome, InstallOutcome::Installed(_)),
             "{outcome:?}"
         );
+
+        for (name, older, newest) in [
+            ("valkey", "9.2.2-ck1", "9.2.3-ck1"),
+            ("mailpit", "1.35.1-ck1", "1.36.0-ck1"),
+            ("phpmyadmin", "5.2.2-ck1", "5.2.3-ck1"),
+            ("composer", "2.11.3-ck1", "2.11.4-ck1"),
+        ] {
+            let setup =
+                Setup::for_runtime(name, &[(older, archive(older)), (newest, archive(newest))]);
+            let (version, outcome) = setup
+                .runtime_service()
+                .install_newest(name, || at(NOW))
+                .unwrap();
+            assert_eq!(version.as_str(), newest, "{name}");
+            assert!(
+                matches!(outcome, InstallOutcome::Installed(_)),
+                "{name}: {outcome:?}"
+            );
+        }
     }
 
+    /// MySQL and Valkey updates stay within their line, so a newer server
+    /// never writes data the older one cannot read back after a rollback;
+    /// Mailpit and phpMyAdmin move to any newer version, replacing the old
+    /// one. phpMyAdmin holds one version too, and its update is checked by
+    /// Nginx, which serves it.
     #[cfg(unix)]
     #[test]
-    fn a_mysql_update_stays_within_its_line() {
-        use crate::runtime::pending;
+    fn a_mysql_or_valkey_update_stays_within_its_line_and_the_others_take_any_newer() {
+        use crate::runtime::{installed_with_selection, pending};
 
         let _spawns = test_support::spawn_guard();
-        let old = "8.4.13-ck1";
+        for (name, old, patch, next_line, line) in [
+            ("mysql", "8.4.13-ck1", None, "9.1.0-ck1", "8.4"),
+            ("valkey", "9.2.2-ck1", Some("9.2.3-ck1"), "9.3.0-ck1", "9.2"),
+        ] {
+            let mut versions = vec![(old, archive(old)), (next_line, archive(next_line))];
+            versions.extend(patch.map(|patch| (patch, archive(patch))));
+            let setup = Setup::for_runtime(name, &versions);
+            let service = setup.runtime_service();
+            service.install(name, old, || at(NOW)).unwrap();
+            let requests = setup.requests();
+            let refused = service
+                .begin_update(name, next_line, || at(NOW))
+                .unwrap_err();
+            assert!(
+                refused
+                    .to_string()
+                    .contains(&format!("within the {line} line")),
+                "{refused}"
+            );
+            assert_eq!(setup.requests(), requests);
+            assert!(pending(&setup.paths).unwrap().is_empty());
+            if let Some(patch) = patch {
+                service.update(name, patch, || at(NOW)).unwrap();
+                let selected: Vec<_> = installed_with_selection(&setup.paths)
+                    .unwrap()
+                    .into_iter()
+                    .filter_map(|(runtime, selected)| selected.then_some(runtime.version))
+                    .collect();
+                assert_eq!(selected, [ver(patch)], "{name}");
+            }
+        }
+
+        for (name, old, next_line) in [
+            ("mailpit", "1.35.1-ck1", "1.36.0-ck1"),
+            ("phpmyadmin", "5.2.3-ck1", "6.0.0-ck1"),
+        ] {
+            let setup = Setup::for_runtime(
+                name,
+                &[(old, archive(old)), (next_line, archive(next_line))],
+            );
+            let service = setup.runtime_service();
+            service.install(name, old, || at(NOW)).unwrap();
+            let refused = service.install(name, next_line, || at(NOW)).unwrap_err();
+            assert!(
+                refused.to_string().contains(&format!(
+                    "{name} {old} is already installed; update it instead"
+                )),
+                "{refused}"
+            );
+            let update = service
+                .begin_update(name, next_line, || at(NOW))
+                .unwrap()
+                .expect("a newer version is an update");
+            let checked_by = if name == "phpmyadmin" { "nginx" } else { name };
+            assert_eq!(update.service_id().unwrap().as_str(), checked_by);
+            crate::runtime::finish(&setup.paths, &update).unwrap();
+            assert_eq!(
+                fs::read_to_string(crate::supervisor::registry::selection_path(
+                    &setup.paths,
+                    name
+                ))
+                .unwrap(),
+                format!("{next_line}\n")
+            );
+            let name = RuntimeName::new(name).unwrap();
+            assert!(is_gone(&setup.paths.runtime_dir(&name, &ver(old))));
+        }
+    }
+
+    /// A tool's update installs the newest catalog version and removes the
+    /// older ones, and nothing else: it runs while the engine holds its
+    /// lock, writes no marker and no selection, and leaves a version newer
+    /// than the catalog's on disk.
+    #[cfg(unix)]
+    #[test]
+    fn a_tool_update_replaces_older_versions_without_touching_the_engine() {
+        use crate::supervisor::lock::InstanceLock;
+
+        let _spawns = test_support::spawn_guard();
+        let (old, newest) = ("2.11.3-ck1", "2.11.4-ck1");
         let setup = Setup::for_runtime(
-            "mysql",
-            &[(old, archive(old)), ("9.1.0-ck1", archive("9.1"))],
+            "composer",
+            &[(old, archive(old)), (newest, archive(newest))],
         );
         let service = setup.runtime_service();
-        service.install("mysql", old, || at(NOW)).unwrap();
-        let requests = setup.requests();
-        let refused = service
-            .begin_update("mysql", "9.1.0-ck1", || at(NOW))
-            .unwrap_err();
-        assert!(
-            refused.to_string().contains("within the 8.4 line"),
-            "{refused}"
+        service.install("composer", old, || at(NOW)).unwrap();
+        let composer = RuntimeName::new("composer").unwrap();
+        let ahead = setup.paths.runtime_dir(&composer, &ver("2.12.0-ck1"));
+        fs::create_dir_all(&ahead).unwrap();
+        let state = fs::read_dir(setup.paths.state_dir()).unwrap().count();
+
+        let _engine = InstanceLock::try_acquire(&setup.paths).unwrap().unwrap();
+        let (version, removed) = service.update_tool("composer", || at(NOW)).unwrap();
+        assert_eq!(version.as_str(), newest);
+        assert_eq!(
+            removed
+                .iter()
+                .map(|runtime| runtime.version.as_str())
+                .collect::<Vec<_>>(),
+            [old]
         );
-        assert_eq!(setup.requests(), requests);
-        assert!(pending(&setup.paths).unwrap().is_empty());
+        assert!(is_gone(&setup.paths.runtime_dir(&composer, &ver(old))));
+        assert!(setup.paths.runtime_dir(&composer, &ver(newest)).is_dir());
+        assert!(ahead.is_dir());
+        assert_eq!(
+            fs::read_dir(setup.paths.state_dir()).unwrap().count(),
+            state
+        );
+        // Again: nothing is left to remove.
+        let (_, removed) = service.update_tool("composer", || at(NOW)).unwrap();
+        assert!(removed.is_empty());
+        // Only a tool updates this way.
+        assert!(service.update_tool("nginx", || at(NOW)).is_err());
     }
 
     #[cfg(unix)]

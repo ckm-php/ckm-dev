@@ -1,4 +1,5 @@
-//! Protocol 1: the messages inside each frame.
+//! Protocol 2: the messages inside each frame. Any change to a message's
+//! fields raises [`PROTOCOL`], because every message rejects unknown fields.
 //!
 //! A client sends `hello` first and rejects a reply whose `protocol` or
 //! `data_dir` differs from its own. The framing, `hello` and `shutdown` never
@@ -20,7 +21,7 @@ use crate::service::spec::ServiceId;
 use crate::service::state::ServiceState;
 
 /// The protocol version this build speaks.
-pub const PROTOCOL: u32 = 1;
+pub const PROTOCOL: u32 = 2;
 
 /// One request: `{"op": "<name>", …}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,6 +81,13 @@ pub struct ServiceStatus {
     pub protected: bool,
     /// The most recent failure, cleared by the next successful start.
     pub last_error: Option<String>,
+    /// How often restart on crash started it again since the user last
+    /// started or stopped it (D39).
+    pub restarts: u32,
+    /// When the restart on crash that waits is due, in RFC 3339 UTC; `None`
+    /// when none waits. A `failed` service with this set is restarting, one
+    /// with `restarts` above 0 and this unset has crashed for good.
+    pub restart_at: Option<String>,
 }
 
 /// A reply with no data: `{}`.

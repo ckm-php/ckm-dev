@@ -62,7 +62,7 @@ const CLIENT_NAME_CHARS: usize = 64;
 ///   still accepting clients, then close the listener and drain connections.
 ///   When a protected service will not stop, the supervisor keeps running.
 /// - **Logs:** plain UTC lines on stderr, which `client::ensure` points at
-///   `logs/supervisor.log`.
+///   `logs/supervisor.log`, including one line per restart on crash (D39).
 pub async fn run(paths: Paths, certs: &dyn CertProvider) -> Result<()> {
     layout::ensure(&paths)?;
     let Some(lock) = InstanceLock::try_acquire(&paths)? else {
@@ -110,6 +110,7 @@ async fn serve(
     certs.ensure_certs(&paths, &sites)?;
     let specs = registry::load(&paths)?;
     let manager = Manager::new(paths.clone(), specs)?;
+    manager.set_log(|line| log::warn(line));
     for outcome in manager.adopt().await? {
         log_adoption(&outcome);
     }
@@ -174,6 +175,7 @@ async fn serve(
                         "the shutdown failed, so the supervisor keeps running: {error}"
                     ));
                     shared.stopping.store(false, Ordering::SeqCst);
+                    shared.manager.resume_restarts();
                 } else {
                     // Every service is stopped, so later requests get `Ok`.
                     // Requests already queued arrived while this shutdown was
@@ -215,7 +217,7 @@ struct ShutdownRequest {
 struct Shared {
     manager: Manager,
     /// For `state/desired-services.json`, which only [`Shared::start`] and
-    /// [`Shared::stop`] write (round 25).
+    /// [`Shared::stop`] write; restart on crash reads it and never writes it.
     paths: Paths,
     hello: HelloReply,
     /// Set while a shutdown stops the services; `start` is refused meanwhile,

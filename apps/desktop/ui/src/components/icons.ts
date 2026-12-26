@@ -1,6 +1,7 @@
 // The single import point for icons. Add an icon here before using it anywhere else.
 export type { LucideIcon as IconType } from 'lucide-react';
 export {
+  Boxes,
   ChevronLeft,
   ChevronRight,
   Circle,
@@ -10,6 +11,7 @@ export {
   Code,
   Copy,
   Database,
+  DatabaseZap,
   Download,
   ExternalLink,
   Folder,
@@ -19,6 +21,7 @@ export {
   LayoutDashboard,
   LoaderCircle,
   Lock,
+  Mail,
   Package,
   Pause,
   Play,
@@ -31,6 +34,7 @@ export {
   Settings,
   ShieldCheck,
   Square,
+  TableProperties,
   Terminal,
   Trash,
   TriangleExclamationPoint,

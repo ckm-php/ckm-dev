@@ -259,9 +259,10 @@ async fn read_status(engine: &Engine) -> Result<StatusInfo, ErrorBody> {
 }
 
 /// Start all: starts the engine when it is not running, then every service
-/// the sites need ([`fleet::needed`]: MySQL, each site's PHP line, Nginx),
-/// in the registry's order. A service that fails is reported after the
-/// others were started. Nothing elevates.
+/// the sites need ([`fleet::needed`]: MySQL, Valkey, Mailpit, each site's
+/// PHP line and phpMyAdmin's, Nginx; each only when installed), in the
+/// registry's order. A service that fails is reported after the others were
+/// started. Nothing elevates.
 #[tauri::command]
 async fn services_start_all(engine: tauri::State<'_, Engine>) -> Result<StatusInfo, ErrorBody> {
     let _gate = engine.gate.lock().await;
@@ -337,7 +338,11 @@ async fn start_services(paths: &Paths, listed: Option<Vec<ServiceId>>) -> Result
             .into_iter()
             .filter(|id| listed.contains(id))
             .collect(),
-        None => fleet::needed(&ck_core::site::load(paths)?, &registered),
+        None => fleet::needed(
+            &ck_core::site::load(paths)?,
+            &registered,
+            fleet::phpmyadmin_installed(paths)?,
+        ),
     };
     let mut failed = Vec::new();
     for id in wanted {
@@ -429,7 +434,8 @@ fn failures(
 /// 1. Resolves an update an interrupted run left (`restart::recover_pending`)
 ///    before the engine starts: with no engine running, a rollback happens
 ///    with it stopped, and the engine never starts on a half-done update.
-/// 2. Keeps the newest installed Nginx and MySQL (`restart::keep_newest`):
+/// 2. Keeps the newest installed Nginx, MySQL, Valkey, Mailpit and
+///    phpMyAdmin (`restart::keep_newest`):
 ///    a slot whose newest allowed version is not selected switches to it
 ///    through the Update action's check, then versions older than each
 ///    selection are removed, never a newer one. A slot whose service is
@@ -460,7 +466,7 @@ async fn engine_boot(paths: &Paths, login: bool) -> Result<(), Error> {
         newest
             .problems
             .iter()
-            .map(|error| format!("keeping the newest Nginx and MySQL: {error}")),
+            .map(|error| format!("keeping the newest runtime versions: {error}")),
     );
     if let Err(error) = client::ensure(paths).await {
         problems.push(error.to_string());
@@ -531,11 +537,12 @@ fn runtime_installed() -> Result<Vec<InstalledInfo>, ErrorBody> {
 }
 
 /// Installs a version from the signed catalog (`ck install`): the compiled
-/// trust and catalog URL only, exactly like the CLI. With no version, Nginx
-/// and MySQL get the newest the catalog offers; PHP needs one. A second
-/// Nginx or MySQL, or a second patch of a PHP line, is refused ("update it
-/// instead"). An install that fills an empty slot stops the engine, installs
-/// and puts the engine back; anything else leaves it alone.
+/// trust and catalog URL only, exactly like the CLI. With no version, Nginx,
+/// MySQL, Valkey, Mailpit, phpMyAdmin and Composer get the newest the
+/// catalog offers; PHP needs one. A second version of a service, or a
+/// second patch of a PHP line, is refused ("update it instead"). An install
+/// that fills an empty slot stops the engine, installs and puts the engine
+/// back; anything else (Composer included) leaves it alone.
 #[tauri::command]
 async fn runtime_install(
     engine: tauri::State<'_, Engine>,
@@ -573,6 +580,10 @@ async fn runtime_install(
 /// the engine stops, the new version is installed and selected, and it is
 /// kept only when its service reaches Running on it — then the old version
 /// is removed. Otherwise the old version comes back and the error says why.
+///
+/// A tool (Composer) is brought to the newest catalog version instead
+/// (`RuntimeService::update_tool`), with the engine left alone; the
+/// version reported is the one installed.
 #[tauri::command]
 async fn runtime_update(
     engine: tauri::State<'_, Engine>,
@@ -581,11 +592,29 @@ async fn runtime_update(
 ) -> Result<RuntimeChange, ErrorBody> {
     let _gate = engine.gate.lock().await;
     let paths = current_paths()?;
+    if ck_core::runtime::is_tool(&name) {
+        let task_name = name.clone();
+        let newest = run_engine(move || async move {
+            let trust = Trust::release()?;
+            let transport = HttpTransport::new(&TransportPolicy::current(paths.profile));
+            let service = RuntimeService::new(&paths, &trust, &transport, catalog_url()?)?;
+            let (newest, _removed) = service.update_tool(&task_name, SystemTime::now)?;
+            Ok(newest.to_string())
+        })
+        .await?;
+        return Ok(RuntimeChange {
+            name,
+            version: newest,
+            outcome: "selected",
+        });
+    }
     let (task_name, task_version) = (name.clone(), version.clone());
     let kept = run_engine(move || async move {
         if !runtime::has_version_slots(&task_name) {
             return Err(Error::Internal(
-                "updates are available only for PHP, Nginx and MySQL on Linux and macOS".to_owned(),
+                "updates are available only for PHP, Nginx, MySQL, Valkey, Mailpit, phpMyAdmin \
+                 and Composer on Linux and macOS"
+                    .to_owned(),
             ));
         }
         let trust = Trust::release()?;
@@ -1053,6 +1082,97 @@ fn site_open(app: tauri::AppHandle, slug: String) -> Result<String, ErrorBody> {
         .open_url(&url, None::<&str>)
         .map_err(|error| body(&Error::Internal(format!("cannot open {url}: {error}"))))?;
     Ok(url)
+}
+
+/// Mailpit's inbox: its web UI on the fixed loopback port.
+fn mail_inbox_url() -> String {
+    format!("http://127.0.0.1:{}/", ck_core::ports::MAIL_UI)
+}
+
+/// Opens Mailpit's inbox in the default browser. The window sends nothing,
+/// so only [`mail_inbox_url`] can be opened.
+#[tauri::command]
+fn open_mail_inbox(app: tauri::AppHandle) -> Result<(), ErrorBody> {
+    let url = mail_inbox_url();
+    app.opener()
+        .open_url(&url, None::<&str>)
+        .map_err(|error| body(&Error::Internal(format!("cannot open {url}: {error}"))))
+}
+
+/// phpMyAdmin: Nginx's localhost server on the fixed web port (HTTP only).
+fn phpmyadmin_url() -> String {
+    format!("http://localhost:{}/", ck_core::ports::WEB)
+}
+
+/// The services phpMyAdmin needs, among `registered`, in the registry's
+/// order: MySQL, the newest PHP line (the one Nginx passes phpMyAdmin to,
+/// as `fleet::needed` names it) and Nginx.
+fn phpmyadmin_services(registered: &[ServiceId]) -> Vec<ServiceId> {
+    fleet::needed(&[], registered, true)
+        .into_iter()
+        .filter(|id| matches!(id.as_str(), "mysql" | "nginx") || id.as_str().starts_with("php-"))
+        .collect()
+}
+
+/// What phpMyAdmin needs that `wanted` (from [`phpmyadmin_services`]) lacks
+/// because it is not installed, in words for the message.
+fn phpmyadmin_missing(wanted: &[ServiceId]) -> Vec<&'static str> {
+    let has = |found: fn(&str) -> bool| wanted.iter().any(|id| found(id.as_str()));
+    [
+        (has(|id| id == "mysql"), "MySQL"),
+        (has(|id| id.starts_with("php-")), "a PHP line"),
+        (has(|id| id == "nginx"), "Nginx"),
+    ]
+    .into_iter()
+    .filter_map(|(present, what)| (!present).then_some(what))
+    .collect()
+}
+
+/// Open phpMyAdmin: starts the engine when needed and whichever of MySQL,
+/// the newest PHP line and Nginx is stopped (Start all's path), then opens
+/// [`phpmyadmin_url`] in the default browser, only once they all run. The
+/// window sends nothing, so no other address can be opened. Nothing
+/// elevates.
+#[tauri::command]
+async fn open_phpmyadmin(
+    app: tauri::AppHandle,
+    engine: tauri::State<'_, Engine>,
+) -> Result<(), ErrorBody> {
+    let _gate = engine.gate.lock().await;
+    let paths = current_paths()?;
+    start_phpmyadmin(&paths).await.map_err(|e| body(&e))?;
+    let url = phpmyadmin_url();
+    app.opener()
+        .open_url(&url, None::<&str>)
+        .map_err(|error| body(&Error::Internal(format!("cannot open {url}: {error}"))))
+}
+
+/// The starts behind [`open_phpmyadmin`]. Refused before any service
+/// starts when phpMyAdmin or one of the services it needs is not installed
+/// (the engine itself may have started, to list what it registers).
+async fn start_phpmyadmin(paths: &Paths) -> Result<(), Error> {
+    if !fleet::phpmyadmin_installed(paths)? {
+        return Err(Error::Internal(
+            "phpMyAdmin is not installed; install it first".to_owned(),
+        ));
+    }
+    let registered: Vec<ServiceId> = client::ensure(paths)
+        .await?
+        .status()
+        .await?
+        .services
+        .into_iter()
+        .map(|status| status.id)
+        .collect();
+    let wanted = phpmyadmin_services(&registered);
+    let missing = phpmyadmin_missing(&wanted);
+    if !missing.is_empty() {
+        return Err(Error::Internal(format!(
+            "phpMyAdmin needs {} installed",
+            missing.join(", ")
+        )));
+    }
+    start_services(paths, Some(wanted)).await
 }
 
 /// Opens the site's folder in the file manager. The folder comes from the
@@ -1843,6 +1963,8 @@ pub fn run() -> tauri::Result<()> {
             site_open,
             site_open_folder,
             site_open_terminal,
+            open_mail_inbox,
+            open_phpmyadmin,
             site_line,
             site_set_dirs,
             site_set_https,
@@ -1965,6 +2087,36 @@ mod tests {
             Some(PathBuf::from("/c"))
         );
         assert_eq!(trust_apply_arg(args(&["--ca", "c"])), None);
+    }
+
+    /// Open inbox goes only to Mailpit's web UI on loopback (D20).
+    #[test]
+    fn the_inbox_is_mailpits_loopback_ui() {
+        assert_eq!(
+            mail_inbox_url(),
+            format!("http://127.0.0.1:{}/", ck_core::ports::MAIL_UI)
+        );
+    }
+
+    /// Open phpMyAdmin goes only to Nginx's localhost server, and starts
+    /// exactly MySQL, the newest PHP line and Nginx, naming what is missing.
+    #[test]
+    fn phpmyadmin_opens_localhost_after_its_three_services() {
+        assert_eq!(
+            phpmyadmin_url(),
+            format!("http://localhost:{}/", ck_core::ports::WEB)
+        );
+        let ids = |list: &[&str]| -> Vec<ServiceId> {
+            list.iter().map(|id| ServiceId::new(*id).unwrap()).collect()
+        };
+        let registered = ids(&[
+            "mysql", "valkey", "mailpit", "php-8-4", "php-8-10", "php-8-5", "nginx",
+        ]);
+        let wanted = phpmyadmin_services(&registered);
+        assert_eq!(wanted, ids(&["mysql", "php-8-10", "nginx"]));
+        assert!(phpmyadmin_missing(&wanted).is_empty());
+        let wanted = phpmyadmin_services(&ids(&["valkey", "nginx"]));
+        assert_eq!(phpmyadmin_missing(&wanted), ["MySQL", "a PHP line"]);
     }
 
     /// Open terminal looks only in absolute `PATH` folders, for an

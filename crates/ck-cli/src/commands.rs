@@ -644,11 +644,12 @@ pub fn trust_remove(paths: Paths, json: bool) -> Result<()> {
 }
 
 /// `ck install`: the compiled trust and catalog URL only. With no version,
-/// Nginx and MySQL install the newest the catalog offers this computer; PHP
-/// and the rest are refused in `ck_core::runtime`, which names the fix.
+/// Nginx, MySQL, Valkey, Mailpit, phpMyAdmin and Composer install the newest
+/// the catalog offers this computer; PHP and the rest are refused in
+/// `ck_core::runtime`, which names the fix.
 /// An install that fills an empty slot runs with the engine stopped and
-/// puts it back; a version already present (or a refused second one)
-/// leaves the engine alone.
+/// puts it back; a version already present, a refused second one or a
+/// tool (Composer) leaves the engine alone.
 #[cfg(feature = "net")]
 pub async fn install(
     paths: &Paths,
@@ -684,22 +685,49 @@ pub async fn install(
 /// `ck update`: the compiled trust and catalog URL only. The engine stops,
 /// the new version is installed and selected, and it is kept only when its
 /// service starts on it; otherwise the old version comes back.
+///
+/// A tool takes no version: the newest the catalog offers is installed and
+/// the older ones are removed (`RuntimeService::update_tool`), with the
+/// engine left alone.
 #[cfg(feature = "net")]
 pub async fn update(
     paths: &Paths,
     transport: &dyn Transport,
     name: &str,
-    version: &str,
+    version: Option<&str>,
     json: bool,
 ) -> Result<()> {
-    if !runtime::has_version_slots(name) {
-        return Err(ck_core::Error::Internal(
-            "updates are available only for PHP, Nginx and MySQL on Linux and macOS".to_owned(),
-        ));
-    }
+    let tool = ck_core::runtime::is_tool(name);
+    let version = match (tool, version) {
+        (true, None) => None,
+        (true, Some(_)) => {
+            return Err(ck_core::Error::Internal(format!(
+                "{name} updates to the newest version the catalog offers; run `ck update {name}` \
+                 with no version"
+            )));
+        }
+        (false, None) => {
+            return Err(ck_core::Error::Internal(format!(
+                "name the version, as in `ck update {name} <version>`"
+            )));
+        }
+        (false, Some(_)) if !runtime::has_version_slots(name) => {
+            return Err(ck_core::Error::Internal(
+                "updates are available only for PHP, Nginx, MySQL, Valkey, Mailpit, phpMyAdmin \
+                 and Composer on Linux and macOS"
+                    .to_owned(),
+            ));
+        }
+        (false, Some(version)) => Some(version),
+    };
     let trust = Trust::release()?;
     let url = compiled_catalog_url()?;
     let service = RuntimeService::new(paths, &trust, transport, url)?;
+    let Some(version) = version else {
+        // A tool: no service runs it, so the engine is left alone.
+        let (newest, _removed) = service.update_tool(name, SystemTime::now)?;
+        return print_runtime_change(name, newest.as_str(), "selected", json);
+    };
     let mut session = live(paths);
     let outcome = restart::update_in_place(
         &mut session,
@@ -983,4 +1011,35 @@ pub fn installed(paths: &Paths, json: bool) -> Result<()> {
         return output::print_ok(body);
     }
     output::print_line(&output::installed_lines(&body))
+}
+
+/// `ck composer [args…]`: Composer on the current folder's PHP line
+/// (`ck_core::composer::command`). On Unix this process becomes PHP, so
+/// Composer owns the terminal, its signals and its exit code; returning at
+/// all means the program could not be started.
+pub fn composer(paths: &Paths, args: &[std::ffi::OsString]) -> Result<()> {
+    let cwd =
+        std::env::current_dir().map_err(|e| ck_core::Error::os("read the current folder", e))?;
+    let command = ck_core::composer::command(paths, &cwd, args)?;
+    exec_composer(&command)
+}
+
+#[cfg(unix)]
+fn exec_composer(command: &ck_core::composer::ComposerCommand) -> Result<()> {
+    use std::os::unix::process::CommandExt as _;
+
+    let error = std::process::Command::new(&command.program)
+        .args(&command.args)
+        .exec();
+    Err(ck_core::Error::os("run Composer", error))
+}
+
+/// `composer::command` already refuses off Unix; this only keeps the
+/// program from ever being started there.
+#[cfg(not(unix))]
+fn exec_composer(command: &ck_core::composer::ComposerCommand) -> Result<()> {
+    Err(ck_core::Error::Internal(format!(
+        "`ck composer` (PHP {}) is available on Linux only this round",
+        command.line
+    )))
 }

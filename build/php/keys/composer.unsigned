@@ -1,0 +1,10 @@
+# Composer's signatures are not checked: see README.md in this folder.
+#
+# Each Composer release on GitHub carries composer.phar.asc, but the key
+# that makes it is not published on a channel we could confirm.
+# The pin is cross-checked instead against the SHA-256 digest GitHub
+# records for the release asset (the release is marked immutable), read
+# from https://api.github.com/repos/composer/composer/releases/tags/<version>.
+# Replace this file with composer.gpg and composer.fingerprints once the
+# owner approves a source for the key.
+No Composer signing key is published on a channel we could confirm.

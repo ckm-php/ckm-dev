@@ -10,11 +10,16 @@
 //!
 //! - **Nginx** stops with `SIGQUIT` on Unix, sent to the verified master.
 //!   Windows retains the `nginx -s quit` adapter for its future runtime.
-//! - **MySQL** stops through `mysqladmin shutdown` and is the one
-//!   protected service (D20): a stop that times out returns `stop_failed`
-//!   and leaves the database running, so the manager never kills it.
+//! - **MySQL** stops through `mysqladmin shutdown` and is protected
+//!   (D20): a stop that times out returns `stop_failed` and leaves the
+//!   database running, so the manager never kills it.
 //! - **PHP-FPM** stops with `SIGQUIT` and is Unix only: PHP-FPM is not
 //!   built on Windows, so there is no Windows stop command to invent.
+//! - **Valkey** stops with `SIGTERM`, which saves its snapshot first, and
+//!   is protected like MySQL because it holds data. Unix only.
+//! - **Mailpit** stops with `SIGTERM` and is not protected. It listens on
+//!   two ports: SMTP is the primary one, the web inbox an extra one. Unix
+//!   only.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -29,6 +34,7 @@ use crate::ports;
 #[cfg(unix)]
 use crate::service::spec::StopSignal;
 use crate::service::spec::{ServiceId, ServiceSpec, StopMethod};
+use crate::service::supervise::RestartPolicy;
 
 /// How long Nginx may take to accept connections, and to stop after
 /// `nginx -s quit`. The master answers and quits at once.
@@ -48,6 +54,16 @@ const PHP_FPM_READY_TIMEOUT: Duration = Duration::from_secs(15);
 /// manager kills a pool that ignores the signal after this.
 #[cfg(unix)]
 const PHP_FPM_STOP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long Valkey may take to accept connections, and to stop after
+/// `SIGTERM`: the stop writes the whole snapshot to disk first.
+#[cfg(unix)]
+const VALKEY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long Mailpit may take to accept connections on both ports, and to
+/// stop after `SIGTERM`.
+#[cfg(unix)]
+const MAILPIT_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// The Nginx service of the runtime at `root` (`runtimes/nginx/<version>`):
 /// the master reads the generated `nginx.conf` and listens on the web port
@@ -86,10 +102,12 @@ pub fn nginx(paths: &Paths, root: &Path) -> Result<ServiceSpec> {
         args,
         env: Vec::new(),
         port: ports::WEB,
+        extra_ports: Vec::new(),
         stop,
         protected: false,
         ready_timeout: NGINX_TIMEOUT,
         stop_timeout: NGINX_TIMEOUT,
+        restart: RestartPolicy::PRODUCTION,
     })
 }
 
@@ -113,6 +131,7 @@ pub fn mysql(paths: &Paths, root: &Path) -> Result<ServiceSpec> {
         args: vec![defaults.clone()],
         env: Vec::new(),
         port: ports::MYSQL,
+        extra_ports: Vec::new(),
         stop: StopMethod::Command {
             program: bin(root, "mysqladmin"),
             args: vec![defaults, "-u".into(), "root".into(), "shutdown".into()],
@@ -120,6 +139,7 @@ pub fn mysql(paths: &Paths, root: &Path) -> Result<ServiceSpec> {
         protected: true,
         ready_timeout: MYSQL_TIMEOUT,
         stop_timeout: MYSQL_TIMEOUT,
+        restart: RestartPolicy::PRODUCTION,
     })
 }
 
@@ -152,10 +172,75 @@ pub fn php_fpm(paths: &Paths, line: &str, root: &Path) -> Result<ServiceSpec> {
         ],
         env: Vec::new(),
         port,
+        extra_ports: Vec::new(),
         stop: StopMethod::Signal(StopSignal::Quit),
         protected: false,
         ready_timeout: PHP_FPM_READY_TIMEOUT,
         stop_timeout: PHP_FPM_STOP_TIMEOUT,
+        restart: RestartPolicy::PRODUCTION,
+    })
+}
+
+/// The Valkey service of the runtime at `root` (`runtimes/valkey/<version>`):
+/// `valkey-server` reads the generated `valkey.conf`, which holds the
+/// loopback address, the fixed port (D15) and the data folder outside
+/// `runtimes/`. Protected (D20): it holds data, so the manager never kills
+/// it; `SIGTERM` saves the snapshot before it exits.
+#[cfg(unix)]
+pub fn valkey(paths: &Paths, root: &Path) -> Result<ServiceSpec> {
+    Ok(ServiceSpec {
+        id: ServiceId::new("valkey")?,
+        program: bin(root, "valkey-server"),
+        args: vec![config::valkey_conf_path(paths).into_os_string()],
+        env: Vec::new(),
+        port: ports::VALKEY,
+        extra_ports: Vec::new(),
+        stop: StopMethod::Signal(StopSignal::Term),
+        protected: true,
+        ready_timeout: VALKEY_TIMEOUT,
+        stop_timeout: VALKEY_TIMEOUT,
+        restart: RestartPolicy::PRODUCTION,
+    })
+}
+
+/// The Mailpit service of the runtime at `root` (`runtimes/mailpit/<version>`)
+/// on the fixed SMTP and inbox ports (D15).
+#[cfg(unix)]
+pub fn mailpit(paths: &Paths, root: &Path) -> Result<ServiceSpec> {
+    mailpit_on(paths, root, ports::MAIL_SMTP, ports::MAIL_UI)
+}
+
+/// [`mailpit`] on the given ports, which a test picks free. Mailpit has no
+/// config file: everything is an argument, both addresses loopback only
+/// (D20), the message store in `<data>/db/mailpit`. It accepts any SMTP
+/// login, so an app configured with a user and password still delivers,
+/// and it makes no version check.
+#[cfg(unix)]
+pub(crate) fn mailpit_on(paths: &Paths, root: &Path, smtp: u16, ui: u16) -> Result<ServiceSpec> {
+    let address = |port: u16| OsString::from(format!("127.0.0.1:{port}"));
+    Ok(ServiceSpec {
+        id: ServiceId::new("mailpit")?,
+        program: config::mailpit_program(root),
+        args: vec![
+            "--listen".into(),
+            address(ui),
+            "--smtp".into(),
+            address(smtp),
+            "--database".into(),
+            paths.mailpit_data_dir().join("mailpit.db").into_os_string(),
+            "--smtp-auth-accept-any".into(),
+            "--smtp-auth-allow-insecure".into(),
+            "--smtp-disable-rdns".into(),
+            "--disable-version-check".into(),
+        ],
+        env: Vec::new(),
+        port: smtp,
+        extra_ports: vec![ui],
+        stop: StopMethod::Signal(StopSignal::Term),
+        protected: false,
+        ready_timeout: MAILPIT_TIMEOUT,
+        stop_timeout: MAILPIT_TIMEOUT,
+        restart: RestartPolicy::PRODUCTION,
     })
 }
 
@@ -297,6 +382,73 @@ mod tests {
             assert_eq!(arg(&spec, index), want);
         }
         assert_eq!(spec.stop, StopMethod::Signal(StopSignal::Quit));
+        spec.validate().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn valkey_runs_the_generated_conf_protected_and_stops_by_sigterm() {
+        let paths = fixture();
+        let root = paths.data.join("runtimes").join("valkey").join("9.2.2-ck1");
+        let spec = valkey(&paths, &root).unwrap();
+
+        assert_eq!(spec.id.as_str(), "valkey");
+        assert_eq!(spec.program, root.join("bin").join("valkey-server"));
+        assert_eq!(
+            spec.args,
+            [config::valkey_conf_path(&paths).into_os_string()]
+        );
+        assert_eq!(spec.port, ports::VALKEY);
+        assert!(spec.extra_ports.is_empty());
+        assert!(spec.protected, "the manager must never kill a data store");
+        assert_eq!(spec.stop, StopMethod::Signal(StopSignal::Term));
+        assert_eq!(spec.stop_timeout, Duration::from_secs(30));
+        spec.validate().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mailpit_takes_loopback_addresses_and_its_store_as_arguments() {
+        let paths = fixture();
+        let root = paths
+            .data
+            .join("runtimes")
+            .join("mailpit")
+            .join("1.35.1-ck1");
+        let spec = mailpit(&paths, &root).unwrap();
+
+        assert_eq!(spec.id.as_str(), "mailpit");
+        assert_eq!(spec.program, root.join("bin").join("mailpit"));
+        let database = paths
+            .data
+            .join("db")
+            .join("mailpit")
+            .join("mailpit.db")
+            .to_string_lossy()
+            .into_owned();
+        let ui = format!("127.0.0.1:{}", ports::MAIL_UI);
+        let smtp = format!("127.0.0.1:{}", ports::MAIL_SMTP);
+        let want = [
+            "--listen",
+            &ui,
+            "--smtp",
+            &smtp,
+            "--database",
+            &database,
+            "--smtp-auth-accept-any",
+            "--smtp-auth-allow-insecure",
+            "--smtp-disable-rdns",
+            "--disable-version-check",
+        ];
+        assert_eq!(spec.args.len(), want.len());
+        for (index, want) in want.into_iter().enumerate() {
+            assert_eq!(arg(&spec, index), want);
+        }
+        // SMTP is the primary port; readiness waits for the inbox too.
+        assert_eq!(spec.port, ports::MAIL_SMTP);
+        assert_eq!(spec.extra_ports, [ports::MAIL_UI]);
+        assert!(!spec.protected);
+        assert_eq!(spec.stop, StopMethod::Signal(StopSignal::Term));
         spec.validate().unwrap();
     }
 

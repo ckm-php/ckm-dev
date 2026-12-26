@@ -1,0 +1,1 @@
+Adds the redis extension (phpredis 6.4.0), on by default, so apps can use Redis (Valkey) with REDIS_CLIENT=phpredis.

@@ -65,13 +65,21 @@ const OS_HOME_VAR: &str = "HOME";
 #[cfg(windows)]
 const OS_HOME_VAR: &str = "USERPROFILE";
 
-/// Fails with `port_in_use` when something already holds `127.0.0.1:port`.
-/// The port is never changed.
-pub(super) async fn check_port(spec: &ServiceSpec) -> Result<()> {
-    let address = loopback(spec.port);
+/// Fails with `port_in_use`, naming the port, when something already holds
+/// `127.0.0.1` on the spec's port or any of its extra ports. A port is never
+/// changed.
+pub(super) async fn check_ports(spec: &ServiceSpec) -> Result<()> {
+    for port in spec.ports() {
+        check_port(spec, port).await?;
+    }
+    Ok(())
+}
+
+async fn check_port(spec: &ServiceSpec, port: u16) -> Result<()> {
+    let address = loopback(port);
     let in_use = || Error::PortInUse {
         service: spec.id.to_string(),
-        port: spec.port,
+        port,
     };
     match std::net::TcpListener::bind(address) {
         Ok(listener) => drop(listener),
@@ -79,7 +87,7 @@ pub(super) async fn check_port(spec: &ServiceSpec) -> Result<()> {
         Err(error) => {
             return Err(Error::StartFailed {
                 service: spec.id.to_string(),
-                reason: format!("cannot check port {}: {error}", spec.port),
+                reason: format!("cannot check port {port}: {error}"),
             });
         }
     }
@@ -492,16 +500,26 @@ pub(super) struct ChildLink {
     exit: watch::Receiver<Option<String>>,
 }
 
+/// How an owned child exited.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Exit {
+    /// The exit status in words, for errors and the log.
+    pub(super) description: String,
+    /// Exit code 0. A non-zero code, a signal, or a status that could not be
+    /// read is not a success, so restart on crash may act on it.
+    pub(super) success: bool,
+}
+
 /// Starts the task that owns and watches `spawned` from now on.
 ///
-/// After group cleanup (Unix) and reaping, the task calls `on_exit` with a
-/// description, then publishes it to every [`ChildLink`]. On shutdown the
+/// After group cleanup (Unix) and reaping, the task calls `on_exit` with the
+/// exit, then publishes its description to every [`ChildLink`]. On shutdown the
 /// Unix child can outlive the watcher and be adopted later; on Windows an
 /// unprotected service's kill-on-close Job ends it, while a protected one
 /// survives.
 pub(super) fn start_watcher(
     spawned: Spawned,
-    on_exit: impl FnOnce(&str) + Send + 'static,
+    on_exit: impl FnOnce(&Exit) + Send + 'static,
 ) -> ChildLink {
     watch_child(
         spawned,
@@ -513,7 +531,7 @@ pub(super) fn start_watcher(
 
 fn watch_child(
     spawned: Spawned,
-    on_exit: impl FnOnce(&str) + Send + 'static,
+    on_exit: impl FnOnce(&Exit) + Send + 'static,
     #[cfg(unix)] read_owner: impl Fn(Pid) -> io::Result<Option<Owner>> + Send + 'static,
 ) -> ChildLink {
     let (actions, requests) = mpsc::channel(1);
@@ -533,7 +551,7 @@ async fn run_watcher(
     mut spawned: Spawned,
     mut requests: mpsc::Receiver<ActionRequest>,
     exit: watch::Sender<Option<String>>,
-    on_exit: impl FnOnce(&str) + Send + 'static,
+    on_exit: impl FnOnce(&Exit) + Send + 'static,
     #[cfg(unix)] read_owner: impl Fn(Pid) -> io::Result<Option<Owner>>,
 ) {
     #[cfg(unix)]
@@ -554,15 +572,21 @@ async fn run_watcher(
             }
         }
     };
-    let description = match status {
-        Ok(status) => status.to_string(),
-        Err(error) => format!("its exit status could not be read: {error}"),
+    let ended = match status {
+        Ok(status) => Exit {
+            description: status.to_string(),
+            success: status.success(),
+        },
+        Err(error) => Exit {
+            description: format!("its exit status could not be read: {error}"),
+            success: false,
+        },
     };
     // On Windows this closes the Job. An unprotected service's kill-on-close
     // Job ends anything left inside it; a protected service's survives.
     drop(spawned);
-    on_exit(&description);
-    exit.send_replace(Some(description));
+    on_exit(&ended);
+    exit.send_replace(Some(ended.description));
 }
 
 #[cfg(unix)]
@@ -704,25 +728,34 @@ pub(super) enum Readiness {
     Ready,
     /// The child exited; how.
     Exited(String),
-    TimedOut,
+    /// This port still refused connections at the deadline.
+    TimedOut(u16),
 }
 
-/// Tries a loopback connect every [`READY_POLL_INTERVAL`] while the child is
-/// alive, up to the spec's `ready_timeout`.
+/// Tries a loopback connect to each port not yet ready every
+/// [`READY_POLL_INTERVAL`] while the child is alive, up to the spec's
+/// `ready_timeout`. Ready once the port and every extra port have accepted.
 pub(super) async fn wait_ready(spec: &ServiceSpec, link: &ChildLink) -> Readiness {
     let mut exit = link.exit.clone();
     let deadline = Instant::now().checked_add(spec.ready_timeout);
-    let address = loopback(spec.port);
+    let mut waiting: Vec<u16> = spec.ports().collect();
     loop {
         let exited = exit.borrow_and_update().clone();
         if let Some(description) = exited {
             return Readiness::Exited(description);
         }
-        if connects(address).await {
-            return Readiness::Ready;
+        let mut still_waiting = Vec::with_capacity(waiting.len());
+        for port in waiting {
+            if !connects(loopback(port)).await {
+                still_waiting.push(port);
+            }
         }
+        waiting = still_waiting;
+        let Some(&port) = waiting.first() else {
+            return Readiness::Ready;
+        };
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            return Readiness::TimedOut;
+            return Readiness::TimedOut(port);
         }
         tokio::select! {
             () = time::sleep(READY_POLL_INTERVAL) => {}
@@ -948,6 +981,7 @@ mod tests {
             args: vec![],
             env: vec![],
             port: listener.local_addr().unwrap().port(),
+            extra_ports: vec![],
             stop: StopMethod::Command {
                 program: "/usr/bin/true".into(),
                 args: vec![],
@@ -955,6 +989,7 @@ mod tests {
             protected: false,
             ready_timeout: DEFAULT_READY_TIMEOUT,
             stop_timeout: Duration::from_millis(100),
+            restart: crate::service::supervise::RestartPolicy::PRODUCTION,
         };
         let child = {
             let _spawns = crate::test_support::spawn_guard();
@@ -999,6 +1034,58 @@ mod tests {
         assert!(link.wait_exit(KILL_WAIT).await);
         halt(&spec, &paths, &handle).await.unwrap();
         assert!(!paths.service_log(&spec.id).exists());
+    }
+
+    #[tokio::test]
+    async fn readiness_waits_for_the_port_and_every_extra_port() {
+        let primary = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let extra = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let extra_port = extra.local_addr().unwrap().port();
+        let closed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let child = {
+            let _spawns = crate::test_support::spawn_guard();
+            Command::new("/bin/sleep")
+                .arg("30")
+                .process_group(0)
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap()
+        };
+        let pid = child.id().unwrap();
+        let spawned = Spawned {
+            child,
+            pid,
+            protected: false,
+        };
+        let link = watch_child(spawned, |_| {}, unix::process_owner);
+        let spec = |extra_ports: Vec<u16>| ServiceSpec {
+            id: ServiceId::new("mail").unwrap(),
+            program: "/bin/sleep".into(),
+            args: vec![],
+            env: vec![],
+            port: primary.local_addr().unwrap().port(),
+            extra_ports,
+            stop: StopMethod::Signal(StopSignal::Term),
+            protected: false,
+            ready_timeout: Duration::from_millis(300),
+            stop_timeout: Duration::from_secs(1),
+            restart: crate::service::supervise::RestartPolicy::PRODUCTION,
+        };
+
+        let ready = wait_ready(&spec(vec![extra_port]), &link).await;
+        assert!(matches!(ready, Readiness::Ready), "{ready:?}");
+        let waiting = wait_ready(&spec(vec![extra_port, closed]), &link).await;
+        assert!(
+            matches!(waiting, Readiness::TimedOut(port) if port == closed),
+            "{waiting:?}"
+        );
+
+        assert_eq!(link.act(Action::Kill).await.unwrap(), Reached::Sent);
+        assert!(link.wait_exit(KILL_WAIT).await);
     }
 
     #[tokio::test]

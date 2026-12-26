@@ -1,0 +1,10 @@
+# Fingerprint allow-list for phpmyadmin: see README.md in this folder.
+#
+# Keyring: the release manager's key alone, exported from
+# https://files.phpmyadmin.net/phpmyadmin.keyring (downloaded 2026-12-25),
+# which also holds older and other signers' keys that are not pinned here.
+# Cross-checked on 2026-12-25 against "Verifying phpMyAdmin releases" in
+# https://docs.phpmyadmin.net/en/latest/setup.html, which names this key as
+# the release manager's since January 2016; it signed 5.2.3.
+
+3D06 A59E CE73 0EB7 1B51  1C17 CE75 2F17 8259 BD92  # Isaac Bennetch <bennetch@gmail.com>

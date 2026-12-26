@@ -1,11 +1,11 @@
 # shellcheck shell=bash
 # Relocation: turns PHP's install prefix into the archive tree
 # $(ck_php_root <line>) that build/php/README.md describes, and keeps the
-# library licences the archive ships. Sourced by build.sh after php.sh and
-# audit.sh.
+# library licences the archive ships. Sourced by build.sh after php.sh,
+# pecl.sh and audit.sh.
 #
 # - bin/php, bin/php-fpm, bin/php-cgi, and ext/<name>.so from PHP's
-#   extension folder.
+#   extension folder, which also holds pecl.sh's out-of-tree extensions.
 # - lib/<soname>: exactly the libraries from the stack that bin/ and ext/
 #   need, followed transitively, copied as real files under the name they
 #   are linked by. A library that is neither in the stack nor an allowed
@@ -16,16 +16,18 @@
 #   @loader_path/../lib (bin, ext) or @loader_path (lib), then an ad-hoc
 #   signature, since changing a load command breaks the old one.
 # - etc/php.ini-{development,production}, etc/ssl/cert.pem, licenses/
-#   (with PHP's README.REDIST.BINS), ck-runtime.json (with the runner
-#   image); mode 0755 for folders and object files, 0644 for the rest.
+#   (with PHP's README.REDIST.BINS and each out-of-tree extension's source
+#   licence), ck-runtime.json (with the runner image and the out-of-tree
+#   extensions' sources); mode 0755 for folders and object files, 0644 for
+#   the rest.
 #
 # Call the functions as plain commands, never in an `if`, `&&` or `||`.
 
 if [ -n "${CK_RELOCATE_SH_LOADED:-}" ]; then
   return 0
 fi
-if [ -z "${CK_PHP_SH_LOADED:-}" ] || [ -z "${CK_AUDIT_SH_LOADED:-}" ]; then
-  echo "ck-build: error: source php.sh and audit.sh before relocate.sh" >&2
+if [ -z "${CK_PHP_SH_LOADED:-}" ] || [ -z "${CK_PECL_SH_LOADED:-}" ] || [ -z "${CK_AUDIT_SH_LOADED:-}" ]; then
+  echo "ck-build: error: source php.sh, pecl.sh and audit.sh before relocate.sh" >&2
   exit 1
 fi
 CK_RELOCATE_SH_LOADED=1
@@ -198,9 +200,10 @@ ck_relocate_macos() {
 # ck_php_licenses <root>: licenses/php/ (PHP's LICENSE, README.REDIST.BINS
 # with the notices of the code PHP bundles into its binaries, and the
 # licences of that code, flattened to one folder), licenses/<library>/ for
-# each linked library, licenses/cacert/NOTICE.
+# each linked library, licenses/<source>/LICENSE for each out-of-tree
+# extension's source, licenses/cacert/NOTICE.
 ck_php_licenses() {
-  local root=$1 src list rel name version dest saved
+  local root=$1 src list rel name version dest saved dir
   src=$(ck_php_src_dir "$CK_PHP_LINE")
   dest="$root/licenses/php"
   ck_run mkdir -p "$dest"
@@ -231,6 +234,12 @@ ck_php_licenses() {
     done
     [ -n "$(ls -A "$root/licenses/$name")" ] || ck_die "relocate: $saved is empty"
   done <<<"$CK_PHP_STACK_PINS"
+
+  while IFS=$'\t' read -r _ name _ _ _ _ dir; do
+    [ -n "$name" ] || continue
+    ck_run mkdir -p "$root/licenses/$name"
+    ck_run cp "$dir/LICENSE" "$root/licenses/$name/LICENSE"
+  done <<<"$CK_PECL_BUILT"
 
   ck_run mkdir -p "$root/licenses/cacert"
   printf '%s\n' \
@@ -283,6 +292,7 @@ ck_php_runtime_json() {
   local root=$1 os cpu toolchain baseline name version sha license sep='' cacert_sha runner
   local s_release s_php s_line s_os s_cpu s_api s_tool s_src l_builtin l_default l_optional l_patches
   local s_name s_version s_license s_sha libs='' s_ca_version s_ca_sha s_ca_license s_runner
+  local ext commit s_ext s_commit sources='' sep_sources=''
   os=$(ck_os)
   cpu=$(ck_cpu)
   toolchain=$("$CC" --version) || ck_die "relocate: $CC --version failed"
@@ -319,6 +329,18 @@ ck_php_runtime_json() {
     {\"name\": $s_name, \"version\": $s_version, \"license\": $s_license, \"source_sha256\": $s_sha}"
     sep=,
   done <<<"$CK_PHP_STACK_PINS"
+  while IFS=$'\t' read -r ext name version license sha commit _; do
+    [ -n "$ext" ] || continue
+    s_ext=$(ck_json_str "$ext") || exit 1
+    s_name=$(ck_json_str "$name") || exit 1
+    s_version=$(ck_json_str "$version") || exit 1
+    s_license=$(ck_json_str "$license") || exit 1
+    s_sha=$(ck_json_str "$sha") || exit 1
+    s_commit=$(ck_json_str "$commit") || exit 1
+    sources="$sources$sep_sources
+    {\"extension\": $s_ext, \"name\": $s_name, \"version\": $s_version, \"license\": $s_license, \"source_sha256\": $s_sha, \"commit\": $s_commit}"
+    sep_sources=,
+  done <<<"$CK_PECL_BUILT"
   cat >"$root/ck-runtime.json" <<EOF
 {
   "schema": 1,
@@ -339,6 +361,8 @@ ck_php_runtime_json() {
     "optional": $l_optional
   },
   "libraries": [$libs
+  ],
+  "extension_sources": [$sources
   ],
   "ca_bundle": {"version": $s_ca_version, "license": $s_ca_license, "sha256": $s_ca_sha},
   "baseline": $baseline,

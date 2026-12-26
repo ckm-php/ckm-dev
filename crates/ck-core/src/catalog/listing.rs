@@ -45,7 +45,8 @@ pub struct AvailableRuntime {
     /// This exact version is on disk.
     pub installed: bool,
     /// This is the version the runtime runs: the selected patch of its PHP
-    /// line, or the selected Nginx/MySQL version.
+    /// line, the selected version of a single slot (Nginx, MySQL, Valkey,
+    /// Mailpit, phpMyAdmin), or a tool's newest installed version.
     pub selected: bool,
 }
 
@@ -220,8 +221,8 @@ fn entries(catalog: &Catalog) -> Vec<Entry> {
 }
 
 /// The newest version of `name` the catalog offers this computer, the row
-/// the Runtimes listing shows first: what `ck install nginx` and `ck install
-/// mysql` install when no version is named (round 25).
+/// the Runtimes listing shows first: what `ck install nginx` (or `mysql`,
+/// `valkey`, `mailpit`) installs when no version is named.
 pub(crate) fn newest(catalog: &Catalog, name: &RuntimeName) -> Option<RuntimeVersion> {
     entries(catalog)
         .into_iter()
@@ -255,9 +256,10 @@ fn newest_first(a: &RuntimeVersion, b: &RuntimeVersion) -> Ordering {
 }
 
 /// Updates mirror `ck update`'s own rules ([`runtime::update_allowed`]): a
-/// newer exact patch of the same PHP line, a newer MySQL of the same line
-/// (8.4 stays 8.4, round 25), or any newer Nginx. Only the selected installed
-/// version of a runtime is the thing that would change, so only it is
+/// newer exact patch of the same PHP line, a newer MySQL or Valkey of the
+/// same line (8.4 stays 8.4, 9.2 stays 9.2), or any newer Nginx, Mailpit,
+/// phpMyAdmin or tool (Composer). Only the selected installed version of a
+/// runtime (a tool's newest) is the thing that would change, so only it is
 /// offered, and an unparseable version never is (update refuses those).
 /// Every version the same rules allow is one of the update's changes.
 fn updates_of(installed: &[(InstalledRuntime, bool)], entries: &[Entry]) -> Vec<Update> {
@@ -267,7 +269,10 @@ fn updates_of(installed: &[(InstalledRuntime, bool)], entries: &[Entry]) -> Vec<
         .collect();
     let mut updates = Vec::new();
     for (runtime, selected) in installed {
-        if !*selected || !matches!(runtime.name.as_str(), "php" | "nginx" | "mysql") {
+        let slotted = runtime.name.as_str() == "php"
+            || runtime::SINGLE_SLOTS.contains(&runtime.name.as_str())
+            || runtime::TOOLS.contains(&runtime.name.as_str());
+        if !*selected || !slotted {
             continue;
         }
         let Some(current) = PatchVersion::parse(runtime.version.as_str()) else {
@@ -593,25 +598,84 @@ mod tests {
     // Selections and update notices are Linux/macOS only (D26).
     #[cfg(unix)]
     #[test]
-    fn a_mysql_update_stays_within_its_line() {
+    fn a_mysql_or_valkey_update_stays_within_its_line_and_the_others_take_any_newer() {
         let here = Platform::current().expect("a v1 computer");
         let fixture = Fixture::new(json!([
             runtime_for(here, "mysql", "8.4.13-ck1", b"old"),
             runtime_for(here, "mysql", "8.4.14-ck1", b"patch"),
             runtime_for(here, "mysql", "9.1.0-ck1", b"next line"),
+            runtime_for(here, "valkey", "9.2.2-ck1", b"old"),
+            runtime_for(here, "valkey", "9.2.3-ck1", b"patch"),
+            runtime_for(here, "valkey", "9.3.0-ck1", b"next line"),
+            runtime_for(here, "mailpit", "1.35.1-ck1", b"old"),
+            runtime_for(here, "mailpit", "1.36.0-ck1", b"next line"),
+            runtime_for(here, "phpmyadmin", "5.2.3-ck1", b"old"),
+            runtime_for(here, "phpmyadmin", "6.0.0-ck1", b"next line"),
+            runtime_for(here, "composer", "2.11.0-ck1", b"installed"),
+            runtime_for(here, "composer", "2.11.4-ck1", b"newest"),
         ]));
         fixture.install_folder("mysql", "8.4.13-ck1");
+        fixture.install_folder("valkey", "9.2.2-ck1");
+        fixture.install_folder("mailpit", "1.35.1-ck1");
+        fixture.install_folder("phpmyadmin", "5.2.3-ck1");
+        // A tool runs its newest installed version, so the update is
+        // offered from 2.11.0, not from the older 2.10.0.
+        fixture.install_folder("composer", "2.10.0-ck1");
+        fixture.install_folder("composer", "2.11.0-ck1");
+        let listing = fixture.listing(NOW);
+        let selected: Vec<&str> = listing
+            .runtimes
+            .iter()
+            .filter(|row| row.name.as_str() == "composer" && row.selected)
+            .map(|row| row.version.as_str())
+            .collect();
+        assert_eq!(selected, ["2.11.0-ck1"]);
+        // In the installed order, which sorts by name.
         assert_eq!(
-            fixture.listing(NOW).updates,
-            [Update {
-                name: name("mysql"),
-                installed: version("8.4.13-ck1"),
-                newest: version("8.4.14-ck1"),
-                newest_installed: false,
-                kind: UpdateKind::Upstream,
-                // The next line is never a change of this one.
-                changes: vec![change("8.4.14-ck1", "8.4.14", 1, None)],
-            }]
+            listing.updates,
+            [
+                Update {
+                    name: name("composer"),
+                    installed: version("2.11.0-ck1"),
+                    newest: version("2.11.4-ck1"),
+                    newest_installed: false,
+                    kind: UpdateKind::Upstream,
+                    changes: vec![change("2.11.4-ck1", "2.11.4", 1, None)],
+                },
+                Update {
+                    name: name("mailpit"),
+                    installed: version("1.35.1-ck1"),
+                    newest: version("1.36.0-ck1"),
+                    newest_installed: false,
+                    kind: UpdateKind::Upstream,
+                    changes: vec![change("1.36.0-ck1", "1.36.0", 1, None)],
+                },
+                Update {
+                    name: name("mysql"),
+                    installed: version("8.4.13-ck1"),
+                    newest: version("8.4.14-ck1"),
+                    newest_installed: false,
+                    kind: UpdateKind::Upstream,
+                    // The next line is never a change of this one.
+                    changes: vec![change("8.4.14-ck1", "8.4.14", 1, None)],
+                },
+                Update {
+                    name: name("phpmyadmin"),
+                    installed: version("5.2.3-ck1"),
+                    newest: version("6.0.0-ck1"),
+                    newest_installed: false,
+                    kind: UpdateKind::Upstream,
+                    changes: vec![change("6.0.0-ck1", "6.0.0", 1, None)],
+                },
+                Update {
+                    name: name("valkey"),
+                    installed: version("9.2.2-ck1"),
+                    newest: version("9.2.3-ck1"),
+                    newest_installed: false,
+                    kind: UpdateKind::Upstream,
+                    changes: vec![change("9.2.3-ck1", "9.2.3", 1, None)],
+                },
+            ]
         );
         // The newest in the catalog is still what a version-less install
         // picks: a first MySQL is not an update.

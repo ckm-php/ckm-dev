@@ -5,7 +5,8 @@
 #   ./release.sh desktop [--release]         build and install-test the deb;
 #                                            --release also checks its draft
 #   ./release.sh php <line> [--build-only]   one PHP line (such as 8.5)
-#   ./release.sh nginx | mysql [--build-only]
+#   ./release.sh nginx | mysql | valkey | mailpit | composer | phpmyadmin
+#                                            [--build-only]
 #   ./release.sh re-sign                     the same runtime set, next sequence
 #   ./release.sh withdraw <name> <version> [--last]   the set without it
 #   ./release.sh restore <name> <version>    a withdrawn version back
@@ -67,6 +68,9 @@ WAIT_CHECK=60
 # list a dispatched run.
 PUBLISH_RESTART_WINDOW=600
 
+# The runtime jobs: each builds, publishes and catalogs one runtime release.
+RUNTIME_KIND_RE='^(php|nginx|mysql|valkey|mailpit|composer|phpmyadmin)$'
+
 RUNTIME_PHASES='new ready build-dispatched build-failed candidate-ready publish-dispatched publish-failed published catalog-pinned catalog-prepared catalog-signed catalog-uploaded check-dispatched check-failed done'
 CATALOG_PHASES='new catalog-pinned catalog-prepared catalog-signed catalog-uploaded check-dispatched check-failed done'
 DESKTOP_PHASES='new ready build-dispatched build-failed built done'
@@ -96,6 +100,9 @@ JOB='' KIND='' LINE='' MODE='' BUILD_ONLY=false
 RELEASE=false LAST=false CATALOG_ONLY=false TARGET_NAME='' TARGET_VERSION=''
 STATE_FILE='' WORK='' LOCK_FILE='' DRAFT_CHECKED=false
 TITLE='' BUILD_WORKFLOW='' PUBLISH_WORKFLOW='' BUILD_BUDGET=0 VERSION_RE=''
+# The `name` input of the shared repack workflows; empty for a runtime with
+# its own build and publish pair.
+REPACK_NAME=''
 # A runtime job's active platforms (<os>-<cpu>, one per line), read in main.
 PLATFORMS=''
 
@@ -186,10 +193,10 @@ job_command() {
 
 runtime_version_re() { # <name>
   case $1 in
-    php | nginx) printf '%s\n' '^[0-9]+\.[0-9]+\.[0-9]+-ck[1-9][0-9]*$' ;;
+    php | nginx | valkey | mailpit | composer | phpmyadmin) printf '%s\n' '^[0-9]+\.[0-9]+\.[0-9]+-ck[1-9][0-9]*$' ;;
     # MySQL's versions have four numbers.
     mysql) printf '%s\n' '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+-ck[1-9][0-9]*$' ;;
-    *) die "not a runtime name: ${1:-none} (php, nginx or mysql)" ;;
+    *) die "not a runtime name: ${1:-none} (php, nginx, mysql, valkey, mailpit, composer or phpmyadmin)" ;;
   esac
 }
 
@@ -220,6 +227,29 @@ configure_job() {
       TITLE=MySQL BUILD_WORKFLOW=mysql-build.yml PUBLISH_WORKFLOW=mysql-publish.yml
       BUILD_BUDGET=$WAIT_RUNTIME_BUILD
       VERSION_RE=$(runtime_version_re mysql)
+      ;;
+    valkey)
+      TITLE=Valkey BUILD_WORKFLOW=valkey-build.yml PUBLISH_WORKFLOW=valkey-publish.yml
+      BUILD_BUDGET=$WAIT_RUNTIME_BUILD
+      VERSION_RE=$(runtime_version_re valkey)
+      ;;
+    mailpit)
+      TITLE=Mailpit BUILD_WORKFLOW=repack-build.yml PUBLISH_WORKFLOW=repack-publish.yml
+      REPACK_NAME=mailpit
+      BUILD_BUDGET=$WAIT_RUNTIME_BUILD
+      VERSION_RE=$(runtime_version_re mailpit)
+      ;;
+    composer)
+      TITLE=Composer BUILD_WORKFLOW=repack-build.yml PUBLISH_WORKFLOW=repack-publish.yml
+      REPACK_NAME=composer
+      BUILD_BUDGET=$WAIT_RUNTIME_BUILD
+      VERSION_RE=$(runtime_version_re composer)
+      ;;
+    phpmyadmin)
+      TITLE=phpMyAdmin BUILD_WORKFLOW=repack-build.yml PUBLISH_WORKFLOW=repack-publish.yml
+      REPACK_NAME=phpmyadmin
+      BUILD_BUDGET=$WAIT_RUNTIME_BUILD
+      VERSION_RE=$(runtime_version_re phpmyadmin)
       ;;
     re-sign | withdraw | restore | desktop) ;;
     *) die "unknown job kind: $KIND" ;;
@@ -406,7 +436,7 @@ acquire_marker() {
     owner=$(cat -- "$MARKER") || die "cannot read $MARKER"
   fi
   if [[ -n $owner && $owner != "$JOB" ]]; then
-    [[ $owner =~ ^(php-[0-9]+\.[0-9]+|nginx|mysql|catalog-op)$ ]] || die "$MARKER names no known job: $owner"
+    [[ $owner =~ ^(php-[0-9]+\.[0-9]+|nginx|mysql|valkey|mailpit|composer|phpmyadmin|catalog-op)$ ]] || die "$MARKER names no known job: $owner"
     phase=$(phase_of "$owner")
     case $phase in
       catalog-pinned | catalog-prepared | catalog-signed)
@@ -812,6 +842,9 @@ fetch_releases() { # <new tag or ''> <tag>...
       php-*) signer='php-publish.yml' ;;
       nginx-*) signer='nginx-publish.yml' ;;
       mysql-*) signer='mysql-publish.yml' ;;
+      valkey-*) signer='valkey-publish.yml' ;;
+      # The shared repack pair publishes every repacked runtime.
+      mailpit-* | composer-* | phpmyadmin-*) signer='repack-publish.yml' ;;
       *) die "unknown runtime in the catalog: $t" ;;
     esac
     gh release download "$t" -R "$REPO" -D "$dir/$t" >&2 || die "cannot download release $t"
@@ -1009,7 +1042,7 @@ check_restore() {
   for file in "$JOBS_DIR"/*.json; do
     [[ -f $file ]] || continue
     owner=$(jq -r --arg tag "$tag" \
-      'if (.kind | IN("php", "nginx", "mysql")) and .tag == $tag and .phase != "done" then .job else "" end' \
+      'if (.kind | IN("php", "nginx", "mysql", "valkey", "mailpit", "composer", "phpmyadmin")) and .tag == $tag and .phase != "done" then .job else "" end' \
       "$file") || die "cannot read $file"
     [[ -z $owner ]] || die "job $owner is still releasing $tag; finish it with its own command instead of a restore"
   done
@@ -1195,7 +1228,7 @@ EOF
     job=$(jq -r '.job // ""' "$file") || die "cannot read $file"
     kind=$(jq -r '.kind // ""' "$file") || die "cannot read $file"
     phase=$(jq -r '.phase // ""' "$file") || die "cannot read $file"
-    if [[ $job == "$JOB" || ! $kind =~ ^(php|nginx|mysql)$ ]]; then
+    if [[ $job == "$JOB" || ! $kind =~ $RUNTIME_KIND_RE ]]; then
       continue
     fi
     case $phase in
@@ -1297,6 +1330,8 @@ step_dispatch_build() {
     if [[ $KIND == php ]]; then
       oses=$(dispatch_oses)
       dispatch_run build "$BUILD_WORKFLOW" "$commit" -f clean=true -f lines="$LINE" -f oses="$oses"
+    elif [[ -n $REPACK_NAME ]]; then
+      dispatch_run build "$BUILD_WORKFLOW" "$commit" -f name="$REPACK_NAME"
     else
       dispatch_run build "$BUILD_WORKFLOW" "$commit"
     fi
@@ -1359,7 +1394,11 @@ step_dispatch_publish() {
     hashes=$(field candidate_hashes)
     note "publishing build run $build_run at $commit; candidate hashes:"
     note "$hashes"
-    dispatch_run publish "$PUBLISH_WORKFLOW" "$commit" -f run_id="$build_run" -f commit="$commit"
+    if [[ -n $REPACK_NAME ]]; then
+      dispatch_run publish "$PUBLISH_WORKFLOW" "$commit" -f name="$REPACK_NAME" -f run_id="$build_run" -f commit="$commit"
+    else
+      dispatch_run publish "$PUBLISH_WORKFLOW" "$commit" -f run_id="$build_run" -f commit="$commit"
+    fi
     run=$(field publish_run_id)
   fi
   set_fields phase publish-dispatched
@@ -2016,7 +2055,8 @@ jobs:
                   the same, and check the draft release v<version> it makes;
                   you publish the draft (this command never does)
   php <line>      build, publish and catalog one PHP line (such as 8.5)
-  nginx | mysql   build, publish and catalog the version in build/<name>/version
+  nginx | mysql | valkey | mailpit | composer | phpmyadmin
+                  build, publish and catalog the version in build/<name>/version
   re-sign         sign the same runtime set at the next sequence
   withdraw <name> <version> [--last]
                   sign the next sequence without that version; its release
@@ -2112,7 +2152,7 @@ main() {
       [[ $LINE =~ ^[0-9]+\.[0-9]+$ ]] || die "not a PHP line: $LINE (such as 8.5)"
       KIND=php JOB="php-$LINE"
       ;;
-    nginx | mysql) KIND=$command JOB=$command ;;
+    nginx | mysql | valkey | mailpit | composer | phpmyadmin) KIND=$command JOB=$command ;;
     desktop) KIND=desktop JOB=desktop ;;
     re-sign) KIND=re-sign JOB=catalog-op ;;
     withdraw | restore)
@@ -2141,7 +2181,7 @@ main() {
   for arg in "$@"; do
     case $arg in
       --build-only)
-        [[ $KIND =~ ^(php|nginx|mysql)$ ]] || die '--build-only is for runtime jobs'
+        [[ $KIND =~ $RUNTIME_KIND_RE ]] || die '--build-only is for runtime jobs'
         BUILD_ONLY=true
         ;;
       --release)
@@ -2167,7 +2207,7 @@ main() {
   # A missing or broken catalog/platforms.json refuses every job here, before
   # anything is read from GitHub or dispatched.
   bash build/platforms.sh active >/dev/null || die 'cannot read catalog/platforms.json (build/platforms.sh active)'
-  if [[ $KIND =~ ^(php|nginx|mysql)$ ]]; then
+  if [[ $KIND =~ $RUNTIME_KIND_RE ]]; then
     PLATFORMS=$(runtime_platforms "$KIND")
   fi
   configure_job

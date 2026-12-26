@@ -34,9 +34,10 @@ pub const MANIFEST_SCHEMA: u32 = 1;
 
 /// The only hosts a pinned URL may name. Hosts compare exactly, never by
 /// suffix. GitHub's redirect to its asset host is the fetcher's concern; the
-/// lock records only the first URL. The five sources added 2026-11-28 are
-/// approved for CI and pin refresh only: the app continues to download
-/// runtime assets solely from verified GitHub Releases.
+/// lock records only the first URL. The five sources added 2026-11-28, and
+/// phpMyAdmin's download host (2026-12-25), are approved for CI and pin
+/// refresh only: the app continues to download runtime assets solely from
+/// verified GitHub Releases.
 pub const APPROVED_HOSTS: &[&str] = &[
     "www.php.net",
     "github.com",
@@ -53,6 +54,7 @@ pub const APPROVED_HOSTS: &[&str] = &[
     "dev.mysql.com",
     "repo.mysql.com",
     "deb.debian.org",
+    "files.phpmyadmin.net",
 ];
 
 /// The lock entry name of the PHP source itself.
@@ -853,6 +855,19 @@ mod tests {
                 false,
             ),
             (
+                "phpMyAdmin's download host",
+                |l| {
+                    l["entries"][0]["url"] =
+                        json!("https://files.phpmyadmin.net/phpMyAdmin/5.2.3/a.tar.xz")
+                },
+                true,
+            ),
+            (
+                "a phpMyAdmin host that is not its download host",
+                |l| l["entries"][0]["url"] = json!("https://www.phpmyadmin.net/a.tar.xz"),
+                false,
+            ),
+            (
                 "port",
                 |l| l["entries"][0]["url"] = json!("https://github.com:8443/a.tar.gz"),
                 false,
@@ -1081,5 +1096,14 @@ mod tests {
             .map(|line| line.line.as_str())
             .collect();
         assert_eq!(lines, ["7.4", "8.2", "8.3", "8.4", "8.5"]);
+        // build/php/pecl.sh reads the phpredis source from the stack's pins.
+        for stack in inputs.manifest.stacks.keys() {
+            let entries = inputs.stack_entries(*stack).unwrap();
+            let phpredis = entries
+                .iter()
+                .filter(|entry| entry.name.as_str() == "phpredis")
+                .count();
+            assert_eq!(phpredis, 1, "stack {}", stack.as_str());
+        }
     }
 }

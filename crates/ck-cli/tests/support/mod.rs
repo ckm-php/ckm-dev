@@ -114,6 +114,7 @@ pub fn dummy(id: &str, port: u16) -> DevService {
         protected: false,
         ready_timeout_ms: 10_000,
         stop_timeout_ms: 5_000,
+        restart: None,
     }
 }
 
@@ -363,6 +364,14 @@ impl TestProfile {
             );
             thread::sleep(POLL_INTERVAL);
         }
+    }
+
+    /// What the supervisors this test ran wrote to their log, in order.
+    pub fn supervisor_log(&self) -> String {
+        self.supervisor_outputs
+            .iter()
+            .map(|output| fs::read_to_string(output).unwrap_or_default())
+            .collect()
     }
 
     /// Kills the supervisor this test runs, as a crash would: `SIGKILL` on

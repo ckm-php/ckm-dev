@@ -5,7 +5,8 @@
 #
 # The configure flags come from the line's extension classes in
 # catalog/php-lines.json (`ck-release lock line`): builtin is compiled in,
-# default and optional are built `=shared`. --disable-all starts from
+# default and optional are built `=shared` (except the out-of-tree ones,
+# which pecl.sh builds after PHP). --disable-all starts from
 # nothing, so no extension is built that the manifest does not name, and
 # --enable-option-checking=fatal stops on a flag the line's configure does
 # not know.
@@ -150,6 +151,10 @@ ck_php_ext_flag() {
       else
         echo "--with-iconv${shared:+=shared}"
       fi
+      ;;
+    redis)
+      # Not in PHP's source: pecl.sh builds it after PHP, so no flag here.
+      [ -n "$shared" ] || ck_die "php: redis is built shared only"
       ;;
     mysqli | pdo_mysql)
       [ -n "$shared" ] || ck_die "php: $name is built shared only"

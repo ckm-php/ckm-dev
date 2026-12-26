@@ -866,7 +866,7 @@ pub fn check_target(paths: &Paths, line: &str) -> Result<Option<PhpCheckTarget>>
         .collect();
     Ok(Some(PhpCheckTarget {
         ini: config::php_ini_path(paths, line),
-        php: php.root.join("bin").join("php"),
+        php: config::php_program(&php.root),
         extensions,
     }))
 }

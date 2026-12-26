@@ -28,6 +28,10 @@ export interface ServiceInfo {
   port: number;
   since: string | null;
   protected: boolean;
+  /** How often restart on crash started it again since the user last started or stopped it. */
+  restarts?: number;
+  /** When the restart on crash that waits is due (RFC 3339), or null when none waits. */
+  restart_at?: string | null;
 }
 
 /**
@@ -265,7 +269,7 @@ export type PortState = 'free' | 'ck' | 'other' | 'unknown';
 
 /** One port the engine needs and who holds it. */
 export interface PortInfo {
-  /** `HTTP`, `HTTPS` or `MySQL`. */
+  /** `HTTP`, `HTTPS`, `MySQL`, `Valkey`, `Mailpit SMTP` or `Mailpit inbox`. */
   label: string;
   port: number;
   state: PortState;
@@ -400,10 +404,10 @@ export type ServiceSettingsInfo =
   | { name: 'mysql'; settings: MysqlSettings; defaults: MysqlSettings };
 
 /**
- * A config the viewer shows: `php-ini:<line>`, `php-fpm:<line>`, `nginx` or `mysql`. Never a
- * path, and never phpMyAdmin's config.
+ * A config the viewer shows: `php-ini:<line>`, `php-fpm:<line>`, `nginx`, `mysql` or `valkey`.
+ * Never a path, and never phpMyAdmin's config.
  */
-export type ConfigId = `php-ini:${string}` | `php-fpm:${string}` | 'nginx' | 'mysql';
+export type ConfigId = `php-ini:${string}` | `php-fpm:${string}` | 'nginx' | 'mysql' | 'valkey';
 
 export interface ConfigText {
   id: string;
@@ -420,7 +424,10 @@ export interface Bridge {
   appInfo(): Promise<AppInfo>;
   paths(): Promise<PathsInfo>;
   status(): Promise<StatusInfo>;
-  /** Starts the engine if needed, then what the sites need (MySQL, their PHP lines, Nginx). */
+  /**
+   * Starts the engine if needed, then what the sites need (MySQL, Valkey, Mailpit, their PHP lines,
+   * Nginx; each only when installed).
+   */
   startAll(): Promise<StatusInfo>;
   /** Stops every running service, Nginx first; the engine itself keeps running. */
   stopAll(): Promise<StatusInfo>;
@@ -434,11 +441,15 @@ export interface Bridge {
   /** Refreshes the signed catalog from the network and returns its list. */
   refreshCatalog(): Promise<CatalogListing>;
   /**
-   * Installs a version; null installs the newest Nginx or MySQL. A second Nginx or MySQL, or a
-   * second patch of a PHP line, is refused ("update it instead"). The engine is restored after.
+   * Installs a version; null installs the newest Nginx, MySQL, Valkey, Mailpit, phpMyAdmin or
+   * Composer. A second version of a service, or a second patch of a PHP line, is refused ("update
+   * it instead"). The engine is restored after; Composer's install leaves it alone.
    */
   installRuntime(name: string, version: string | null): Promise<InstallResult>;
-  /** Replaces the slot's version, keeping it only when its service starts; else rolls back. */
+  /**
+   * Replaces the slot's version, keeping it only when its service starts; else rolls back. Composer
+   * moves to the newest catalog version (the one returned) with the engine left alone.
+   */
   updateRuntime(name: string, version: string): Promise<RuntimeChange>;
   uninstallRuntime(name: string, version: string): Promise<RuntimeChange>;
   /** Restarts the engine and puts back the running services (`ck apply`). */
@@ -504,8 +515,16 @@ export interface Bridge {
   saveSettings(settings: Settings): Promise<Settings>;
   /** Writes or removes the login entry; returns the new state. */
   setStartAtLogin(enabled: boolean): Promise<boolean>;
-  /** The HTTP, HTTPS and MySQL ports and who holds each. */
+  /** The ports the services need (HTTP, HTTPS, MySQL, Valkey, Mailpit) and who holds each. */
   checkPorts(): Promise<PortInfo[]>;
+  /** Opens Mailpit's inbox (its fixed loopback address) in the default browser. */
+  openMailInbox(): Promise<void>;
+  /**
+   * Starts the engine and whichever of MySQL, the newest PHP line and Nginx is stopped, then opens
+   * phpMyAdmin (`http://localhost:8900/`) in the default browser. Refused, naming what is missing,
+   * when phpMyAdmin or one of those is not installed. The window sends no address.
+   */
+  openPhpMyAdmin(): Promise<void>;
   /** Opens the data folder in the file manager. */
   openDataFolder(): Promise<void>;
   /** The notice of this app start's one version check; null when there is none. */

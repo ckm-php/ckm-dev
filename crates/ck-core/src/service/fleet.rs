@@ -3,30 +3,63 @@
 
 use std::collections::HashSet;
 
+use crate::Result;
 use crate::config;
+use crate::install;
+use crate::paths::Paths;
 use crate::ports;
 use crate::service::spec::ServiceId;
 use crate::site::Site;
 
-/// The services to start for `sites`: MySQL, the `php-<line>` service of
-/// each site's line, and Nginx, kept only when `registered` has them (a
-/// runtime that is not installed registers no service). The result follows
-/// `registered`'s order, which is the registry's start order: the database
-/// first, then the PHP lines, then the front door.
+/// The services to start for `sites`: MySQL, Valkey, Mailpit, the
+/// `php-<line>` service of each site's line, and Nginx, kept only when
+/// `registered` has them (a runtime that is not installed registers no
+/// service). While `phpmyadmin` is installed, the newest registered PHP
+/// line starts too, because Nginx serves phpMyAdmin on it. The result
+/// follows `registered`'s order, which is the registry's start order: the
+/// database and the other backing services first, then the PHP lines, then
+/// the front door.
 ///
 /// Pure: no disk, no supervisor. A site whose line has no fixed FPM port
 /// (D15) cannot have a service and adds nothing.
-pub fn needed(sites: &[Site], registered: &[ServiceId]) -> Vec<ServiceId> {
-    let lines: HashSet<ServiceId> = sites
+pub fn needed(sites: &[Site], registered: &[ServiceId], phpmyadmin: bool) -> Vec<ServiceId> {
+    let mut lines: HashSet<ServiceId> = sites
         .iter()
         .filter(|site| ports::php_fpm(&site.php_line).is_some())
         .map(|site| config::fpm_service_id(&site.php_line))
         .collect();
+    if phpmyadmin && let Some(newest) = newest_line(registered) {
+        lines.insert(newest.clone());
+    }
     registered
         .iter()
-        .filter(|id| matches!(id.as_str(), "mysql" | "nginx") || lines.contains(*id))
+        .filter(|id| {
+            matches!(id.as_str(), "mysql" | "valkey" | "mailpit" | "nginx") || lines.contains(*id)
+        })
         .cloned()
         .collect()
+}
+
+/// Whether a phpMyAdmin is installed, for [`needed`].
+pub fn phpmyadmin_installed(paths: &Paths) -> Result<bool> {
+    Ok(install::installed(paths)?
+        .iter()
+        .any(|runtime| runtime.name.as_str() == "phpmyadmin"))
+}
+
+/// The registered `php-<major>-<minor>` service of the newest line,
+/// compared as numbers: the line Nginx's localhost server passes
+/// phpMyAdmin to (`config::render_nginx` takes the newest installed line,
+/// and the registry registers one service per installed line).
+fn newest_line(registered: &[ServiceId]) -> Option<&ServiceId> {
+    registered
+        .iter()
+        .filter_map(|id| {
+            let (major, minor) = id.as_str().strip_prefix("php-")?.split_once('-')?;
+            Some(((major.parse::<u32>().ok()?, minor.parse::<u32>().ok()?), id))
+        })
+        .max_by_key(|(line, _)| *line)
+        .map(|(_, id)| id)
 }
 
 #[cfg(test)]
@@ -58,17 +91,54 @@ mod tests {
         let registered = ids(&["mysql", "php-8-3", "php-8-4", "php-8-5", "nginx", "dummy"]);
         let sites = [site("a", "8.5"), site("b", "8.3"), site("c", "8.5")];
         assert_eq!(
-            needed(&sites, &registered),
+            needed(&sites, &registered, false),
             ids(&["mysql", "php-8-3", "php-8-5", "nginx"])
         );
 
         // A site's line that is not installed has no registered service.
         let registered = ids(&["php-8-4", "nginx"]);
-        assert_eq!(needed(&sites, &registered), ids(&["nginx"]));
+        assert_eq!(needed(&sites, &registered, false), ids(&["nginx"]));
 
-        // No sites still serves phpMyAdmin: the database and the front door.
+        // No sites: the database and the front door.
         let registered = ids(&["mysql", "php-8-5", "nginx"]);
-        assert_eq!(needed(&[], &registered), ids(&["mysql", "nginx"]));
-        assert!(needed(&sites, &[]).is_empty());
+        assert_eq!(needed(&[], &registered, false), ids(&["mysql", "nginx"]));
+        assert!(needed(&sites, &[], true).is_empty());
+
+        // Once installed, Valkey and Mailpit start with the database, whether
+        // or not a site uses them.
+        let registered = ids(&[
+            "mysql", "valkey", "mailpit", "php-8-4", "php-8-5", "nginx", "dummy",
+        ]);
+        assert_eq!(
+            needed(&sites, &registered, false),
+            ids(&["mysql", "valkey", "mailpit", "php-8-5", "nginx"])
+        );
+        assert_eq!(
+            needed(&[], &registered, false),
+            ids(&["mysql", "valkey", "mailpit", "nginx"])
+        );
+    }
+
+    /// An installed phpMyAdmin adds the newest registered line, compared as
+    /// numbers (8.10 is newer than 8.9), whether or not a site uses it; it
+    /// adds nothing while no PHP line is registered.
+    #[test]
+    fn phpmyadmin_adds_the_newest_line_only_while_installed() {
+        let registered = ids(&["mysql", "php-8-3", "php-8-9", "php-8-10", "nginx"]);
+        let sites = [site("a", "8.3")];
+        assert_eq!(
+            needed(&sites, &registered, true),
+            ids(&["mysql", "php-8-3", "php-8-10", "nginx"])
+        );
+        assert_eq!(
+            needed(&sites, &registered, false),
+            ids(&["mysql", "php-8-3", "nginx"])
+        );
+        assert_eq!(
+            needed(&[], &registered, true),
+            ids(&["mysql", "php-8-10", "nginx"])
+        );
+        let registered = ids(&["mysql", "nginx"]);
+        assert_eq!(needed(&[], &registered, true), ids(&["mysql", "nginx"]));
     }
 }
