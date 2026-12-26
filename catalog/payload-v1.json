@@ -1,8 +1,24 @@
 {
   "schema": 1,
-  "sequence": 8,
+  "sequence": 9,
   "expires": 1806019200,
   "runtimes": [
+    {
+      "name": "composer",
+      "version": "2.11.4-ck1",
+      "license": "MIT",
+      "notes": "Composer 2.11.4, PHP's package manager, run as ck composer on your project's PHP line.",
+      "artifacts": [
+        {
+          "os": "linux",
+          "arch": "x86_64",
+          "url": "https://github.com/ckm-php/ckm-dev/releases/download/composer-2.11.4-ck1/composer-2.11.4-ck1-linux-x86_64.tar.gz",
+          "sha256": "3793daeb3bfe69b65e849116ce089dae7ba8da7a0e566848d7838438604c24c2",
+          "size": 879767,
+          "format": "tar.gz"
+        }
+      ]
+    },
     {
       "name": "mailpit",
       "version": "1.35.1-ck1",
