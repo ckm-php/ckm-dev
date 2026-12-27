@@ -5,11 +5,12 @@
 //!   is their only reader and the only writer of the lock.
 //! - [`pack`]: packs a relocated runtime folder into the archive users unpack,
 //!   and writes its [`Descriptor`].
-//! - [`payload`]: measures the downloaded release files and turns them into
-//!   the unsigned catalog payload, and reads a payload file back.
-//! - [`notes`]: the release notes files, `catalog/notes/<name>-<version>.txt`,
-//!   that `payload build --notes` puts into the payload and `notes check`
-//!   checks.
+//! - [`payload`]: measures the downloaded release files, and the app's own
+//!   release with `--app`, and turns them into the unsigned catalog payload,
+//!   and reads a payload file back.
+//! - [`notes`]: the release notes files, `catalog/notes/<name>-<version>.txt`
+//!   for a runtime and `catalog/notes/ck-dev-<X.Y.Z>.txt` for the app, that
+//!   `payload build --notes` puts into the payload and `notes check` checks.
 //! - [`assets`]: checks a payload against the downloaded release files.
 //! - [`key`]: reads the owner's signing key (Linux and macOS only, never in
 //!   CI) and reports what it is.
@@ -165,6 +166,35 @@ pub fn asset_file_name(name: &RuntimeName, version: &RuntimeVersion, platform: P
         platform.os.as_str(),
         platform.arch.as_str()
     )
+}
+
+/// The app's deb package name, as `build/deb` and `desktop-build.yml` give
+/// it. The app's release file and its notes file are named after it; no
+/// shipped crate needs the name, so it lives here.
+pub const APP_PACKAGE: &str = "ck-dev";
+
+/// The one platform the app is released for (a deb).
+pub const APP_PLATFORM: Platform = Platform {
+    os: Os::Linux,
+    arch: Arch::X86_64,
+};
+
+/// `v<version>`: the tag of the app's own release.
+pub fn app_tag(version: &str) -> String {
+    format!("v{version}")
+}
+
+/// The version in an app release tag `v<X.Y.Z>`, or `None` for any other
+/// text.
+pub fn parse_app_tag(tag: &str) -> Option<&str> {
+    tag.strip_prefix('v')
+        .filter(|version| ck_core::catalog::schema::parse_app_version(version).is_some())
+}
+
+/// `ck-dev_<version>_amd64.deb`, the desktop build's file name, for
+/// [`APP_PLATFORM`]; `None` for a platform the app has no package for.
+pub fn app_file_name(version: &str, platform: Platform) -> Option<String> {
+    (platform == APP_PLATFORM).then(|| format!("{APP_PACKAGE}_{version}_amd64.deb"))
 }
 
 pub(crate) const fn archive_suffix(format: ArchiveFormat) -> &'static str {

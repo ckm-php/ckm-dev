@@ -1,108 +1,115 @@
 import { useEffect, useState } from 'react';
-import type { AppUpdate, Bridge, CatalogUpdate, InstalledInfo, StatusInfo } from '../bridge';
+import type { AppUpdate, Bridge, SiteInfo } from '../bridge';
 import {
-  Banner,
   Button,
   Card,
   EmptyState,
+  ErrorBanner,
   ListRow,
   PageHeader,
   StatusPill,
   useToast,
 } from '../components';
 import {
-  ChevronRight,
   CircleArrowUp,
+  ExternalLink,
   Globe,
-  Package,
+  Inbox,
   Plus,
   Power,
   Server,
+  TableProperties,
+  Wrench,
 } from '../components/icons';
-import { ADD_SITE_HREF, pageHref } from '../nav';
-import { mapError } from '../state/errorMap';
-import { productOf } from '../state/runtimeGroups';
+import { ADD_SITE_HREF, pageHref, siteHref, slotHref } from '../nav';
+import { mapError, type MappedError } from '../state/errorMap';
+import { integrationState, siteLineText } from '../state/repairText';
+import { runtimeSlots, slotTitle } from '../state/runtimeGroups';
 import { servicePill } from '../state/serviceStatus';
-import { updateLabel, versionText } from '../state/versionText';
-
-/** `PHP 8.5.12 → 8.5.13`, or `Nginx 1.30.8: Update (rebuild 2)` when only our build changed. */
-function updateLine(update: CatalogUpdate): string {
-  return update.kind === 'rebuild'
-    ? `${productOf(update.name)} ${versionText(update.installed)}: ${updateLabel(update)}`
-    : `${productOf(update.name)} ${versionText(update.installed)} → ${versionText(update.newest)}`;
-}
+import { appUpdateView } from '../state/appUpdateView';
+import { versionText } from '../state/versionText';
+import { SlotActions } from './runtime/SlotActions';
+import type { RuntimePageProps } from './runtime/props';
 
 function go(href: string) {
   window.location.hash = href;
 }
 
-interface Overview {
-  installed: InstalledInfo[];
-  sites: number;
+interface DashboardProps extends RuntimePageProps {
+  /** The app's own update; null while there is none. */
+  appUpdate: AppUpdate | null;
 }
 
-interface DashboardProps {
-  bridge: Bridge;
-  status: StatusInfo | null;
-  /** The shared catalog state's update notices. */
-  updates: CatalogUpdate[];
-}
-
-export function DashboardPage({ bridge, status, updates }: DashboardProps) {
-  const [overview, setOverview] = useState<Overview | null>(null);
-  /** The app's own update notice (D33); null until the start's check found a newer release. */
-  const [notice, setNotice] = useState<AppUpdate | null>(null);
-  const toast = useToast();
-
-  // The app's one version check runs at start and may finish after this page opened, so the
-  // notice is read again with each status poll until there is one.
+/** Whether the hosts file or the local CA needs repair; false until both reads answer. */
+function useNeedsRepair(bridge: Bridge): boolean {
+  const [repair, setRepair] = useState(false);
+  // A failed read shows nothing here; Settings has the full card.
   useEffect(() => {
-    if (notice !== null) return;
-    let active = true;
-    bridge.appUpdate().then(
-      (next) => {
-        if (active && next !== null) setNotice(next);
+    let live = true;
+    Promise.all([bridge.hostsStatus(), bridge.trustStatus()]).then(
+      ([hosts, trust]) => {
+        if (live) setRepair(integrationState(hosts.status, trust) === 'needs_repair');
       },
       () => undefined,
     );
     return () => {
-      active = false;
+      live = false;
     };
-  }, [bridge, status, notice]);
+  }, [bridge]);
+  return repair;
+}
 
-  const openRelease = () => {
-    bridge
-      .openAppUpdate()
-      .catch((reason: unknown) => toast.show({ kind: 'danger', text: mapError(reason).text }));
-  };
-  const noticeBanner = notice && (
-    <Banner
-      title={`CK Dev ${notice.version} is available`}
-      actions={
-        <Button size="sm" icon={CircleArrowUp} onClick={openRelease}>
-          View the release
-        </Button>
-      }
-    >
-      <p>Download the new package from the release page and install it over this one.</p>
-    </Banner>
-  );
+/**
+ * The landing page: what needs attention (the app's update, a repair, runtime updates), the sites
+ * with Open, the services by product name, and one-click shortcuts to phpMyAdmin and the inbox.
+ */
+export function DashboardPage({
+  bridge,
+  catalog,
+  statusState,
+  actions,
+  appUpdate,
+}: DashboardProps) {
+  const toast = useToast();
+  const { status } = statusState;
+  const [sites, setSites] = useState<SiteInfo[] | null>(null);
+  const [error, setError] = useState<MappedError | null>(null);
+  const repair = useNeedsRepair(bridge);
 
   useEffect(() => {
     let active = true;
-    Promise.all([
-      bridge.installed().catch(() => [] as InstalledInfo[]),
-      bridge.sites().then(
-        (s) => s.length,
-        () => 0,
-      ),
-    ]).then(([installed, sites]) => {
-      if (active) setOverview({ installed, sites });
-    });
+    bridge.sites().then(
+      (found) => {
+        if (active) setSites(found);
+      },
+      () => {
+        if (active) setSites([]);
+      },
+    );
     return () => {
       active = false;
     };
   }, [bridge]);
+
+  const slots = runtimeSlots(catalog.listing?.runtimes ?? [], catalog.listing?.updates ?? []);
+  const updates = slots.filter((slot) => slot.action?.kind === 'update');
+  const installed = (name: string) => slots.some((slot) => slot.slot === name && slot.current);
+  const shortcuts = { phpMyAdmin: installed('phpmyadmin'), inbox: installed('mailpit') };
+  const attention = appUpdate !== null || repair || updates.length > 0;
+  const nothingYet =
+    sites !== null &&
+    sites.length === 0 &&
+    catalog.listing !== null &&
+    !slots.some((s) => s.current);
+
+  const openSite = async (slug: string) => {
+    try {
+      const url = await bridge.siteOpen(slug);
+      toast.show({ kind: 'success', text: `Opened ${url} in your browser.` });
+    } catch (reason: unknown) {
+      setError(mapError(reason));
+    }
+  };
 
   const engine = status?.supervisor;
   const header = (
@@ -116,18 +123,70 @@ export function DashboardPage({ bridge, status, updates }: DashboardProps) {
             : 'The CK Dev engine is stopped.'
       }
       actions={
-        <Button variant="primary" icon={Plus} onClick={() => go(ADD_SITE_HREF)}>
-          Add site
-        </Button>
+        !nothingYet && (
+          <Button variant="primary" icon={Plus} onClick={() => go(ADD_SITE_HREF)}>
+            Add site
+          </Button>
+        )
       }
     />
   );
 
-  if (overview && overview.installed.length === 0) {
+  const attentionCard = attention && (
+    <Card title="Attention" aria-label="Attention" flush>
+      <ul className="list">
+        {appUpdate && (
+          <ListRow
+            icon={CircleArrowUp}
+            title={appUpdateView(appUpdate).title}
+            subtitle={
+              appUpdate.phase === 'available'
+                ? 'See what is new and update on the About page.'
+                : 'Follow the update on the About page.'
+            }
+            href={pageHref('about')}
+          />
+        )}
+        {repair && (
+          <ListRow
+            icon={Wrench}
+            title="The hosts file or HTTPS needs repair"
+            subtitle="Repair it under System integration in Settings."
+            href={pageHref('settings')}
+          />
+        )}
+        {updates.map((slot) => (
+          <ListRow
+            key={slot.slot}
+            icon={CircleArrowUp}
+            title={`${slot.title} update`}
+            subtitle={
+              slot.action?.kind !== 'update' || !slot.current
+                ? undefined
+                : // A rebuild keeps the version; only our build changes.
+                  slot.action.update.kind === 'rebuild'
+                  ? `${versionText(slot.current.version)}: a new build`
+                  : `${versionText(slot.current.version)} → ${versionText(slot.action.update.newest)}`
+            }
+            trailing={
+              <SlotActions
+                slot={slot}
+                actions={actions}
+                disabled={statusState.busy}
+                variant="secondary"
+              />
+            }
+          />
+        ))}
+      </ul>
+    </Card>
+  );
+
+  if (nothingYet) {
     return (
       <>
         {header}
-        {noticeBanner}
+        {attentionCard}
         <EmptyState
           icon={Globe}
           title="Add your first site"
@@ -145,8 +204,45 @@ export function DashboardPage({ bridge, status, updates }: DashboardProps) {
   return (
     <>
       {header}
-      {noticeBanner}
-      <Card title="Services" actions={<a href={pageHref('runtimes')}>Manage</a>} flush>
+      {error && <ErrorBanner error={error} onDismiss={() => setError(null)} />}
+      {attentionCard}
+      <Card
+        title="Sites"
+        aria-label="Sites"
+        actions={<a href={pageHref('sites')}>All sites</a>}
+        flush
+      >
+        <ul className="list">
+          {sites === null && <ListRow title="Loading…" />}
+          {sites?.length === 0 && (
+            <ListRow
+              icon={Globe}
+              title="No sites yet"
+              subtitle="Add a site directory and CK Dev serves it at name.test."
+            />
+          )}
+          {sites?.map((site) => (
+            <ListRow
+              key={site.slug}
+              icon={Globe}
+              title={site.domain}
+              subtitle={siteLineText(site)}
+              href={siteHref(site.slug)}
+              trailing={
+                <Button
+                  size="sm"
+                  icon={ExternalLink}
+                  aria-label={`Open ${site.domain}`}
+                  onClick={() => void openSite(site.slug)}
+                >
+                  Open
+                </Button>
+              }
+            />
+          ))}
+        </ul>
+      </Card>
+      <Card title="Services" aria-label="Services" flush>
         <ul className="list">
           {status === null && <ListRow title="Loading…" />}
           {status && status.services.length === 0 && (
@@ -164,51 +260,33 @@ export function DashboardPage({ bridge, status, updates }: DashboardProps) {
             <ListRow
               key={service.id}
               icon={Server}
-              title={service.id}
-              subtitle={`Port ${service.port}`}
+              title={slotTitle(service.id)}
+              href={slotHref(service.id)}
               trailing={<StatusPill {...servicePill(service)} />}
             />
           ))}
         </ul>
       </Card>
-      <Card title="Overview" flush>
-        <div className="list">
-          <a className="list-row" href={pageHref('sites')}>
-            <span className="list-row-icon">
-              <Globe size={18} aria-hidden="true" />
-            </span>
-            <span className="list-row-text">
-              <span className="list-row-title">Sites</span>
-              <span className="list-row-subtitle">Projects served at name.test</span>
-            </span>
-            <span className="list-row-value">
-              {overview === null
-                ? '…'
-                : `${overview.sites} ${overview.sites === 1 ? 'site' : 'sites'}`}
-            </span>
-            <ChevronRight size={16} className="list-row-chevron" aria-hidden="true" />
-          </a>
-          <a className="list-row" href={pageHref('runtimes')}>
-            <span className="list-row-icon">
-              <Package size={18} aria-hidden="true" />
-            </span>
-            <span className="list-row-text">
-              <span className="list-row-title">Runtimes</span>
-              <span className="list-row-subtitle">
-                {updates.length === 0
-                  ? 'Everything is up to date.'
-                  : updates.map(updateLine).join(', ')}
-              </span>
-            </span>
-            {updates.length > 0 && (
-              <span className="badge">
-                {updates.length} {updates.length === 1 ? 'update' : 'updates'}
-              </span>
+      {(shortcuts.phpMyAdmin || shortcuts.inbox) && (
+        <Card title="Shortcuts" aria-label="Shortcuts">
+          <div className="dashboard-shortcuts">
+            {shortcuts.phpMyAdmin && (
+              <Button
+                icon={TableProperties}
+                disabled={statusState.busy}
+                onClick={actions.openPhpMyAdmin}
+              >
+                Open phpMyAdmin
+              </Button>
             )}
-            <ChevronRight size={16} className="list-row-chevron" aria-hidden="true" />
-          </a>
-        </div>
-      </Card>
+            {shortcuts.inbox && (
+              <Button icon={Inbox} onClick={actions.openMailInbox}>
+                Open mail inbox
+              </Button>
+            )}
+          </div>
+        </Card>
+      )}
     </>
   );
 }

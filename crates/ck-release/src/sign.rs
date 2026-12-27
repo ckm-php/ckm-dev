@@ -111,7 +111,8 @@ impl Summary {
 /// 1. The payload: read with `payload::read` (canonical form, and no field
 ///    `payload build` never writes, though the app would ignore one), every URL
 ///    exactly where `payload::check_urls` puts it under
-///    `crate::release_prefix()` with the release transport policy, and its
+///    `crate::release_prefix()` with the release transport policy (an `app`
+///    entry's deb only on the app's own `v<X.Y.Z>` release there), and its
 ///    expiry between [`MIN_LIFETIME`] and [`MAX_LIFETIME`] after `now`.
 /// 2. The sequence: at least `trust.min_sequence()`, the floor the app
 ///    refuses below. With [`Previous::Envelope`], that envelope must verify
@@ -306,9 +307,9 @@ mod tests {
     use ck_core::paths::Paths;
 
     use super::*;
-    use crate::payload::PayloadSpec;
+    use crate::payload::{AppRelease, PayloadSpec};
     use crate::test_support::TempDir;
-    use crate::{DESCRIPTOR_SCHEMA, Descriptor, asset_file_name};
+    use crate::{APP_PLATFORM, DESCRIPTOR_SCHEMA, Descriptor, asset_file_name};
 
     /// 2100-01-01T00:00:00Z: far enough ahead for `payload::assemble`, which
     /// reads the real clock. Each test picks `now` relative to it.
@@ -341,6 +342,33 @@ mod tests {
         prefix: &str,
         notes: Option<&Path>,
     ) -> PathBuf {
+        write_built(dir, sequence, prefix, notes, None)
+    }
+
+    /// [`write_payload`] with the app entry of release 0.3.0, its URL under
+    /// `prefix`, and its notes in `dir/app-notes`.
+    fn write_payload_with_app(dir: &Path, sequence: u64, prefix: &str) -> PathBuf {
+        let notes = dir.join("app-notes");
+        fs::create_dir_all(&notes).unwrap();
+        fs::write(notes.join("ck-dev-0.3.0.txt"), format!("{APP_NOTE}\n")).unwrap();
+        let app = AppRelease {
+            version: "0.3.0".to_owned(),
+            platform: APP_PLATFORM,
+            sha256: Sha256Digest::of(b"deb"),
+            size: 11_450_168,
+        };
+        write_built(dir, sequence, prefix, Some(&notes), Some(&app))
+    }
+
+    const APP_NOTE: &str = "Updates from inside the app.";
+
+    fn write_built(
+        dir: &Path,
+        sequence: u64,
+        prefix: &str,
+        notes: Option<&Path>,
+        app: Option<&AppRelease>,
+    ) -> PathBuf {
         let name = RuntimeName::new("php").unwrap();
         let version = RuntimeVersion::new("8.5.12-ck1").unwrap();
         let platform = Platform {
@@ -365,8 +393,9 @@ mod tests {
             expires: EXPIRES,
             notes,
         };
-        let built = payload::assemble(
+        let built = payload::assemble_with_app(
             &[descriptor],
+            app,
             &spec,
             &TransportPolicy::current(Profile::Standard),
         )
@@ -648,16 +677,86 @@ mod tests {
     }
 
     #[test]
+    fn an_app_entry_on_our_own_release_signs_and_reaches_the_app_and_a_foreign_one_is_refused() {
+        let temp = TempDir::new();
+        let key = new_key();
+        let trust = trusting(&key);
+        let now = days_before_expiry(90);
+        let prefix = release_prefix().unwrap();
+        let payload = write_payload_with_app(&temp.0, 1, prefix);
+        let out = temp.0.join("catalog-v1.json");
+        let request = SignRequest {
+            payload: &payload,
+            out: &out,
+            previous: Previous::First,
+        };
+        sign(&request, &key, &trust, now).unwrap();
+        verify(&out, Some(payload.as_path()), &trust, now).unwrap();
+        let catalog = accept(&TempDir::new(), &trust, &fs::read(&out).unwrap(), now).unwrap();
+        let (_, read_back) = payload::read(&payload).unwrap();
+        assert_eq!(catalog.app(), read_back.app.as_ref());
+        let app = catalog.app().unwrap();
+        assert_eq!(
+            (app.version.as_str(), app.notes.as_str()),
+            ("0.3.0", APP_NOTE)
+        );
+        assert_eq!(
+            app.artifacts[0].url,
+            format!("{prefix}v0.3.0/ck-dev_0.3.0_amd64.deb")
+        );
+
+        // The runtimes stay on our release; only the app's URL moves, to
+        // another repository (which the app's download policy allows) or to
+        // a runtime's release.
+        let moved = |name: &str, url: String| {
+            let (_, mut changed) = payload::read(&payload).unwrap();
+            changed.app.as_mut().unwrap().artifacts[0].url = url;
+            let path = temp.0.join(name);
+            payload::write(&changed, &path).unwrap();
+            path
+        };
+        let foreign = moved(
+            "foreign.json",
+            "https://github.com/someone/else/releases/download/v0.3.0/ck-dev_0.3.0_amd64.deb"
+                .to_owned(),
+        );
+        let runtime_release = moved(
+            "runtime-release.json",
+            format!("{prefix}php-8.5.12-ck1/ck-dev_0.3.0_amd64.deb"),
+        );
+        let fresh = temp.0.join("fresh.json");
+        for (case, payload) in [
+            ("another repository", &foreign),
+            ("a runtime's release", &runtime_release),
+        ] {
+            let request = SignRequest {
+                payload,
+                out: &fresh,
+                previous: Previous::First,
+            };
+            let error = sign(&request, &key, &trust, now).unwrap_err().to_string();
+            assert!(error.contains("the app entry 0.3.0"), "{case}: {error}");
+            assert!(fs::symlink_metadata(&fresh).is_err(), "{case}");
+        }
+    }
+
+    #[test]
     fn sign_and_verify_refuse_a_field_payload_build_never_writes() {
         let temp = TempDir::new();
         let key = new_key();
         let trust = trusting(&key);
         let now = days_before_expiry(90);
-        let canonical = write_payload(&temp.0, 1, release_prefix().unwrap());
+        let canonical = write_payload_with_app(&temp.0, 1, release_prefix().unwrap());
         let value: serde_json::Value =
             serde_json::from_slice(&fs::read(&canonical).unwrap()).unwrap();
         let out = temp.0.join("catalog-v1.json");
-        for at in ["", "/runtimes/0", "/runtimes/0/artifacts/0"] {
+        for at in [
+            "",
+            "/runtimes/0",
+            "/runtimes/0/artifacts/0",
+            "/app",
+            "/app/artifacts/0",
+        ] {
             let mut extended = value.clone();
             extended
                 .pointer_mut(at)
@@ -731,6 +830,7 @@ mod tests {
                     ],
                 ),
             ],
+            app: None,
         };
         let summary = Summary::new("0123456789abcdef".to_owned(), &payload);
         assert_eq!(

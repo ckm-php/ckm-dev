@@ -1,6 +1,7 @@
 // The single import point for icons. Add an icon here before using it anywhere else.
 export type { LucideIcon as IconType } from 'lucide-react';
 export {
+  BookOpen,
   Boxes,
   ChevronLeft,
   ChevronRight,
@@ -14,9 +15,11 @@ export {
   DatabaseZap,
   Download,
   ExternalLink,
+  FileText,
   Folder,
   FolderOpen,
   Globe,
+  Inbox,
   Info,
   LayoutDashboard,
   LoaderCircle,
@@ -30,6 +33,7 @@ export {
   Power,
   RefreshCw,
   RotateCw,
+  Scale,
   Server,
   Settings,
   ShieldCheck,

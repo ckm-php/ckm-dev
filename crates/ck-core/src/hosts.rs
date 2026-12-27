@@ -436,11 +436,20 @@ pub enum ElevateTool {
     Sudo,
 }
 
+/// pkexec by absolute path on Linux, so no `PATH` entry picks the program
+/// that asks for the password. A missing file is "not installed", as before.
+#[cfg(target_os = "linux")]
+pub const PKEXEC: &str = "/usr/bin/pkexec";
+
+/// pkexec elsewhere: never installed there, so the sudo fallback runs.
+#[cfg(not(target_os = "linux"))]
+pub const PKEXEC: &str = "pkexec";
+
 /// The command one elevated run uses, without spawning anything: the tests
 /// pin the exact shape here, because running it would prompt the owner.
 pub fn helper_command(exe: &Path, args: &[&str], tool: ElevateTool) -> Command {
     let mut command = Command::new(match tool {
-        ElevateTool::Pkexec => "pkexec",
+        ElevateTool::Pkexec => PKEXEC,
         ElevateTool::Sudo => "sudo",
     });
     command.arg(exe).args(args);
@@ -505,7 +514,7 @@ pub fn launch_as(exe: &Path, args: &[&str], what: &'static str) -> Result<()> {
 }
 
 /// The most of the helper's error output a message carries.
-const HELPER_OUTPUT_LIMIT: usize = 400;
+pub(crate) const HELPER_OUTPUT_LIMIT: usize = 400;
 
 /// The message for an elevated run that did not succeed. pkexec exits 126
 /// when the user dismissed its dialog and 127 when it could not get an
@@ -1071,15 +1080,37 @@ mod tests {
         let exe = Path::new("/usr/bin/ck-desktop");
         let args = ["hosts-apply", "--rendered", "/tmp/a", "--sites", "/tmp/b"];
         for (tool, wanted) in [
-            (ElevateTool::Pkexec, "\"pkexec\" \"/usr/bin/ck-desktop\""),
-            (ElevateTool::Sudo, "\"sudo\" \"/usr/bin/ck-desktop\""),
+            (
+                ElevateTool::Pkexec,
+                format!("{PKEXEC:?} \"/usr/bin/ck-desktop\""),
+            ),
+            (
+                ElevateTool::Sudo,
+                "\"sudo\" \"/usr/bin/ck-desktop\"".to_owned(),
+            ),
         ] {
             let command = helper_command(exe, &args, tool);
             let rendered = format!("{command:?}");
-            assert!(rendered.contains(wanted), "{tool:?}: {rendered}");
+            assert!(rendered.contains(&wanted), "{tool:?}: {rendered}");
             for arg in args {
                 assert!(rendered.contains(&format!("\"{arg}\"")), "{rendered}");
             }
         }
+    }
+
+    /// pkexec is never looked up on `PATH` on Linux, and a missing file at its
+    /// absolute path fails as "not found", the error `launch_as` falls back
+    /// to sudo on.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pkexec_is_absolute_and_a_missing_one_reads_as_not_found() {
+        assert_eq!(PKEXEC, "/usr/bin/pkexec");
+        let dir = TempDir::new("pkexec");
+        let missing = dir.path().join("pkexec");
+        let error = {
+            let _spawns = crate::test_support::spawn_guard();
+            Command::new(&missing).output().unwrap_err()
+        };
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
     }
 }

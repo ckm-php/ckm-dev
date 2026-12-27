@@ -30,7 +30,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError};
 use std::time::SystemTime;
 
-use ck_core::app_update::AppUpdate;
 use ck_core::autostart::BACKGROUND_ARG;
 use ck_core::branding::DISPLAY_NAME;
 use ck_core::catalog::listing::{self, Listing};
@@ -86,14 +85,13 @@ impl Engine {
 }
 
 /// What this launch of the window knows beyond the engine: how it was
-/// started, whether the tray exists and the update notice the start's
-/// check found. Shared by the tray, the Settings page and the notice.
+/// started and whether the tray exists. Shared by the tray and the
+/// Settings page.
 struct Shell {
     /// Launched with `--background` (a login start): the window starts
     /// hidden.
     background: bool,
     tray: AtomicBool,
-    app_update: std::sync::Mutex<Option<AppUpdate>>,
 }
 
 impl Shell {
@@ -101,7 +99,6 @@ impl Shell {
         Self {
             background,
             tray: AtomicBool::new(false),
-            app_update: std::sync::Mutex::new(None),
         }
     }
 
@@ -112,20 +109,6 @@ impl Shell {
 
     fn set_tray(&self, created: bool) {
         self.tray.store(created, Ordering::Relaxed);
-    }
-
-    fn app_update(&self) -> Option<AppUpdate> {
-        self.app_update
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
-    }
-
-    fn set_app_update(&self, update: Option<AppUpdate>) {
-        *self
-            .app_update
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = update;
     }
 }
 
@@ -827,21 +810,26 @@ fn catalog_available() -> Result<Option<ListingInfo>, ErrorBody> {
 }
 
 /// Refreshes the signed catalog through the compiled trust and URL (the
-/// same verified path `ck install` uses) and returns its listing. Runs off
-/// the async workers: the fetch and verification are blocking work.
+/// same verified path `ck install` uses) and returns its listing; its app
+/// entry becomes the update offer. Runs off the async workers: the fetch
+/// and verification are blocking work.
 #[tauri::command]
-async fn catalog_refresh() -> Result<ListingInfo, ErrorBody> {
+async fn catalog_refresh(app: tauri::AppHandle) -> Result<ListingInfo, ErrorBody> {
     let paths = current_paths()?;
     let refresh = move || -> Result<Listing, Error> {
         let trust = Trust::release()?;
         let transport = HttpTransport::new(&TransportPolicy::current(paths.profile));
-        listing::available(
+        let listing = listing::available(
             &paths,
             &trust,
             &transport,
             catalog_url()?,
             SystemTime::now(),
-        )
+        )?;
+        // Here, off the async workers: the tray's menu calls wait for the
+        // main thread.
+        update::set_offer(&app, listing.app.clone());
+        Ok(listing)
     };
     let listing = run_blocking(refresh).await?;
     Ok(ListingInfo::from(listing))
@@ -1778,6 +1766,35 @@ fn run_setup_apply(args: &ck_core::setup::SetupArgs) -> Result<(), Error> {
     Ok(())
 }
 
+/// The elevated half of the in-app update, before any GTK code:
+/// `ck_core::app_update::apply` checks the catalog and the package again
+/// under the built-in trust, then installs root's own copy. Returns the
+/// exit code: 0 installed, 1 refused or failed, 2 arguments not accepted.
+/// Nothing here elevates; `app_update_install` launched this.
+fn run_app_update_apply() -> i32 {
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(2).collect();
+    let parsed = match ck_core::app_update::parse_apply_args(&args) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            eprintln!("ck app-update-apply: {error}");
+            return 2;
+        }
+    };
+    match ck_core::app_update::apply(&parsed) {
+        Ok(installed) => {
+            eprintln!(
+                "ck app-update-apply: CK Dev {} replaced {}",
+                installed.version, installed.from
+            );
+            0
+        }
+        Err(error) => {
+            eprintln!("ck app-update-apply: {error}");
+            1
+        }
+    }
+}
+
 /// Whether this window launch carries [`BACKGROUND_ARG`] (the autostart
 /// entry's login start). `args_os`, so a non-Unicode argument simply does
 /// not match.
@@ -1837,6 +1854,17 @@ fn run_supervisor() -> Result<(), Error> {
 /// Starts the desktop app and blocks until it exits. A supervisor launch
 /// never opens a window.
 pub fn run() -> tauri::Result<()> {
+    // The update's root helper runs no GTK code, so it never needs the
+    // restart below: the process pkexec started is the one that installs.
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg.to_str() == Some(ck_core::app_update::APPLY_WORD))
+    {
+        // Always the helper, like `setup-apply`: unparseable arguments end
+        // in a message and exit code 2, never in a root-owned window. Off
+        // Linux the apply answers "Linux only".
+        std::process::exit(run_app_update_apply());
+    }
     // Before any GTK code: on Linux, a terminal may have injected the
     // snap-tainted environment that crashes GTK apps, and the X11 backend
     // must be pinned (D26). Detect, then restart through a Command with a
@@ -1987,14 +2015,17 @@ pub fn run() -> tauri::Result<()> {
             settings::autostart_set,
             settings::ports_check,
             settings::data_open_folder,
+            settings::notices_open,
             update::app_update_notice,
             update::app_update_open,
+            update::app_update_install,
             update::engine_restart,
             update::app_reopen,
             pkg::uninstall_user
         ])
         .manage(Engine::new())
         .manage(Shell::new(background))
+        .manage(update::Updater::default())
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event
                 && window.label() == "main"
@@ -2022,16 +2053,20 @@ pub fn run() -> tauri::Result<()> {
             if !background || !tray {
                 window.show()?;
             }
-            // The one version check of this app start (D10, D33), off the
-            // async workers: it waits on the network.
+            // An in-app update the last window started: finished (this
+            // build is its version) or not; acted on once.
+            let finished = match current_paths() {
+                Ok(paths) => update::take_marker(&paths),
+                Err(_) => update::Marker::None,
+            };
+            if let update::Marker::Unfinished(version) = &finished {
+                update::report_unfinished(app.handle(), version.as_deref());
+            }
+            let finished = finished == update::Marker::Finished;
+            // The update offer of this app start (D10, D40) comes from its
+            // catalog refresh, off the async workers: it waits on the network.
             let notice_handle = app.handle().clone();
-            tauri::async_runtime::spawn_blocking(move || {
-                let notice = current_paths()
-                    .ok()
-                    .and_then(|paths| update::check_at_start(&paths));
-                tray::set_app_update(&notice_handle, notice.as_ref());
-                notice_handle.state::<Shell>().set_app_update(notice);
-            });
+            tauri::async_runtime::spawn_blocking(move || update::check_at_start(&notice_handle));
             // The boot takes the gate here, before the window can send a
             // command, and holds it until it is done; the window itself is
             // never blocked.
@@ -2041,8 +2076,26 @@ pub fn run() -> tauri::Result<()> {
                 let _gate = gate;
                 let booted = match current_paths() {
                     Ok(paths) => {
-                        run_engine(move || async move { engine_boot(&paths, background).await })
-                            .await
+                        run_engine(move || async move {
+                            // The update's one engine restart: the old
+                            // engine kept the services running through the
+                            // package upgrade. It is stopped before the
+                            // boot, which then starts this build's engine
+                            // and brings back what a launch would.
+                            let stopped = if finished {
+                                update::stop_engine_after_update(&paths).await
+                            } else {
+                                Ok(())
+                            };
+                            let booted = engine_boot(&paths, background).await;
+                            match (stopped, booted) {
+                                (Err(stop), Err(boot)) => {
+                                    Err(Error::Internal(format!("{stop}; {boot}")))
+                                }
+                                (stopped, booted) => stopped.and(booted),
+                            }
+                        })
+                        .await
                     }
                     Err(error) => Err(error),
                 };

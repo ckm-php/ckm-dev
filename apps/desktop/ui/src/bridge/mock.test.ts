@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, test } from 'vitest';
+import { afterAll, afterEach, describe, expect, test, vi } from 'vitest';
 import { mockBridge } from './mock';
 
 // The mock keeps module-level state; the flows below build on each other so
@@ -75,6 +75,11 @@ describe('the mock bridge', () => {
       selected: true,
     });
     await expect(mockBridge.installRuntime('php', null)).rejects.toThrow('needs a version');
+    // Its service is registered, stopped, so the Database page can start it.
+    const mysql = (await mockBridge.status()).services.find((service) => service.id === 'mysql');
+    expect(mysql).toMatchObject({ state: 'stopped', port: 13306, protected: true });
+    expect((await mockBridge.startService('mysql')).state).toBe('running');
+    await mockBridge.stopService('mysql');
   });
 
   test('update refuses a component with no installed version', async () => {
@@ -97,6 +102,8 @@ describe('the mock bridge', () => {
     expect(result.outcome).toBe('uninstalled');
     const installed = await mockBridge.installed();
     expect(installed.find((entry) => entry.name === 'mysql')).toBeUndefined();
+    const services = (await mockBridge.status()).services;
+    expect(services.find((service) => service.id === 'mysql')).toBeUndefined();
   });
 });
 
@@ -234,5 +241,42 @@ describe('the mock catalog and one-click actions', () => {
     expect(info.status).toBe('not_installed');
     expect(info.stores.nss).toEqual([{ label: 'browsers', status: 'not_installed' }]);
     expect(info.stores.firefox_profiles.profiles).toBe(1);
+  });
+});
+
+describe('the mock app update', () => {
+  // The mock reads the switch from the page's query string at each call.
+  const pin = (phase: string) =>
+    vi.stubGlobal('window', { location: { search: `?mock-app-update=${phase}` } });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  test('an install moves through each phase and tells the listener', async () => {
+    pin('available');
+    const seen: (string | undefined)[] = [];
+    const stop = mockBridge.onAppUpdate((update) => seen.push(update?.phase));
+    await mockBridge.installAppUpdate();
+    stop();
+    expect(seen).toEqual(['downloading', 'password', 'installing', 'installed']);
+    expect((await mockBridge.appUpdate())?.phase).toBe('installed');
+    await expect(mockBridge.installAppUpdate()).rejects.toThrow('is installed');
+  });
+
+  test('a failed install keeps its reason, and its retry fails again', async () => {
+    pin('failed');
+    expect(await mockBridge.appUpdate()).toMatchObject({ phase: 'failed' });
+    await expect(mockBridge.installAppUpdate()).rejects.toThrow('still installed');
+    const after = await mockBridge.appUpdate();
+    expect(after?.phase).toBe('failed');
+    expect(after?.error).toContain('still installed');
+  });
+
+  test('a pinned phase stays as it is, and no switch offers nothing', async () => {
+    pin('downloading');
+    await expect(mockBridge.installAppUpdate()).rejects.toThrow('already running');
+    expect((await mockBridge.appUpdate())?.phase).toBe('downloading');
+    vi.unstubAllGlobals();
+    expect(await mockBridge.appUpdate()).toBeNull();
   });
 });

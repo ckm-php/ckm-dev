@@ -1,5 +1,6 @@
 import type {
   AppUpdate,
+  AppUpdatePhase,
   Bridge,
   CatalogChange,
   CatalogListing,
@@ -43,7 +44,10 @@ import type {
  * States that only an upgrade or the network can bring are off by default
  * and turned on by the page's query string, for the visual check and the
  * journeys: `?mock-upgrade=engine` or `?mock-upgrade=app` (the two upgrade
- * banners), `?mock-app-update=1` (the app's update notice),
+ * banners), `?mock-app-update=available` (or `=1`: the app's update offer; `downloading`,
+ * `password`, `installing`, `installed` or `failed` pin that phase, see `mockAppUpdatePhase`),
+ * `?mock-installed=all` (every catalog runtime already installed: MySQL, phpMyAdmin, Mailpit,
+ * Valkey and Composer beside PHP and Nginx, with their services),
  * `?mock-port-conflict=1` (another program on MySQL's port),
  * `?mock-slow=<ms>` (each runtime install and the site setup take that long,
  * at most 10 s, so a journey can leave the Add site flow mid-way),
@@ -95,6 +99,39 @@ const installed: InstalledInfo[] = [
   { name: 'nginx', version: '1.30.8-ck1', selected: true },
 ];
 
+/**
+ * The runtimes whose install registers a service of their own, as the real engine does at its
+ * restart; PHP 8.5 and Nginx are registered from the start.
+ */
+const SERVICE_TEMPLATES: Record<string, Pick<MockService, 'port' | 'protected'>> = {
+  mysql: { port: 13306, protected: true },
+  valkey: { port: 16379, protected: true },
+  mailpit: { port: 11025, protected: false },
+};
+
+/** Registers `name`'s service, stopped, when it has one and it is missing. */
+function registerService(name: string): void {
+  const template = Object.hasOwn(SERVICE_TEMPLATES, name) ? SERVICE_TEMPLATES[name] : undefined;
+  if (!template || services.some((entry) => entry.id === name)) return;
+  services.push({
+    id: name,
+    state: 'stopped',
+    pid: null,
+    since: null,
+    restarts: 0,
+    restart_at: null,
+    ...template,
+  });
+}
+
+/** Drops `name`'s service once its last version is gone. */
+function unregisterService(name: string): void {
+  if (!Object.hasOwn(SERVICE_TEMPLATES, name)) return;
+  if (installed.some((row) => row.name === name)) return;
+  const index = services.findIndex((entry) => entry.id === name);
+  if (index !== -1) services.splice(index, 1);
+}
+
 /** The signed catalog's versions, newest first per name. */
 const catalogVersions: CatalogVersion[] = [
   // A rebuild with no notes, so the update dialog's "no notes" text has a case.
@@ -120,6 +157,16 @@ const catalogVersions: CatalogVersion[] = [
  * and `TOOLS`.
  */
 const NEWEST_BY_DEFAULT = ['nginx', 'mysql', 'valkey', 'mailpit', 'phpmyadmin', 'composer'];
+
+/** `?mock-installed=all`: the newest of every other runtime is on disk from the start. */
+if (mockSwitch('mock-installed') === 'all') {
+  for (const name of NEWEST_BY_DEFAULT.filter((entry) => entry !== 'nginx')) {
+    const version = newestInCatalog(name);
+    if (version === null) continue;
+    installed.push({ name, version, selected: true });
+    registerService(name);
+  }
+}
 
 const supervisor = { pid: 4242, version: '0.0.0-mock' };
 
@@ -171,10 +218,64 @@ function mockUpgrade(): Upgrade | null {
   return wanted === 'engine' && !engineRestarted ? 'engine' : null;
 }
 
+/** The phases `?mock-app-update=<phase>` can show; `1` is the older spelling of `available`. */
+const APP_UPDATE_PHASES: readonly AppUpdatePhase[] = [
+  'available',
+  'downloading',
+  'password',
+  'installing',
+  'installed',
+  'failed',
+];
+
+/** Why the mock's update stops, for `?mock-app-update=failed` and its retry. */
+const MOCK_APP_UPDATE_FAILURE =
+  'apt-get could not install CK Dev 0.2.0 (exit 100): E: Sub-process /usr/bin/dpkg returned an error code (1); CK Dev 0.1.0 is still installed';
+
+/** The phases an install moves through before it ends, in order. */
+const APP_UPDATE_STEPS: readonly AppUpdatePhase[] = ['downloading', 'password', 'installing'];
+
+/**
+ * The app update's phase the page asked for; null without the switch (no offer). A pinned phase
+ * stays as it is for the visual check; only `available` and `failed` can install, and `failed`'s
+ * retry fails again at the install.
+ */
+function mockAppUpdatePhase(): AppUpdatePhase | null {
+  const wanted = mockSwitch('mock-app-update');
+  if (wanted === '1') return 'available';
+  return APP_UPDATE_PHASES.find((phase) => phase === wanted) ?? null;
+}
+
+/** An install the mock ran, for the switch it ran under (a new switch value starts over). */
+let appUpdateRun: { pinned: AppUpdatePhase; phase: AppUpdatePhase; error: string | null } | null =
+  null;
+const appUpdateListeners = new Set<(update: AppUpdate | null) => void>();
+
 function mockAppUpdate(): AppUpdate | null {
-  return mockSwitch('mock-app-update') === '1'
-    ? { version: '0.2.0', url: 'https://github.com/ckm-php/ckm-dev/releases/tag/v0.2.0' }
-    : null;
+  const pinned = mockAppUpdatePhase();
+  if (pinned === null) return null;
+  const run = appUpdateRun?.pinned === pinned ? appUpdateRun : null;
+  return {
+    version: '0.2.0',
+    url: 'https://github.com/ckm-php/ckm-dev/releases/tag/v0.2.0',
+    notes:
+      'CK Dev 0.2.0\n\n- Updates install from inside the app, with one password prompt.\n- New PHP, Database and Mail pages.',
+    size: 11_450_168,
+    can_install: true,
+    phase: run?.phase ?? pinned,
+    error: run ? run.error : pinned === 'failed' ? MOCK_APP_UPDATE_FAILURE : null,
+  };
+}
+
+/** Moves the mock's install to `phase` and tells every listener, as the app core's event does. */
+function setAppUpdatePhase(
+  pinned: AppUpdatePhase,
+  phase: AppUpdatePhase,
+  error: string | null,
+): void {
+  appUpdateRun = { pinned, phase, error };
+  const update = mockAppUpdate();
+  for (const listener of appUpdateListeners) listener(update);
 }
 
 const ENGINE_LOG: LogLine[] = [
@@ -201,6 +302,30 @@ const SERVICE_LOGS: Record<string, LogLine[]> = {
     {
       text: '2026/12/09 09:31:12 [warn] 2401#0: conflicting server name "myapp.test" on 127.0.0.1:8900, ignored',
       level: 'warning',
+    },
+  ],
+  mysql: [
+    {
+      text: '2026-12-09T09:14:02.481Z 0 [System] [MY-010116] [Server] mysqld (mysqld 8.4.13) starting as process 2402',
+      level: 'info',
+    },
+    {
+      text: "2026-12-09T09:14:03.112Z 0 [System] [MY-010931] [Server] mysqld: ready for connections. Version: '8.4.13'  socket: 'mysql.sock'  port: 13306",
+      level: 'info',
+    },
+  ],
+  valkey: [
+    { text: '2403:M 09 Dec 2026 09:14:02.517 * Server initialized', level: 'info' },
+    { text: '2403:M 09 Dec 2026 09:14:02.518 * Ready to accept connections tcp', level: 'info' },
+  ],
+  mailpit: [
+    {
+      text: 'time="2026/12/09 09:14:02" level=info msg="[smtpd] starting on 127.0.0.1:11025"',
+      level: 'info',
+    },
+    {
+      text: 'time="2026/12/09 09:14:02" level=info msg="[http] accessible via http://127.0.0.1:18025/"',
+      level: 'info',
     },
   ],
   'php-8-5': [
@@ -588,6 +713,7 @@ export const mockBridge: Bridge = {
       throw new Error(`${name} ${occupant.version} is already installed; update it instead`);
     }
     installed.push({ name, version, selected: true });
+    registerService(name);
     return installResult(name, version, 'installed');
   },
   updateRuntime: async (name, version) => {
@@ -619,6 +745,7 @@ export const mockBridge: Bridge = {
       throw new Error(`${name} ${version} is selected; use another version first`);
     }
     installed.splice(installed.indexOf(found), 1);
+    unregisterService(name);
     return { name, version, outcome: 'uninstalled' };
   },
   applyRestart: () => {
@@ -846,7 +973,38 @@ export const mockBridge: Bridge = {
     return Promise.resolve();
   },
   openDataFolder: () => Promise.resolve(),
+  openNotices: () => Promise.resolve(),
   appUpdate: () => Promise.resolve(mockAppUpdate()),
+  installAppUpdate: async () => {
+    const pinned = mockAppUpdatePhase();
+    const current = mockAppUpdate();
+    if (pinned === null || current === null) {
+      throw new Error('the catalog offers no newer CK Dev for this computer');
+    }
+    if (current.phase !== 'available' && current.phase !== 'failed') {
+      throw new Error(
+        current.phase === 'installed'
+          ? 'CK Dev 0.2.0 is installed; open CK Dev again from the menu'
+          : 'the CK Dev update is already running',
+      );
+    }
+    for (const phase of APP_UPDATE_STEPS) {
+      setAppUpdatePhase(pinned, phase, null);
+      await mockSlow();
+    }
+    if (pinned === 'failed') {
+      setAppUpdatePhase(pinned, 'failed', MOCK_APP_UPDATE_FAILURE);
+      throw new Error(MOCK_APP_UPDATE_FAILURE);
+    }
+    // The real window closes here and the new version opens.
+    setAppUpdatePhase(pinned, 'installed', null);
+  },
+  onAppUpdate: (listener) => {
+    appUpdateListeners.add(listener);
+    return () => {
+      appUpdateListeners.delete(listener);
+    };
+  },
   openAppUpdate: async () => {
     if (mockAppUpdate() === null) {
       throw new Error('there is no newer CK Dev release to open');

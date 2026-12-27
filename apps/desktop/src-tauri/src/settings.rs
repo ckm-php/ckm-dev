@@ -1,7 +1,8 @@
-//! The Settings page's commands: the stored settings, start at login, the
-//! port check and Open data folder. Theme, close to tray and "bring
-//! services back at login" are `ck_core::settings`; start at login is the
-//! autostart entry itself (`ck_core::autostart`).
+//! The Settings and About pages' commands: the stored settings, start at
+//! login, the port check, Open data folder and the third-party notices.
+//! Theme, close to tray and "bring services back at login" are
+//! `ck_core::settings`; start at login is the autostart entry itself
+//! (`ck_core::autostart`).
 
 use ck_core::portcheck::{self, Holder};
 use ck_core::service::ServiceState;
@@ -160,4 +161,105 @@ pub fn data_open_folder(app: tauri::AppHandle) -> Result<(), ErrorBody> {
     let paths = current_paths()?;
     layout::ensure(&paths).map_err(|error| body(&error))?;
     open_folder(&app, &paths.data)
+}
+
+/// Where the deb installs the dependency notices
+/// (`build/notices/THIRD-PARTY-NOTICES.txt`, mapped in `tauri.conf.json`).
+#[cfg(target_os = "linux")]
+const NOTICES_FILE: &str = "/usr/share/doc/ck-dev/copyright";
+
+/// Opens the third-party notices the package installed, in the desktop's
+/// viewer for text files. Read-only: it takes no argument, follows no link
+/// and never elevates.
+#[cfg(target_os = "linux")]
+#[tauri::command]
+pub fn notices_open(app: tauri::AppHandle) -> Result<(), ErrorBody> {
+    use tauri_plugin_opener::OpenerExt;
+
+    // A package upgraded under this window reads as "reopen CK Dev", not as
+    // a program outside the package.
+    ck_core::hosts::program_path().map_err(|error| body(&error))?;
+    let file = notices_file(
+        crate::update::packaged(),
+        std::path::Path::new(NOTICES_FILE),
+    )
+    .map_err(|error| body(&error))?;
+    // The window's message keeps only its first clause, so the path leads.
+    app.opener()
+        .open_path(NOTICES_FILE, None::<&str>)
+        .map_err(|error| {
+            body(&Error::Internal(format!(
+                "read {} in a text editor: the desktop could not open it ({error})",
+                file.display()
+            )))
+        })
+}
+
+/// Only the Linux deb ships the notices file so far (D26).
+#[cfg(not(target_os = "linux"))]
+#[tauri::command]
+pub fn notices_open() -> Result<(), ErrorBody> {
+    Err(body(&Error::Internal(
+        "the third-party notices are packaged with the Linux deb only".to_owned(),
+    )))
+}
+
+/// The notices file to open: only for a window started from the package
+/// (a development build would show the installed version's notices, not
+/// its own), and only when `file` is a regular file itself, never a link.
+#[cfg(target_os = "linux")]
+fn notices_file(packaged: bool, file: &std::path::Path) -> Result<&std::path::Path, Error> {
+    if !packaged {
+        return Err(Error::Internal(
+            "this CK Dev was not started from its package, so it has no notices file; \
+             the source keeps them in build/notices/THIRD-PARTY-NOTICES.txt"
+                .to_owned(),
+        ));
+    }
+    match std::fs::symlink_metadata(file) {
+        Ok(meta) if meta.file_type().is_file() => Ok(file),
+        Ok(_) => Err(Error::Internal(format!(
+            "{} is a link or a folder, so the third-party notices are not opened",
+            file.display()
+        ))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(Error::Internal(format!(
+                "{} is missing, so the third-party notices cannot open; reinstall the CK \
+                 Dev package",
+                file.display()
+            )))
+        }
+        Err(error) => Err(Error::Internal(format!(
+            "cannot read the third-party notices at {}: {error}",
+            file.display()
+        ))),
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    /// The notices open only from the package, as the fixed deb path, and
+    /// only as a regular file: a missing file, a link or a folder is
+    /// refused.
+    #[test]
+    fn the_notices_open_only_as_the_packaged_regular_file() {
+        // The deb's file map puts the notices at this path.
+        assert!(include_str!("../tauri.conf.json").contains(&format!("\"{NOTICES_FILE}\":")));
+        let root = std::env::temp_dir().join(format!("ck-desktop-notices-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("copyright");
+        std::fs::write(&file, b"MIT License").unwrap();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+
+        assert_eq!(notices_file(true, &file).unwrap(), file.as_path());
+        assert!(notices_file(false, &file).is_err());
+        assert!(notices_file(true, &root.join("missing")).is_err());
+        assert!(notices_file(true, &link).is_err());
+        assert!(notices_file(true, &root).is_err());
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }

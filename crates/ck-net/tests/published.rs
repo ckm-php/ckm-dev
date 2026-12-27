@@ -11,9 +11,14 @@
 //!   its `Location` all passed.
 //! - `fetch`: refreshes from [`CATALOG_URL`] with [`Trust::release`], prints
 //!   the sequence, expiry and signing key id, and fails when fewer than
-//!   `CK_PUBLISHED_MIN_DAYS` days are left, when that is set.
-//! - `install`: `fetch`, then installs every version this computer has an
-//!   artifact for. Nothing is run, so it may run anywhere.
+//!   `CK_PUBLISHED_MIN_DAYS` days are left, when that is set. It prints the
+//!   app's release entry too, when there is one, and checks that each
+//!   package is an asset of that version's own release.
+//! - `install`: `fetch`, then downloads this computer's app package and
+//!   checks it against its pins, plans from the catalog and (Linux) copies
+//!   it as the root side would, but never installs it; then installs every
+//!   version this computer has an artifact for. Nothing is run, so it may
+//!   run anywhere.
 //! - `run`: `install`, then runs each PHP with the relocation contract
 //!   (`support/php.rs`) and the smoke script named by `CK_PHP_SMOKE`. It
 //!   runs a downloaded PHP, so it refuses unless `CI` or `GITHUB_ACTIONS`
@@ -38,6 +43,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use ck_core::Error;
+use ck_core::app_update;
 use ck_core::catalog::schema::{Platform, RuntimeName, RuntimeVersion};
 use ck_core::catalog::trust::{CATALOG_URL, Trust, release_download_prefix};
 use ck_core::catalog::{Catalog, refresh};
@@ -107,10 +113,14 @@ fn the_published_catalog_and_runtimes_fetch_and_install_over_https() {
     }
 
     let catalog = fetch(&paths, &trust, &transport, min_days);
+    let has_app = print_app(&catalog);
     if check == Check::Fetch {
         return;
     }
 
+    if has_app {
+        check_app_package(&paths, &trust, &transport, &catalog, root.path());
+    }
     let installed = install_all(&paths, &catalog, &transport);
     if let Some(runner) = runner {
         runner.run(&installed);
@@ -225,6 +235,90 @@ fn fetch(
         );
     }
     catalog
+}
+
+/// Prints the app's release entry, when the catalog has one, and checks
+/// that each package is an asset of the entry's own `v<version>` release.
+/// Whether there is one.
+fn print_app(catalog: &Catalog) -> bool {
+    let Some(app) = catalog.app() else {
+        eprintln!("app: the catalog has no app entry");
+        return false;
+    };
+    let prefix = release_download_prefix().expect("CATALOG_URL is a release download URL");
+    let release = format!("{prefix}v{}/", app.version);
+    eprintln!(
+        "app: {}, {} package(s), notes of {} line(s)",
+        app.version,
+        app.artifacts.len(),
+        app.notes.lines().count()
+    );
+    for artifact in &app.artifacts {
+        eprintln!(
+            "app: {} {} {}: {} bytes, SHA-256 {}",
+            artifact.os.as_str(),
+            artifact.arch.as_str(),
+            artifact.kind,
+            artifact.size,
+            artifact.sha256
+        );
+        assert!(
+            artifact.url.starts_with(&release),
+            "the app's {} {} package is not an asset of {release}",
+            artifact.os.as_str(),
+            artifact.arch.as_str()
+        );
+    }
+    true
+}
+
+/// `install` and `run`: downloads this computer's app package, when the
+/// entry has one, through the window's own call, which keeps it only once
+/// its size and SHA-256 match the pins. Then plans from the stored catalog
+/// and, on Linux, copies the package as the root side does, into a folder
+/// under `scratch` in place of `/run`. Nothing is installed.
+fn check_app_package(
+    paths: &Paths,
+    trust: &Trust,
+    transport: &HttpTransport,
+    catalog: &Catalog,
+    scratch: &Path,
+) {
+    // Below every release, so the published entry is always newer.
+    const OLDEST: &str = "0.0.0";
+
+    let platform = Platform::current().expect("a v1 computer");
+    let app = catalog.app().expect("the catalog has an app entry");
+    if app_update::package_for(app, platform).is_none() {
+        eprintln!("app: no package for {platform}");
+        return;
+    }
+    let now = SystemTime::now();
+    let started = Instant::now();
+    let package = app_update::download(paths, transport, catalog, OLDEST, now)
+        .unwrap_or_else(|error| panic!("the app package is refused: {error}"));
+    eprintln!(
+        "app: {} downloaded and matched its pins in {:?}",
+        package.version(),
+        started.elapsed()
+    );
+    let stored = fs::read(paths.catalog_file()).unwrap();
+    let plan = app_update::plan_install(&stored, trust, OLDEST, Some(platform), now)
+        .unwrap_or_else(|error| panic!("the root side would refuse the catalog: {error}"));
+
+    #[cfg(target_os = "linux")]
+    {
+        let run = scratch.join("run");
+        private_dir_builder().create(&run).unwrap();
+        let staged = app_update::stage(&plan, package.path(), &run)
+            .unwrap_or_else(|error| panic!("the root side would refuse the package: {error}"));
+        eprintln!(
+            "app: the root side's copy {} matched its pins",
+            staged.deb().display()
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (plan, scratch);
 }
 
 /// `install`: every version this computer has an artifact for, each into its

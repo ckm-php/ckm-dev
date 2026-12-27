@@ -7,6 +7,8 @@
 
   --text-xs: 11px;
   --text-sm: 12px;
+  /* Row subtitles and card descriptions: a step above the small text of buttons and pills. */
+  --text-subtitle: 13px;
   --text-md: 14px;
   --text-lg: 16px;
   --text-xl: 18px;
@@ -28,8 +30,11 @@
   --radius-lg: 12px;
   --radius-full: 999px;
 
-  --sidebar-width: 220px;
-  --control-h-sm: 28px;
+  --sidebar-width: 232px;
+  --sidebar-link-h: 36px;
+  --content-width: 800px;
+  --row-min-h: 60px;
+  --control-h-sm: 30px;
   --control-h-md: 34px;
 
   --bg: #f6f6f7;

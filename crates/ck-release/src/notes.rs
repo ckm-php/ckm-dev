@@ -1,12 +1,14 @@
-//! The release notes the owner writes for each runtime build:
-//! `catalog/notes/<name>-<version>.txt`, one plain-text file per build.
+//! The release notes the owner writes for each runtime build,
+//! `catalog/notes/<name>-<version>.txt`, and for each app release,
+//! `catalog/notes/ck-dev-<X.Y.Z>.txt`: one plain-text file per build.
 //!
 //! A notes file is UTF-8 text that ends in exactly one LF. That LF is not
 //! part of the note; what is left must pass
 //! `ck_core::catalog::schema::check_notes`, the rule the app applies to the
 //! signed `notes` field. `payload build --notes <dir>` reads the file of each
-//! runtime it puts in the payload ([`read_for`]); `notes check` checks a whole
-//! folder ([`check_dir`]).
+//! runtime it puts in the payload ([`read_for`]) and, with `--app`, the app
+//! release's file, which must exist ([`read_app`]); `notes check` checks a
+//! whole folder ([`check_dir`]).
 //!
 //! The folder holds only notes files and `README.md`. Anything else is
 //! refused, so a misnamed file (a typo, another extension) fails the gate
@@ -17,9 +19,9 @@ use std::fs::File;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
-use ck_core::catalog::schema::{self, RuntimeName, RuntimeVersion};
+use ck_core::catalog::schema::{self, RuntimeName, RuntimeVersion, parse_app_version};
 
-use crate::{Error, Result, lock, payload};
+use crate::{APP_PACKAGE, Error, Result, lock, payload};
 
 /// The folder's name next to the lock file, in `catalog/`.
 const DIR_NAME: &str = "notes";
@@ -41,6 +43,26 @@ pub fn default_dir() -> PathBuf {
 /// `<name>-<version>.txt`.
 pub fn file_name(name: &RuntimeName, version: &RuntimeVersion) -> String {
     format!("{name}-{version}{SUFFIX}")
+}
+
+/// `ck-dev-<version>.txt`: an app release's notes file.
+pub fn app_file_name(version: &str) -> String {
+    format!("{APP_PACKAGE}-{version}{SUFFIX}")
+}
+
+/// The note of the app release `version`, from its file in `dir`. Unlike a
+/// runtime's, it is required: the app shows it before an Update. Refuses a
+/// `dir` that is not a folder (or is a link), a missing file and an invalid
+/// one.
+pub fn read_app(dir: &Path, version: &str) -> Result<String> {
+    let name = app_file_name(version);
+    let Some((_, path, _)) = list(dir)?.into_iter().find(|(entry, ..)| *entry == name) else {
+        return Err(Error::Invalid(format!(
+            "{} is missing: the app release {version} needs its notes",
+            dir.join(&name).display()
+        )));
+    };
+    read_file(&path)
 }
 
 /// The notes of every runtime in `wanted` that has a file in `dir`, matched
@@ -65,9 +87,12 @@ pub fn read_for(
     Ok(notes)
 }
 
-/// Checks every entry of `dir`: `README.md`, or a notes file whose name is
-/// `<name>-<version>.txt` with a valid runtime name and version and whose
-/// body is valid. Returns how many notes files it checked.
+/// Checks every entry of `dir`: `README.md`, or a notes file whose body is
+/// valid and whose name is `ck-dev-<X.Y.Z>.txt` (an app release) or
+/// `<name>-<version>.txt` with a valid runtime name and version. A name that
+/// starts with `ck-dev-` is always an app release's, so a misspelt app
+/// version is refused rather than read as a runtime. Returns how many notes
+/// files it checked.
 pub fn check_dir(dir: &Path) -> Result<usize> {
     let mut count = 0;
     for (name, path, metadata) in list(dir)? {
@@ -80,7 +105,15 @@ pub fn check_dir(dir: &Path) -> Result<usize> {
                 path.display()
             )));
         };
-        if !is_runtime_tag(stem) {
+        if let Some(version) = app_version(stem) {
+            if parse_app_version(version).is_none() {
+                return Err(Error::Invalid(format!(
+                    "{}: an app notes file is `{}`, with the version as three plain numbers",
+                    path.display(),
+                    app_file_name("<X.Y.Z>")
+                )));
+            }
+        } else if !is_runtime_tag(stem) {
             return Err(Error::Invalid(format!(
                 "{}: the name is not `<name>-<version>{SUFFIX}` with a valid runtime name \
                  and version",
@@ -91,6 +124,11 @@ pub fn check_dir(dir: &Path) -> Result<usize> {
         count += 1;
     }
     Ok(count)
+}
+
+/// What follows `ck-dev-` in `stem`, or `None` when it does not start so.
+fn app_version(stem: &str) -> Option<&str> {
+    stem.strip_prefix(APP_PACKAGE)?.strip_prefix('-')
 }
 
 /// Whether some `-` splits `stem` into a valid runtime name and version.
@@ -213,5 +251,44 @@ mod tests {
         fs::create_dir(folder.0.join("php-8.5.14-ck1.txt")).unwrap();
         let error = check_dir(&folder.0).unwrap_err().to_string();
         assert!(error.contains("not a regular file"), "{error}");
+    }
+
+    #[test]
+    fn an_app_release_needs_its_notes_file_and_the_name_holds_its_exact_version() {
+        let temp = TempDir::new();
+        let dir = &temp.0;
+        fs::write(
+            dir.join("ck-dev-0.3.0.txt"),
+            "Updates from inside the app.\n",
+        )
+        .unwrap();
+        fs::write(dir.join("php-8.5.13-ck1.txt"), "Fixes.\n").unwrap();
+        assert_eq!(check_dir(dir).unwrap(), 2);
+        assert_eq!(
+            read_app(dir, "0.3.0").unwrap(),
+            "Updates from inside the app."
+        );
+        let error = read_app(dir, "0.3.1").unwrap_err().to_string();
+        assert!(error.contains("ck-dev-0.3.1.txt is missing"), "{error}");
+
+        // Each would pass as a runtime tag (`ck-dev` and a version), but the
+        // prefix is the app's.
+        for name in [
+            "ck-dev-0.3.txt",
+            "ck-dev-v0.3.0.txt",
+            "ck-dev-0.3.0-ck1.txt",
+        ] {
+            let temp = TempDir::new();
+            fs::write(temp.0.join(name), "Fixes.\n").unwrap();
+            let result = check_dir(&temp.0);
+            assert!(
+                matches!(&result, Err(Error::Invalid(message)) if message.contains("app notes file")),
+                "{name}: {result:?}"
+            );
+        }
+
+        let bad = TempDir::new();
+        fs::write(bad.0.join("ck-dev-0.3.0.txt"), "One.\r\nTwo.\n").unwrap();
+        assert!(read_app(&bad.0, "0.3.0").is_err());
     }
 }

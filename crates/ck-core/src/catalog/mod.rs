@@ -34,7 +34,7 @@ use crate::layout;
 use crate::paths::Paths;
 
 use self::schema::{
-    Artifact, Payload, Platform, Runtime, RuntimeName, RuntimeVersion, Sha256Digest,
+    App, Artifact, Payload, Platform, Runtime, RuntimeName, RuntimeVersion, Sha256Digest,
 };
 use self::state::{CatalogLock, CatalogState, Decision};
 use self::trust::Trust;
@@ -60,6 +60,13 @@ impl Catalog {
 
     pub fn runtimes(&self) -> &[Runtime] {
         &self.payload.runtimes
+    }
+
+    /// The app's own release entry, as signed. Whether it is offered (newer,
+    /// for this computer, catalog not expired) is
+    /// [`crate::app_update::offer`]'s rule.
+    pub fn app(&self) -> Option<&App> {
+        self.payload.app.as_ref()
     }
 
     /// The artifact of `name` `version` for `platform`.
@@ -247,7 +254,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::catalog::schema::{Arch, MAX_ARTIFACT_BYTES, Os};
+    use crate::catalog::schema::{Arch, MAX_APP_ARTIFACT_BYTES, MAX_ARTIFACT_BYTES, Os};
     use crate::catalog::trust::SIGNING_CONTEXT;
     use crate::catalog::trust::test_signing::{self, TestKey};
     use crate::paths::Profile;
@@ -256,6 +263,7 @@ mod tests {
     const NOW: u64 = 1_800_000_000;
     const EXPIRES: u64 = NOW + 90 * 24 * 60 * 60;
     const URL: &str = "https://github.com/example/runtimes/releases/download/v1/php.tar.gz";
+    const APP_URL: &str = "https://github.com/example/app/releases/download/v0.3.0/ck-dev.deb";
 
     fn at(unix_seconds: u64) -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(unix_seconds)
@@ -293,6 +301,26 @@ mod tests {
                 "linux", "x86_64", URL, "tar.gz", b"php"
             )]),
         )])
+    }
+
+    /// An `app` entry with one Linux x86_64 deb.
+    fn app_entry() -> Value {
+        json!({
+            "version": "0.3.0",
+            "notes": "Updates from inside the app.",
+            "artifacts": [app_artifact("linux", "x86_64", "deb")],
+        })
+    }
+
+    fn app_artifact(os: &str, arch: &str, kind: &str) -> Value {
+        json!({
+            "os": os,
+            "arch": arch,
+            "url": APP_URL,
+            "sha256": test_signing::sha256_hex(b"deb"),
+            "size": 3,
+            "kind": kind,
+        })
     }
 
     fn signed(key: &TestKey, payload: &[u8]) -> Vec<u8> {
@@ -406,6 +434,64 @@ mod tests {
                 copy["version"] = json!("8.4.3RC1");
                 p["runtimes"].as_array_mut().unwrap().push(copy);
             }),
+            ("an app entry that is not an object", |p: &mut Value| {
+                p["app"] = json!("0.3.0");
+            }),
+            ("an app version that is not X.Y.Z", |p: &mut Value| {
+                p["app"] = app_entry();
+                p["app"]["version"] = json!("0.3");
+            }),
+            ("an app version with a v", |p: &mut Value| {
+                p["app"] = app_entry();
+                p["app"]["version"] = json!("v0.3.0");
+            }),
+            ("an app version with a suffix", |p: &mut Value| {
+                p["app"] = app_entry();
+                p["app"]["version"] = json!("0.3.0-rc1");
+            }),
+            ("an app entry without notes", |p: &mut Value| {
+                p["app"] = app_entry();
+                p["app"].as_object_mut().unwrap().remove("notes");
+            }),
+            ("app notes that break a rule", |p: &mut Value| {
+                p["app"] = app_entry();
+                p["app"]["notes"] = json!("Fixes \u{202E}txt.exe");
+            }),
+            ("an app package of size 0", |p: &mut Value| {
+                p["app"] = app_entry();
+                p["app"]["artifacts"][0]["size"] = json!(0);
+            }),
+            ("an app package over 256 MiB", |p: &mut Value| {
+                p["app"] = app_entry();
+                p["app"]["artifacts"][0]["size"] = json!(MAX_APP_ARTIFACT_BYTES + 1);
+            }),
+            ("an app URL over 2048 bytes", |p: &mut Value| {
+                p["app"] = app_entry();
+                let long = format!("{APP_URL}?{}", "a".repeat(2048));
+                p["app"]["artifacts"][0]["url"] = json!(long);
+            }),
+            ("an app URL that does not parse", |p: &mut Value| {
+                p["app"] = app_entry();
+                p["app"]["artifacts"][0]["url"] = json!("not a url");
+            }),
+            ("an app package without a kind", |p: &mut Value| {
+                p["app"] = app_entry();
+                p["app"]["artifacts"][0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("kind");
+            }),
+            ("an app package for an unsupported OS", |p: &mut Value| {
+                p["app"] = app_entry();
+                p["app"]["artifacts"][0]["os"] = json!("freebsd");
+            }),
+            ("two app packages for one platform", |p: &mut Value| {
+                p["app"] = app_entry();
+                p["app"]["artifacts"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(app_artifact("linux", "x86_64", "appimage"));
+            }),
         ];
         for (case, break_rule) in cases {
             let mut payload = base.clone();
@@ -453,6 +539,16 @@ mod tests {
         payload["runtimes"][0]["mirror"] = json!({"nested": [1, 2]});
         payload["runtimes"][0]["artifacts"][0]["mirror"] = json!(null);
         payload["runtimes"][0]["notes"] = json!("Security fixes.\n\nRebuilt.");
+        // Package kinds this app does not know, for other platforms, and
+        // unknown fields inside the app entry, never refuse the catalog.
+        let mut app = app_entry();
+        app["mirror"] = json!("x");
+        app["artifacts"][0]["mirror"] = json!(1);
+        let artifacts = app["artifacts"].as_array_mut().unwrap();
+        artifacts.push(app_artifact("windows", "x86_64", "msi"));
+        artifacts.push(app_artifact("macos", "aarch64", "dmg"));
+        artifacts.push(app_artifact("linux", "aarch64", "appimage"));
+        payload["app"] = app;
 
         let bytes = signed(&key, &serde_json::to_vec(&payload).unwrap());
         let catalog = accept(&paths, &trust, &bytes, at(NOW)).unwrap();
@@ -460,10 +556,28 @@ mod tests {
             catalog.runtimes()[0].notes.as_deref(),
             Some("Security fixes.\n\nRebuilt.")
         );
+        let app = catalog.app().unwrap();
+        assert_eq!(app.version, "0.3.0");
+        let kinds: Vec<&str> = app
+            .artifacts
+            .iter()
+            .map(|artifact| artifact.kind.as_str())
+            .collect();
+        assert_eq!(kinds, ["deb", "msi", "dmg", "appimage"]);
         // The cached copy reads back the same way.
         let catalog = cached(&paths, &trust).unwrap().unwrap();
         assert_eq!(catalog.sequence(), 5);
         assert!(catalog.runtimes()[0].notes.is_some());
+        assert_eq!(catalog.app().map(|app| app.artifacts.len()), Some(4));
+
+        // A catalog without the entry has none.
+        let six = php_catalog(&key, 6);
+        assert!(
+            accept(&paths, &trust, &six, at(NOW))
+                .unwrap()
+                .app()
+                .is_none()
+        );
     }
 
     #[test]

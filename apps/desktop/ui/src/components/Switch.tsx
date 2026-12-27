@@ -8,14 +8,23 @@ export interface SwitchProps {
   label: string;
   description?: string;
   disabled?: boolean;
+  /** Keeps the label as the accessible name only, where the context already says it. */
+  hideLabel?: boolean;
 }
 
-export function Switch({ checked, onChange, label, description, disabled }: SwitchProps) {
+export function Switch({
+  checked,
+  onChange,
+  label,
+  description,
+  disabled,
+  hideLabel,
+}: SwitchProps) {
   const id = useId();
   return (
     <div className={cx('switch-field', disabled && 'is-disabled')}>
       <div className="switch-text">
-        <label htmlFor={id} className="switch-label">
+        <label htmlFor={id} className={cx('switch-label', hideLabel && 'visually-hidden')}>
           {label}
         </label>
         {description && (

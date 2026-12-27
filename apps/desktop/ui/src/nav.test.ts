@@ -1,56 +1,139 @@
 import { describe, expect, test } from 'vitest';
-import { movedHash, phpSlot, routeFromHash, runtimeHref, runtimeTabs, siteHref } from './nav';
+import {
+  defaultRuntimeTab,
+  movedHash,
+  phpHref,
+  phpSlot,
+  routeFromHash,
+  runtimeHref,
+  runtimeTabs,
+  siteHref,
+  slotHref,
+} from './nav';
 
 describe('routeFromHash', () => {
   test('a runtime dialog route names its slot and tab', () => {
-    expect(routeFromHash(runtimeHref(phpSlot('8.5'), 'logs'))).toMatchObject({
+    expect(routeFromHash(runtimeHref('nginx', 'logs'))).toMatchObject({
       page: 'runtimes',
-      runtime: 'php-8-5',
+      runtime: 'nginx',
       runtimeTab: 'logs',
       site: null,
       siteTab: null,
+      phpLine: null,
     });
     expect(routeFromHash('#/runtimes/nginx')).toMatchObject({ runtime: 'nginx', runtimeTab: null });
     expect(routeFromHash('#/runtimes')).toMatchObject({ runtime: null, runtimeTab: null });
-    // A tab the dialog does not have opens its first tab.
+    // A tab the dialog does not have opens its default tab.
     expect(routeFromHash('#/runtimes/nginx?tab=ssl').runtimeTab).toBeNull();
-  });
-
-  test('only a PHP line has the FPM and Extensions tabs', () => {
-    expect(runtimeTabs('php-8-5')).toEqual([
-      'service',
-      'settings',
-      'fpm',
-      'extensions',
-      'config',
-      'logs',
-      'about',
-    ]);
-    expect(runtimeTabs('nginx')).toEqual(['service', 'settings', 'config', 'logs', 'about']);
-    expect(routeFromHash(runtimeHref('php-8-5', 'fpm')).runtimeTab).toBe('fpm');
-    expect(routeFromHash(runtimeHref('mysql', 'config')).runtimeTab).toBe('config');
-    // Nginx has no FPM tab, so the link opens its first tab.
     expect(routeFromHash('#/runtimes/nginx?tab=fpm').runtimeTab).toBeNull();
-    expect(routeFromHash('#/runtimes/mysql?tab=extensions').runtimeTab).toBeNull();
   });
 
-  test('a site tab route names its site and tab', () => {
-    expect(routeFromHash(siteHref('my-app', 'directories'))).toMatchObject({
+  test('the dialog tabs fit each remaining slot, and it opens on Settings when it has one', () => {
+    expect(runtimeTabs('nginx')).toEqual(['service', 'settings', 'config', 'logs', 'about']);
+    expect(runtimeTabs('valkey')).toEqual(['service', 'config', 'logs', 'about']);
+    expect(runtimeTabs('composer')).toEqual(['about']);
+    // A runtime added later gets the plain service tabs.
+    expect(runtimeTabs('node')).toEqual(['service', 'logs', 'about']);
+    expect(defaultRuntimeTab('nginx')).toBe('settings');
+    expect(defaultRuntimeTab('valkey')).toBe('service');
+    expect(defaultRuntimeTab('composer')).toBe('about');
+  });
+
+  test('a PHP route names its line and tab; no line or an odd one leaves the choice to the page', () => {
+    expect(routeFromHash(phpHref('8.5', 'fpm'))).toMatchObject({
+      page: 'php',
+      phpLine: '8.5',
+      phpTab: 'fpm',
+      runtime: null,
+      databaseTab: null,
+    });
+    expect(routeFromHash('#/php')).toMatchObject({ page: 'php', phpLine: null, phpTab: null });
+    expect(routeFromHash('#/php?tab=extensions')).toMatchObject({
+      phpLine: null,
+      phpTab: 'extensions',
+    });
+    expect(routeFromHash('#/php/latest').phpLine).toBeNull();
+    // The PHP page has no Service tab: Start and Stop are in the line's header.
+    expect(routeFromHash('#/php/8.5?tab=service').phpTab).toBeNull();
+  });
+
+  test('the Database, Mail and About pages are routes of their own', () => {
+    expect(routeFromHash('#/database?tab=config')).toMatchObject({
+      page: 'database',
+      databaseTab: 'config',
+      phpTab: null,
+    });
+    expect(routeFromHash('#/database?tab=fpm').databaseTab).toBeNull();
+    expect(routeFromHash('#/mail').page).toBe('mail');
+    expect(routeFromHash('#/about').page).toBe('about');
+    expect(routeFromHash('#/nowhere').page).toBe('dashboard');
+  });
+
+  test('a site has Overview and Logs; an old Directories or SSL link opens Overview', () => {
+    expect(routeFromHash(siteHref('my-app', 'logs'))).toMatchObject({
       page: 'sites',
       site: 'my-app',
-      siteTab: 'directories',
+      siteTab: 'logs',
       add: false,
       runtime: null,
     });
     expect(routeFromHash('#/sites/myapp')).toMatchObject({ site: 'myapp', siteTab: null });
-    expect(routeFromHash('#/sites/myapp?tab=about').siteTab).toBeNull();
+    expect(routeFromHash('#/sites/myapp?tab=directories').siteTab).toBeNull();
+    expect(routeFromHash('#/sites/myapp?tab=ssl').siteTab).toBeNull();
     expect(routeFromHash('#/sites?add')).toMatchObject({ site: null, siteTab: null, add: true });
   });
+});
 
-  test('the folded Services and Logs pages send their old links on', () => {
-    expect(movedHash('#/services')).toBe('#/runtimes');
-    expect(movedHash('#/logs?source=service%3Anginx')).toBe('#/settings');
-    expect(movedHash('#/runtimes/nginx')).toBeNull();
+describe('slotHref', () => {
+  test('sends each runtime to the page that holds it, keeping a tab that page has', () => {
+    expect(slotHref(phpSlot('8.4'), 'logs')).toBe('#/php/8.4?tab=logs');
+    expect(slotHref('php-8-5')).toBe('#/php/8.5');
+    expect(slotHref('mysql', 'settings')).toBe('#/database?tab=settings');
+    expect(slotHref('mysql', 'service')).toBe('#/database');
+    expect(slotHref('phpmyadmin', 'about')).toBe('#/database');
+    expect(slotHref('mailpit', 'logs')).toBe('#/mail');
+    expect(slotHref('nginx', 'settings')).toBe('#/runtimes/nginx?tab=settings');
+    expect(slotHref('valkey', 'settings')).toBe('#/runtimes/valkey');
+  });
+});
+
+describe('movedHash', () => {
+  const moved = [
+    '#/services',
+    '#/logs?source=service%3Anginx',
+    '#/runtimes/php-8-5',
+    '#/runtimes/php-8-5?tab=fpm',
+    '#/runtimes/php-8-4?tab=service',
+    '#/runtimes/mysql?tab=config',
+    '#/runtimes/mysql?tab=service',
+    '#/runtimes/phpmyadmin?tab=about',
+    '#/runtimes/mailpit?tab=logs',
+  ];
+
+  test('the folded pages and the runtimes with their own page send old links on', () => {
+    expect(moved.map(movedHash)).toEqual([
+      '#/runtimes',
+      '#/settings',
+      '#/php/8.5',
+      '#/php/8.5?tab=fpm',
+      '#/php/8.4',
+      '#/database?tab=config',
+      '#/database',
+      '#/database',
+      '#/mail',
+    ]);
+  });
+
+  test('a link that still works stays, and a moved link never moves twice', () => {
+    expect(movedHash('#/runtimes')).toBeNull();
+    expect(movedHash('#/runtimes/nginx?tab=logs')).toBeNull();
+    expect(movedHash('#/runtimes/valkey')).toBeNull();
+    expect(movedHash('#/php/8.5')).toBeNull();
     expect(movedHash('#/constructor')).toBeNull();
+    for (const hash of moved) {
+      const target = movedHash(hash);
+      expect(target).not.toBeNull();
+      expect(movedHash(target ?? '')).toBeNull();
+    }
   });
 });

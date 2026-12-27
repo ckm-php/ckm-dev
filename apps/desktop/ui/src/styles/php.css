@@ -1,0 +1,17 @@
+/* The PHP page. */
+
+/* The chosen line: its controls, then its tabs. */
+.php-line .card-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+/* The pill is a label, not a control: a click on it falls through to the row's link. */
+.list-row:has(.row-link) .list-row-trailing > span.php-row-status {
+  pointer-events: none;
+}
+
+.php-row-status {
+  display: flex;
+}

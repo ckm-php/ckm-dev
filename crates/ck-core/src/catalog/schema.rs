@@ -12,6 +12,21 @@
 //! `notes` is optional; a runtime without notes is written with no `notes`
 //! key.
 //!
+//! An optional top-level `app` entry pins this app's own newest release:
+//!
+//! ```json
+//! "app": {"version": "0.3.1", "notes": "…",
+//!   "artifacts": [{"os": "linux", "arch": "x86_64",
+//!     "url": "https://github.com/…/v0.3.1/ck-dev_0.3.1_amd64.deb",
+//!     "sha256": "<64 lower-case hex>", "size": 11450168, "kind": "deb"}]}
+//! ```
+//!
+//! It is kept out of `runtimes`, whose unknown formats refuse the catalog,
+//! and is serialized last and only when present, so a payload without it
+//! keeps exactly the bytes it had before the entry existed. `kind` is plain
+//! text that only the app's own platform pick reads, so a package kind
+//! added later for another OS never refuses the catalog.
+//!
 //! Unknown fields inside the payload are ignored, so a later catalog can add
 //! a field without breaking apps already installed. That is safe because the
 //! payload is read only after its signature passes; the envelope around it
@@ -55,6 +70,13 @@ pub const MAX_NOTES_BYTES: usize = 2048;
 /// The most lines a runtime's notes may hold.
 pub const MAX_NOTES_LINES: usize = 8;
 
+/// The largest app package a catalog may pin.
+pub const MAX_APP_ARTIFACT_BYTES: u64 = 256 * 1024 * 1024;
+
+/// The most digits one part of an app version may have, so every accepted
+/// part fits a `u64` and no comparison can overflow.
+const MAX_APP_VERSION_DIGITS: usize = 9;
+
 /// A whole payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Payload {
@@ -64,6 +86,10 @@ pub struct Payload {
     /// Unix seconds. Nothing installs from the catalog at or after this time.
     pub expires: u64,
     pub runtimes: Vec<Runtime>,
+    /// This app's newest release. Last, and left out when `None`: the
+    /// field order is the canonical byte order `ck-release` signs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<App>,
 }
 
 /// One version of one runtime.
@@ -93,6 +119,59 @@ pub struct Artifact {
     pub format: ArchiveFormat,
 }
 
+/// A release of this app.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct App {
+    /// Exactly `X.Y.Z`; see [`parse_app_version`].
+    pub version: String,
+    /// What changed, shown as plain text before the update; required, and
+    /// checked by [`check_notes`].
+    pub notes: String,
+    pub artifacts: Vec<AppArtifact>,
+}
+
+/// The app's package for one OS and CPU.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppArtifact {
+    pub os: Os,
+    pub arch: Arch,
+    /// Checked by the transport policy before each request.
+    pub url: String,
+    pub sha256: Sha256Digest,
+    /// Exact size in bytes: 1 to [`MAX_APP_ARTIFACT_BYTES`].
+    pub size: u64,
+    /// The package kind (`deb`). Never checked against a list here: only
+    /// the app's own platform pick compares it.
+    pub kind: String,
+}
+
+/// An app version as numbers, compared part by part.
+pub type AppVersion = (u64, u64, u64);
+
+/// Parses an app version: exactly three dot-separated parts of ASCII
+/// digits, nothing before or after, no sign, no leading zero and no
+/// pre-release or build suffix. `None` for anything else.
+pub fn parse_app_version(text: &str) -> Option<AppVersion> {
+    let mut parts = text.split('.');
+    let version = (
+        parse_version_part(parts.next()?)?,
+        parse_version_part(parts.next()?)?,
+        parse_version_part(parts.next()?)?,
+    );
+    parts.next().is_none().then_some(version)
+}
+
+fn parse_version_part(text: &str) -> Option<u64> {
+    let digits = !text.is_empty()
+        && text.len() <= MAX_APP_VERSION_DIGITS
+        && text.bytes().all(|byte| byte.is_ascii_digit())
+        && (text == "0" || !text.starts_with('0'));
+    if !digits {
+        return None;
+    }
+    text.parse().ok()
+}
+
 /// Parses a payload whose signature has passed, then checks the rules that
 /// span fields:
 ///
@@ -104,7 +183,11 @@ pub struct Artifact {
 /// - every `size` is 1 byte to [`MAX_ARTIFACT_BYTES`];
 /// - no two artifacts share a name, version, OS and CPU. Versions compare
 ///   ignoring case, because on macOS and Windows `1.0A` and `1.0a` would
-///   share one folder.
+///   share one folder;
+/// - an `app` entry, when present, has a [`parse_app_version`] version,
+///   notes that pass [`check_notes`], artifact URLs checked as above, sizes
+///   of 1 byte to [`MAX_APP_ARTIFACT_BYTES`], and at most one artifact per
+///   OS and CPU, whatever its kind.
 ///
 /// JSON that does not fit the types, or a broken rule, gives
 /// [`Error::CatalogInvalid`].
@@ -122,6 +205,9 @@ pub fn parse(payload: &[u8]) -> Result<Payload> {
         )));
     }
     check_runtimes(&payload.runtimes)?;
+    if let Some(app) = &payload.app {
+        check_app(app)?;
+    }
     Ok(payload)
 }
 
@@ -260,6 +346,57 @@ fn check_runtimes(runtimes: &[Runtime]) -> Result<()> {
                     runtime.name, runtime.version
                 )));
             }
+        }
+    }
+    Ok(())
+}
+
+/// The app entry's version, notes, and each artifact's URL, size and
+/// platform. The version is named in an error only once it has passed, and
+/// URLs never are.
+fn check_app(app: &App) -> Result<()> {
+    if parse_app_version(&app.version).is_none() {
+        return Err(invalid(
+            "the app entry's version is not X.Y.Z (three numbers of at most \
+             9 digits, no leading zero)"
+                .to_owned(),
+        ));
+    }
+    let version = &app.version;
+    if let Some(problem) = notes_problem(&app.notes) {
+        return Err(invalid(format!(
+            "the app entry {version} has notes that {problem}"
+        )));
+    }
+    let mut seen = HashSet::new();
+    for artifact in &app.artifacts {
+        let platform = Platform {
+            os: artifact.os,
+            arch: artifact.arch,
+        };
+        // The URL is never echoed: it may carry a token.
+        if artifact.url.len() > MAX_URL_BYTES {
+            return Err(invalid(format!(
+                "the app entry {version} for {platform} has a URL over {MAX_URL_BYTES} bytes"
+            )));
+        }
+        if let Err(error) = parse_strict_url(&artifact.url) {
+            return Err(invalid(format!(
+                "the app entry {version} for {platform} has a URL the downloader refuses: \
+                 {error}"
+            )));
+        }
+        if !(1..=MAX_APP_ARTIFACT_BYTES).contains(&artifact.size) {
+            return Err(invalid(format!(
+                "the app entry {version} for {platform} has size {}, not 1 to \
+                 {MAX_APP_ARTIFACT_BYTES} bytes",
+                artifact.size
+            )));
+        }
+        if !seen.insert(platform) {
+            return Err(invalid(format!(
+                "the app entry {version} has more than one artifact for {platform}"
+            )));
         }
     }
     Ok(())
@@ -591,6 +728,100 @@ mod tests {
                 other => panic!("{notes:?}: {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn app_versions_are_exactly_three_plain_numbers() {
+        assert_eq!(parse_app_version("0.3.0"), Some((0, 3, 0)));
+        assert_eq!(parse_app_version("1.10.0"), Some((1, 10, 0)));
+        assert_eq!(
+            parse_app_version("999999999.0.0"),
+            Some((999_999_999, 0, 0))
+        );
+        for text in [
+            "",
+            "0.3",
+            "0.3.0.0",
+            "v0.3.0",
+            "V0.3.0",
+            "0.3.0-rc1",
+            "0.3.0+build",
+            "+0.3.0",
+            "00.3.0",
+            "0.03.0",
+            "0..3",
+            "0.3.",
+            ".0.3",
+            "0.3.0/",
+            "0.3.0\n",
+            " 0.3.0",
+            "0.3.0000000000",
+            "１.0.0",
+        ] {
+            assert_eq!(parse_app_version(text), None, "{text:?}");
+        }
+    }
+
+    /// The committed payload reads back to exactly its own bytes in the
+    /// form `ck-release` writes (two-space JSON and a newline), so the
+    /// optional `app` key changes nothing for a payload that leaves it out.
+    #[test]
+    fn the_committed_payload_keeps_its_exact_bytes() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("catalog")
+            .join("payload-v1.json");
+        let bytes = std::fs::read(&path).unwrap();
+        let payload = parse(&bytes).unwrap();
+        let mut written = serde_json::to_vec_pretty(&payload).unwrap();
+        written.push(b'\n');
+        assert!(
+            written == bytes,
+            "{} changed when read back",
+            path.display()
+        );
+    }
+
+    #[test]
+    fn the_app_entry_is_written_last_and_only_when_present() {
+        let digest = Sha256Digest::of(b"deb");
+        let mut payload = Payload {
+            schema: SCHEMA,
+            sequence: 11,
+            expires: 1_806_019_200,
+            runtimes: Vec::new(),
+            app: None,
+        };
+        assert_eq!(
+            serde_json::to_string(&payload).unwrap(),
+            "{\"schema\":1,\"sequence\":11,\"expires\":1806019200,\"runtimes\":[]}"
+        );
+
+        payload.app = Some(App {
+            version: "0.3.0".to_owned(),
+            notes: "Updates from inside the app.".to_owned(),
+            artifacts: vec![AppArtifact {
+                os: Os::Linux,
+                arch: Arch::X86_64,
+                url: "https://github.com/example/ck-dev_0.3.0_amd64.deb".to_owned(),
+                sha256: digest,
+                size: 3,
+                kind: "deb".to_owned(),
+            }],
+        });
+        let json = serde_json::to_string(&payload).unwrap();
+        assert_eq!(
+            json,
+            format!(
+                "{{\"schema\":1,\"sequence\":11,\"expires\":1806019200,\"runtimes\":[],\
+                 \"app\":{{\"version\":\"0.3.0\",\"notes\":\"Updates from inside the app.\",\
+                 \"artifacts\":[{{\"os\":\"linux\",\"arch\":\"x86_64\",\
+                 \"url\":\"https://github.com/example/ck-dev_0.3.0_amd64.deb\",\
+                 \"sha256\":\"{digest}\",\"size\":3,\"kind\":\"deb\"}}]}}}}"
+            )
+        );
+        assert_eq!(parse(json.as_bytes()).unwrap(), payload);
     }
 
     #[test]

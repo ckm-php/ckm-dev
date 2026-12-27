@@ -1,4 +1,6 @@
-//! Fetching: the redirect loop, the size caps, and hashing to a `.part` file.
+//! Fetching: the redirect loop, the size caps, and hashing to a `.part` file,
+//! either a runtime archive read back through its handle ([`VerifiedFile`])
+//! or a file another process reads by its path ([`PinnedFile`]).
 //!
 //! Redirects are followed here, not by the transport: each hop is checked by
 //! the policy before it is requested. 301, 302, 303, 307 and 308 are
@@ -22,6 +24,7 @@
 use std::cell::Cell;
 use std::fs::File;
 use std::io::{self, ErrorKind, Read, Write};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
@@ -61,25 +64,92 @@ pub(crate) fn fetch_artifact(
     version: &RuntimeVersion,
     artifact: &Artifact,
 ) -> Result<VerifiedFile> {
+    let pin = Pin {
+        url: &artifact.url,
+        sha256: &artifact.sha256,
+        size: artifact.size,
+    };
+    let path = paths.new_part_file(name, version);
+    let (file, part) = fetch_to(transport, policy, paths, &pin, path)?;
+    Ok(VerifiedFile {
+        file,
+        part,
+        format: artifact.format,
+    })
+}
+
+/// A download that matched its pins and stays on disk, at [`Self::path`],
+/// until this drops: for a file another process reads by its path, such as
+/// the app's own package, which the elevated installer copies and checks
+/// again.
+#[derive(Debug)]
+pub struct PinnedFile {
+    part: PartFile,
+}
+
+impl PinnedFile {
+    pub fn path(&self) -> &Path {
+        self.part.path()
+    }
+}
+
+/// [`fetch_artifact`]'s download, for a file that is not a runtime archive:
+/// `url` into `path`, a new 0600 file in `downloads/`, kept only once its
+/// size is `size` and its SHA-256 is `sha256`. The same rules and errors
+/// apply; any failure removes the file. The handle is closed on return.
+pub(crate) fn fetch_pinned(
+    transport: &dyn Transport,
+    policy: &TransportPolicy,
+    paths: &Paths,
+    url: &str,
+    sha256: &Sha256Digest,
+    size: u64,
+    path: PathBuf,
+) -> Result<PinnedFile> {
+    let pin = Pin { url, sha256, size };
+    let (file, part) = fetch_to(transport, policy, paths, &pin, path)?;
+    drop(file);
+    Ok(PinnedFile { part })
+}
+
+/// What a download must match.
+struct Pin<'a> {
+    url: &'a str,
+    sha256: &'a Sha256Digest,
+    size: u64,
+}
+
+/// The download both fetches share: checks `downloads/`, follows the
+/// redirects, creates the file at `path` with `create_new` (0600, read and
+/// write) and streams the body into it while hashing. The file is removed
+/// on any failure.
+fn fetch_to(
+    transport: &dyn Transport,
+    policy: &TransportPolicy,
+    paths: &Paths,
+    pin: &Pin<'_>,
+    path: PathBuf,
+) -> Result<(File, PartFile)> {
     // Before anything is requested or written. On Windows `downloads/`
     // inherits the data folder's protected DACL.
     #[cfg(unix)]
     layout::check_private_dir(&paths.downloads_dir())?;
+    #[cfg(not(unix))]
+    let _ = paths;
 
-    let first = parse_strict_url(&artifact.url)?;
+    let first = parse_strict_url(pin.url)?;
     let shown = redact(&first);
     let (_, response) = follow(transport, policy, &first, None)?;
     if let Some(announced) = response.content_length
-        && announced != artifact.size
+        && announced != pin.size
     {
         return Err(Error::SizeMismatch {
             url: shown,
-            expected: artifact.size,
+            expected: pin.size,
             detail: format!("the server announces {announced} bytes"),
         });
     }
 
-    let path = paths.new_part_file(name, version);
     let mut file = layout::private_file_options()
         .read(true)
         .write(true)
@@ -89,12 +159,8 @@ pub(crate) fn fetch_artifact(
     // Only once `create_new` has succeeded, so the guard never removes a
     // file this call did not create.
     let part = PartFile { path };
-    match write_checked(response.body, &mut file, &part, artifact, &shown) {
-        Ok(()) => Ok(VerifiedFile {
-            file,
-            part,
-            format: artifact.format,
-        }),
+    match write_checked(response.body, &mut file, &part, pin, &shown) {
+        Ok(()) => Ok((file, part)),
         Err(error) => {
             // The handle closes before the file is removed, which Windows needs.
             drop(file);
@@ -194,10 +260,10 @@ fn write_checked(
     body: Box<dyn Read>,
     file: &mut File,
     part: &PartFile,
-    artifact: &Artifact,
+    pin: &Pin<'_>,
     shown: &str,
 ) -> Result<()> {
-    let expected = artifact.size;
+    let expected = pin.size;
     let size_mismatch = |detail: String| Error::SizeMismatch {
         url: shown.to_owned(),
         expected,
@@ -233,10 +299,10 @@ fn write_checked(
 
     // Both digests are public, so a plain comparison is enough.
     let actual: [u8; 32] = hasher.finalize().into();
-    if actual != *artifact.sha256.as_bytes() {
+    if actual != *pin.sha256.as_bytes() {
         return Err(Error::ChecksumMismatch {
             url: shown.to_owned(),
-            expected: artifact.sha256.to_string(),
+            expected: pin.sha256.to_string(),
             actual: Sha256Digest::from_bytes(actual).to_string(),
         });
     }

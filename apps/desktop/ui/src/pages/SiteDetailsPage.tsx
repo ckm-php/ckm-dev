@@ -32,7 +32,7 @@ import {
   Terminal,
   Trash,
 } from '../components/icons';
-import { pageHref, phpSlot, runtimeHref, siteHref, useRoute, type SiteTab } from '../nav';
+import { pageHref, phpSlot, siteHref, slotHref, useRoute, type SiteTab } from '../nav';
 import { mapError, type MappedError } from '../state/errorMap';
 import { siteLogId } from '../state/logView';
 import { certificateText, trustDetails, trustLine } from '../state/repairText';
@@ -53,15 +53,16 @@ interface SiteDetailsPageProps {
 
 const TABS: { value: SiteTab; label: string }[] = [
   { value: 'overview', label: 'Overview' },
-  { value: 'directories', label: 'Directories' },
-  { value: 'ssl', label: 'SSL' },
   { value: 'logs', label: 'Logs' },
 ];
 
-/** What a tab needs to change the site: the save, then a restart so it is served. */
+/** What a section needs to change the site: the save, then a restart so it is served. */
 type SaveAndRestart = (save: () => Promise<unknown>, done: string) => void;
 
-/** One site, in tabs: Overview, Directories, SSL and Logs. */
+/**
+ * One site: the header's Open, Copy URL, Open folder and Open terminal, then two tabs: Overview
+ * (PHP, directories, SSL and Remove in one scroll) and Logs.
+ */
 export function SiteDetailsPage({ bridge, slug, onServicesChanged }: SiteDetailsPageProps) {
   const toast = useToast();
   const confirm = useConfirm();
@@ -217,10 +218,7 @@ export function SiteDetailsPage({ bridge, slug, onServicesChanged }: SiteDetails
         title={site.domain}
         subtitle={<span className="mono">{site.url}</span>}
         actions={
-          <>
-            <Button icon={Copy} onClick={() => void copyUrl()}>
-              Copy URL
-            </Button>
+          <div className="site-actions">
             <Button
               variant="primary"
               icon={ExternalLink}
@@ -231,7 +229,24 @@ export function SiteDetailsPage({ bridge, slug, onServicesChanged }: SiteDetails
             >
               Open
             </Button>
-          </>
+            <Button icon={Copy} onClick={() => void copyUrl()}>
+              Copy URL
+            </Button>
+            <Button
+              icon={FolderOpen}
+              disabled={busy}
+              onClick={() => open(() => bridge.siteOpenFolder(site.slug))}
+            >
+              Open folder
+            </Button>
+            <Button
+              icon={Terminal}
+              disabled={busy}
+              onClick={() => open(() => bridge.siteOpenTerminal(site.slug))}
+            >
+              Open terminal
+            </Button>
+          </div>
         }
       />
       {error && (
@@ -251,17 +266,7 @@ export function SiteDetailsPage({ bridge, slug, onServicesChanged }: SiteDetails
         />
       )}
       {folderProblem !== null && (
-        <Banner
-          kind="warning"
-          title={folderProblem.label}
-          actions={
-            tab !== 'directories' && (
-              <a className="btn btn-secondary btn-sm" href={siteHref(site.slug, 'directories')}>
-                Directories
-              </a>
-            )
-          }
-        >
+        <Banner kind="warning" title={folderProblem.label}>
           <span className="mono">{site.web_root}</span> {folderProblem.detail}
         </Banner>
       )}
@@ -280,31 +285,6 @@ export function SiteDetailsPage({ bridge, slug, onServicesChanged }: SiteDetails
           <>
             <Card title="Site" aria-label="Site" flush>
               <ul className="list">
-                <ListRow
-                  icon={FolderOpen}
-                  title="Site directory"
-                  subtitle={<span className="mono">{site.root}</span>}
-                  trailing={
-                    <>
-                      <Button
-                        size="sm"
-                        icon={FolderOpen}
-                        disabled={busy}
-                        onClick={() => open(() => bridge.siteOpenFolder(site.slug))}
-                      >
-                        Open folder
-                      </Button>
-                      <Button
-                        size="sm"
-                        icon={Terminal}
-                        disabled={busy}
-                        onClick={() => open(() => bridge.siteOpenTerminal(site.slug))}
-                      >
-                        Open terminal
-                      </Button>
-                    </>
-                  }
-                />
                 <ListRow
                   icon={Code}
                   title="PHP version"
@@ -342,6 +322,15 @@ export function SiteDetailsPage({ bridge, slug, onServicesChanged }: SiteDetails
                 />
               </ul>
             </Card>
+            <DirectoriesSection
+              key={`${site.root}\n${site.web_dir}`}
+              bridge={bridge}
+              site={site}
+              busy={busy}
+              onSave={saveAndRestart}
+              onError={(reason) => setError(mapError(reason))}
+            />
+            <SslSection bridge={bridge} site={site} busy={busy} onSave={saveAndRestart} />
             <Card aria-label="Remove" flush>
               <ul className="list">
                 <ListRow
@@ -363,26 +352,13 @@ export function SiteDetailsPage({ bridge, slug, onServicesChanged }: SiteDetails
             </Card>
           </>
         )}
-        {tab === 'directories' && (
-          <DirectoriesTab
-            key={`${site.root}\n${site.web_dir}`}
-            bridge={bridge}
-            site={site}
-            busy={busy}
-            onSave={saveAndRestart}
-            onError={(reason) => setError(mapError(reason))}
-          />
-        )}
-        {tab === 'ssl' && (
-          <SslTab bridge={bridge} site={site} busy={busy} onSave={saveAndRestart} />
-        )}
         {tab === 'logs' && <LogsTab bridge={bridge} site={site} />}
       </TabPanel>
     </>
   );
 }
 
-interface DirectoriesTabProps {
+interface DirectoriesSectionProps {
   bridge: Bridge;
   site: SiteInfo;
   busy: boolean;
@@ -394,7 +370,7 @@ interface DirectoriesTabProps {
  * The site directory (what Open folder and Open terminal use) and the running directory inside
  * it (what Nginx serves). Mounted again after each save, so the draft starts from the store.
  */
-function DirectoriesTab({ bridge, site, busy, onSave, onError }: DirectoriesTabProps) {
+function DirectoriesSection({ bridge, site, busy, onSave, onError }: DirectoriesSectionProps) {
   const [root, setRoot] = useState(site.root);
   const [webDir, setWebDir] = useState(site.web_dir);
   const [subfolders, setSubfolders] = useState<string[]>([]);
@@ -452,7 +428,6 @@ function DirectoriesTab({ bridge, site, busy, onSave, onError }: DirectoriesTabP
           actions={
             <Button
               size="sm"
-              variant="primary"
               disabled={busy}
               onClick={() => save(suggestion.root, suggestion.webDir)}
             >
@@ -513,11 +488,7 @@ function DirectoriesTab({ bridge, site, busy, onSave, onError }: DirectoriesTabP
             </label>
           </div>
           <div className="form-actions">
-            <Button
-              type="submit"
-              variant="primary"
-              disabled={!changed || busy || root.trim() === ''}
-            >
+            <Button type="submit" disabled={!changed || busy || root.trim() === ''}>
               Save
             </Button>
           </div>
@@ -528,7 +499,7 @@ function DirectoriesTab({ bridge, site, busy, onSave, onError }: DirectoriesTabP
   );
 }
 
-interface SslTabProps {
+interface SslSectionProps {
   bridge: Bridge;
   site: SiteInfo;
   busy: boolean;
@@ -536,7 +507,7 @@ interface SslTabProps {
 }
 
 /** HTTPS on or off, the certificate's expiry and one trust line with each store behind Details. */
-function SslTab({ bridge, site, busy, onSave }: SslTabProps) {
+function SslSection({ bridge, site, busy, onSave }: SslSectionProps) {
   const [trust, setTrust] = useState<TrustInfo | null>(null);
 
   // The trust read can take seconds (certutil on every browser store), so it loads here only.
@@ -656,7 +627,7 @@ function LogsTab({ bridge, site }: { bridge: Bridge; site: SiteInfo }) {
           {following ? 'Pause' : 'Follow'}
         </Button>
         {site.php_installed && (
-          <a className="btn btn-ghost btn-sm" href={runtimeHref(phpSlot(site.php_line), 'logs')}>
+          <a className="btn btn-ghost btn-sm" href={slotHref(phpSlot(site.php_line), 'logs')}>
             PHP {site.php_line} log
           </a>
         )}

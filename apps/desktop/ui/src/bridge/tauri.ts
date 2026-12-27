@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import { open } from '@tauri-apps/plugin-dialog';
 import type {
   AppInfo,
@@ -86,7 +87,18 @@ export const tauriBridge: Bridge = {
   openMailInbox: () => invoke<void>('open_mail_inbox'),
   openPhpMyAdmin: () => invoke<void>('open_phpmyadmin'),
   openDataFolder: () => invoke<void>('data_open_folder'),
+  openNotices: () => invoke<void>('notices_open'),
   appUpdate: () => invoke<AppUpdate | null>('app_update_notice'),
+  installAppUpdate: () => invoke<void>('app_update_install'),
+  onAppUpdate: (listener) => {
+    // The event the app core sends at each change (`update::EVENT`).
+    const stop = listen<AppUpdate | null>('app-update', (event) => listener(event.payload)).catch(
+      () => null,
+    );
+    return () => {
+      void stop.then((unlisten) => unlisten?.());
+    };
+  },
   openAppUpdate: () => invoke<void>('app_update_open'),
   restartEngine: () => invoke<StatusInfo>('engine_restart'),
   reopenApp: () => invoke<void>('app_reopen'),

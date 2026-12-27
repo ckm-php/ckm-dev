@@ -9,10 +9,6 @@
   font-weight: var(--weight-semibold);
 }
 
-.page-intro {
-  color: var(--text-muted);
-}
-
 .form-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
@@ -90,60 +86,16 @@
   white-space: pre-wrap;
 }
 
-.row-busy {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  font-size: var(--text-sm);
-  color: var(--text-muted);
-}
-
-.row-busy .progress {
-  width: 96px;
-}
-
 .list-row-detail {
   display: block;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-.page-header + .page-intro {
-  margin-top: calc(-1 * var(--space-3));
-}
-
 .list-wrap .list-row-title,
 .list-wrap .list-row-subtitle,
 .list-wrap .list-row-detail {
   white-space: normal;
-}
-
-/* A list row whose title links to a details page: the whole row is the link (a pseudo-element
-   stretched over it), while its trailing buttons stay above it and keep their own clicks. */
-.list-row:has(.row-link) {
-  position: relative;
-}
-.list-row:has(.row-link):hover {
-  background: var(--hover);
-}
-.row-link {
-  color: inherit;
-  text-decoration: none;
-}
-.row-link::after {
-  content: '';
-  position: absolute;
-  inset: 0;
-}
-.row-link:focus-visible {
-  box-shadow: none;
-}
-.row-link:focus-visible::after {
-  box-shadow: inset 0 0 0 2px var(--accent);
-}
-.list-row:has(.row-link) .list-row-trailing {
-  position: relative;
-  z-index: 1;
 }
 
 .back-link {
@@ -213,4 +165,41 @@ a.btn {
 }
 a.btn-secondary {
   color: var(--text);
+}
+
+/* A site's four header buttons wrap under the title on a narrow window instead of overflowing. */
+.page-header-actions:has(> .site-actions) {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+.site-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: var(--space-2);
+}
+
+/* Add site's collapsed options: the summary line says what they are set to. */
+.site-more summary {
+  cursor: pointer;
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
+  color: var(--text);
+}
+.site-more-summary {
+  margin-left: var(--space-2);
+  font-weight: var(--weight-normal);
+  color: var(--text-muted);
+}
+.site-more[open] .site-more-summary {
+  display: none;
+}
+.site-more-body {
+  margin-top: var(--space-3);
+}
+
+.dashboard-shortcuts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
 }

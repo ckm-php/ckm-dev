@@ -1,8 +1,9 @@
-import { useState } from 'react';
+import { useState, type ReactNode } from 'react';
 import type { Bridge, CatalogRow, StatusInfo } from '../../bridge';
 import { canStart, canStop } from '../../bridge/errors';
 import {
   Button,
+  CopyLines,
   ErrorBanner,
   LogViewer,
   Modal,
@@ -12,8 +13,8 @@ import {
   useConfirm,
   useToast,
 } from '../../components';
-import { Copy, ExternalLink, Pause, Play, RotateCw, Square, Trash } from '../../components/icons';
-import { runtimeTabs, type RuntimeTab } from '../../nav';
+import { ExternalLink, Pause, Play, RotateCw, Square, Trash } from '../../components/icons';
+import { defaultRuntimeTab, runtimeTabs, type RuntimeTab } from '../../nav';
 import { mapError, type MappedError } from '../../state/errorMap';
 import { COMPOSER_EXAMPLE, connectionLines, type RuntimeSlot } from '../../state/runtimeGroups';
 import { servicePill } from '../../state/serviceStatus';
@@ -35,13 +36,10 @@ const TAB_LABELS: Record<RuntimeTab, string> = {
   about: 'About',
 };
 
-interface RuntimeDialogProps {
+interface RuntimeViewProps {
   bridge: Bridge;
   /** An installed slot. */
   slot: RuntimeSlot;
-  tab: RuntimeTab;
-  onTab: (tab: RuntimeTab) => void;
-  onClose: () => void;
   status: StatusInfo | null;
   /** The status poller's `run`: service actions pause the poll, then refresh. */
   run: StatusState['run'];
@@ -49,30 +47,36 @@ interface RuntimeDialogProps {
   busy: boolean;
   /** Asks, then uninstalls `row`; the page owns the confirm and the progress. */
   onUninstall: (row: CatalogRow) => void;
-  /** phpMyAdmin is installed, so MySQL's Service tab offers to open it. */
-  phpMyAdmin: boolean;
 }
 
-/** One runtime's dialog: its service, settings, generated config, log and what is installed. */
-export function RuntimeDialog({
+export interface RuntimePanelProps extends RuntimeViewProps {
+  /** The tabs to show, in order: `runtimeTabs` in the dialog, `PHP_TABS` or `DATABASE_TABS` inline. */
+  tabs: readonly RuntimeTab[];
+  /** The tab to show; null, or one not in `tabs`, shows the first. */
+  tab: RuntimeTab | null;
+  onTab: (tab: RuntimeTab) => void;
+}
+
+/**
+ * One runtime's tabs without a dialog around them: its service, settings, generated config, log
+ * and what is installed. The PHP and Database pages show it inline; the Runtimes dialog wraps it.
+ */
+export function RuntimePanel({
   bridge,
   slot,
+  tabs,
   tab,
   onTab,
-  onClose,
   status,
   run,
   busy,
   onUninstall,
-  phpMyAdmin,
-}: RuntimeDialogProps) {
+}: RuntimePanelProps) {
   const idPrefix = `runtime-${slot.slot}`;
-  const tabs = runtimeTabs(slot.slot);
-  // A tab this runtime does not have (FPM on Nginx) shows the first one.
-  const current = tabs.includes(tab) ? tab : tabs[0];
+  const current = tab !== null && tabs.includes(tab) ? tab : tabs[0];
   const line = slot.name === 'php' && slot.current ? phpLineOf(slot.current.version) : null;
   return (
-    <Modal open size="lg" title={slot.title} subtitle={slot.description} onClose={onClose}>
+    <>
       <TabBar
         tabs={tabs.map((value) => ({ value, label: TAB_LABELS[value] }))}
         value={current}
@@ -97,14 +101,7 @@ export function RuntimeDialog({
         )}
         {current === 'config' && <ConfigTab bridge={bridge} name={slot.name} line={line} />}
         {current === 'service' && (
-          <ServiceTab
-            bridge={bridge}
-            slot={slot}
-            status={status}
-            run={run}
-            busy={busy}
-            phpMyAdmin={phpMyAdmin}
-          />
+          <ServiceTab bridge={bridge} slot={slot} status={status} run={run} busy={busy} />
         )}
         {current === 'logs' && (
           <ServiceLog key={slot.slot} bridge={bridge} id={`service:${slot.slot}`} />
@@ -113,18 +110,86 @@ export function RuntimeDialog({
           <AboutTab bridge={bridge} slot={slot} run={run} busy={busy} onUninstall={onUninstall} />
         )}
       </TabPanel>
+    </>
+  );
+}
+
+interface RuntimeDialogProps extends RuntimeViewProps {
+  /** The route's tab; null opens Settings when the slot has one, else its first tab. */
+  tab: RuntimeTab | null;
+  onTab: (tab: RuntimeTab) => void;
+  onClose: () => void;
+}
+
+/** The Runtimes page's dialog for a slot without a page of its own (Nginx, Valkey, Composer). */
+export function RuntimeDialog({ tab, onClose, ...view }: RuntimeDialogProps) {
+  const { slot } = view;
+  return (
+    <Modal open size="lg" title={slot.title} subtitle={slot.description} onClose={onClose}>
+      <RuntimePanel
+        {...view}
+        tabs={runtimeTabs(slot.slot)}
+        tab={tab ?? defaultRuntimeTab(slot.slot)}
+      />
     </Modal>
   );
 }
 
-function ServiceTab({
-  bridge,
-  slot,
-  status,
-  run,
-  busy,
-  phpMyAdmin,
-}: Pick<RuntimeDialogProps, 'bridge' | 'slot' | 'status' | 'run' | 'busy' | 'phpMyAdmin'>) {
+/** A slot's service state as a pill; nothing for a tool row or an empty slot. */
+export function SlotStatusPill({ slot, status }: { slot: RuntimeSlot; status: StatusInfo | null }) {
+  if (!slot.current || slot.kind === 'tool') return null;
+  if (status === null) return <StatusPill status="unknown" />;
+  return <StatusPill {...servicePill(status.services.find((item) => item.id === slot.slot))} />;
+}
+
+type ServiceProps = Pick<RuntimeViewProps, 'bridge' | 'slot' | 'status' | 'run' | 'busy'>;
+
+function ServiceTab(props: ServiceProps) {
+  const lines = connectionLines(props.slot.name);
+  return (
+    <>
+      <ServiceFacts slot={props.slot} status={props.status} />
+      <ServiceControls {...props} />
+      {lines.length > 0 && (
+        <CopyLines
+          lines={lines}
+          caption="For your app’s .env"
+          label="Connection lines, read-only"
+          copied="Copied the connection lines."
+        />
+      )}
+    </>
+  );
+}
+
+/** The service's state, PID and port. */
+export function ServiceFacts({ slot, status }: Pick<RuntimeViewProps, 'slot' | 'status'>) {
+  const service = status?.services.find((item) => item.id === slot.slot) ?? null;
+  return (
+    <dl className="runtime-facts">
+      <dt>State</dt>
+      <dd>
+        {status === null ? (
+          <StatusPill status="unknown" />
+        ) : (
+          <StatusPill {...servicePill(service)} />
+        )}
+      </dd>
+      <dt>PID</dt>
+      <dd>{service?.pid ?? '—'}</dd>
+      <dt>Port</dt>
+      <dd>{service?.port ?? '—'}</dd>
+    </dl>
+  );
+}
+
+interface ServiceControlsProps extends ServiceProps {
+  /** The page's own buttons after Restart, such as Open inbox or Open phpMyAdmin. */
+  extra?: ReactNode;
+}
+
+/** Start or Stop, Restart and the page's `extra` buttons, with any failure above them. Stop asks first. */
+export function ServiceControls({ bridge, slot, status, run, busy, extra }: ServiceControlsProps) {
   const toast = useToast();
   const confirm = useConfirm();
   const [error, setError] = useState<MappedError | null>(null);
@@ -132,7 +197,6 @@ function ServiceTab({
   const service = status?.services.find((item) => item.id === id) ?? null;
   // With the engine off there is no service entry; Start brings the engine up first.
   const state = service?.state ?? 'stopped';
-  const lines = connectionLines(slot.name);
 
   const act = (action: () => Promise<unknown>, success: string) => {
     setError(null);
@@ -155,20 +219,6 @@ function ServiceTab({
   return (
     <>
       {error && <ErrorBanner error={error} onDismiss={() => setError(null)} />}
-      <dl className="runtime-facts">
-        <dt>State</dt>
-        <dd>
-          {status === null ? (
-            <StatusPill status="unknown" />
-          ) : (
-            <StatusPill {...servicePill(service)} />
-          )}
-        </dd>
-        <dt>PID</dt>
-        <dd>{service?.pid ?? '—'}</dd>
-        <dt>Port</dt>
-        <dd>{service?.port ?? '—'}</dd>
-      </dl>
       <div className="runtime-actions">
         {canStop(state) ? (
           <Button icon={Square} disabled={busy} onClick={() => void stop()}>
@@ -191,85 +241,14 @@ function ServiceTab({
         >
           Restart
         </Button>
-        {slot.name === 'mailpit' && (
-          <Button
-            icon={ExternalLink}
-            disabled={state !== 'running'}
-            onClick={() => {
-              setError(null);
-              bridge.openMailInbox().catch((reason: unknown) => setError(mapError(reason)));
-            }}
-          >
-            Open inbox
-          </Button>
-        )}
-        {slot.name === 'mysql' && phpMyAdmin && (
-          <Button
-            icon={ExternalLink}
-            disabled={busy}
-            onClick={() =>
-              act(() => bridge.openPhpMyAdmin(), 'phpMyAdmin is open in your browser.')
-            }
-          >
-            Open phpMyAdmin
-          </Button>
-        )}
+        {extra}
       </div>
-      {lines.length > 0 && (
-        <CopyLines
-          lines={lines}
-          caption="For your app’s .env"
-          label="Connection lines, read-only"
-          copied="Copied the connection lines."
-        />
-      )}
-    </>
-  );
-}
-
-interface CopyLinesProps {
-  lines: readonly string[];
-  /** What the lines are for, above them. */
-  caption: string;
-  /** The read-only block's accessible name. */
-  label: string;
-  /** The toast after a copy. */
-  copied: string;
-}
-
-/** Read-only lines with one Copy for all of them. */
-function CopyLines({ lines, caption, label, copied }: CopyLinesProps) {
-  const toast = useToast();
-  const text = lines.join('\n');
-  const copy = async () => {
-    try {
-      if (!navigator.clipboard) throw new Error('no clipboard');
-      await navigator.clipboard.writeText(`${text}\n`);
-      toast.show({ kind: 'success', text: copied });
-    } catch {
-      toast.show({
-        kind: 'warning',
-        text: 'Could not copy. Select the lines and copy them instead.',
-      });
-    }
-  };
-  return (
-    <>
-      <div className="config-toolbar">
-        <span className="config-picker">{caption}</span>
-        <Button size="sm" icon={Copy} onClick={() => void copy()}>
-          Copy
-        </Button>
-      </div>
-      <pre className="config-text" tabIndex={0} aria-label={label}>
-        {text}
-      </pre>
     </>
   );
 }
 
 /** The service's log with Follow; mounted only while its tab shows, so nothing polls behind. */
-function ServiceLog({ bridge, id }: { bridge: Bridge; id: string }) {
+export function ServiceLog({ bridge, id }: { bridge: Bridge; id: string }) {
   const { view, error, clearError, following, setFollowing } = useLogFollow(bridge, id);
   return (
     <>
@@ -295,13 +274,14 @@ function ServiceLog({ bridge, id }: { bridge: Bridge; id: string }) {
   );
 }
 
-function AboutTab({
+/** The installed version, its licence, Uninstall and any older versions left on disk. */
+export function AboutTab({
   bridge,
   slot,
   run,
   busy,
   onUninstall,
-}: Pick<RuntimeDialogProps, 'bridge' | 'slot' | 'run' | 'busy' | 'onUninstall'>) {
+}: Pick<RuntimeViewProps, 'bridge' | 'slot' | 'run' | 'busy' | 'onUninstall'>) {
   const toast = useToast();
   const [error, setError] = useState<MappedError | null>(null);
   const current = slot.current;

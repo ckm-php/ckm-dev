@@ -19,7 +19,13 @@
 #              supervisor has exited, the certificate and its links are gone,
 #              the package's files are gone and the user's data folder is
 #              still there. After `apt-get purge`: nothing of the package is
-#              left outside that home.
+#              left outside that home. Then the upgrade: the previous
+#              published deb (the committed catalog's app entry, or the pinned
+#              v0.2.0) is downloaded and checked, installed, the test user's
+#              supervisor started, and this deb installed over it exactly as
+#              the app's root helper does (a 0600 copy in a 0700 folder under
+#              /run, apt-get with the helper's flags and environment). The
+#              supervisor must still run; a removal then stops it.
 #   runner     On the GitHub-hosted ubuntu-24.04 runner itself: foreign lines
 #              around a well-formed marked block in /etc/hosts; after the
 #              removal the block is gone and every foreign byte is identical.
@@ -99,6 +105,14 @@ apt_get() {
     apt-get -q -y -o Dpkg::Use-Pty=0 "$@"
 }
 
+# Runs a command as the container's test user <user>, with a clean
+# environment.
+as_user() {
+    local user=$1
+    shift
+    runuser -u "$user" -- env -i HOME="/home/$user" PATH=/usr/bin:/bin LANG=C.UTF-8 "$@"
+}
+
 install_deb() {
     say "installing $(basename "$local_deb")"
     apt_get install --no-install-recommends "$local_deb"
@@ -126,6 +140,119 @@ assert_purged() {
 }
 
 # ---- container part -------------------------------------------------------------
+
+# The test user's supervisor, started through `ck` as the app does. Prints
+# its pid.
+start_supervisor() {
+    local user=$1 home=$2 pid=
+    as_user "$user" ck paths >/dev/null
+    as_user "$user" ck stop ck-install-test-no-such-service >/dev/null 2>&1 || true
+    for _ in $(seq 1 60); do
+        pid=$(as_user "$user" ck status --json 2>/dev/null | jq -r '.supervisor.pid // empty') || pid=
+        [ -n "$pid" ] && break
+        sleep 0.5
+    done
+    [ -n "$pid" ] || fail "no supervisor answered for $user; its log:
+$(cat "$home/.local/share/ck-dev/logs/supervisor.log" 2>/dev/null || true)"
+    printf '%s\n' "$pid"
+}
+
+# Waits up to 5 s for <pid> to stop running (a zombie waiting for the init
+# process no longer runs). Prints its last state; empty means gone.
+wait_exited() {
+    local pid=$1 state=
+    for _ in $(seq 1 10); do
+        state=$(awk '{ print $3 }' "/proc/$pid/stat" 2>/dev/null) || state=
+        { [ -z "$state" ] || [ "$state" = Z ]; } && break
+        sleep 0.5
+    done
+    printf '%s\n' "$state"
+}
+
+# The previous published deb: the committed catalog's app entry when it is
+# older than this deb, otherwise v0.2.0, the last release that cannot update
+# itself (its hash is the one the release recorded). Prints "url sha256
+# size", size "-" when unknown, or nothing when no release is older.
+previous_release() {
+    local version=$1 payload=$src_dir/catalog/payload-v1.json entry
+    local fallback_version=0.2.0
+    local fallback_sha=475eecfe997b0c2bd60c37cbf594bae6ba253926527df75525f1d0ec68ec1f3a
+    if [ -f "$payload" ]; then
+        entry=$(jq -r '.app // empty | .version as $version
+            | first(.artifacts[] | select(.os == "linux" and .arch == "x86_64" and .kind == "deb"))
+            | [$version, .url, .sha256, .size] | map(tostring) | join(" ")' "$payload")
+        if [ -n "$entry" ] && dpkg --compare-versions "${entry%% *}" lt "$version"; then
+            printf '%s\n' "${entry#* }"
+            return
+        fi
+    fi
+    if dpkg --compare-versions "$fallback_version" lt "$version"; then
+        printf '%s %s -\n' \
+            "https://github.com/ckm-php/ckm-dev/releases/download/v$fallback_version/ck-dev_${fallback_version}_amd64.deb" \
+            "$fallback_sha"
+    fi
+}
+
+upgrade_part() {
+    local user=ckupgrade home=/home/ckupgrade version previous url sha size old stage copy pid state status
+    version=$(dpkg-deb -f "$local_deb" Version)
+    previous=$(previous_release "$version")
+    if [ -z "$previous" ]; then
+        say "upgrade: no published release is older than $version; skipped"
+        return
+    fi
+    read -r url sha size <<<"$previous"
+    say "upgrade: from $url to $version"
+
+    # The download goes into its own empty folder and is used only once its
+    # hash (and size, when known) match.
+    apt_get install --no-install-recommends curl
+    mkdir -m 0755 "$work/previous"
+    old="$work/previous/$(basename "$url")"
+    curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 -o "$old" "$url" || fail "could not download $url"
+    if [ "$size" != - ] && [ "$(stat -c %s "$old")" != "$size" ]; then
+        fail "$url is $(stat -c %s "$old") bytes, not $size"
+    fi
+    [ "$(sha256sum <"$old" | cut -d ' ' -f 1)" = "$sha" ] || fail "$url does not have SHA256 $sha"
+    chmod 0644 "$old"
+    apt_get install --no-install-recommends "$old"
+    dpkg-query -W -f='${Status}\n' "$package" | grep -qx 'install ok installed' ||
+        fail "the previous release is not installed"
+
+    # A fresh user, so the data folder is the previous release's own.
+    useradd --create-home --shell /bin/bash "$user"
+    pid=$(start_supervisor "$user" "$home")
+    say "upgrade: supervisor $pid runs as $user on the previous release"
+
+    # The root helper's staging and command, flag for flag.
+    stage=$(mktemp -d /run/ck-dev-update.XXXXXXXXXX)
+    chmod 0700 "$stage"
+    copy="$stage/$(basename "$local_deb")"
+    install -m 0600 "$local_deb" "$copy"
+    status=0
+    env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin DEBIAN_FRONTEND=noninteractive LC_ALL=C \
+        /usr/bin/apt-get install --yes --no-install-recommends --no-remove -o DPkg::Lock::Timeout=60 "$copy" \
+        </dev/null || status=$?
+    rm -rf "$stage"
+    [ "$status" -eq 0 ] || fail "apt-get with the helper's flags failed (exit $status)"
+    [ "$(dpkg-query --show --showformat='${Status}\t${Version}' "$package")" = "install ok installed"$'\t'"$version" ] ||
+        fail "after the upgrade dpkg reports: $(dpkg-query --show --showformat='${Status}\t${Version}' "$package")"
+    say "upgrade: $package $version is installed"
+
+    # An upgrade keeps the engine running; its program file was replaced, so
+    # the kernel may report it as deleted.
+    state=$(awk '{ print $3 }' "/proc/$pid/stat" 2>/dev/null) || state=
+    { [ -n "$state" ] && [ "$state" != Z ]; } || fail "supervisor $pid stopped during the upgrade"
+    [ "$(stat -c %u "/proc/$pid")" = "$(id -u "$user")" ] || fail "process $pid is no longer $user's"
+    say "upgrade: supervisor $pid still runs ($(readlink "/proc/$pid/exe"))"
+
+    remove_deb purge
+    state=$(wait_exited "$pid")
+    [ -z "$state" ] || [ "$state" = Z ] ||
+        fail "supervisor $pid of the old program is still running after the removal (state $state)"
+    assert_purged
+    say "upgrade: the removal stopped it"
+}
 
 container_part() {
     local user=cktest home=/home/cktest data pid hash cert_line hosts_before
@@ -173,20 +300,8 @@ container_part() {
     # /usr/bin/ck supervisor run --detached through client::ensure. The stop of
     # an unknown service fails after the supervisor is up; that is expected.
     useradd --create-home --shell /bin/bash "$user"
-    as_user() {
-        runuser -u "$user" -- env -i HOME="$home" PATH=/usr/bin:/bin LANG=C.UTF-8 "$@"
-    }
     say "starting a supervisor as $user"
-    as_user ck paths
-    as_user ck stop ck-install-test-no-such-service >/dev/null 2>&1 || true
-    pid=
-    for _ in $(seq 1 60); do
-        pid=$(as_user ck status --json 2>/dev/null | jq -r '.supervisor.pid // empty') || pid=
-        [ -n "$pid" ] && break
-        sleep 0.5
-    done
-    [ -n "$pid" ] || fail "no supervisor answered for $user; its log:
-$(cat "$data/logs/supervisor.log" 2>/dev/null || true)"
+    pid=$(start_supervisor "$user" "$home")
     [ "$(readlink "/proc/$pid/exe")" = /usr/bin/ck ] ||
         fail "supervisor $pid does not run /usr/bin/ck ($(readlink "/proc/$pid/exe"))"
     # The arguments after the program, as the removal's matcher reads them.
@@ -198,13 +313,7 @@ $(cat "$data/logs/supervisor.log" 2>/dev/null || true)"
 
     remove_deb remove
 
-    # The supervisor is gone (a zombie waiting for the init process counts as
-    # exited: it no longer runs).
-    for _ in $(seq 1 10); do
-        state=$(awk '{ print $3 }' "/proc/$pid/stat" 2>/dev/null) || state=
-        { [ -z "$state" ] || [ "$state" = Z ]; } && break
-        sleep 0.5
-    done
+    state=$(wait_exited "$pid")
     { [ -z "$state" ] || [ "$state" = Z ]; } ||
         fail "supervisor $pid is still running after the removal (state $state)"
     say "the supervisor exited"
@@ -258,6 +367,8 @@ $leftovers"
 $leftovers"
     [ ! -e /usr/bin/ck ] || fail "/usr/bin/ck is still there"
     say "nothing of the package is left outside $home"
+
+    upgrade_part
 }
 
 # ---- runner part ------------------------------------------------------------------

@@ -6,13 +6,26 @@
 #
 # The fake gh keeps runs and releases in files, takes the run title from the
 # dispatched `request`, and logs every call, so the test asserts both the
-# flow (what was dispatched, with which arguments) and the refusals.
+# flow (what was dispatched, with which arguments) and the refusals. The fake
+# git runs only inside the sandbox checkout and allows exactly the catalog
+# commit and its fast-forward push; every other write is logged and fails
+# the test. GIT_DIR points at nothing, so even a real git could not find a
+# repository.
 set -euo pipefail
 
 TESTS_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 REPO_ROOT=$(cd "$TESTS_DIR/../.." && pwd -P)
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/ck-release-selftest.XXXXXXXX")
+# Physical, as release.sh sees its own folder: the fake git compares it.
+work=$(cd "$work" && pwd -P)
+case $work in
+  "$REPO_ROOT" | "$REPO_ROOT"/*)
+    printf 'release-selftest: the sandbox %s must be outside the repository\n' "$work" >&2
+    rm -rf -- "$work"
+    exit 1
+    ;;
+esac
 SIGNER_PID=''
 cleanup() {
   if [[ -n $SIGNER_PID ]]; then
@@ -42,7 +55,12 @@ HEAD_C=3333333333333333333333333333333333333333
 FAKE_APP_VERSION='0.3.0'
 APP_DEB="ck-dev_${FAKE_APP_VERSION}_amd64.deb"
 FAKE_REPO=$repo
-export FAKE FAKE_REPO PHP_TAG NGINX_TAG MYSQL_TAG VALKEY_TAG MAILPIT_TAG COMPOSER_TAG PHPMYADMIN_TAG FAKE_APP_VERSION
+# Outside $FAKE, which every scenario wipes: any forbidden git call fails the
+# whole run at the end.
+FORBIDDEN_LOG="$work/forbidden.log"
+: >"$FORBIDDEN_LOG"
+export FAKE FAKE_REPO FORBIDDEN_LOG PHP_TAG NGINX_TAG MYSQL_TAG VALKEY_TAG MAILPIT_TAG COMPOSER_TAG PHPMYADMIN_TAG \
+  FAKE_APP_VERSION
 
 ok_count=0
 fail_count=0
@@ -96,6 +114,20 @@ assert_equals() { # <label> <actual> <expected>
 gh_log() { cat "$FAKE/gh.log"; }
 exists_glob() { compgen -G "$1" >/dev/null; }
 ck_log() { cat "$FAKE/ck.log"; }
+# The git writes the fake allowed, one argument list per line.
+git_log() { cat "$FAKE/git.log"; }
+git_count() { # <line prefix> -> how many allowed git writes start with it
+  grep -c -- "^$1" "$FAKE/git.log" || true
+}
+forbidden() { cat "$FORBIDDEN_LOG"; }
+# Main's head after the fake git's last push.
+pushed() { cat "$FAKE/git/pushed"; }
+
+# Main moves on GitHub (someone else's push), and the checkout follows it.
+move_main() { # <commit>
+  export FAKE_HEAD=$1
+  rm -f -- "$FAKE/git/pushed" "$FAKE/git/local"
+}
 
 log_count() { # <fixed string> -> lines of the gh log holding it
   grep -cF -- "$1" "$FAKE/gh.log" || true
@@ -147,6 +179,15 @@ log() { printf '%s\n' "$*" >>"$FAKE/gh.log"; }
 fail() { printf 'fake gh: %s\n' "$*" >&2; exit 1; }
 now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 in_list() { [[ " ${2:-} " == *" $1 "* ]]; }
+
+# Main's head: the fake git's last push, else the test's FAKE_HEAD.
+main_sha() {
+  if [[ -f $FAKE/git/pushed ]]; then
+    cat "$FAKE/git/pushed"
+  else
+    printf '%s\n' "$FAKE_HEAD"
+  fi
+}
 
 opt() { # <flag> <args...> -> the value after <flag>
   local flag=$1
@@ -279,7 +320,7 @@ add_run() { # <workflow> <title> <tag> <build run> [release] -> the new id
   update "$FAKE/runs.json" '. + [{databaseId: $id, workflow: $wf, displayTitle: $title,
       headSha: $head, createdAt: $created, tag: $tag, buildRun: $build, release: $release,
       views: 0, status: "queued", conclusion: ""}]' \
-    --argjson id "$id" --arg wf "$1" --arg title "$2" --arg head "$FAKE_HEAD" \
+    --argjson id "$id" --arg wf "$1" --arg title "$2" --arg head "$RUN_HEAD" \
     --arg created "${FAKE_CREATED_AT:-$(now)}" --arg tag "$3" --arg build "$4" --arg release "${5:-}"
   printf '%s\n' "$id"
 }
@@ -364,6 +405,49 @@ desktop_outcome() { # <run json>
   rm -rf "$dir"
 }
 
+# The owner's Publish click on the app draft <id>: its tag at the draft's
+# commit (or FAKE_PUBLISH_TAG_AT), attested by the app's build, made the
+# latest release unless FAKE_NOT_LATEST. FAKE_PUBLISHED_OTHER_DEB replaces
+# the deb (and its SHA256SUMS, consistently) at the click.
+publish_app() { # <id>
+  local id=$1 rel tag head assets dir deb
+  rel=$(jq -c --argjson id "$id" 'first(.[] | select(.id == $id))' "$FAKE/releases.json")
+  tag="v$FAKE_APP_VERSION"
+  head=$(jq -r .target_commitish <<<"$rel")
+  assets=$(jq -c .assets <<<"$rel")
+  if [[ ${FAKE_PUBLISHED_OTHER_DEB:-} == 1 ]]; then
+    dir=$(mktemp -d "$FAKE/.swap.XXXXXX")
+    deb="ck-dev_${FAKE_APP_VERSION}_amd64.deb"
+    printf 'another deb\n' >"$dir/$deb"
+    printf '%s  %s\n' "$(sha256sum <"$dir/$deb" | cut -d' ' -f1)" "$deb" >"$dir/SHA256SUMS"
+    assets=$(jq -nc --argjson a "$(add_asset "$deb" "$dir/$deb")" --argjson b "$(add_asset SHA256SUMS "$dir/SHA256SUMS")" '[$a, $b]')
+    rm -rf "$dir"
+  fi
+  update "$FAKE/releases.json" 'map(if .id == $id then .draft = false | .tag_name = $tag | .assets = $assets
+      | .immutable = $immutable else . end)' \
+    --argjson id "$id" --arg tag "$tag" --argjson assets "$assets" \
+    --argjson immutable "$([[ ${FAKE_APP_MUTABLE:-} == 1 ]] && echo false || echo true)"
+  printf '%s\n' "${FAKE_PUBLISH_TAG_AT:-$head}" >"$FAKE/tags/$tag"
+  printf 'desktop-build.yml\n' >"$FAKE/signers/$tag"
+  if [[ ${FAKE_NOT_LATEST:-} != 1 ]]; then
+    printf '%s\n' "$tag" >"$FAKE/latest"
+  fi
+}
+
+# Someone re-uploads the draft's deb with other bytes while it is a draft:
+# new asset ids, digests that match the new bytes.
+swap_draft_deb() { # <id>
+  local id=$1 dir deb assets
+  dir=$(mktemp -d "$FAKE/.swap.XXXXXX")
+  deb="ck-dev_${FAKE_APP_VERSION}_amd64.deb"
+  printf 'swapped deb\n' >"$dir/$deb"
+  printf '%s  %s\n' "$(sha256sum <"$dir/$deb" | cut -d' ' -f1)" "$deb" >"$dir/SHA256SUMS"
+  assets=$(jq -nc --argjson a "$(add_asset "$deb" "$dir/$deb")" --argjson b "$(add_asset SHA256SUMS "$dir/SHA256SUMS")" '[$a, $b]')
+  rm -rf "$dir"
+  update "$FAKE/releases.json" 'map(if .id == $id then .assets = $assets else . end)' \
+    --argjson id "$id" --argjson assets "$assets"
+}
+
 # A finished publish run leaves what the real workflow would: a published
 # release with its tag at the run's commit, attested by that run's workflow,
 # or (on failure, when asked) a leftover draft with a temporary tag.
@@ -400,7 +484,7 @@ done
 case $1 in
   api)
     case $path in
-      repos/ckm-php/ckm-dev/commits/main) printf '{"sha":"%s"}\n' "$FAKE_HEAD" ;;
+      repos/ckm-php/ckm-dev/commits/main) printf '{"sha":"%s"}\n' "$(main_sha)" ;;
       repos/ckm-php/ckm-dev/immutable-releases) printf '{"enabled":true}\n' ;;
       repos/ckm-php/ckm-dev/environments/release)
         default_env='{"name":"release","protection_rules":[{"type":"branch_policy"}]}'
@@ -436,6 +520,36 @@ case $1 in
         tag=${path##*/}
         [[ -f $FAKE/tags/$tag ]] || fail "HTTP 404: no tag $tag"
         printf '{"object":{"type":"commit","sha":"%s"}}\n' "$(cat "$FAKE/tags/$tag")"
+        ;;
+      repos/ckm-php/ckm-dev/releases/latest)
+        [[ -f $FAKE/latest ]] || fail 'HTTP 404: no latest release'
+        printf '{"tag_name":"%s"}\n' "$(cat "$FAKE/latest")"
+        ;;
+      # One release by id. Each look at the app draft counts: after
+      # FAKE_PUBLISH_AFTER_VIEWS looks the owner has clicked Publish, and
+      # FAKE_DRAFT_SWAP_ON_VIEW swaps its deb at the first look.
+      repos/ckm-php/ckm-dev/releases/[1-9]*)
+        id=${path##*/}
+        [[ $id =~ ^[1-9][0-9]*$ ]] || fail "unhandled api: $*"
+        rel=$(jq -c --argjson id "$id" 'first(.[] | select(.id == $id)) // empty' "$FAKE/releases.json")
+        [[ -n $rel ]] || fail "HTTP 404: no release $id"
+        log "api release $id"
+        if [[ $(jq -r .draft <<<"$rel") == true ]]; then
+          views=0
+          if [[ -f $FAKE/views-$id ]]; then
+            views=$(cat "$FAKE/views-$id")
+          fi
+          views=$((views + 1))
+          printf '%s\n' "$views" >"$FAKE/views-$id"
+          if [[ ${FAKE_DRAFT_SWAP_ON_VIEW:-} == 1 && $views == 1 ]]; then
+            swap_draft_deb "$id"
+          fi
+          if [[ -n ${FAKE_PUBLISH_AFTER_VIEWS:-} ]] && ((views >= FAKE_PUBLISH_AFTER_VIEWS)); then
+            publish_app "$id"
+          fi
+          rel=$(jq -c --argjson id "$id" 'first(.[] | select(.id == $id))' "$FAKE/releases.json")
+        fi
+        printf '%s\n' "$rel"
         ;;
       *) fail "unhandled api: $*" ;;
     esac
@@ -482,9 +596,10 @@ case $1 in
     else
       title="$(title_of "$wf") $request"
     fi
+    RUN_HEAD=$(main_sha)
     if [[ ${FAKE_DISPATCH_AT:-} == "$wf="* ]]; then
       # main moved between the head check and the dispatch
-      FAKE_HEAD=${FAKE_DISPATCH_AT#*=}
+      RUN_HEAD=${FAKE_DISPATCH_AT#*=}
     fi
     id=$(add_run "$wf" "$title" "$tag" "$build" "$(fval release "$@" || true)")
     if [[ ${FAKE_DUP_DISPATCH:-} == "$wf" ]]; then
@@ -506,7 +621,19 @@ case $1 in
       list)
         wf=$(opt --workflow "$@")
         if [[ $wf == ci.yml ]]; then
-          printf '[{"databaseId":9000,"headSha":"%s","createdAt":"%s"}]\n' "$FAKE_HEAD" "$(now)"
+          # FAKE_CI_LATE: the push's CI run is listed only from that many
+          # lists on; FAKE_CI_NONE: never.
+          lists=0
+          if [[ -f $FAKE/ci-lists ]]; then
+            lists=$(cat "$FAKE/ci-lists")
+          fi
+          lists=$((lists + 1))
+          printf '%s\n' "$lists" >"$FAKE/ci-lists"
+          if [[ -n ${FAKE_CI_NONE:-} ]] || ((lists <= ${FAKE_CI_LATE:-0})); then
+            printf '[]\n'
+          else
+            printf '[{"databaseId":9000,"headSha":"%s","createdAt":"%s"}]\n' "$(main_sha)" "$(now)"
+          fi
         else
           jq --arg wf "$wf" '[.[] | select(.workflow == $wf)
             | {databaseId, displayTitle, headSha, createdAt}] | reverse' "$FAKE/runs.json"
@@ -515,7 +642,7 @@ case $1 in
       view)
         id=$3
         if [[ $id == 9000 ]]; then
-          printf '{"status":"completed","conclusion":"success","headSha":"%s"}\n' "$FAKE_HEAD"
+          printf '{"status":"completed","conclusion":"success","headSha":"%s"}\n' "$(main_sha)"
           exit 0
         fi
         run=$(run_record "$id")
@@ -597,6 +724,16 @@ case $1 in
         published=$(jq --arg tag "$tag" 'any(.[]; .tag_name == $tag and (.draft | not))' "$FAKE/releases.json")
         [[ $published == true ]] || fail "release not found: $tag"
         log "release download $tag"
+        if [[ $tag == v[0-9]* ]]; then
+          dest=$(opt -D "$@")
+          mkdir -p "$dest"
+          jq -r --arg tag "$tag" 'first(.[] | select(.tag_name == $tag and (.draft | not))) | .assets[]
+            | "\(.id)\t\(.name)"' "$FAKE/releases.json" |
+            while IFS=$'\t' read -r asset name; do
+              cp "$FAKE/assets/$asset" "$dest/$name"
+            done
+          exit 0
+        fi
         if pattern=$(opt -p "$@"); then
           [[ $pattern == '*.tar.gz' ]] || fail "unexpected pattern $pattern"
           materialize "$(opt -D "$@")" "$tag" archives
@@ -643,25 +780,161 @@ STUB
 
   cat >"$bin/git" <<'STUB'
 #!/usr/bin/env bash
-# Fake git: reads only. Any write is logged and refused.
+# Fake git: the reads release.sh makes, and exactly three writes, matched
+# on their whole argument lists: the commit of the two catalog files with the
+# fixed message, the app's version commit of its three version files, and
+# the fast-forward push of the checkout's commit to main. Anything else is
+# logged as forbidden and refused. It runs only inside the sandbox checkout.
+# Its state is in $FAKE/git: each commit's parent and files, the checkout's
+# head (local) and main's head after a push (pushed). The committed version
+# files are in $FAKE/tree.
 set -u
-case "$1 ${2:-}" in
-  'status --porcelain') printf '%s' "${FAKE_GIT_STATUS:-}" ;;
-  'rev-parse HEAD') printf '%s\n' "${FAKE_LOCAL_HEAD:-$FAKE_HEAD}" ;;
-  'show HEAD:catalog/catalog-v1.json') cat "$FAKE/committed.json" ;;
-  'log --full-history')
-    [[ "$*" == 'log --full-history --format=%H -- catalog/catalog-v1.json' && -z ${FAKE_GIT_LOG_FAIL:-} ]] || exit 128
+forbid() {
+  printf 'FORBIDDEN git %s (in %s)\n' "$*" "$PWD" >>"$FORBIDDEN_LOG"
+  exit 99
+}
+case $PWD in
+  "$FAKE_REPO" | "$FAKE_REPO"/*) ;;
+  *) forbid "$@" ;;
+esac
+main_sha() {
+  if [[ -f $FAKE/git/pushed ]]; then
+    cat "$FAKE/git/pushed"
+  else
+    printf '%s\n' "$FAKE_HEAD"
+  fi
+}
+local_sha() {
+  if [[ -n ${FAKE_LOCAL_HEAD:-} ]]; then
+    printf '%s\n' "$FAKE_LOCAL_HEAD"
+  elif [[ -f $FAKE/git/local ]]; then
+    cat "$FAKE/git/local"
+  else
+    printf '%s\n' "$FAKE_HEAD"
+  fi
+}
+# The two catalog files that differ from their committed copies, sorted.
+catalog_changes() {
+  cmp -s "$FAKE_REPO/catalog/catalog-v1.json" "$FAKE/committed.json" || printf 'catalog/catalog-v1.json\n'
+  cmp -s "$FAKE_REPO/catalog/payload-v1.json" "$FAKE/committed-payload.json" || printf 'catalog/payload-v1.json\n'
+}
+VERSION_FILES='Cargo.toml Cargo.lock crates/ck-core/src/catalog/trust.rs'
+# The version files that differ from their committed copies, sorted.
+version_changes() {
+  local f
+  for f in $VERSION_FILES; do
+    cmp -s "$FAKE_REPO/$f" "$FAKE/tree/$f" || printf '%s\n' "$f"
+  done
+}
+message_re='^chore\(catalog\): catalog sequence [1-9][0-9]* \(.+\)$'
+version_message_re='^App version (0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+# A new commit on top of the checkout's head, holding <files>.
+new_commit() { # <files, one per line>
+  local parent n sha
+  parent=$(local_sha)
+  n=$(($(cat "$FAKE/git/count") + 1))
+  printf '%s\n' "$n" >"$FAKE/git/count"
+  sha=$(printf 'c0ffee%034x' "$n")
+  printf '%s\n' "$parent" >"$FAKE/git/$sha.parent"
+  printf '%s\n' "$1" >"$FAKE/git/$sha.files"
+  printf '%s\n' "$sha" >"$FAKE/git/local"
+  printf '%s\n' "$sha"
+}
+case "$#:$*" in
+  '2:status --porcelain')
+    catalog_changes | sed 's/^/ M /'
+    version_changes | sed 's/^/ M /'
+    if [[ -n ${FAKE_GIT_STATUS:-} ]]; then
+      printf '%s\n' "$FAKE_GIT_STATUS"
+    fi
+    ;;
+  '2:rev-parse HEAD') local_sha ;;
+  '2:rev-parse HEAD~1')
+    sha=$(local_sha)
+    [[ -f $FAKE/git/$sha.parent ]] || exit 128
+    cat "$FAKE/git/$sha.parent"
+    ;;
+  '4:diff --name-only HEAD~1 HEAD')
+    sha=$(local_sha)
+    [[ -f $FAKE/git/$sha.files ]] || exit 128
+    cat "$FAKE/git/$sha.files"
+    ;;
+  '4:symbolic-ref -q --short HEAD')
+    [[ -z ${FAKE_GIT_DETACHED:-} ]] || exit 1
+    printf '%s\n' "${FAKE_GIT_BRANCH:-main}"
+    ;;
+  '3:remote get-url origin') printf '%s\n' "${FAKE_GIT_ORIGIN:-git@github.com:ckm-php/ckm-dev.git}" ;;
+  '5:remote get-url --push --all origin')
+    printf '%s\n' "${FAKE_GIT_PUSH_URLS:-${FAKE_GIT_ORIGIN:-git@github.com:ckm-php/ckm-dev.git}}"
+    ;;
+  '3:rev-list --count origin/main..HEAD') printf '%s\n' "${FAKE_GIT_AHEAD:-0}" ;;
+  '2:show HEAD:catalog/catalog-v1.json') cat "$FAKE/committed.json" ;;
+  '2:show HEAD:catalog/payload-v1.json') cat "$FAKE/committed-payload.json" ;;
+  '2:show HEAD:Cargo.toml' | '2:show HEAD:Cargo.lock' | '2:show HEAD:crates/ck-core/src/catalog/trust.rs')
+    cat "$FAKE/tree/${2#HEAD:}"
+    ;;
+  '5:log --full-history --format=%H -- catalog/catalog-v1.json')
+    [[ -z ${FAKE_GIT_LOG_FAIL:-} ]] || exit 128
     cat "$FAKE/history/order"
     ;;
-  'show '*':catalog/catalog-v1.json')
+  '2:show '*':catalog/catalog-v1.json')
     commit=${2%%:*}
-    [[ -f $FAKE/history/$commit.json ]] || exit 128
+    [[ $commit =~ ^[0-9a-f]{40}$ && -f $FAKE/history/$commit.json ]] || exit 128
     cat "$FAKE/history/$commit.json"
     ;;
-  *)
-    printf 'FORBIDDEN git %s\n' "$*" >>"$FAKE/gh.log"
-    exit 99
+  '7:commit --only -m '*)
+    [[ $3 == -m && $4 =~ $message_re && $5 == -- && $6 == catalog/payload-v1.json && $7 == catalog/catalog-v1.json ]] ||
+      forbid "$@"
+    printf '%s\n' "$*" >>"$FAKE/git.log"
+    files=$(catalog_changes)
+    if [[ -z $files ]]; then
+      printf 'nothing to commit, working tree clean\n'
+      exit 1
+    fi
+    sha=$(new_commit "$files")
+    cp "$FAKE_REPO/catalog/catalog-v1.json" "$FAKE/committed.json"
+    cp "$FAKE_REPO/catalog/payload-v1.json" "$FAKE/committed-payload.json"
+    # Every committed envelope is in main's history once pushed; the restore
+    # reads that history.
+    cp "$FAKE/committed.json" "$FAKE/history/$sha.json"
+    { printf '%s\n' "$sha"; cat "$FAKE/history/order"; } >"$FAKE/history/order.new"
+    mv "$FAKE/history/order.new" "$FAKE/history/order"
+    printf '[main %s] %s\n' "${sha:0:7}" "$4"
     ;;
+  '8:commit --only -m '*)
+    [[ $3 == -m && $4 =~ $version_message_re && $5 == -- && "$6 $7 $8" == "$VERSION_FILES" ]] ||
+      forbid "$@"
+    printf '%s\n' "$*" >>"$FAKE/git.log"
+    files=$(version_changes)
+    if [[ -z $files ]]; then
+      printf 'nothing to commit, working tree clean\n'
+      exit 1
+    fi
+    sha=$(new_commit "$files")
+    for f in $VERSION_FILES; do
+      cp "$FAKE_REPO/$f" "$FAKE/tree/$f"
+    done
+    printf '[main %s] %s\n' "${sha:0:7}" "$4"
+    ;;
+  '3:push origin '*)
+    [[ $3 =~ ^[0-9a-f]{40}:refs/heads/main$ ]] || forbid "$@"
+    printf '%s\n' "$*" >>"$FAKE/git.log"
+    sha=${3%%:*}
+    if [[ ! -f $FAKE/git/$sha.parent ]]; then
+      printf 'error: src refspec %s does not match any\n' "$sha" >&2
+      exit 1
+    fi
+    if [[ -n ${FAKE_PUSH_REJECT:-} ]]; then
+      printf ' ! [rejected]        %s (fetch first)\n' "$3" >&2
+      exit 1
+    fi
+    if [[ $(cat "$FAKE/git/$sha.parent") != "$(main_sha)" ]]; then
+      printf ' ! [rejected]        %s (non-fast-forward)\n' "$3" >&2
+      exit 1
+    fi
+    printf '%s\n' "$sha" >"$FAKE/git/pushed"
+    ;;
+  *) forbid "$@" ;;
 esac
 STUB
 
@@ -708,7 +981,7 @@ case "$1 ${2:-}" in
     ;;
   'payload build')
     shift 2
-    releases='' sequence='' expires='' out='' notes=''
+    releases='' sequence='' expires='' out='' notes='' app=''
     while (($#)); do
       case $1 in
         --releases) releases=$2 ;;
@@ -716,6 +989,7 @@ case "$1 ${2:-}" in
         --expires) expires=$2 ;;
         --out) out=$2 ;;
         --notes) notes=$2 ;;
+        --app) app=$2 ;;
         *) fail "unhandled: $1" ;;
       esac
       shift 2
@@ -727,6 +1001,7 @@ case "$1 ${2:-}" in
     runtimes='[]'
     for dir in "$releases"/*/; do
       tag=$(basename "$dir")
+      [[ $tag != v[0-9]* ]] || fail "$tag: the app's release folder goes outside --releases"
       artifacts='[]'
       for f in "$dir"/*.tar.gz; do
         platform=$(basename "$f" .tar.gz)
@@ -747,11 +1022,53 @@ case "$1 ${2:-}" in
         --argjson artifacts "$artifacts" '. + [{name: $name, version: $version, license: "Test-only",
           artifacts: $artifacts} + (if $note == "" then {} else {notes: $note} end)]' <<<"$runtimes")
     done
-    jq -n --argjson sequence "$sequence" --arg expires "$expires" --argjson runtimes "$runtimes" \
-      '{schema: 1, sequence: $sequence, expires: $expires, runtimes: $runtimes}' >"$out"
+    # The app entry, as A2's read_app and app_entry make it: the folder
+    # v<X.Y.Z> holds exactly its deb and SHA256SUMS, and its notes file is
+    # required.
+    entry='null'
+    if [[ -n $app ]]; then
+      version=$(basename "$app")
+      version=${version#v}
+      deb="ck-dev_${version}_amd64.deb"
+      [[ $(cd "$app" && ls -A | LC_ALL=C sort | paste -sd ' ') == "SHA256SUMS $deb" ]] ||
+        fail "$app must hold exactly $deb and SHA256SUMS"
+      [[ -n $notes && -f $notes/ck-dev-$version.txt ]] || fail "ck-dev-$version.txt is missing"
+      entry=$(jq -nc --arg version "$version" --arg note "$(cat "$notes/ck-dev-$version.txt")" \
+        --arg url "https://github.com/ckm-php/ckm-dev/releases/download/v$version/$deb" \
+        --arg sha "$(sha256sum <"$app/$deb" | cut -d' ' -f1)" --argjson size "$(wc -c <"$app/$deb")" \
+        '{version: $version, notes: $note, artifacts: [{os: "linux", arch: "x86_64", url: $url,
+          sha256: $sha, size: $size, kind: "deb"}]}')
+    fi
+    jq -n --argjson sequence "$sequence" --arg expires "$expires" --argjson runtimes "$runtimes" --argjson app "$entry" \
+      '{schema: 1, sequence: $sequence, expires: $expires, runtimes: $runtimes}
+        + (if $app == null then {} else {app: $app} end)' >"$out"
     ;;
   'assets verify')
+    shift 2
+    payload='' app=''
+    while (($#)); do
+      case $1 in
+        --payload) payload=$2 ;;
+        --releases) ;;
+        --app) app=$2 ;;
+        *) fail "unhandled: $1" ;;
+      esac
+      shift 2
+    done
     [[ -z ${FAKE_ASSETS_FAIL:-} ]] || fail 'hash mismatch'
+    # As assets.rs: an app entry needs --app, and --app needs an entry.
+    has_app=$(jq 'has("app")' "$payload")
+    if [[ $has_app == true && -z $app ]]; then
+      fail 'the payload has the app entry: pass its release folder with --app'
+    fi
+    if [[ $has_app == false && -n $app ]]; then
+      fail "$app was passed with --app, but the payload has no app entry"
+    fi
+    if [[ -n $app ]]; then
+      version=$(jq -r .app.version "$payload")
+      [[ $(sha256sum <"$app/ck-dev_${version}_amd64.deb" | cut -d' ' -f1) == "$(jq -r '.app.artifacts[0].sha256' "$payload")" ]] ||
+        fail "the app's deb does not match its entry"
+    fi
     printf 'ok: artifacts match\n'
     ;;
   sign*)
@@ -823,6 +1140,7 @@ publish_payload() {
     >"$repo/catalog/catalog-v1.json"
   cp "$repo/catalog/catalog-v1.json" "$FAKE/served.json"
   cp "$repo/catalog/catalog-v1.json" "$FAKE/committed.json"
+  cp "$repo/catalog/payload-v1.json" "$FAKE/committed-payload.json"
   commit_history "$repo/catalog/catalog-v1.json" >/dev/null
 }
 
@@ -847,17 +1165,86 @@ write_baseline() {
   publish_payload
 }
 
+# The checkout and its committed copy (the fake git's tree) at app version
+# <version>: Cargo.toml's workspace version and each ck-* package of
+# Cargo.lock, found by name, so the command's own rule (no source) is
+# checked against another one.
+app_at() { # <version>
+  local f
+  sed -i -E "/^\[workspace\.package\]$/,/^\[/ s/^version = \"[^\"]*\"$/version = \"$1\"/" "$repo/Cargo.toml"
+  awk -v v="$1" '/^name = "ck-/ { ck = 1; print; next }
+    ck && /^version = / { print "version = \"" v "\""; ck = 0; next }
+    { ck = 0; print }' "$repo/Cargo.lock" >"$repo/Cargo.lock.new"
+  mv "$repo/Cargo.lock.new" "$repo/Cargo.lock"
+  for f in Cargo.toml Cargo.lock crates/ck-core/src/catalog/trust.rs; do
+    cp "$repo/$f" "$FAKE/tree/$f"
+  done
+}
+
+set_min() { # <sequence>: MIN_SEQUENCE in the checkout and its committed copy
+  sed -i -E "s/^pub const MIN_SEQUENCE: u64 = [0-9]+;$/pub const MIN_SEQUENCE: u64 = $1;/" \
+    "$repo/crates/ck-core/src/catalog/trust.rs"
+  cp "$repo/crates/ck-core/src/catalog/trust.rs" "$FAKE/tree/crates/ck-core/src/catalog/trust.rs"
+}
+
+# An app release the command can run without a version commit: Cargo.toml
+# at FAKE_APP_VERSION, the floor at the served sequence and its notes.
+release_ready() {
+  set_min 2
+  printf 'Test notes for CK Dev %s.\n' "$FAKE_APP_VERSION" >"$repo/catalog/notes/ck-dev-$FAKE_APP_VERSION.txt"
+}
+
+# A published app release v<version>, attested by the app's build, and its
+# entry in the served and committed catalog, as the fake payload build makes
+# it.
+plant_app() { # <version>
+  local version=$1 deb="ck-dev_$1_amd64.deb" dir sha size n a b entry
+  dir="$work/app-release"
+  rm -rf "$dir"
+  mkdir -p "$dir"
+  printf 'fake deb %s\n' "$version" >"$dir/$deb"
+  sha=$(sha256sum <"$dir/$deb" | cut -d' ' -f1)
+  size=$(wc -c <"$dir/$deb")
+  printf '%s  %s\n' "$sha" "$deb" >"$dir/SHA256SUMS"
+  n=$(($(cat "$FAKE/counter") + 1))
+  cp "$dir/$deb" "$FAKE/assets/$n"
+  a=$(jq -nc --argjson id "$n" --arg name "$deb" --arg d "sha256:$sha" '{id: $id, name: $name, state: "uploaded", digest: $d}')
+  n=$((n + 1))
+  cp "$dir/SHA256SUMS" "$FAKE/assets/$n"
+  b=$(jq -nc --argjson id "$n" --arg d "sha256:$(sha256sum <"$dir/SHA256SUMS" | cut -d' ' -f1)" \
+    '{id: $id, name: "SHA256SUMS", state: "uploaded", digest: $d}')
+  printf '%s\n' "$n" >"$FAKE/counter"
+  jq --arg tag "v$version" --arg name "CK Dev $version" --argjson a "$a" --argjson b "$b" \
+    '. + [{id: 900, tag_name: $tag, name: $name, draft: false, assets: [$a, $b]}]' \
+    "$FAKE/releases.json" >"$FAKE/r.json"
+  mv "$FAKE/r.json" "$FAKE/releases.json"
+  printf '%s\n' "$OLD_COMMIT" >"$FAKE/tags/v$version"
+  printf 'desktop-build.yml\n' >"$FAKE/signers/v$version"
+  printf 'Test notes for CK Dev %s.\n' "$version" >"$repo/catalog/notes/ck-dev-$version.txt"
+  entry=$(jq -nc --arg version "$version" --arg note "Test notes for CK Dev $version." --arg sha "$sha" \
+    --argjson size "$size" --arg url "https://github.com/ckm-php/ckm-dev/releases/download/v$version/$deb" \
+    '{version: $version, notes: $note, artifacts: [{os: "linux", arch: "x86_64", url: $url,
+      sha256: $sha, size: $size, kind: "deb"}]}')
+  jq --argjson app "$entry" '. + {app: $app}' "$repo/catalog/payload-v1.json" >"$FAKE/p.json"
+  mv "$FAKE/p.json" "$repo/catalog/payload-v1.json"
+  publish_payload
+}
+
 reset() {
   rm -rf -- "$state" "$repo" "$FAKE" "$work/home/.ck-dev-keys"
-  mkdir -p "$state" "$FAKE/tags" "$FAKE/assets" "$FAKE/platforms" "$FAKE/signers" "$FAKE/history" "$repo/catalog/notes" \
+  mkdir -p "$state" "$FAKE/tags" "$FAKE/assets" "$FAKE/platforms" "$FAKE/signers" "$FAKE/history" "$FAKE/git" \
+    "$FAKE/tree/crates/ck-core/src/catalog" \
+    "$repo/catalog/notes" \
     "$repo/build/php" "$repo/build/nginx" "$repo/build/mysql" "$repo/build/valkey" "$repo/build/mailpit" \
     "$repo/build/composer" "$repo/build/phpmyadmin" \
     "$repo/target/debug" "$repo/crates/ck-core/src/catalog"
   cp "$REPO_ROOT/release.sh" "$repo/release.sh"
   # The real files, so the version and MIN_SEQUENCE are read from their real
   # layout; only the version is changed, to prove it is the one read.
-  sed -E "s/^version = \"[^\"]*\"$/version = \"$FAKE_APP_VERSION\"/" "$REPO_ROOT/Cargo.toml" >"$repo/Cargo.toml"
+  cp "$REPO_ROOT/Cargo.toml" "$repo/Cargo.toml"
+  cp "$REPO_ROOT/Cargo.lock" "$repo/Cargo.lock"
   cp "$REPO_ROOT/crates/ck-core/src/catalog/trust.rs" "$repo/crates/ck-core/src/catalog/trust.rs"
+  app_at "$FAKE_APP_VERSION"
   cp "$REPO_ROOT/build/php/plan-matrix.sh" "$repo/build/php/"
   cp "$REPO_ROOT/build/platforms.sh" "$repo/build/"
   # Today's switch (D37): Linux only. The tags published before it keep
@@ -881,6 +1268,8 @@ reset() {
   write_ck_stub
   : >"$FAKE/gh.log"
   : >"$FAKE/ck.log"
+  : >"$FAKE/git.log"
+  printf '0\n' >"$FAKE/git/count"
   printf '1000\n' >"$FAKE/counter"
   : >"$FAKE/history/order"
   printf '[]\n' >"$FAKE/runs.json"
@@ -890,7 +1279,8 @@ reset() {
   printf '%s\n' "$OLD_COMMIT" >"$FAKE/tags/php-8.5.13-ck1"
   printf '%s\n' "$OLD_COMMIT" >"$FAKE/tags/nginx-1.30.8-ck1"
   write_baseline
-  export FAKE_HEAD=$HEAD_A
+  move_main "$HEAD_A"
+  unset FAKE_CI_LATE FAKE_CI_NONE FAKE_PUSH_REJECT FAKE_GIT_BRANCH FAKE_GIT_DETACHED FAKE_GIT_ORIGIN FAKE_GIT_AHEAD
   unset FAKE_LOCAL_HEAD FAKE_GIT_STATUS FAKE_FAIL_WORKFLOWS FAKE_PENDING_WORKFLOWS \
     FAKE_VIEW_SHA FAKE_CREATED_AT FAKE_KILL_AFTER_DISPATCH FAKE_DISPATCH_FAIL \
     FAKE_DUP_DISPATCH FAKE_STRANGER_DISPATCH FAKE_WORKFLOW_NOISE FAKE_EXTRA_FOLDER \
@@ -898,7 +1288,9 @@ reset() {
     FAKE_PAYLOAD_FAIL FAKE_PAYLOAD_WRONG FAKE_PAYLOAD_DROP FAKE_ASSETS_FAIL GH_ENV_JSON FAKE_DISPATCH_AT \
     CK_RELEASE_MAX_POLLS FAKE_DESKTOP_DEB FAKE_DESKTOP_INSTALL FAKE_DESKTOP_DRAFT_JOB \
     FAKE_DRAFT_OTHER_DEB FAKE_DRAFT_BAD_SUMS FAKE_DRAFT_EXTRA_ASSET FAKE_DRAFT_DECOY \
-    FAKE_DRAFT_NOT_DRAFT FAKE_ARTIFACT_EXTRA FAKE_NEW_PLATFORMS FAKE_GIT_LOG_FAIL FAKE_SWITCH_ON_PUBLISH
+    FAKE_DRAFT_NOT_DRAFT FAKE_ARTIFACT_EXTRA FAKE_NEW_PLATFORMS FAKE_GIT_LOG_FAIL FAKE_SWITCH_ON_PUBLISH \
+    FAKE_PUBLISH_AFTER_VIEWS FAKE_DRAFT_SWAP_ON_VIEW FAKE_PUBLISHED_OTHER_DEB FAKE_PUBLISH_TAG_AT FAKE_NOT_LATEST \
+    FAKE_APP_MUTABLE
 }
 
 # The owner's passphrase-free default key A (D28): a throwaway key, so the
@@ -969,7 +1361,44 @@ export CK_RELEASE_STATE_DIR="$state"
 export CK_RELEASE_POLL_SECONDS=0.02
 export CK_RELEASE_FIND_TRIES=3
 export CK_RELEASE_SIGN_WAIT=1
+export CK_RELEASE_PUBLISH_WAIT=1
 export FAKE_PHP_VERSIONS="8.5=${PHP_TAG#php-} 8.4=${PHP84_TAG#php-} 8.3=8.3.38-ck1"
+# Even a real git reached by mistake finds no repository: GIT_DIR names a
+# folder that does not exist, and no search goes above the sandbox.
+export GIT_DIR="$work/no-repository" GIT_CEILING_DIRECTORIES="$work"
+if [[ $(command -v git) != "$bin/git" || $(command -v gh) != "$bin/gh" ]]; then
+  printf 'release-selftest: the fake git and gh must come first on PATH; stopping before any scenario\n' >&2
+  exit 1
+fi
+
+# --- The fake git refuses every write but the catalog commit and its
+# fast-forward push to main, and runs nowhere but in the sandbox checkout.
+reset
+forbidden_git() { # <git arguments...>
+  local status=0
+  (cd "$repo" && git "$@" >/dev/null 2>&1) || status=$?
+  assert_equals "the fake git refuses: git $*" "$status" 99
+}
+forbidden_git push --force origin "$HEAD_A:refs/heads/main"
+forbidden_git push origin "+$HEAD_A:refs/heads/main"
+forbidden_git push origin "$HEAD_A:refs/heads/release"
+forbidden_git push origin HEAD:refs/heads/main
+forbidden_git commit -am 'chore(catalog): catalog sequence 3 (x)'
+forbidden_git commit --only -m 'another message' -- catalog/payload-v1.json catalog/catalog-v1.json
+forbidden_git commit --only -m 'chore(catalog): catalog sequence 3 (x)' -- catalog/payload-v1.json catalog/catalog-v1.json README.md
+forbidden_git add catalog/payload-v1.json
+forbidden_git reset --hard
+forbidden_git commit --only -m 'App version 0.3' -- Cargo.toml Cargo.lock crates/ck-core/src/catalog/trust.rs
+forbidden_git commit --only -m 'App version 0.3.0' -- Cargo.toml Cargo.lock crates/ck-core/src/catalog/trust.rs README.md
+forbidden_git commit --only -m 'App version 0.3.0' -- Cargo.toml Cargo.lock README.md
+forbidden_git commit -a -m 'App version 0.3.0' -- Cargo.toml Cargo.lock crates/ck-core/src/catalog/trust.rs
+forbidden_git add -- catalog/notes/ck-dev-0.3.0.txt
+status=0
+(cd "$work" && git status --porcelain >/dev/null 2>&1) || status=$?
+assert_equals "the fake git refuses to run outside the sandbox checkout" "$status" 99
+assert_equals "every refusal is logged" "$(grep -c '^FORBIDDEN git ' "$FORBIDDEN_LOG")" 15
+assert_equals "and nothing was written" "$(git_log)" ''
+: >"$FORBIDDEN_LOG"
 
 # --- No step is called in a conditional context. The checker first proves it
 # catches each form, then runs on the real command.
@@ -1051,14 +1480,28 @@ assert_contains "the signed catalog is uploaded" "$(gh_log)" 'release upload cat
 assert_equals "GitHub serves the signed catalog" "$(cmp -s "$FAKE/served.json" "$repo/catalog/catalog-v1.json" && echo same)" same
 assert_contains "the check runs in run mode" "$(gh_log)" 'workflow run catalog-check.yml -R ckm-php/ckm-dev --ref main -f mode=run -f request='
 assert_contains "green banner" "$OUT" 'CATALOG CHECK GREEN.'
-assert_contains "the commit hint names the release and the two files" "$OUT" \
-  "git commit -m \"chore(catalog): catalog sequence 3 (php ${PHP_TAG#php-})\" -- catalog/payload-v1.json catalog/catalog-v1.json"
+push_sha=$(jstate php-8.5 .catalog_push_commit)
+assert_equals "one commit of exactly the two catalog files with the fixed message, then its fast-forward push" \
+  "$(git_log)" \
+  "commit --only -m chore(catalog): catalog sequence 3 (php ${PHP_TAG#php-}) -- catalog/payload-v1.json catalog/catalog-v1.json
+push origin $push_sha:refs/heads/main"
+assert_equals "main is at the catalog commit, on top of the head it was prepared at" \
+  "$(pushed) $(cat "$FAKE/git/$push_sha.parent")" "$push_sha $HEAD_A"
+assert_equals "the commit holds the catalog GitHub serves" \
+  "$(cmp -s "$FAKE/committed.json" "$FAKE/served.json" && cmp -s "$FAKE/committed-payload.json" "$repo/catalog/payload-v1.json" && echo same)" same
+assert_contains "the report names main's new head" "$OUT" \
+  "Sequence 3 (php ${PHP_TAG#php-}) is on main at $push_sha; nothing is left to do."
+assert_absent "it prints no commands to run by hand" "$OUT" 'git commit -m'
 assert_equals "the job is done and holds no marker" "$(jstate php-8.5 .phase) $(test -e "$state/catalog.owner" && echo held || echo free)" 'done free'
-assert_absent "no git writes" "$(gh_log)" 'FORBIDDEN'
+assert_equals "no forbidden git call" "$(forbidden)" ''
 must_refuse "--restart is refused after publishing" 'is published; --restart is refused' php 8.5 --restart
-run_release php 8.5
-assert_contains "the same command repeats the hint until the push" "$OUT" 'CATALOG CHECK GREEN.'
-export FAKE_HEAD=$HEAD_B
+must_pass "the same command again, with main unmoved" php 8.5
+assert_contains "finds nothing left to do" "$OUT" "is on main at $push_sha; nothing is left to do."
+assert_equals "and commits or pushes nothing more" "$(git_count commit) $(git_count push)" '1 1'
+must_pass "status after the push" status
+assert_contains "names the job's commit on main" "$OUT" "next: nothing to do; sequence 3 is on main at $push_sha"
+assert_absent "and no commit line" "$OUT" 'commit and push'
+move_main "$HEAD_B"
 must_refuse "after the push the done job archives itself and the next build of the same tag is refused" \
   "a release or draft for $PHP_TAG already exists" php 8.5
 assert_contains "the archive is noted" "$OUT" 'is complete and main has moved on'
@@ -1131,11 +1574,11 @@ assert_equals "the mailpit payload holds the whole set" "$(payload_runtimes)" \
   "$MAILPIT_TAG,nginx-1.30.8-ck1,php-8.5.13-ck1"
 assert_contains "the mailpit commit hint" "$OUT" "catalog sequence 3 (mailpit ${MAILPIT_TAG#mailpit-})"
 publish_payload
-export FAKE_HEAD=$HEAD_B
+move_main "$HEAD_B"
 must_pass "a re-sign attests the listed mailpit against repack-publish" re-sign
 assert_equals "the re-sign keeps mailpit" "$(payload_runtimes)" "$MAILPIT_TAG,nginx-1.30.8-ck1,php-8.5.13-ck1"
 publish_payload
-export FAKE_HEAD=$HEAD_C
+move_main "$HEAD_C"
 printf 'mailpit-publish.yml\n' >"$FAKE/signers/$MAILPIT_TAG"
 must_refuse "a mailpit release attested by another workflow is refused" \
   "the attestation of $MAILPIT_TAG-linux-x86_64.tar.gz does not verify against repack-publish.yml" re-sign
@@ -1169,7 +1612,7 @@ for name in composer phpmyadmin; do
       "$repo/catalog/payload-v1.json")" linux-x86_64
   assert_contains "the $name commit hint" "$OUT" "catalog sequence 3 ($name ${repack_tag#"$name"-})"
   publish_payload
-  export FAKE_HEAD=$HEAD_B
+  move_main "$HEAD_B"
   printf '%s-publish.yml\n' "$name" >"$FAKE/signers/$repack_tag"
   must_refuse "a $name release attested by another workflow is refused" \
     "the attestation of $repack_tag-linux-x86_64.tar.gz does not verify against repack-publish.yml" re-sign
@@ -1279,7 +1722,7 @@ assert_equals "nothing is uploaded" "$(log_count 'release upload')" 0
 must_pass "a re-sign still runs after the refusal" re-sign
 assert_equals "the re-sign keeps the set" "$(payload_runtimes)" 'nginx-1.30.8-ck1,php-8.5.13-ck1'
 publish_payload
-export FAKE_HEAD=$HEAD_B
+move_main "$HEAD_B"
 set_active '["linux","macos"]'
 must_pass "with the switch put back, the job finishes" php 8.5
 assert_equals "the new release holds both archives" \
@@ -1490,10 +1933,21 @@ assert_equals "each line has its own state and tag" \
 assert_contains "8.4 was built alone" "$(gh_log)" '-f lines=8.4 -f oses=linux -f'
 assert_contains "8.5 was built alone" "$(gh_log)" '-f lines=8.5 -f oses=linux -f'
 plant_key
-must_pass "php 8.5 publishes while 8.4 waits" php 8.5
-assert_equals "8.4 still waits at its candidate" "$(jstate php-8.4 .phase)" candidate-ready
-assert_contains "the push warning names the unpublished line" "$OUT" \
-  'Warning: job php-8.4 (phase candidate-ready) is not published yet'
+# Pushing moves main, which would strand 8.4's candidate: the commit waits.
+must_refuse "php 8.5 does not push while 8.4 waits to be published" \
+  'job php-8.4 (phase candidate-ready) is not published yet' php 8.5
+assert_contains "it prints the commit by hand" "$OUT" \
+  "git commit -m \"chore(catalog): catalog sequence 3 (php ${PHP_TAG#php-})\" -- catalog/payload-v1.json catalog/catalog-v1.json"
+assert_equals "8.5 waits at its commit, 8.4 at its candidate, nothing committed" \
+  "$(jstate php-8.5 .phase) $(jstate php-8.4 .phase) $(git_count commit)" 'checked candidate-ready 0'
+must_refuse "8.4 publishes, then stops before its catalog step" 'the checkout has local changes' php 8.4
+assert_equals "8.4 is published" "$(jstate php-8.4 .phase)" published
+must_pass "then 8.5 commits and pushes" php 8.5
+must_pass "and 8.4 takes the catalog on from there" php 8.4
+assert_equals "two commits at sequences 3 and 4, each pushed" \
+  "$(git_count 'commit --only -m chore(catalog): catalog sequence 3 ') $(git_count 'commit --only -m chore(catalog): catalog sequence 4 ') $(git_count push)" \
+  '1 1 2'
+assert_equals "main's catalog holds both lines" "$(payload_runtimes)" "nginx-1.30.8-ck1,$PHP84_TAG,php-8.5.13-ck1,$PHP_TAG"
 
 # --- A dirty checkout, a checkout behind main's head, and a candidate older
 # than seven days.
@@ -1537,7 +1991,7 @@ assert_absent "neither dispatched anything" "$(gh_log)" 'workflow run'
 # --restart; after it, the catalog re-pins to the new head.
 reset
 must_pass "a build-only candidate" php 8.5 --build-only
-export FAKE_HEAD=$HEAD_B
+move_main "$HEAD_B"
 must_refuse "a moved main before the publish is refused" '--restart' php 8.5
 assert_absent "no publish at the moved head" "$(gh_log)" 'php-publish.yml'
 must_pass "--restart starts over at the new head" php 8.5 --restart --build-only
@@ -1550,7 +2004,7 @@ export FAKE_GIT_STATUS=' M README.md'
 must_refuse "the catalog phase needs a clean checkout" 'the checkout has local changes' php 8.5
 assert_equals "the release is published" "$(jstate php-8.5 .phase)" published
 unset FAKE_GIT_STATUS
-export FAKE_HEAD=$HEAD_B
+move_main "$HEAD_B"
 must_pass "a moved main does not strand a published release" php 8.5
 assert_equals "the catalog phase is pinned to the new head" "$(jstate php-8.5 .catalog_commit)" "$HEAD_B"
 assert_equals "the release was published once" "$(log_count 'workflow run php-publish.yml')" 1
@@ -1570,7 +2024,7 @@ reset
 export FAKE_FAIL_WORKFLOWS=php-build.yml
 run_release php 8.5
 unset FAKE_FAIL_WORKFLOWS
-export FAKE_HEAD=$HEAD_B
+move_main "$HEAD_B"
 must_pass "a failed build at a moved head starts fresh" php 8.5 --build-only
 assert_contains "the fresh start is noted" "$OUT" 'starting fresh'
 assert_equals "the fresh build is at the new head" "$(jstate php-8.5 .build_commit)" "$HEAD_B"
@@ -1600,7 +2054,7 @@ must_pass "a build-only candidate" php 8.5 --build-only
 export FAKE_DISPATCH_AT="php-publish.yml=$HEAD_B" FAKE_FAIL_WORKFLOWS=php-publish.yml
 must_refuse "a publish run at another commit is refused" "ran at $HEAD_B, not $HEAD_A" php 8.5
 unset FAKE_DISPATCH_AT
-export FAKE_HEAD=$HEAD_B
+move_main "$HEAD_B"
 must_refuse "--restart waits while that run is in flight" 'is in flight; --restart is refused' php 8.5 --restart
 must_pass "--restart starts over once that run is over" php 8.5 --restart --build-only
 assert_equals "the new build is at the new head" "$(jstate php-8.5 .build_commit)" "$HEAD_B"
@@ -1653,9 +2107,14 @@ must_pass "another job runs meanwhile" nginx --build-only
 exec 8>&-
 must_pass "the job runs once the first command has ended" php 8.5 --build-only
 
-# --- Two jobs never prepare or sign the catalog at once.
+# --- Two jobs never prepare or sign the catalog at once. php 8.5 stops in its
+# prepare holding the catalog, with the checkout still clean (a prepared
+# payload is a local change, which no other job starts on).
 reset
-must_refuse "php 8.5 waits for its sign" 'the catalog is not signed yet' php 8.5
+export FAKE_ASSETS_FAIL=1
+must_refuse "php 8.5 stops in its catalog prepare" 'ck-release assets verify failed' php 8.5
+unset FAKE_ASSETS_FAIL
+assert_equals "it holds the catalog" "$(jstate php-8.5 .phase) $(cat "$state/catalog.owner")" 'catalog-pinned php-8.5'
 must_refuse "nginx cannot prepare meanwhile" 'the catalog is busy: job php-8.5' nginx
 assert_equals "nginx holds at its published release" "$(jstate nginx .phase)" published
 plant_key
@@ -1692,7 +2151,7 @@ assert_contains "it says nothing was drafted" "$OUT" 'DESKTOP BUILD GREEN (test 
 deb_sha=$(printf 'fake deb %s\n' "$FAKE_APP_VERSION" | sha256sum | cut -d' ' -f1)
 assert_equals "it records the artifact's hash" "$(jstate desktop .deb_file) $(jstate desktop .deb_sha256)" "$APP_DEB $deb_sha"
 assert_contains "the summary names the hash" "$OUT" "SHA256:   $deb_sha"
-assert_contains "the version comes from Cargo.toml" "$OUT" "To build and draft v$FAKE_APP_VERSION for release"
+assert_contains "the version comes from Cargo.toml" "$OUT" "(Cargo.toml is at $FAKE_APP_VERSION)"
 assert_equals "the job is done at v0.3.0" "$(jstate desktop .phase) $(jstate desktop .app_tag)" "done v$FAKE_APP_VERSION"
 assert_absent "test mode makes no release call" "$(cat "$FAKE/gh.log.raw")" 'releases'
 assert_absent "test mode verifies no attestation" "$(gh_log)" 'attest'
@@ -1718,96 +2177,376 @@ reset
 export FAKE_ARTIFACT_EXTRA=1
 desktop_refuses "an artifact with a second file refuses" "must hold exactly $APP_DEB"
 
-# --- Desktop --release checks the draft it made, file by file, and never
-# publishes, edits, deletes or uploads.
+# --- An app release in one command: the version commit, CI, the build and
+# its draft, the owner's Publish click, the published release's check, then
+# its signed catalog entry, committed and pushed. It never publishes, edits,
+# deletes or uploads a release.
 reset
-export FAKE_DRAFT_DECOY=1
-# The warning case pins its own floor, below the fixture catalog's sequence,
-# so it does not depend on the value the real trust.rs ships.
-sed -i -E 's/^pub const MIN_SEQUENCE: u64 = [0-9]+;$/pub const MIN_SEQUENCE: u64 = 0;/' \
-  "$repo/crates/ck-core/src/catalog/trust.rs"
-must_pass "desktop --release runs to the checked draft" desktop --release
-nonce=$(jstate desktop .build_nonce)
+plant_key
+app_at 0.2.0
+set_min 1
+printf 'Test notes for CK Dev %s.\n' "$FAKE_APP_VERSION" >"$repo/catalog/notes/ck-dev-$FAKE_APP_VERSION.txt"
+cp "$repo/Cargo.lock" "$work/lock-before"
+export FAKE_DRAFT_DECOY=1 FAKE_PUBLISH_AFTER_VIEWS=2
+must_pass "desktop --release 0.3.0 runs from the version commit to the signed catalog" desktop --release "$FAKE_APP_VERSION"
+bump=$(jstate desktop .bump_commit)
+push_sha=$(jstate desktop .catalog_push_commit)
+assert_equals "two commits, each pushed: the version, then the catalog" "$(git_log)" \
+  "commit --only -m App version $FAKE_APP_VERSION -- Cargo.toml Cargo.lock crates/ck-core/src/catalog/trust.rs
+push origin $bump:refs/heads/main
+commit --only -m chore(catalog): catalog sequence 3 (app $FAKE_APP_VERSION) -- catalog/payload-v1.json catalog/catalog-v1.json
+push origin $push_sha:refs/heads/main"
+assert_equals "the version commit holds the three version files, on main's head of the checks" \
+  "$(paste -sd ' ' "$FAKE/git/$bump.files") $(cat "$FAKE/git/$bump.parent")" \
+  "Cargo.toml Cargo.lock crates/ck-core/src/catalog/trust.rs $HEAD_A"
+assert_equals "Cargo.toml's workspace version is the release's" \
+  "$(grep -A1 '^\[workspace.package\]$' "$repo/Cargo.toml" | tail -n 1)" "version = \"$FAKE_APP_VERSION\""
+assert_equals "Cargo.lock changes one version line per workspace member, and nothing else" \
+  "$(diff "$work/lock-before" "$repo/Cargo.lock" | grep -E '^[<>]' | sed -E 's/^([<>]).*"(.*)"$/\1 \2/' | sort | uniq -c | sed 's/^ *//' | paste -sd ,)" \
+  "7 < 0.2.0,7 > $FAKE_APP_VERSION"
+assert_equals "MIN_SEQUENCE is raised to the served sequence" \
+  "$(grep '^pub const MIN_SEQUENCE' "$repo/crates/ck-core/src/catalog/trust.rs")" 'pub const MIN_SEQUENCE: u64 = 2;'
+check "the commit holds exactly the files in the checkout" \
+  cmp -s "$repo/Cargo.lock" "$FAKE/tree/Cargo.lock"
+assert_equals "the build ran at the version commit, in release mode" \
+  "$(jq -r '[.[] | select(.workflow == "desktop-build.yml") | "\(.headSha) \(.release)"] | join(",")' "$FAKE/runs.json")" "$bump true"
 assert_contains "it dispatches release=true with its request" "$(gh_log)" \
-  "workflow run desktop-build.yml -R ckm-php/ckm-dev --ref main -f release=true -f request=$nonce"
-assert_contains "the hand-off says it is not published" "$OUT" "DRAFT READY, NOT PUBLISHED: v$FAKE_APP_VERSION"
+  "workflow run desktop-build.yml -R ckm-php/ckm-dev --ref main -f release=true -f request=$(jstate desktop .build_nonce)"
 draft_id=$(jq -r --arg m "ck-dev-app-release:$(jstate desktop .build_run_id)/1:" \
   '.[] | select((.body // "") | contains($m)) | .id' "$FAKE/releases.json")
 assert_equals "the draft is found by this run's marker, not the decoy of its tag" "$(jstate desktop .draft_id)" "$draft_id"
+assert_contains "it hands the owner the Publish steps" "$OUT" 'Click "Publish release".'
 assert_contains "it prints the draft's address" "$OUT" 'https://github.com/ckm-php/ckm-dev/releases/tag/untagged-0123abcd'
-assert_contains "it prints the hash" "$OUT" "SHA256:   $deb_sha"
-assert_contains "it names the owner's steps" "$OUT" 'Click "Publish release".'
-assert_equals "both assets are downloaded by id" "$(log_count 'api asset ')" 2
-assert_contains "the draft's deb attests against desktop-build" "$(gh_log)" \
-  "attest $APP_DEB ckm-php/ckm-dev/.github/workflows/desktop-build.yml refs/heads/main"
-assert_contains "MIN_SEQUENCE below the committed sequence is a warning" "$OUT" \
-  "MIN_SEQUENCE is 0, below the committed catalog's sequence 2"
-assert_equals "nothing written to GitHub" "$(write_calls)" ''
-assert_absent "no git writes" "$(gh_log)" 'FORBIDDEN'
-assert_contains "it says to rerun before publishing" "$OUT" \
-  'Right before publishing, run ./release.sh desktop --release again'
-must_pass "a rerun of the finished job" desktop --release
-assert_equals "checks the draft again, without a second build" \
-  "$(log_count 'api asset ') $(log_count 'workflow run desktop-build.yml')" '4 1'
-deb_asset=$(jq -r --argjson id "$(jstate desktop .draft_id)" --arg deb "$APP_DEB" \
-  '.[] | select(.id == $id) | .assets[] | select(.name == $deb) | .id' "$FAKE/releases.json")
-printf 'swapped\n' >"$FAKE/assets/$deb_asset"
-must_refuse "a draft deb swapped since is refused at the rerun" 'does not match its bytes' desktop --release
-assert_absent "with no hand-off" "$OUT" 'DRAFT READY'
+assert_contains "it waits by the draft's id" "$(gh_log)" "api release $draft_id"
+assert_contains "it checks the published release" "$OUT" "published: v$FAKE_APP_VERSION at $bump"
+assert_contains "GitHub shows it as the latest release" "$OUT" "GitHub shows v$FAKE_APP_VERSION as the latest release"
+assert_equals "the draft's and the published deb attest against desktop-build" \
+  "$(log_count "attest $APP_DEB ckm-php/ckm-dev/.github/workflows/desktop-build.yml refs/heads/main")" 3
+assert_contains "the payload build takes the app release from outside the runtime releases" "$(ck_log)" \
+  "--app $state/work/desktop/app/v$FAKE_APP_VERSION"
+assert_contains "assets verify checks it too" "$(ck_log)" \
+  "assets verify --payload $state/work/desktop/payload.json --releases $state/work/desktop/releases --app $state/work/desktop/app/v$FAKE_APP_VERSION"
+assert_equals "the catalog's app entry is the published deb with its notes" \
+  "$(jq -c '.app | [.version, .notes, .artifacts[0].url, .artifacts[0].sha256, .artifacts[0].kind]' "$repo/catalog/payload-v1.json")" \
+  "[\"$FAKE_APP_VERSION\",\"Test notes for CK Dev $FAKE_APP_VERSION.\",\"https://github.com/ckm-php/ckm-dev/releases/download/v$FAKE_APP_VERSION/$APP_DEB\",\"$deb_sha\",\"deb\"]"
+assert_equals "the runtime set is unchanged, at the next sequence" \
+  "$(jq -r .sequence "$repo/catalog/payload-v1.json") $(payload_runtimes)" '3 nginx-1.30.8-ck1,php-8.5.13-ck1'
+assert_contains "the report says what the apps do" "$OUT" "CK Dev $FAKE_APP_VERSION is published and in the signed catalog"
+assert_equals "its only write to GitHub besides dispatches is the catalog upload" "$(write_calls)" \
+  'release upload catalog-v1 catalog/catalog-v1.json -R ckm-php/ckm-dev --clobber'
+assert_equals "no forbidden git call" "$(forbidden)" ''
+assert_equals "the job is done and holds no marker" \
+  "$(jstate desktop .phase) $(test -e "$state/catalog.owner" && echo held || echo free)" 'done free'
+must_pass "the same command again" desktop --release "$FAKE_APP_VERSION"
+assert_contains "finds nothing left to do" "$OUT" "is on main at $push_sha; nothing is left to do."
+assert_equals "and commits, pushes or builds nothing more" \
+  "$(git_count commit) $(git_count push) $(log_count 'workflow run desktop-build.yml')" '2 2 1'
+must_refuse "--restart is refused once published" 'this app release is published; --restart is refused' \
+  desktop --release "$FAKE_APP_VERSION" --restart
+must_pass "status after the release" status
+assert_contains "names the catalog commit on main" "$OUT" "next: nothing to do; sequence 3 is on main at $push_sha"
+
+# --- Every refusal of an app release comes before any edit, commit or
+# dispatch.
 reset
-sed -i -E 's/^pub const MIN_SEQUENCE: u64 = [0-9]+;$/pub const MIN_SEQUENCE: u64 = 2;/' \
-  "$repo/crates/ck-core/src/catalog/trust.rs"
-must_pass "desktop --release with MIN_SEQUENCE at the catalog's sequence" desktop --release
-assert_absent "gives no warning" "$OUT" 'MIN_SEQUENCE'
+app_at 0.2.0
+set_min 3
+printf 'Test notes for CK Dev %s.\n' "$FAKE_APP_VERSION" >"$repo/catalog/notes/ck-dev-$FAKE_APP_VERSION.txt"
+must_refuse "a floor above the served sequence is refused" \
+  'MIN_SEQUENCE in crates/ck-core/src/catalog/trust.rs is 3, above the sequence GitHub serves (2)' \
+  desktop --release "$FAKE_APP_VERSION"
+set_min 1
+rm "$repo/catalog/notes/ck-dev-$FAKE_APP_VERSION.txt"
+must_refuse "the app's notes are required" "no release notes for CK Dev $FAKE_APP_VERSION" desktop --release "$FAKE_APP_VERSION"
+printf 'Test notes for CK Dev %s.\n' "$FAKE_APP_VERSION" >"$repo/catalog/notes/ck-dev-$FAKE_APP_VERSION.txt"
+must_refuse "a version below Cargo.toml's" 'v0.1.9 is lower than the version in Cargo.toml, 0.2.0' desktop --release 0.1.9
+must_refuse "a version that is not x.y.z" 'not an app version: 0.3' desktop --release 0.3
+must_refuse "--release needs its version" 'usage: ./release.sh desktop --release <x.y.z>' desktop --release
+must_refuse "the version goes right after --release" 'the version goes right after --release' desktop --retry --release
+printf '{"version":3,"job":"php-8.5","kind":"php","line":"8.5","phase":"candidate-ready"}\n' >"$state/jobs/php-8.5.json"
+must_refuse "a runtime candidate not published yet holds the version commit" \
+  'job php-8.5 (phase candidate-ready) is not published yet' desktop --release "$FAKE_APP_VERSION"
+rm "$state/jobs/php-8.5.json"
+plant_app "$FAKE_APP_VERSION"
+printf 'Test notes for CK Dev 0.2.5.\n' >"$repo/catalog/notes/ck-dev-0.2.5.txt"
+must_refuse "a release older than the catalog's app entry" "the published catalog already offers CK Dev $FAKE_APP_VERSION" \
+  desktop --release 0.2.5
+assert_equals "none of them committed, pushed or dispatched" "$(git_log)$(log_count 'workflow run')" '0'
+check "Cargo.toml is untouched" cmp -s "$repo/Cargo.toml" "$FAKE/tree/Cargo.toml"
+
+# --- The version commit's own refusals, and a commit made before the last
+# command stopped, which is pushed, not made again.
 reset
+app_at 0.2.0
+set_min 1
+printf 'Test notes for CK Dev %s.\n' "$FAKE_APP_VERSION" >"$repo/catalog/notes/ck-dev-$FAKE_APP_VERSION.txt"
+export FAKE_GIT_BRANCH=topic
+must_refuse "a checkout on another branch stops the version commit" 'the checkout is on topic, not main; nothing was committed' \
+  desktop --release "$FAKE_APP_VERSION"
+unset FAKE_GIT_BRANCH
+assert_equals "the job waits at its version commit, with nothing edited" \
+  "$(jstate desktop .phase) $(cmp -s "$repo/Cargo.toml" "$FAKE/tree/Cargo.toml" && echo untouched)" 'bumping untouched'
+must_pass "status reads the waiting version commit" status
+assert_contains "and names the command that makes it" "$OUT" \
+  "next: run ./release.sh desktop --release $FAKE_APP_VERSION to commit the version files"
+export FAKE_GIT_STATUS=' M README.md'
+must_refuse "another change in the checkout stops it" 'other changes than the version files' desktop --release "$FAKE_APP_VERSION"
+unset FAKE_GIT_STATUS
+printf '# a change of its own\n' >>"$repo/Cargo.lock"
+cp "$repo/Cargo.lock" "$work/lock-foreign"
+must_refuse "a change of its own in a version file stops it" 'Cargo.lock holds changes of its own besides the version' \
+  desktop --release "$FAKE_APP_VERSION"
+check "that change is kept" cmp -s "$repo/Cargo.lock" "$work/lock-foreign"
+check "and the other version files are untouched" \
+  cmp -s "$repo/Cargo.toml" "$FAKE/tree/Cargo.toml"
+cp "$FAKE/tree/Cargo.lock" "$repo/Cargo.lock"
+assert_equals "nothing is committed" "$(git_count commit)" 0
+sed -i -E "/^\[workspace\.package\]$/,/^\[/ s/^version = \"[^\"]*\"$/version = \"$FAKE_APP_VERSION\"/" "$repo/Cargo.toml"
+awk -v v="$FAKE_APP_VERSION" '/^name = "ck-/ { ck = 1; print; next }
+  ck && /^version = / { print "version = \"" v "\""; ck = 0; next }
+  { ck = 0; print }' "$repo/Cargo.lock" >"$work/lock" && mv "$work/lock" "$repo/Cargo.lock"
+sed -i -E 's/^pub const MIN_SEQUENCE: u64 = [0-9]+;$/pub const MIN_SEQUENCE: u64 = 2;/' "$repo/crates/ck-core/src/catalog/trust.rs"
+(cd "$repo" && git commit --only -m "App version $FAKE_APP_VERSION" -- Cargo.toml Cargo.lock crates/ck-core/src/catalog/trust.rs >/dev/null)
+plant_key
+export FAKE_PUBLISH_AFTER_VIEWS=1
+must_pass "the same command finds that commit and finishes" desktop --release "$FAKE_APP_VERSION"
+assert_contains "it says so" "$OUT" 'found the version commit'
+assert_equals "one version commit, pushed once, then the catalog commit and its push" \
+  "$(git_count 'commit --only -m App version') $(git_count 'commit --only -m chore') $(git_count push)" '1 1 2'
+
+# A refused push keeps the version commit; the same command pushes it.
+reset
+plant_key
+app_at 0.2.0
+set_min 1
+printf 'Test notes for CK Dev %s.\n' "$FAKE_APP_VERSION" >"$repo/catalog/notes/ck-dev-$FAKE_APP_VERSION.txt"
+export FAKE_PUSH_REJECT=1
+must_refuse "a refused push stops after the version commit" 'was refused (nothing is ever forced)' desktop --release "$FAKE_APP_VERSION"
+assert_equals "the job holds its version commit" "$(jstate desktop .phase)" bump-committed
+assert_absent "and dispatched nothing" "$(gh_log)" 'workflow run'
+must_pass "status reads the waiting push" status
+assert_contains "and names the commit to push" "$OUT" \
+  "next: run ./release.sh desktop --release $FAKE_APP_VERSION to push version commit $(jstate desktop .bump_commit) to main"
+unset FAKE_PUSH_REJECT
+export FAKE_PUBLISH_AFTER_VIEWS=1
+must_pass "the same command pushes it and finishes" desktop --release "$FAKE_APP_VERSION"
+assert_equals "one version commit, two attempts at its push" \
+  "$(git_count 'commit --only -m App version') $(grep -c "^push origin $(jstate desktop .bump_commit):" "$FAKE/git.log")" '1 2'
+
+# A head that already holds the version and the floor needs no version
+# commit: the build runs at it.
+reset
+plant_key
+release_ready
+export FAKE_PUBLISH_AFTER_VIEWS=1
+must_pass "an app release from an already bumped head" desktop --release "$FAKE_APP_VERSION"
+assert_contains "it makes no version commit" "$OUT" 'no version commit is needed'
+assert_equals "only the catalog commit and its push" "$(git_count commit) $(git_count push)" '1 1'
+assert_equals "the build ran at that head" \
+  "$(jq -r '[.[] | select(.workflow == "desktop-build.yml") | .headSha] | join(",")' "$FAKE/runs.json")" "$HEAD_A"
+
+# --- The wait for the Publish click: bounded here, resumed by the same
+# command, and a deb replaced on the draft or at the click stops the job
+# before any catalog step.
+reset
+plant_key
+release_ready
+must_refuse "the wait ends while the draft is unpublished" 'is not published yet; publish it with the steps above' \
+  desktop --release "$FAKE_APP_VERSION"
+assert_equals "the job waits at the draft" "$(jstate desktop .phase)" drafted
+check "the draft was looked at more than once" test "$(log_count "api release $(jstate desktop .draft_id)")" -gt 1
+assert_equals "with one full check of its files" "$(log_count 'api asset ')" 2
+assert_absent "nothing is uploaded" "$(gh_log)" 'release upload'
+must_pass "status reads the waiting draft" status
+assert_contains "and tells the owner to publish it" "$OUT" \
+  'next: publish the draft https://github.com/ckm-php/ckm-dev/releases/tag/untagged-0123abcd by hand'
+export FAKE_PUBLISH_AFTER_VIEWS=1
+must_pass "the same command waits again and finishes" desktop --release "$FAKE_APP_VERSION"
+assert_equals "without a second build" "$(log_count 'workflow run desktop-build.yml')" 1
+reset
+plant_key
+release_ready
+export FAKE_PUBLISH_AFTER_VIEWS=1 FAKE_PUBLISHED_OTHER_DEB=1
+must_refuse "a published deb that differs from the build artifact" 'differs from the build artifact' \
+  desktop --release "$FAKE_APP_VERSION"
+assert_equals "stops before the catalog, holding nothing" \
+  "$(jstate desktop .phase) $(log_count 'release upload') $(test -e "$state/catalog.owner" && echo held || echo free)" 'drafted 0 free'
+must_refuse "and so does the next run" 'differs from the build artifact' desktop --release "$FAKE_APP_VERSION"
+must_refuse "--restart is refused once it is published" 'is published; --restart is refused' \
+  desktop --release "$FAKE_APP_VERSION" --restart
+reset
+plant_key
+release_ready
+export FAKE_DRAFT_SWAP_ON_VIEW=1 FAKE_PUBLISH_AFTER_VIEWS=3
+must_refuse "a draft deb replaced during the wait" 'differs from the build artifact' desktop --release "$FAKE_APP_VERSION"
+assert_contains "is checked again in full" "$OUT" 'changed since they were checked; checking them again'
+reset
+plant_key
+release_ready
+export FAKE_PUBLISH_AFTER_VIEWS=1 FAKE_PUBLISH_TAG_AT=$OLD_COMMIT
+must_refuse "a published tag at another commit" "its tag points at $OLD_COMMIT, not the build commit $HEAD_A" \
+  desktop --release "$FAKE_APP_VERSION"
+# Neither GitHub's latest release nor the immutable flag stops the job; both
+# are reported.
+reset
+plant_key
+release_ready
+export FAKE_PUBLISH_AFTER_VIEWS=1 FAKE_NOT_LATEST=1 FAKE_APP_MUTABLE=1
+must_pass "a release that is not the latest, or not immutable" desktop --release "$FAKE_APP_VERSION"
+assert_contains "names the latest release" "$OUT" "GitHub does not show v$FAKE_APP_VERSION as the latest release"
+assert_contains "and the immutable flag" "$OUT" "GitHub reports release v$FAKE_APP_VERSION as not immutable"
+
+# --- The draft is checked file by file before the wait.
+reset
+release_ready
 printf '%s\n' "$HEAD_A" >"$FAKE/tags/v$FAKE_APP_VERSION"
-desktop_refuses "an existing tag refuses" "a tag v$FAKE_APP_VERSION already exists" --release
+desktop_refuses "an existing tag refuses" "a tag v$FAKE_APP_VERSION already exists" --release "$FAKE_APP_VERSION"
 assert_absent "before any dispatch" "$(gh_log)" 'workflow run'
 reset
+release_ready
 jq --arg name "CK Dev $FAKE_APP_VERSION" '. + [{id: 9, tag_name: "untagged-99", name: $name, draft: true}]' \
   "$FAKE/releases.json" >"$FAKE/r.json"
 mv "$FAKE/r.json" "$FAKE/releases.json"
-desktop_refuses "a leftover draft of the title refuses" "a release or draft for v$FAKE_APP_VERSION already exists" --release
+desktop_refuses "a leftover draft of the title refuses" "a release or draft for v$FAKE_APP_VERSION already exists" \
+  --release "$FAKE_APP_VERSION"
 assert_absent "before any dispatch" "$(gh_log)" 'workflow run'
 reset
+release_ready
 export FAKE_DESKTOP_DRAFT_JOB=skipped
-desktop_refuses "a skipped draft job refuses" 'the draft job must be success' --release
+desktop_refuses "a skipped draft job refuses" 'the draft job must be success' --release "$FAKE_APP_VERSION"
 for broken in \
   'FAKE_DRAFT_NOT_DRAFT:is not a draft' \
   'FAKE_DRAFT_EXTRA_ASSET:must hold exactly two assets' \
-  'FAKE_DRAFT_BAD_SUMS:SHA256SUMS on draft' \
+  'FAKE_DRAFT_BAD_SUMS:SHA256SUMS on release' \
   'FAKE_DRAFT_OTHER_DEB:differs from the build artifact' \
   'FAKE_ATTEST_FAIL:does not verify against desktop-build.yml'; do
   reset
+  release_ready
   export "${broken%%:*}=1"
-  desktop_refuses "${broken%%:*} refuses" "${broken#*:}" --release
+  desktop_refuses "${broken%%:*} refuses" "${broken#*:}" --release "$FAKE_APP_VERSION"
   assert_equals "${broken%%:*}: the job holds at the draft check" "$(jstate desktop .phase)" built
 done
 reset
+release_ready
 export FAKE_FAIL_WORKFLOWS=desktop-build.yml FAKE_DESKTOP_DRAFT_JOB=failure
-desktop_refuses "a failed draft job names the leftover draft" 'delete it by hand' --release
+desktop_refuses "a failed draft job names the leftover draft" 'delete it by hand' --release "$FAKE_APP_VERSION"
 jq --arg name "CK Dev $FAKE_APP_VERSION" '. + [{id: 9, tag_name: "untagged-99", name: $name, draft: true}]' \
   "$FAKE/releases.json" >"$FAKE/r.json"
 mv "$FAKE/r.json" "$FAKE/releases.json"
 unset FAKE_FAIL_WORKFLOWS FAKE_DESKTOP_DRAFT_JOB
-desktop_refuses "--retry is refused while a draft is left" "a release or draft for v$FAKE_APP_VERSION already exists" --release --retry
+desktop_refuses "--retry is refused while a draft is left" "a release or draft for v$FAKE_APP_VERSION already exists" \
+  --release "$FAKE_APP_VERSION" --retry
 assert_equals "one desktop build" "$(log_count 'workflow run desktop-build.yml')" 1
 reset
+release_ready
+plant_key
 must_pass "a test-mode build" desktop
-must_pass "a --release job at the same head starts afresh" desktop --release
+export FAKE_PUBLISH_AFTER_VIEWS=1
+must_pass "a --release job at the same head starts afresh" desktop --release "$FAKE_APP_VERSION"
 assert_contains "the test-mode state is archived" "$OUT" 'the last desktop job (./release.sh desktop) is complete'
 assert_equals "it built again, in release mode" "$(log_count '-f release=true')" 1
 reset
+release_ready
 export FAKE_PENDING_WORKFLOWS=desktop-build.yml CK_RELEASE_MAX_POLLS=2
 must_refuse "a desktop build still running says to run again" 'still running; run the same command again' desktop
-must_refuse "--release does not take over a test-mode build" 'the desktop job was started as ./release.sh desktop' desktop --release
-must_refuse "--restart is refused while the build runs" 'is in flight; --restart is refused' desktop --release --restart
+must_refuse "--release does not take over a test-mode build" 'the desktop job was started as ./release.sh desktop' \
+  desktop --release "$FAKE_APP_VERSION"
+must_refuse "--restart is refused while the build runs" 'is in flight; --restart is refused' \
+  desktop --release "$FAKE_APP_VERSION" --restart
+
+# --- Every later catalog keeps the app entry as published: its release is
+# downloaded again outside the runtime releases, attested by the app's build
+# and passed to the payload build and the assets check.
+reset
+plant_key
+plant_app "$FAKE_APP_VERSION"
+app_before=$(jq -c '.app | {version, artifacts}' "$repo/catalog/payload-v1.json")
+must_pass "nginx after an app release" nginx
+assert_equals "nginx's catalog keeps the app entry" "$(jq -c '.app | {version, artifacts}' "$repo/catalog/payload-v1.json")" "$app_before"
+assert_contains "its release is downloaded again" "$(gh_log)" "release download v$FAKE_APP_VERSION"
+assert_contains "and attested by the app's build" "$(gh_log)" \
+  "attest $APP_DEB ckm-php/ckm-dev/.github/workflows/desktop-build.yml refs/heads/main"
+assert_contains "the payload build gets it" "$(ck_log)" "--app $state/work/nginx/app/v$FAKE_APP_VERSION"
+assert_contains "and so does the assets check" "$(ck_log)" "--releases $state/work/nginx/releases --app $state/work/nginx/app/v$FAKE_APP_VERSION"
+must_pass "a re-sign after it" re-sign
+assert_equals "keeps the app entry too, at the next sequence" \
+  "$(jq -r .sequence "$repo/catalog/payload-v1.json") $(jq -c '.app | {version, artifacts}' "$repo/catalog/payload-v1.json")" \
+  "4 $app_before"
+reset
+plant_key
+plant_app "$FAKE_APP_VERSION"
+jq '.app.artifacts[0].size += 1' "$repo/catalog/payload-v1.json" >"$FAKE/p.json"
+mv "$FAKE/p.json" "$repo/catalog/payload-v1.json"
+publish_payload
+must_refuse "a re-sign over a changed app entry is refused" 'the app entry differs from the published catalog' re-sign
+assert_absent "nothing is signed" "$(ck_log)" 'sign'
+reset
+plant_key
+plant_app "$FAKE_APP_VERSION"
+printf 'repack-publish.yml\n' >"$FAKE/signers/v$FAKE_APP_VERSION"
+must_refuse "an app release the app's build did not attest is refused" \
+  'does not verify against desktop-build.yml' re-sign
+
+# --- withdraw app signs the next sequence without the app entry; the
+# release stays.
+reset
+plant_key
+must_refuse "with no app entry there is nothing to withdraw" 'it offers none' withdraw app "$FAKE_APP_VERSION"
+plant_app "$FAKE_APP_VERSION"
+must_refuse "restore takes a runtime" 'restore takes a runtime' restore app "$FAKE_APP_VERSION"
+must_refuse "--last is not for the app" '--last is for runtimes' withdraw app "$FAKE_APP_VERSION" --last
+must_refuse "an app version that is not x.y.z" 'not an app version: 0.3' withdraw app 0.3
+must_refuse "a version the catalog does not offer" \
+  "CK Dev 0.2.9 is not the app entry of the published catalog (it offers $FAKE_APP_VERSION)" withdraw app 0.2.9
+: >"$FAKE/ck.log"
+: >"$FAKE/gh.log"
+must_pass "withdraw app signs the catalog without the entry" withdraw app "$FAKE_APP_VERSION"
+assert_equals "the next sequence, the same runtimes, no app entry" \
+  "$(jq -r '"\(.sequence) \(has("app"))"' "$repo/catalog/payload-v1.json") $(payload_runtimes)" \
+  '3 false nginx-1.30.8-ck1,php-8.5.13-ck1'
+assert_contains "the commit names the withdraw" "$(git_log)" "catalog sequence 3 (withdraw app $FAKE_APP_VERSION)"
+assert_contains "the report says the apps stop offering it" "$OUT" "Apps stop offering CK Dev $FAKE_APP_VERSION"
+assert_absent "the app's release is not downloaded" "$(gh_log)" "release download v$FAKE_APP_VERSION"
+assert_absent "and not passed" "$(ck_log)" '--app'
+check "its release and tag stay" test -f "$FAKE/tags/v$FAKE_APP_VERSION" -a \
+  "$(jq --arg t "v$FAKE_APP_VERSION" '[.[] | select(.tag_name == $t)] | length' "$FAKE/releases.json")" = 1
+must_pass "a re-sign after it" re-sign
+assert_equals "signs no app entry either" "$(jq -r '"\(.sequence) \(has("app"))"' "$repo/catalog/payload-v1.json")" '4 false'
+
+# --- An app release and another catalog job never prepare the catalog at
+# once, and the version commit never moves main under another job's catalog.
+reset
+plant_key
+release_ready
+export FAKE_PUBLISH_AFTER_VIEWS=1 FAKE_ASSETS_FAIL=1
+must_refuse "an app release stops in its catalog prepare, holding the catalog" 'ck-release assets verify failed' \
+  desktop --release "$FAKE_APP_VERSION"
+assert_equals "it holds the catalog" "$(jstate desktop .phase) $(cat "$state/catalog.owner")" 'catalog-pinned desktop'
+unset FAKE_ASSETS_FAIL
+must_refuse "a re-sign waits for it" 'the catalog is busy: job desktop is at phase catalog-pinned' re-sign
+must_pass "the app release finishes" desktop --release "$FAKE_APP_VERSION"
+must_pass "then the re-sign runs, keeping its entry" re-sign
+assert_equals "at the next sequence" "$(jq -r '"\(.sequence) \(.app.version)"' "$repo/catalog/payload-v1.json")" \
+  "4 $FAKE_APP_VERSION"
+reset
+app_at 0.2.0
+set_min 1
+printf 'Test notes for CK Dev %s.\n' "$FAKE_APP_VERSION" >"$repo/catalog/notes/ck-dev-$FAKE_APP_VERSION.txt"
+export FAKE_ASSETS_FAIL=1
+must_refuse "php 8.5 stops in its catalog prepare" 'ck-release assets verify failed' php 8.5
+unset FAKE_ASSETS_FAIL
+must_refuse "the version commit waits for php 8.5's catalog" \
+  'job php-8.5 (phase catalog-pinned) has a catalog that is not on main yet' desktop --release "$FAKE_APP_VERSION"
+assert_equals "nothing is committed or dispatched for the app" \
+  "$(git_count commit) $(log_count 'workflow run desktop-build.yml')" '0 0'
 
 # --- A runtime job and desktop never block each other.
 reset
-must_refuse "php 8.5 waits for its sign, holding the catalog" 'the catalog is not signed yet' php 8.5
+export FAKE_ASSETS_FAIL=1
+must_refuse "php 8.5 stops in its catalog prepare, holding the catalog" 'ck-release assets verify failed' php 8.5
+unset FAKE_ASSETS_FAIL
 must_pass "desktop builds meanwhile" desktop
-assert_equals "php 8.5 still waits at its sign" "$(jstate php-8.5 .phase)" catalog-prepared
+assert_equals "php 8.5 still waits in its prepare" "$(jstate php-8.5 .phase)" catalog-pinned
 assert_equals "the catalog is still php 8.5's" "$(cat "$state/catalog.owner")" php-8.5
 reset
 export FAKE_PENDING_WORKFLOWS=desktop-build.yml CK_RELEASE_MAX_POLLS=2
@@ -1815,7 +2554,7 @@ must_refuse "a desktop build in flight" 'still running' desktop
 unset FAKE_PENDING_WORKFLOWS CK_RELEASE_MAX_POLLS
 plant_key
 must_pass "nginx releases while desktop builds" nginx
-assert_absent "the push warning leaves desktop out" "$OUT" 'Warning: job desktop'
+assert_equals "a desktop build does not hold the push" "$(git_count push)" 1
 must_pass "then desktop finishes" desktop
 assert_equals "one desktop build" "$(log_count 'workflow run desktop-build.yml')" 1
 
@@ -1857,7 +2596,7 @@ assert_equals "its only write is the catalog upload" "$(write_calls)" \
   'release upload catalog-v1 catalog/catalog-v1.json -R ckm-php/ckm-dev --clobber'
 check "its release and tag stay" test -f "$FAKE/tags/php-8.5.13-ck1" -a \
   "$(jq '[.[] | select(.tag_name == "php-8.5.13-ck1")] | length' "$FAKE/releases.json")" = 1
-export FAKE_HEAD=$HEAD_B
+move_main "$HEAD_B"
 must_pass "status reads a finished catalog-op" status
 must_pass "restore php 8.5.13-ck1 puts it back" restore php 8.5.13-ck1
 assert_equals "the next sequence, plus that version" \
@@ -1866,12 +2605,12 @@ assert_equals "the next sequence, plus that version" \
 assert_contains "the restored release attests against php-publish" "$(gh_log)" \
   'attest php-8.5.13-ck1-linux-x86_64.tar.gz ckm-php/ckm-dev/.github/workflows/php-publish.yml'
 assert_contains "the commit hint names the restore" "$OUT" 'catalog sequence 4 (restore php 8.5.13-ck1)'
-export FAKE_HEAD=$HEAD_C
+move_main "$HEAD_C"
 must_refuse "the last nginx needs --last" 'is the last nginx version' withdraw nginx 1.30.8-ck1
 must_pass "a refused operation does not block another" withdraw php 8.5.13-ck1 --last
 assert_contains "it archives the refused one" "$OUT" 'stopped at its up-front checks'
 assert_equals "a withdraw that was not the last" "$(payload_runtimes)" "nginx-1.30.8-ck1,$PHP_TAG"
-export FAKE_HEAD=$HEAD_A
+move_main "$HEAD_A"
 must_pass "with --last the last nginx goes" withdraw nginx 1.30.8-ck1 --last
 assert_equals "the set holds no nginx" "$(jq -r .sequence "$repo/catalog/payload-v1.json") $(payload_runtimes)" "6 $PHP_TAG"
 assert_equals "the state records --last" "$(jstate catalog-op .last)" true
@@ -1977,10 +2716,12 @@ must_refuse "a restore whose listed archive size differs is refused" \
 # --- Status: every job's phase and next action, and the marker; it reads
 # only, and creates nothing.
 reset
-must_refuse "php 8.5 waits for its sign" 'the catalog is not signed yet' php 8.5
+# The desktop build starts first: a prepared payload is a local change, and
+# no job starts on a checkout with one.
 export FAKE_PENDING_WORKFLOWS=desktop-build.yml CK_RELEASE_MAX_POLLS=2
 must_refuse "desktop still building" 'still running' desktop
 unset FAKE_PENDING_WORKFLOWS CK_RELEASE_MAX_POLLS
+must_refuse "php 8.5 waits for its sign" 'the catalog is not signed yet' php 8.5
 before=$(wc -l <"$FAKE/gh.log.raw")
 listing=$(find "$state" | LC_ALL=C sort)
 must_pass "status reads every job" status
@@ -1997,6 +2738,197 @@ OUT=$(CK_RELEASE_STATE_DIR="$work/none" bash "$repo/release.sh" status 2>&1) && 
 assert_equals "status with no state succeeds" "$STATUS" 0
 assert_contains "and says so" "$OUT" 'no jobs'
 check "without creating the state folder" test ! -e "$work/none"
+
+# --- The commit is made only from exactly the checkout the catalog was
+# prepared in. Anything else stops before the commit with the commands to do
+# it by hand, and the same command then finishes from what was done by hand.
+reset
+plant_key
+export FAKE_PENDING_WORKFLOWS=catalog-check.yml CK_RELEASE_MAX_POLLS=2
+must_refuse "a re-sign waits for its catalog check" 'still running' re-sign
+unset FAKE_PENDING_WORKFLOWS CK_RELEASE_MAX_POLLS
+export FAKE_GIT_STATUS=' M README.md'
+must_refuse "another change in the checkout stops the commit" 'holds other changes than the two catalog files' re-sign
+assert_contains "the stop names the change" "$OUT" ' M README.md'
+assert_contains "and prints the commit by hand" "$OUT" \
+  'git commit -m "chore(catalog): catalog sequence 3 (re-sign)" -- catalog/payload-v1.json catalog/catalog-v1.json'
+assert_contains "and the push by hand" "$OUT" 'git push origin HEAD:refs/heads/main'
+assert_equals "the job waits at its commit, with nothing committed" \
+  "$(jstate catalog-op .phase) $(git_count commit)" 'checked 0'
+unset FAKE_GIT_STATUS
+export FAKE_GIT_BRANCH=topic
+must_refuse "a checkout on another branch stops it" 'the checkout is on topic, not main' re-sign
+unset FAKE_GIT_BRANCH
+export FAKE_GIT_ORIGIN=git@github.com:someone/fork.git
+must_refuse "and one whose origin is another repository" \
+  "the checkout's origin is git@github.com:someone/fork.git, not ckm-php/ckm-dev" re-sign
+unset FAKE_GIT_ORIGIN
+export FAKE_GIT_PUSH_URLS=git@github.com:someone/fork.git
+must_refuse "and one whose origin pushes to another repository" \
+  "the checkout's origin pushes to git@github.com:someone/fork.git, not only ckm-php/ckm-dev" re-sign
+export FAKE_GIT_PUSH_URLS=$'git@github.com:ckm-php/ckm-dev.git\ngit@github.com:someone/fork.git'
+must_refuse "and one that pushes to a second address as well" \
+  "the checkout's origin pushes to git@github.com:ckm-php/ckm-dev.git" re-sign
+unset FAKE_GIT_PUSH_URLS
+must_pass "status reads the waiting commit" status
+assert_contains "and names the command that makes it" "$OUT" \
+  'next: run ./release.sh re-sign to commit and push catalog/payload-v1.json and catalog/catalog-v1.json (sequence 3)'
+(cd "$repo" && git commit --only -m 'chore(catalog): catalog sequence 3 (re-sign)' -- \
+  catalog/payload-v1.json catalog/catalog-v1.json >/dev/null)
+by_hand=$(cd "$repo" && git rev-parse HEAD)
+(cd "$repo" && git push origin "$by_hand:refs/heads/main")
+must_pass "after a commit and push by hand the same command finishes" re-sign
+assert_equals "it records main's commit and makes none of its own" \
+  "$(jstate catalog-op .phase) $(jstate catalog-op .catalog_push_commit) $(git_count commit) $(git_count push)" \
+  "done $by_hand 1 1"
+
+# A commit made before the last command stopped is pushed, not made again.
+reset
+plant_key
+export FAKE_PENDING_WORKFLOWS=catalog-check.yml CK_RELEASE_MAX_POLLS=2
+must_refuse "a re-sign waits for its catalog check" 'still running' re-sign
+unset FAKE_PENDING_WORKFLOWS CK_RELEASE_MAX_POLLS
+(cd "$repo" && git commit --only -m 'chore(catalog): catalog sequence 3 (re-sign)' -- \
+  catalog/payload-v1.json catalog/catalog-v1.json >/dev/null)
+must_pass "a clean checkout one catalog commit ahead is pushed as it is" re-sign
+assert_contains "the commit is found" "$OUT" 'found the catalog commit'
+assert_equals "one commit, one push" "$(git_count commit) $(git_count push)" '1 1'
+
+# --- A refused push keeps the commit; the same command pushes it again.
+reset
+plant_key
+export FAKE_PUSH_REJECT=1
+must_refuse "a refused push stops after the commit" 'was refused (nothing is ever forced)' re-sign
+assert_equals "the job holds its commit" "$(jstate catalog-op .phase)" committed
+must_pass "status reads the waiting push" status
+assert_contains "and names the commit to push" "$OUT" \
+  "next: run ./release.sh re-sign to push catalog commit $(jstate catalog-op .catalog_push_commit) to main"
+unset FAKE_PUSH_REJECT
+must_pass "the same command pushes it" re-sign
+assert_equals "one commit, two attempts at one fast-forward push" \
+  "$(git_count commit) $(grep -cE '^push origin [0-9a-f]{40}:refs/heads/main$' "$FAKE/git.log")" '1 2'
+assert_equals "main is at the commit" "$(pushed)" "$(jstate catalog-op .catalog_push_commit)"
+
+# --- A job that passed its check before the command pushed for you (a done
+# state with no pushed commit): status judges it from the checkout, and its
+# own command commits and pushes.
+reset
+plant_key
+export FAKE_PENDING_WORKFLOWS=catalog-check.yml CK_RELEASE_MAX_POLLS=2
+must_refuse "a php job waits for its catalog check" 'still running' php 8.5
+unset FAKE_PENDING_WORKFLOWS CK_RELEASE_MAX_POLLS
+jq '.phase = "done"' "$state/jobs/php-8.5.json" >"$work/job.json"
+mv "$work/job.json" "$state/jobs/php-8.5.json"
+must_pass "status reads the older state" status
+assert_contains "it names the command that commits and pushes" "$OUT" \
+  'next: run ./release.sh php 8.5 to commit and push catalog/payload-v1.json and catalog/catalog-v1.json (sequence 3)'
+must_pass "that command commits and pushes" php 8.5
+assert_contains "and says why" "$OUT" 'it commits and pushes the two catalog files now'
+assert_equals "one commit, one push" "$(git_count commit) $(git_count push)" '1 1'
+jq 'del(.catalog_push_commit)' "$state/jobs/php-8.5.json" >"$work/job.json"
+mv "$work/job.json" "$state/jobs/php-8.5.json"
+must_pass "status reads an older state whose catalog is on main" status
+assert_contains "it has nothing to do" "$OUT" "next: nothing to do; sequence 3 is on main at $(pushed)"
+assert_absent "and no commit line" "$OUT" 'commit and push'
+
+# --- Several runtime jobs in one command: the up-front checks, builds and
+# publishes of all at one head first, then each catalog step in turn.
+reset
+plant_key
+must_pass "three runtime jobs in one command" valkey mailpit composer
+assert_contains "it ends with the summary" "$OUT" 'BATCH DONE: valkey mailpit composer'
+line_of() { # <first|last> <fixed string> -> its line number in the gh log
+  if [[ $1 == first ]]; then
+    grep -nF -- "$2" "$FAKE/gh.log" | head -n 1 | cut -d: -f1
+  else
+    grep -nF -- "$2" "$FAKE/gh.log" | tail -n 1 | cut -d: -f1
+  fi
+}
+check "every build is dispatched before any publish" \
+  test "$(line_of last 'build.yml -R')" -lt "$(line_of first 'publish.yml -R')"
+check "every publish is done before any catalog upload" \
+  test "$(line_of last 'publish.yml -R')" -lt "$(line_of first 'release upload')"
+assert_equals "every build ran at the one head" \
+  "$(jq -r '[.[] | select(.workflow | endswith("-build.yml")) | .headSha] | unique | join(" ")' "$FAKE/runs.json")" "$HEAD_A"
+assert_equals "one build and one publish each" \
+  "$(log_count 'workflow run valkey-build.yml') $(log_count 'repack-build.yml -R ckm-php/ckm-dev --ref main -f name=mailpit') $(log_count 'repack-build.yml -R ckm-php/ckm-dev --ref main -f name=composer') $(log_count 'workflow run valkey-publish.yml') $(log_count 'workflow run repack-publish.yml')" \
+  '1 1 1 1 2'
+assert_equals "three catalog commits in turn, each pushed" \
+  "$(grep '^commit ' "$FAKE/git.log" | sed -E 's/.*catalog sequence ([0-9]+) \(([a-z]+) .*/\1 \2/' | paste -sd ,) $(git_count push)" \
+  '3 valkey,4 mailpit,5 composer 3'
+assert_equals "main's catalog holds all three" "$(payload_runtimes)" \
+  "$COMPOSER_TAG,$MAILPIT_TAG,nginx-1.30.8-ck1,php-8.5.13-ck1,$VALKEY_TAG"
+assert_equals "every job is done" "$(jstate valkey .phase) $(jstate mailpit .phase) $(jstate composer .phase)" 'done done done'
+dispatches=$(grep -c '^workflow run' "$FAKE/gh.log")
+must_pass "the same command again" valkey mailpit composer
+assert_contains "skips the released jobs" "$OUT" "$MAILPIT_TAG is already released"
+assert_equals "and dispatches or commits nothing" "$(grep -c '^workflow run' "$FAKE/gh.log") $(git_count commit)" "$dispatches 3"
+must_pass "status after the batch" status
+assert_contains "names each job's commit on main" "$OUT" \
+  "next: nothing to do; sequence 5 is on main at $(jstate composer .catalog_push_commit)"
+assert_absent "and no commit line" "$OUT" 'commit and push'
+
+# A job released on its own is skipped by a later several-job command.
+reset
+plant_key
+must_pass "valkey on its own" valkey
+must_pass "then a command naming valkey and mailpit" valkey mailpit
+assert_contains "skips valkey" "$OUT" "$VALKEY_TAG is already released"
+assert_equals "each was built once" \
+  "$(log_count 'workflow run valkey-build.yml') $(log_count 'repack-build.yml -R ckm-php/ckm-dev --ref main -f name=mailpit')" '1 1'
+assert_equals "mailpit took the next sequence" "$(jq -r .sequence "$repo/catalog/payload-v1.json")" 4
+
+# A failed catalog step stops the command there; the same command resumes.
+reset
+must_refuse "without the key the command stops at the first catalog step" \
+  'BATCH STOPPED: valkey failed in its catalog step' valkey mailpit
+assert_contains "it names what is left" "$OUT" 'left:     mailpit (published, each waiting for its catalog step)'
+assert_contains "and the command that resumes" "$OUT" 'run the same command again; each job resumes where it stopped: ./release.sh valkey mailpit'
+assert_equals "valkey waits at its sign, mailpit is published" "$(jstate valkey .phase) $(jstate mailpit .phase)" \
+  'catalog-prepared published'
+assert_equals "nothing is uploaded or committed" "$(log_count 'release upload') $(git_count commit)" '0 0'
+plant_key
+must_pass "the same command resumes and finishes" valkey mailpit
+assert_equals "nothing is built or published twice" \
+  "$(log_count 'workflow run valkey-build.yml') $(log_count 'workflow run valkey-publish.yml') $(log_count 'workflow run repack-publish.yml')" \
+  '1 1 1'
+assert_equals "two commits, two pushes" "$(git_count commit) $(git_count push)" '2 2'
+
+# A job failing its up-front checks stops the command before any build.
+reset
+rm "$repo/catalog/notes/$MAILPIT_TAG.txt"
+must_refuse "a missing notes file stops the command in the check pass" \
+  'BATCH STOPPED: mailpit failed in the check pass' valkey mailpit composer
+assert_contains "it names what is not checked yet" "$OUT" 'not yet:  composer'
+assert_absent "no build is dispatched" "$(gh_log)" 'workflow run'
+
+# PHP takes its line; the single-job options stay single.
+reset
+plant_key
+must_pass "php 8.5 and nginx in one command" php 8.5 nginx
+assert_equals "both are in main's catalog" "$(jq -r .sequence "$repo/catalog/payload-v1.json") $(payload_runtimes)" \
+  "4 nginx-1.30.8-ck1,$NGINX_TAG,php-8.5.13-ck1,$PHP_TAG"
+must_refuse "--retry goes with one job" '--retry goes with one job at a time' valkey mailpit --retry
+must_refuse "a job named twice is refused" 'job valkey is named twice' valkey mailpit valkey
+must_refuse "php needs its line" 'php takes its line' valkey php mailpit
+must_refuse "the pass option is not the owner's" 'not an option of a several-job command: --batch=catalog' \
+  valkey mailpit --batch=catalog
+
+# --- A push's CI run may take a while to be listed: the wait is bounded.
+reset
+export FAKE_CI_LATE=2
+must_pass "a CI run listed late is waited for" php 8.5 --build-only
+assert_contains "the wait is noted" "$OUT" "waiting for the CI run on main for $HEAD_A to start"
+reset
+export FAKE_CI_NONE=1 CK_RELEASE_MAX_POLLS=2
+must_refuse "a CI run that never shows up stops the job" "no CI run on main for $HEAD_A after 10 minutes" php 8.5
+assert_equals "it stays at its up-front checks" "$(jstate php-8.5 .phase)" new
+assert_absent "and dispatches nothing" "$(gh_log)" 'workflow run'
+
+if [[ -s $FORBIDDEN_LOG ]]; then
+  bad "release.sh made a forbidden git call:
+$(forbidden)"
+fi
 
 if [[ $fail_count != 0 ]]; then
   printf 'release-selftest: %s check(s) failed, %s passed\n' "$fail_count" "$ok_count" >&2

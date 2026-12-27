@@ -1,0 +1,18 @@
+/* The Database and Mail pages. */
+.topic-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+/* Where the service listens: a plain sentence between the controls and the .env lines. */
+.topic-note {
+  margin: 0;
+  color: var(--text-muted);
+}
+
+.topic-tabs {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}

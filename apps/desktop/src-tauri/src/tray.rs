@@ -84,9 +84,9 @@ pub fn create(app: &tauri::AppHandle) -> bool {
 }
 
 /// Shows the tray's "CK Dev <version> is available" item just above Open
-/// CK Dev, or removes it for `None`. Its click opens the release page
-/// rebuilt from the version ([`crate::update::open_release`]). Call off
-/// the main thread: the menu calls wait for it.
+/// CK Dev, or removes it for `None`. Its click only opens the window, where
+/// the update is installed: the tray never elevates. Call off the main
+/// thread: the menu calls wait for it.
 pub fn set_app_update(app: &tauri::AppHandle, update: Option<&AppUpdate>) {
     let Some(tray) = app.try_state::<TrayMenu>() else {
         return;
@@ -174,12 +174,15 @@ fn on_menu_event(app: &tauri::AppHandle, event: MenuEvent) {
     let app = app.clone();
     match id {
         OPEN_ID => instance::show_main_window(&app),
+        // The update installs from the window only (About): the tray never
+        // elevates. The window follows its hash route.
         UPDATE_ID => {
-            tauri::async_runtime::spawn_blocking(move || {
-                if let Err(error) = crate::update::open_release(&app) {
-                    eprintln!("ck-desktop: open the release page: {}", error.message);
-                }
-            });
+            instance::show_main_window(&app);
+            if let Some(window) = app.get_webview_window("main")
+                && let Err(error) = window.eval("window.location.hash = '#/about'")
+            {
+                eprintln!("ck-desktop: cannot open About: {error}");
+            }
         }
         START_ALL_ID => {
             tauri::async_runtime::spawn(async move {

@@ -71,6 +71,27 @@ The decoded payload (schema 1):
 }
 ```
 
+After an app release the payload also ends with the app's own entry (D40). It is left out entirely before then, so such a payload keeps the same bytes, and apps 0.1.0 and 0.2.0 ignore it:
+
+```json
+"app": {
+  "version": "0.3.0",
+  "notes": "Updates from inside the app.",
+  "artifacts": [
+    {
+      "os": "linux",
+      "arch": "x86_64",
+      "url": "https://github.com/ckm-php/ckm-dev/releases/download/v0.3.0/ck-dev_0.3.0_amd64.deb",
+      "sha256": "<64 lower-case hex>",
+      "size": 11450168,
+      "kind": "deb"
+    }
+  ]
+}
+```
+
+- **`app`:** `version` is exactly `X.Y.Z`; `notes` are required and follow the rules in `catalog/notes/README.md`; each artifact's size is 1 byte to 256 MiB; no two artifacts share an OS and CPU.
+
 - **`sequence`:** must be higher in every catalog published after this one. An app refuses a lower sequence, and refuses the same sequence with different contents.
 - **`expires`:** Unix seconds. Nothing is accepted or installed at or after it; versions already installed keep working. A catalog lives 90 days and is re-signed at least every 60. `sign` accepts an expiry 7 to 100 days ahead.
 - **`name`:** `[a-z0-9][a-z0-9-]{0,31}`, and not a Windows device name.
@@ -79,7 +100,7 @@ The decoded payload (schema 1):
 - **`arch`:** `x86_64` or `aarch64`.
 - **`format`:** `tar.gz` or `zip`.
 - **`size`:** the exact size, from 1 byte to 2 GiB.
-- **`url`:** starts at `https://github.com/`. GitHub's redirects to `release-assets.githubusercontent.com` or `objects.githubusercontent.com` are followed, at most 5. `payload build` writes each URL as `https://github.com/ckm-php/ckm-dev/releases/download/<name>-<version>/<file>`, and `sign` refuses any other.
+- **`url`:** starts at `https://github.com/`. GitHub's redirects to `release-assets.githubusercontent.com` or `objects.githubusercontent.com` are followed, at most 5. `payload build` writes each runtime URL as `https://github.com/ckm-php/ckm-dev/releases/download/<name>-<version>/<file>` and the app's as `…/releases/download/v<X.Y.Z>/ck-dev_<X.Y.Z>_amd64.deb`, and `sign` refuses any other.
 - **Archives:** unpacked as they are into `runtimes/<name>/<version>/`, with no strip-components. They hold only files, folders and relative symlinks that stay inside the archive. Windows archives hold no links at all.
 
 ## Release command (short path)
@@ -97,19 +118,29 @@ From a clean checkout of `main`, a release is one command (D34):
 ./release.sh re-sign             # the 60-day expiry refresh, no new runtime
 ./release.sh withdraw <name> <version> [--last]   # next sequence without that version
 ./release.sh restore <name> <version>             # next sequence with it back
-./release.sh desktop [--release] # the app: see build/deb/README.md
+./release.sh desktop             # build and install test only
+./release.sh desktop --release <x.y.z>            # the app release: see build/deb/README.md
+./release.sh withdraw app <x.y.z>                 # the catalog without the app entry
+./release.sh valkey mailpit composer phpmyadmin   # several runtimes in one command
 ./release.sh status              # every job's phase and next action; read-only
 ```
 
-**A new runtime needs an app that knows it.** Publish the app release that adds a runtime before that runtime's first release enters the catalog: an older app lists it as a row that installs but never runs. For Valkey, Mailpit, Composer and phpMyAdmin that is deb 0.2.0, so the order is `./release.sh desktop --release` and publishing its draft, then `./release.sh valkey`, `./release.sh mailpit`, `./release.sh composer` and `./release.sh phpmyadmin`, pushing the two catalog files after each.
+**A new runtime needs an app that knows it.** Publish the app release that adds a runtime before that runtime's first release enters the catalog: an older app lists it as a row that installs but never runs. For Valkey, Mailpit, Composer and phpMyAdmin that is deb 0.2.0, so the order is `./release.sh desktop --release <x.y.z>` and publishing its draft, then `./release.sh valkey mailpit composer phpmyadmin`.
 
 **Before a runtime release, write its notes:** `catalog/notes/<name>-<version>.txt` (rules in `catalog/notes/README.md`), committed with the version bump. `cargo run -p ck-release --locked -- notes check` checks the folder, and the command refuses a new runtime that has no notes file. The note is signed into the catalog and shown in the window before Update.
 
-A runtime job checks CI, dispatches the clean build, waits for it, verifies the candidate's release set, dispatches the component's publish workflow and waits for that too (D27: the `release` environment has no required reviewers, so nothing pauses in the GitHub UI; `RELEASE_GATE=armed` is the standing switch), prepares the catalog payload with the notes, **signs and uploads it with the default key A** (D28: `~/.ck-dev-keys/ck-catalog-key-a.pem`, passphrase-free), dispatches the final `Catalog check · mode=run`, waits for it, and prints the data-only commit line for the two catalog files. `--build-only` stops once the candidate is built and checked. Without a passphrase-free default key it stops at the printed sign block and waits for your offline sign, continuing on its own the moment the signed envelope lands.
+A runtime job checks CI, dispatches the clean build, waits for it, verifies the candidate's release set, dispatches the component's publish workflow and waits for that too (D27: the `release` environment has no required reviewers, so nothing pauses in the GitHub UI; `RELEASE_GATE=armed` is the standing switch), prepares the catalog payload with the notes, **signs and uploads it with the default key A** (D28: `~/.ck-dev-keys/ck-catalog-key-a.pem`, passphrase-free), dispatches the final `Catalog check · mode=run`, waits for it, then commits the two catalog files (`chore(catalog): catalog sequence N (…)`) and pushes them to `main`. `--build-only` stops once the candidate is built and checked. Without a passphrase-free default key it stops at the printed sign block and waits for your offline sign, continuing on its own the moment the signed envelope lands.
+
+**Commit and push (D41).** The command pushes only as a fast-forward, never forced, from a checkout on `main` at the commit the catalog was prepared at, with no other change and an origin that is this repository on GitHub, and while no other runtime job has a candidate waiting to be published. Otherwise it stops and prints the two commands; run the same command again afterwards and it finds the catalog on `main`.
+
+**Several runtimes at once.** Two or more runtime jobs in one command (`./release.sh php 8.5 nginx`, `./release.sh valkey mailpit`) run the checks of all, every build and every publish, then each catalog step in turn. It stops at the first failure and says what was released and what is left; the same command resumes, and a runtime already released is skipped. `--build-only`, `--retry` and `--restart` go with one job at a time.
+
+**The app release.** `./release.sh desktop --release <x.y.z>` (runbook in [build/deb](../build/deb/README.md)) makes and pushes the version commit, builds the draft, waits for your Publish click, checks the published release, then builds the catalog with `--app`, signs, uploads, checks, commits and pushes. Every later catalog job and `re-sign` keeps the `app` entry: it downloads the published `v<version>` release again, and the version and package must be unchanged (only the notes may change).
 
 The catalog payload is always built over the **whole** published set at one sequence higher, each archive attested against the workflow that published it: `php-*` against `php-publish.yml`, `nginx-*` against `nginx-publish.yml`, `mysql-*` against `mysql-publish.yml`, `valkey-*` against `valkey-publish.yml`, and the repacked runtimes (`mailpit-*`, `composer-*` and `phpmyadmin-*`) against `repack-publish.yml`. A runtime's signer is permanent once its first release is published. `withdraw` leaves a version out of the next catalog and `restore` signs it back from its still-published release; neither deletes a release.
 
 - **Withdraw:** the last version of a name (PHP: of a line) goes only with `--last`. So does the last one that carries an active platform of `catalog/platforms.json`: withdrawing the only PHP 8.5 with a macOS archive while macOS is active needs `--last`, even with a Linux-only 8.5 left. A platform the withdrawn version does not carry is not counted.
+- **Withdraw app:** `./release.sh withdraw app <x.y.z>` signs the next catalog without the app entry, so windows that refresh stop offering it. It is not a kill switch: until it expires, an older signed catalog at or above the compiled floor that still lists the entry passes the root helper's checks, and an install already done stays installed. A bad app release is replaced by a newer one.
 - **Restore:** only a version that a signed catalog committed on `main` listed can come back, and only as it was listed (owner, 2026-12-11). The command reads `catalog/catalog-v1.json` at each commit of `main`'s history (read-only git), keeps only envelopes that verify under the compiled keys (`ck-release verify`, which also refuses an expired one), and takes the newest one that lists the tag. The rebuilt entry must equal that listing: the url, sha256 and size of every archive, none more or less. A version that was never listed gets a normal release instead. Because `verify` refuses an expired envelope, a version whose last listing has expired (90 days after its signing) can no longer be restored either; release it again under a new `-ckN`.
 - **The switch after a build:** a runtime job re-reads `catalog/platforms.json` before it takes the catalog. If the switch changed since the build, it stops with "the platform switch changed after this build" and leaves the catalog free, so re-signs and other jobs keep working. The release is published by then, so `--restart` is refused: put `catalog/platforms.json` back and run the same command again.
 
@@ -117,7 +148,7 @@ Run the same command again to resume at any phase. After a failed build, publish
 
 **Never upload `catalog-v1.json` by hand while a job sits at `catalog-signed`** (`./release.sh status` shows it). That job takes a missing served catalog for its own failed upload. Finish it with its own command instead.
 
-The command does **not** publish a draft, commit, push or test from the app. Those stay owner-only. The phases are covered by `catalog/tests/release-selftest.sh` (stubbed `gh`), which CI runs on every push. The detailed runbook below is the fallback when a phase needs manual recovery.
+The command does **not** create, publish, edit or delete a release, and does not test from the app. Those stay owner-only. Its git writes are the two kinds of commit above. The phases are covered by `catalog/tests/release-selftest.sh` (stubbed `gh`), which CI runs on every push. The detailed runbook below is the fallback when a phase needs manual recovery.
 
 ## Publishing and signing: the owner's runbook
 
@@ -442,7 +473,15 @@ Re-sign at least every 60 days (a catalog lives 90), whenever the weekly check f
    jq -r '.runtimes[] | "\(.name)-\(.version)"' catalog/payload-v1.json | sort -u
    ```
 
-4. **Check and build the payload,** as in step 7: `gh attestation verify` on every archive, then `payload build` with `--sequence <n+1>` and a new expiry about 90 days ahead, then the hash comparison (for a newly published version, against its publish run's summary), then `assets verify`. `git diff catalog/payload-v1.json` must show only the sequence and the expiry, plus any versions you meant to add or remove.
+   **If the payload has an `app` entry** (`jq -r '.app.version // empty' catalog/payload-v1.json` prints a version), download that app release too, into a folder of its own **outside** the releases folder, and check where its deb came from. Building without it silently drops the entry:
+
+   ```bash
+   gh release download v<app version> -R ckm-php/ckm-dev -D ~/ck-release-work/app/v<app version>
+   gh attestation verify ~/ck-release-work/app/v<app version>/ck-dev_<app version>_amd64.deb --repo ckm-php/ckm-dev \
+     --signer-workflow ckm-php/ckm-dev/.github/workflows/desktop-build.yml
+   ```
+
+4. **Check and build the payload,** as in step 7: `gh attestation verify` on every archive, then `payload build` with `--sequence <n+1>` and a new expiry about 90 days ahead, then the hash comparison (for a newly published version, against its publish run's summary), then `assets verify`. Give `payload build` `--notes catalog/notes`, and, when there is an `app` entry, also `--app ~/ck-release-work/app/v<app version>` to both `payload build` and `assets verify`. `git diff catalog/payload-v1.json` must show only the sequence and the expiry, plus any versions you meant to add or remove.
 
 5. **Sign against the previous envelope,** which is overwritten atomically:
 
@@ -462,7 +501,7 @@ Re-sign at least every 60 days (a catalog lives 90), whenever the weekly check f
 
    The file may be missing for a moment during the replace. Installed runtimes keep working, but `ck install` returns a refresh failure rather than falling back to the cached catalog; the cache is left on disk for a later caller that explicitly uses it.
 
-7. **Finish:** dispatch "Catalog check" with `mode=run`, then make the data-only commit `chore(catalog): catalog sequence <n+1>`.
+7. **Finish:** dispatch "Catalog check" with `mode=run`, then make the data-only commit `chore(catalog): catalog sequence <n+1>` (by hand only in this manual recovery path; `release.sh` makes and pushes it itself, D41).
 
 ### The weekly check
 
@@ -491,7 +530,7 @@ Key A signs; key B waits in the cloud. Both public keys are compiled into every 
 
 ### At every app release
 
-Raise `MIN_SEQUENCE` in `crates/ck-core/src/catalog/trust.rs` to the sequence of the newest published catalog. Then a fresh install cannot be handed an older catalog. An updated app also stops reading a cached catalog below the new floor: nothing new installs until its next refresh succeeds, while installed versions keep working. `sign` refuses a sequence below the `MIN_SEQUENCE` it was built with, so the app would never refuse a catalog it signed as outdated.
+`./release.sh desktop --release <x.y.z>` does this in its version commit (D41). By hand, raise `MIN_SEQUENCE` in `crates/ck-core/src/catalog/trust.rs` to the sequence of the newest published catalog. Then a fresh install cannot be handed an older catalog. An updated app also stops reading a cached catalog below the new floor: nothing new installs until its next refresh succeeds, while installed versions keep working. `sign` refuses a sequence below the `MIN_SEQUENCE` it was built with, so the app would never refuse a catalog it signed as outdated.
 
 ## Checking a release build
 

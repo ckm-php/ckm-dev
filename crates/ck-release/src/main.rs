@@ -187,6 +187,14 @@ enum PayloadCommand {
         /// there carries that note. Files for other runtimes are ignored.
         #[arg(long)]
         notes: Option<PathBuf>,
+        /// The app's own release folder, named by its tag v<X.Y.Z> and
+        /// outside --releases, as `gh release download v<X.Y.Z> -D <dir>`
+        /// writes it: its deb becomes the signed `app` entry, with the
+        /// required notes file ck-dev-<X.Y.Z>.txt from --notes. Pass it to
+        /// every build after an app release to carry the entry; leaving it
+        /// out drops the entry.
+        #[arg(long, requires = "notes")]
+        app: Option<PathBuf>,
     },
 }
 
@@ -210,6 +218,10 @@ enum AssetsCommand {
         /// One folder per release tag, as `gh release download` writes them.
         #[arg(long)]
         releases: PathBuf,
+        /// The app's release folder `payload build --app` read; required
+        /// exactly when the payload has an `app` entry.
+        #[arg(long)]
+        app: Option<PathBuf>,
     },
 }
 
@@ -303,6 +315,7 @@ fn run(command: Command) -> Result<()> {
                     expires,
                     out,
                     notes,
+                    app,
                 },
         } => {
             let spec = PayloadSpec {
@@ -312,7 +325,10 @@ fn run(command: Command) -> Result<()> {
                 notes: notes.as_deref(),
             };
             let policy = TransportPolicy::current(Profile::Standard);
-            payload::write(&payload::build(&releases, &spec, &policy)?, &out)
+            payload::write(
+                &payload::build(&releases, app.as_deref(), &spec, &policy)?,
+                &out,
+            )
         }
         Command::Notes {
             command: NotesCommand::Check { dir },
@@ -322,9 +338,14 @@ fn run(command: Command) -> Result<()> {
             print(&format!("ok: {count} notes files\n"))
         }
         Command::Assets {
-            command: AssetsCommand::Verify { payload, releases },
+            command:
+                AssetsCommand::Verify {
+                    payload,
+                    releases,
+                    app,
+                },
         } => {
-            let count = assets::verify(&payload, &releases)?;
+            let count = assets::verify(&payload, &releases, app.as_deref())?;
             print(&format!("ok: {count} artifacts match the release files\n"))
         }
         Command::Sign {
@@ -400,6 +421,43 @@ mod tests {
     #[test]
     fn the_cli_definition_is_consistent() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn payload_build_takes_the_app_release_only_with_the_notes_folder() {
+        let build = |extra: &[&str]| {
+            let mut args = vec![
+                "ck-release",
+                "payload",
+                "build",
+                "--releases",
+                "r",
+                "--sequence",
+                "11",
+                "--expires",
+                "2027-03-01T00:00:00Z",
+                "--out",
+                "p.json",
+                "--app",
+                "app/v0.3.0",
+            ];
+            args.extend_from_slice(extra);
+            Cli::try_parse_from(args)
+        };
+        match build(&["--notes", "catalog/notes"]).unwrap().command {
+            Command::Payload {
+                command: PayloadCommand::Build { app, notes, .. },
+            } => assert_eq!(
+                (app, notes),
+                (
+                    Some(PathBuf::from("app/v0.3.0")),
+                    Some(PathBuf::from("catalog/notes"))
+                )
+            ),
+            _ => panic!("not payload build"),
+        }
+        let error = build(&[]).err().unwrap();
+        assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
     }
 
     #[test]

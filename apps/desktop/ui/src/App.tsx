@@ -1,40 +1,123 @@
 import { useEffect, useState } from 'react';
-import type { AppInfo, Bridge } from './bridge';
+import type { AppInfo, AppUpdate, Bridge } from './bridge';
 import { Banner, Button, ErrorBanner, Sidebar, Switch, useToast, type NavItem } from './components';
-import { Globe, LayoutDashboard, Package, RotateCw, Settings } from './components/icons';
+import {
+  Code,
+  Database,
+  Globe,
+  Info,
+  LayoutDashboard,
+  Mail,
+  Package,
+  RotateCw,
+  Settings,
+} from './components/icons';
 import { pageHref, useRoute, type Route } from './nav';
+import { AboutPage } from './pages/AboutPage';
 import { DashboardPage } from './pages/DashboardPage';
+import { DatabasePage } from './pages/DatabasePage';
+import { MailPage } from './pages/MailPage';
+import { PhpPage } from './pages/PhpPage';
 import { RuntimesPage } from './pages/RuntimesPage';
 import { SettingsPage } from './pages/SettingsPage';
 import { SiteDetailsPage } from './pages/SiteDetailsPage';
 import { SitesPage } from './pages/SitesPage';
+import { UpdateNotesModal } from './pages/runtime/UpdateNotesModal';
 import {
   createAddSiteFlowStore,
   useAddSiteFlow,
   type AddSiteFlowStore,
 } from './state/addSiteFlowStore';
 import { mapError } from './state/errorMap';
+import { updateCounts, type NavGroup } from './state/runtimeGroups';
+import { useAppUpdate } from './state/useAppUpdate';
 import { useCatalog, type CatalogState } from './state/useCatalog';
+import { useRuntimeActions, type RuntimeActions } from './state/useRuntimeActions';
 import { useStatus, type StatusState } from './state/useStatus';
 
-/** The sidebar, with the Runtimes item counting the catalog's update notices (none at 0). */
-function navItems(updates: number): NavItem[] {
-  const badge =
-    updates > 0 ? (
-      <>
-        <span className="sidebar-count" aria-hidden="true">
-          {updates}
-        </span>
-        <span className="visually-hidden">
-          , {updates} {updates === 1 ? 'update' : 'updates'} available
-        </span>
-      </>
-    ) : undefined;
+/** An item's update count (none at 0), read out after its name. */
+function countBadge(count: number) {
+  if (count === 0) return undefined;
+  return (
+    <>
+      <span className="sidebar-count" aria-hidden="true">
+        {count}
+      </span>
+      <span className="visually-hidden">
+        , {count} {count === 1 ? 'update' : 'updates'} available
+      </span>
+    </>
+  );
+}
+
+/**
+ * The sidebar in three groups: the everyday pages, the topic pages (each counting its runtimes'
+ * update notices), then the app's own pages, with a dot on About while an app update exists.
+ * Node stays out until it is built.
+ */
+function navItems(counts: Record<NavGroup, number>, appUpdate: boolean): NavItem[] {
+  const dot = appUpdate ? (
+    <>
+      <span className="sidebar-dot" aria-hidden="true" />
+      <span className="visually-hidden">, update available</span>
+    </>
+  ) : undefined;
   return [
-    { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard, href: pageHref('dashboard') },
-    { id: 'sites', label: 'Sites', icon: Globe, href: pageHref('sites') },
-    { id: 'runtimes', label: 'Runtimes', icon: Package, href: pageHref('runtimes'), badge },
-    { id: 'settings', label: 'Settings', icon: Settings, href: pageHref('settings') },
+    {
+      id: 'dashboard',
+      label: 'Dashboard',
+      icon: LayoutDashboard,
+      href: pageHref('dashboard'),
+      section: 'main',
+    },
+    { id: 'sites', label: 'Sites', icon: Globe, href: pageHref('sites'), section: 'main' },
+    {
+      id: 'php',
+      label: 'PHP',
+      icon: Code,
+      href: pageHref('php'),
+      badge: countBadge(counts.php),
+      section: 'topics',
+    },
+    {
+      id: 'database',
+      label: 'Database',
+      icon: Database,
+      href: pageHref('database'),
+      badge: countBadge(counts.database),
+      section: 'topics',
+    },
+    {
+      id: 'mail',
+      label: 'Mail',
+      icon: Mail,
+      href: pageHref('mail'),
+      badge: countBadge(counts.mail),
+      section: 'topics',
+    },
+    {
+      id: 'runtimes',
+      label: 'Runtimes',
+      icon: Package,
+      href: pageHref('runtimes'),
+      badge: countBadge(counts.runtimes),
+      section: 'topics',
+    },
+    {
+      id: 'settings',
+      label: 'Settings',
+      icon: Settings,
+      href: pageHref('settings'),
+      section: 'app',
+    },
+    {
+      id: 'about',
+      label: 'About',
+      icon: Info,
+      href: pageHref('about'),
+      badge: dot,
+      section: 'app',
+    },
   ];
 }
 
@@ -64,6 +147,9 @@ export function App({ bridge, isMock }: AppProps) {
   }, [flowRuns, refresh, revisit]);
   const toast = useToast();
   const [info, setInfo] = useState<AppInfo | null>(null);
+  // One runtime action at a time, app-wide, so its progress survives a page change.
+  const actions = useRuntimeActions(bridge, catalog, statusState);
+  const appUpdate = useAppUpdate(bridge, status);
 
   useEffect(() => {
     let active = true;
@@ -104,7 +190,7 @@ export function App({ bridge, isMock }: AppProps) {
   return (
     <div className="app-shell">
       <Sidebar
-        items={navItems(catalog.listing?.updates.length ?? 0)}
+        items={navItems(updateCounts(catalog.listing?.updates ?? []), appUpdate !== null)}
         activeId={route.page}
         brand={info?.name ?? 'CK Dev'}
         top={
@@ -113,18 +199,16 @@ export function App({ bridge, isMock }: AppProps) {
             disabled={busy || status === null}
             onChange={toggleEngine}
             label="CK Dev engine"
+            hideLabel
             description={running ? 'Running' : 'Stopped'}
           />
         }
         footer={
-          <>
-            {isMock && (
-              <p className="mock-label" role="status">
-                Mock data
-              </p>
-            )}
-            {info && <p className="muted">Version {info.version}</p>}
-          </>
+          isMock && (
+            <p className="mock-label" role="status">
+              Mock data
+            </p>
+          )
         }
       />
       <main className="app-content">
@@ -167,30 +251,45 @@ export function App({ bridge, isMock }: AppProps) {
               }
             />
           )}
-          {renderPage(route, bridge, statusState, catalog, flowStore)}
+          {actions.error && <ErrorBanner error={actions.error} onDismiss={actions.clearError} />}
+          {renderPage(route, {
+            bridge,
+            state: statusState,
+            catalog,
+            actions,
+            flowStore,
+            info,
+            appUpdate,
+          })}
         </div>
       </main>
+      <UpdateNotesModal
+        pending={actions.pending}
+        onCancel={actions.cancelUpdate}
+        onConfirm={actions.confirmUpdate}
+      />
     </div>
   );
 }
 
-function renderPage(
-  route: Route,
-  bridge: Bridge,
-  state: StatusState,
-  catalog: CatalogState,
-  flowStore: AddSiteFlowStore,
-) {
+/** What App holds for its pages. */
+interface PageContext {
+  bridge: Bridge;
+  state: StatusState;
+  catalog: CatalogState;
+  actions: RuntimeActions;
+  flowStore: AddSiteFlowStore;
+  info: AppInfo | null;
+  appUpdate: AppUpdate | null;
+}
+
+function renderPage(route: Route, context: PageContext) {
+  const { bridge, state, catalog, actions, flowStore, info, appUpdate } = context;
+  const runtimeProps = { bridge, catalog, statusState: state, actions };
   const servicesChanged = () => void state.refresh();
   switch (route.page) {
     case 'dashboard':
-      return (
-        <DashboardPage
-          bridge={bridge}
-          status={state.status}
-          updates={catalog.listing?.updates ?? []}
-        />
-      );
+      return <DashboardPage {...runtimeProps} appUpdate={appUpdate} />;
     case 'sites':
       return route.site !== null ? (
         <SiteDetailsPage
@@ -202,11 +301,27 @@ function renderPage(
       ) : (
         <SitesPage bridge={bridge} addRequested={route.add} flowStore={flowStore} />
       );
+    case 'php':
+      return <PhpPage {...runtimeProps} line={route.phpLine} tab={route.phpTab} />;
+    case 'database':
+      return <DatabasePage {...runtimeProps} tab={route.databaseTab} />;
+    case 'mail':
+      return <MailPage {...runtimeProps} />;
     case 'runtimes':
-      return <RuntimesPage bridge={bridge} catalog={catalog} statusState={state} />;
+      return <RuntimesPage {...runtimeProps} />;
     case 'settings':
       return (
         <SettingsPage bridge={bridge} status={state.status} run={state.run} busy={state.busy} />
+      );
+    case 'about':
+      return (
+        <AboutPage
+          bridge={bridge}
+          info={info}
+          status={state.status}
+          catalog={catalog}
+          appUpdate={appUpdate}
+        />
       );
   }
 }

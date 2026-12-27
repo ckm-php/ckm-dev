@@ -8,10 +8,15 @@ export interface EmptyStateProps {
   action?: ReactNode;
 }
 
+/** A tinted icon, a title, one line and at most one main action. */
 export function EmptyState({ icon: Icon, title, hint, action }: EmptyStateProps) {
   return (
     <div className="empty-state">
-      {Icon && <Icon size={32} className="empty-state-icon" aria-hidden="true" />}
+      {Icon && (
+        <span className="empty-state-icon">
+          <Icon size={26} aria-hidden="true" />
+        </span>
+      )}
       <p className="empty-state-title">{title}</p>
       {hint && <p className="empty-state-hint">{hint}</p>}
       {action && <div className="empty-state-action">{action}</div>}

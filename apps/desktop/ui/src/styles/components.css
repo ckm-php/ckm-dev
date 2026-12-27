@@ -145,9 +145,19 @@
   min-height: var(--control-h-sm);
   padding: 0 var(--space-1);
 }
+.card-heading {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
 .card-title {
   font-size: var(--text-md);
   font-weight: var(--weight-semibold);
+}
+.card-description {
+  font-size: var(--text-subtitle);
+  color: var(--text-muted);
 }
 .card-actions {
   display: flex;
@@ -187,31 +197,15 @@
   display: flex;
   align-items: center;
   gap: var(--space-3);
-  padding: var(--space-2) var(--space-4);
-  min-height: 56px;
+  padding: var(--space-3) var(--space-4);
+  min-height: var(--row-min-h);
 }
 .list-row + .list-row {
   border-top: 1px solid var(--border);
 }
-a.list-row {
-  color: inherit;
-  text-decoration: none;
-}
-a.list-row:hover {
-  background: var(--hover);
-}
-/* Inset, because the boxed list clips anything drawn outside its rows. */
-a.list-row:focus-visible {
-  border-radius: 0;
-  box-shadow: inset 0 0 0 2px var(--accent);
-}
 .list-row-chevron {
   flex: none;
   color: var(--text-muted);
-}
-.list-row-value {
-  color: var(--text-muted);
-  white-space: nowrap;
 }
 .list-row-icon {
   display: inline-flex;
@@ -238,7 +232,7 @@ a.list-row:focus-visible {
 }
 .list-row-subtitle {
   display: block;
-  font-size: var(--text-sm);
+  font-size: var(--text-subtitle);
   color: var(--text-muted);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -251,6 +245,58 @@ a.list-row:focus-visible {
   flex: none;
 }
 
+/* A list row whose title links to a details page: the whole row is the link (a pseudo-element
+   stretched over it), while its trailing buttons stay above it and keep their own clicks. */
+.list-row:has(.row-link) {
+  position: relative;
+}
+.list-row:has(.row-link):hover {
+  background: var(--hover);
+}
+.row-link {
+  color: inherit;
+  text-decoration: none;
+}
+.row-link::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+}
+.row-link:focus-visible {
+  box-shadow: none;
+}
+.row-link:focus-visible::after {
+  box-shadow: inset 0 0 0 2px var(--accent);
+}
+.list-row:has(.row-link) .list-row-trailing {
+  position: relative;
+  z-index: 1;
+  pointer-events: none;
+}
+/* Only the trailing controls catch clicks; the gaps and the chevron fall through to the link. */
+.list-row:has(.row-link) .list-row-trailing > :not(.list-row-chevron) {
+  pointer-events: auto;
+}
+
+/* The row whose details show below the list; stays tinted under the hover. */
+.list-row.is-current,
+.list-row.is-current:hover {
+  background: var(--accent-subtle);
+}
+
+/* A runtime action's progress in place of a row's buttons. */
+.row-busy {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--text-sm);
+  color: var(--text-muted);
+}
+
+.row-busy .progress {
+  width: 96px;
+}
+
 /* ---------- EmptyState ---------- */
 .empty-state {
   display: flex;
@@ -261,9 +307,15 @@ a.list-row:focus-visible {
   padding: var(--space-6) var(--space-4);
 }
 .empty-state-icon {
-  color: var(--text-muted);
-  opacity: 0.7;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 56px;
+  height: 56px;
   margin-bottom: var(--space-2);
+  border-radius: var(--radius-full);
+  background: var(--accent-subtle);
+  color: var(--accent);
 }
 .empty-state-title {
   font-size: var(--text-lg);
@@ -651,6 +703,12 @@ a.list-row:focus-visible {
   border-right: 1px solid var(--border);
   overflow-y: auto;
 }
+/* The name, then the engine's state and its switch, in one compact block. */
+.sidebar-header {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
 .sidebar-brand {
   padding: var(--space-1) var(--space-2) 0;
   font-size: var(--text-lg);
@@ -658,10 +716,16 @@ a.list-row:focus-visible {
   letter-spacing: -0.01em;
 }
 .sidebar-top {
-  padding: var(--space-3);
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
+  padding: 0 var(--space-2);
+}
+.sidebar-nav {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+.sidebar-section + .sidebar-section {
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--border);
 }
 .sidebar-nav ul {
   list-style: none;
@@ -675,7 +739,7 @@ a.list-row:focus-visible {
   display: flex;
   align-items: center;
   gap: var(--space-2);
-  height: 32px;
+  height: var(--sidebar-link-h);
   padding: 0 var(--space-2);
   border-radius: var(--radius-md);
   color: var(--text-muted);
@@ -687,8 +751,8 @@ a.list-row:focus-visible {
   color: var(--text);
 }
 .sidebar-link.is-active {
-  background: var(--selected);
-  color: var(--text);
+  background: var(--accent-subtle);
+  color: var(--accent);
 }
 .sidebar-link.is-active svg {
   color: var(--accent);
@@ -700,6 +764,14 @@ a.list-row:focus-visible {
   font-size: var(--text-xs);
   color: var(--text-muted);
   font-variant-numeric: tabular-nums;
+}
+/* About's dot while an app update exists. */
+.sidebar-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: var(--radius-full);
+  background: var(--accent-solid);
 }
 .sidebar-count {
   display: inline-block;

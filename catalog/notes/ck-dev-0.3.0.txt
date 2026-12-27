@@ -1,0 +1,1 @@
+CK Dev can now update itself: open About and click Update. New sidebar with PHP, Database, Mail and About pages, and a clearer Dashboard.

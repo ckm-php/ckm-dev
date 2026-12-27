@@ -4,8 +4,11 @@ import { expect, test, type Page } from '@playwright/test';
 
 // The visual check: one PNG per state, colour scheme and window size, for a person to read.
 // Not a regression test; it only fails on a page error, a console error or a missing control.
+// By default it shoots the main pages in light at 1100 wide, and the Dashboard at 800 too;
+// CK_SCREENS_ALL=1 shoots every state below in light and dark at both sizes.
 const OUT = resolve(process.env.CK_SCREENS_DIR ?? 'test-results/screens');
 mkdirSync(OUT, { recursive: true });
+const ALL = process.env.CK_SCREENS_ALL === '1';
 
 const SCHEMES = ['light', 'dark'] as const;
 const SIZES = [
@@ -17,6 +20,9 @@ const SIZES = [
 const LONG_ROOT = '/home/you/code/clients/acme-corporation/projects/customer-portal-v2';
 const LONG_SITE = 'customer-portal-v2';
 
+/** Every runtime installed, so the Database, Mail and Dashboard shortcuts have content. */
+const ALL_INSTALLED = '?mock-installed=all';
+
 async function dismissToasts(page: Page) {
   const region = page.getByRole('region', { name: 'Notifications' });
   while ((await region.getByRole('button', { name: 'Dismiss' }).count()) > 0) {
@@ -24,10 +30,12 @@ async function dismissToasts(page: Page) {
   }
 }
 
-async function startEngine(page: Page) {
-  await page.goto('/#/dashboard');
-  await page.getByRole('switch', { name: /CK Dev engine/ }).click();
-  await expect(page.getByText('Port 8900')).toBeVisible();
+/** Starts every service from the sidebar's engine switch; `query` holds the mock's switches. */
+async function startEngine(page: Page, query = '') {
+  await page.goto(`/${query}#/dashboard`);
+  const engine = page.getByRole('switch', { name: /CK Dev engine/ });
+  await engine.click();
+  await expect(engine).toBeChecked();
 }
 
 /** A site whose folder leads outside itself through a link, kept on every page load. */
@@ -36,13 +44,14 @@ const LINKS_OUTSIDE = `?mock-folder-missing=${LONG_SITE}&mock-folder-reason=link
 /**
  * Runs the Add site flow on a long folder path and waits for its Open button. `query` holds the
  * mock's switches; every `goto` keeps it, because a new query string reloads the in-memory mock.
+ * With no site yet, Sites shows the form without opening the picker, so the typed path stays.
  */
 async function runAddSite(page: Page, query = '') {
-  await page.goto(`/${query}#/sites?add`);
+  await page.goto(`/${query}#/sites`);
   const form = page.getByRole('region', { name: 'Add a site' });
   await form.getByRole('textbox', { name: /^Site directory/ }).fill(LONG_ROOT);
   await expect(form.getByLabel('Name')).toHaveValue(LONG_SITE);
-  await form.getByRole('button', { name: 'Add site' }).click();
+  await form.getByRole('button', { name: 'Add site', exact: true }).click();
   await expect(
     page
       .getByRole('region', { name: 'Add site progress' })
@@ -67,7 +76,18 @@ function siteTab(tab: string, ready: (page: Page) => Promise<void>, query = '') 
   };
 }
 
-/** The runtime dialog of `slot` on one tab, with the engine running. */
+/** The PHP page on line 8.5 and one of its tabs, with the engine running. */
+function phpTab(tab: string, ready: (page: Page) => Promise<void>) {
+  return async (page: Page) => {
+    await startEngine(page);
+    await page.goto(`/#/php/8.5?tab=${tab}`);
+    const line = page.getByRole('region', { name: 'PHP 8.5', exact: true });
+    await expect(line.getByRole('tab', { selected: true })).toBeVisible();
+    await ready(page);
+  };
+}
+
+/** The Runtimes dialog of `slot` on one tab, with the engine running. */
 function runtimeTab(
   slot: string,
   title: string,
@@ -83,10 +103,29 @@ function runtimeTab(
   };
 }
 
-/** Each state: how to reach it, and an optional second shot scrolled to the bottom. */
-const STATES: { name: string; scrolled?: boolean; setup: (page: Page) => Promise<void> }[] = [
+interface State {
+  name: string;
+  /** A second shot scrolled to the bottom. */
+  scrolled?: boolean;
+  /** Shot by default (light, 1100 wide); `wide` also at 800. Every state runs with CK_SCREENS_ALL. */
+  main?: 'wide' | true;
+  setup: (page: Page) => Promise<void>;
+}
+
+const STATES: State[] = [
   {
+    // Attention (two runtime updates), Sites, Services and the shortcuts.
     name: 'dashboard',
+    main: 'wide',
+    setup: async (page) => {
+      await startEngine(page, ALL_INSTALLED);
+      await dismissToasts(page);
+      await expect(page.getByRole('region', { name: 'Attention' })).toBeVisible();
+      await expect(page.getByRole('region', { name: 'Shortcuts' })).toBeVisible();
+    },
+  },
+  {
+    name: 'dashboard-first-run',
     setup: async (page) => {
       await page.goto('/#/dashboard');
       await expect(page.getByRole('heading', { level: 1, name: 'Dashboard' })).toBeVisible();
@@ -94,12 +133,16 @@ const STATES: { name: string; scrolled?: boolean; setup: (page: Page) => Promise
     },
   },
   {
-    name: 'dashboard-running',
+    name: 'dashboard-focus',
     setup: async (page) => {
       await startEngine(page);
       await dismissToasts(page);
-      // Keyboard focus on the Sites row, to see its focus ring.
-      await page.getByRole('link', { name: /^Sites Projects/ }).focus();
+      // Keyboard focus on the first Services row, to see the row link's focus ring.
+      await page
+        .getByRole('region', { name: 'Services', exact: true })
+        .getByRole('link')
+        .first()
+        .focus();
       await page.keyboard.press('Shift+Tab');
       await page.keyboard.press('Tab');
     },
@@ -113,13 +156,25 @@ const STATES: { name: string; scrolled?: boolean; setup: (page: Page) => Promise
     },
   },
   {
+    // The picker's folder, with More options still collapsed.
     name: 'add-site-form',
+    setup: async (page) => {
+      await page.goto('/#/sites?add');
+      const form = page.getByRole('region', { name: 'Add a site' });
+      await expect(form.getByRole('textbox', { name: /^Site directory/ })).toHaveValue(
+        '/mock-home/code/myapp',
+      );
+      await expect(form).toContainText('Serves public');
+    },
+  },
+  {
+    name: 'add-site-more-options',
     scrolled: true,
     setup: async (page) => {
       await page.goto('/#/sites?add');
       const form = page.getByRole('region', { name: 'Add a site' });
-      await form.getByRole('textbox', { name: /^Site directory/ }).fill(LONG_ROOT);
-      await form.getByRole('textbox', { name: /^Site directory/ }).blur();
+      await expect(form).toContainText('Serves public');
+      await form.getByText('More options').click();
       await expect(form.getByLabel('Running directory')).toHaveValue('public');
     },
   },
@@ -130,7 +185,7 @@ const STATES: { name: string; scrolled?: boolean; setup: (page: Page) => Promise
       await dismissToasts(page);
     },
   },
-  { name: 'sites-one', scrolled: true, setup: (page) => addSite(page) },
+  { name: 'sites', main: true, scrolled: true, setup: (page) => addSite(page) },
   {
     name: 'sites-folder-links-outside',
     setup: async (page) => {
@@ -151,21 +206,11 @@ const STATES: { name: string; scrolled?: boolean; setup: (page: Page) => Promise
     ),
   },
   {
+    // Overview, Directories and SSL on one page.
     name: 'site-overview',
     scrolled: true,
     setup: siteTab('overview', async (page) => {
-      await expect(page.getByRole('region', { name: 'Site' })).toBeVisible();
-    }),
-  },
-  {
-    name: 'site-directories',
-    setup: siteTab('directories', async (page) => {
-      await expect(page.getByRole('region', { name: 'Directories' })).toBeVisible();
-    }),
-  },
-  {
-    name: 'site-ssl',
-    setup: siteTab('ssl', async (page) => {
+      await expect(page.getByRole('region', { name: 'Site', exact: true })).toBeVisible();
       await expect(page.getByRole('region', { name: 'SSL' })).toContainText('Trusted');
     }),
   },
@@ -178,23 +223,122 @@ const STATES: { name: string; scrolled?: boolean; setup: (page: Page) => Promise
     }),
   },
   {
-    name: 'runtimes-installed',
+    name: 'php-settings',
+    main: true,
+    setup: phpTab('settings', async (page) => {
+      await expect(page.getByRole('form', { name: 'PHP 8.5 settings' })).toBeVisible();
+    }),
+  },
+  {
+    // Two problems typed in, scrolled down to the directives, Save and its note.
+    name: 'php-settings-invalid',
+    setup: phpTab('settings', async (page) => {
+      const form = page.getByRole('form', { name: 'PHP 8.5 settings' });
+      await form.getByRole('textbox', { name: /^Max upload size/ }).fill('64');
+      await form.getByRole('textbox', { name: /^Additional directives/ }).fill('[PHP]');
+      await expect(form).toContainText('Must be at least the upload size (64 MB).');
+      await form.getByRole('button', { name: 'Save' }).scrollIntoViewIfNeeded();
+      await expect(form.getByRole('button', { name: 'Save' })).toBeDisabled();
+    }),
+  },
+  {
+    // A save against the mock: the form read again with the value kept, and Saved.
+    name: 'php-settings-saved',
+    setup: phpTab('settings', async (page) => {
+      const form = page.getByRole('form', { name: 'PHP 8.5 settings' });
+      await form.getByRole('textbox', { name: /^Memory limit/ }).fill('256');
+      await form.getByRole('switch', { name: 'Display errors' }).click();
+      await form.getByRole('button', { name: 'Save' }).click();
+      await expect(form.getByRole('status').filter({ hasText: 'Saved.' })).toBeVisible();
+      await expect(form.getByRole('textbox', { name: /^Memory limit/ })).toHaveValue('256');
+      await expect(form.getByRole('button', { name: 'Save' })).toBeDisabled();
+    }),
+  },
+  {
+    name: 'php-fpm',
+    setup: phpTab('fpm', async (page) => {
+      await expect(page.getByRole('form', { name: 'PHP 8.5 FPM' })).toBeVisible();
+    }),
+  },
+  {
+    name: 'php-extensions',
+    setup: phpTab('extensions', async (page) => {
+      await expect(page.getByRole('switch', { name: 'gmp' })).toBeVisible();
+    }),
+  },
+  {
+    name: 'php-config',
+    setup: phpTab('config', async (page) => {
+      await expect(page.getByRole('region', { name: 'PHP 8.5', exact: true })).toContainText(
+        'date.timezone',
+      );
+    }),
+  },
+  {
+    name: 'php-about',
+    setup: phpTab('about', async (page) => {
+      await expect(
+        page
+          .getByRole('region', { name: 'PHP 8.5', exact: true })
+          .getByRole('button', { name: 'Uninstall' }),
+      ).toBeVisible();
+    }),
+  },
+  {
+    name: 'database',
+    main: true,
     setup: async (page) => {
-      await page.goto('/#/runtimes');
-      await expect(page.getByRole('radio', { name: /Installed/ })).toBeChecked();
+      await startEngine(page, ALL_INSTALLED);
+      await dismissToasts(page);
+      await page.goto(`/${ALL_INSTALLED}#/database`);
+      await expect(page.getByRole('region', { name: 'MySQL', exact: true })).toContainText(
+        'Running',
+      );
+      await expect(
+        page.getByRole('region', { name: 'phpMyAdmin', exact: true }).getByRole('button', {
+          name: 'Open',
+          exact: true,
+        }),
+      ).toBeVisible();
     },
   },
   {
-    name: 'runtimes-all',
+    name: 'database-empty',
+    setup: async (page) => {
+      await page.goto('/#/database');
+      await expect(page.getByText('MySQL is not installed')).toBeVisible();
+    },
+  },
+  {
+    name: 'database-mysql-settings',
+    setup: async (page) => {
+      await page.goto(`/${ALL_INSTALLED}#/database?tab=settings`);
+      await expect(
+        page.getByRole('form', { name: 'MySQL settings' }).getByRole('textbox', { name: /^Port/ }),
+      ).toHaveValue(/^\d+$/);
+    },
+  },
+  {
+    name: 'mail',
+    main: true,
+    scrolled: true,
+    setup: async (page) => {
+      await page.goto(`/${ALL_INSTALLED}#/mail`);
+      const mailpit = page.getByRole('region', { name: 'Mailpit', exact: true });
+      await mailpit.getByRole('button', { name: 'Start', exact: true }).click();
+      await expect(mailpit.getByRole('button', { name: 'Open inbox' })).toBeEnabled();
+      await dismissToasts(page);
+    },
+  },
+  {
+    name: 'runtimes',
     scrolled: true,
     setup: async (page) => {
       await page.goto('/#/runtimes');
-      await page.getByRole('radio', { name: /All/ }).click();
-      await expect(
-        page.getByRole('region', { name: 'Runtimes' }).getByRole('listitem').filter({
-          hasText: 'MySQL',
-        }),
-      ).toBeVisible();
+      await expect(page.getByRole('region', { name: 'Installed runtimes' })).toContainText('Nginx');
+      await expect(page.getByRole('region', { name: 'Available runtimes' })).toContainText(
+        'Redis (Valkey)',
+      );
     },
   },
   {
@@ -212,42 +356,9 @@ const STATES: { name: string; scrolled?: boolean; setup: (page: Page) => Promise
     }),
   },
   {
-    name: 'runtime-about',
-    setup: runtimeTab('php-8-5', 'PHP 8.5', 'about', async (page) => {
-      await expect(
-        page.getByRole('dialog', { name: 'PHP 8.5' }).getByRole('button', { name: 'Uninstall' }),
-      ).toBeVisible();
-    }),
-  },
-  {
-    name: 'runtime-php-settings',
-    setup: runtimeTab('php-8-5', 'PHP 8.5', 'settings', async (page) => {
-      await expect(page.getByRole('form', { name: 'PHP 8.5 settings' })).toBeVisible();
-    }),
-  },
-  {
-    // Two problems typed in, scrolled down to the directives, Save and its note.
-    name: 'runtime-php-settings-invalid',
-    setup: runtimeTab('php-8-5', 'PHP 8.5', 'settings', async (page) => {
-      const form = page.getByRole('form', { name: 'PHP 8.5 settings' });
-      await form.getByRole('textbox', { name: /^Max upload size/ }).fill('64');
-      await form.getByRole('textbox', { name: /^Additional directives/ }).fill('[PHP]');
-      await expect(form).toContainText('Must be at least the upload size (64 MB).');
-      await form.getByRole('button', { name: 'Save' }).scrollIntoViewIfNeeded();
-      await expect(form.getByRole('button', { name: 'Save' })).toBeDisabled();
-    }),
-  },
-  {
-    // A save against the mock: the form read again with the value kept, and Saved.
-    name: 'runtime-php-settings-saved',
-    setup: runtimeTab('php-8-5', 'PHP 8.5', 'settings', async (page) => {
-      const form = page.getByRole('form', { name: 'PHP 8.5 settings' });
-      await form.getByRole('textbox', { name: /^Memory limit/ }).fill('256');
-      await form.getByRole('switch', { name: 'Display errors' }).click();
-      await form.getByRole('button', { name: 'Save' }).click();
-      await expect(form.getByRole('status').filter({ hasText: 'Saved.' })).toBeVisible();
-      await expect(form.getByRole('textbox', { name: /^Memory limit/ })).toHaveValue('256');
-      await expect(form.getByRole('button', { name: 'Save' })).toBeDisabled();
+    name: 'runtime-nginx-settings',
+    setup: runtimeTab('nginx', 'Nginx', 'settings', async (page) => {
+      await expect(page.getByRole('form', { name: 'Nginx settings' })).toBeVisible();
     }),
   },
   {
@@ -266,53 +377,9 @@ const STATES: { name: string; scrolled?: boolean; setup: (page: Page) => Promise
     },
   },
   {
-    name: 'runtime-php-fpm',
-    setup: runtimeTab('php-8-5', 'PHP 8.5', 'fpm', async (page) => {
-      await expect(page.getByRole('form', { name: 'PHP 8.5 FPM' })).toBeVisible();
-    }),
-  },
-  {
-    name: 'runtime-php-extensions',
-    setup: runtimeTab('php-8-5', 'PHP 8.5', 'extensions', async (page) => {
-      await expect(page.getByRole('switch', { name: 'gmp' })).toBeVisible();
-    }),
-  },
-  {
-    name: 'runtime-php-config',
-    setup: runtimeTab('php-8-5', 'PHP 8.5', 'config', async (page) => {
-      await expect(page.getByRole('dialog', { name: 'PHP 8.5' })).toContainText('date.timezone');
-    }),
-  },
-  {
-    name: 'runtime-nginx-settings',
-    setup: runtimeTab('nginx', 'Nginx', 'settings', async (page) => {
-      await expect(page.getByRole('form', { name: 'Nginx settings' })).toBeVisible();
-    }),
-  },
-  {
-    // MySQL is not installed in the mock: install it from All first.
-    name: 'runtime-mysql-settings',
-    setup: async (page) => {
-      await startEngine(page);
-      await page.goto('/#/runtimes');
-      await page.getByRole('radio', { name: /All/ }).click();
-      const row = page
-        .getByRole('region', { name: 'Runtimes' })
-        .getByRole('listitem')
-        .filter({ hasText: 'MySQL' });
-      await row.getByRole('button', { name: 'Install' }).click();
-      await expect(row.getByRole('link', { name: 'Settings' })).toBeVisible();
-      await dismissToasts(page);
-      await page.goto('/#/runtimes/mysql?tab=settings');
-      await expect(
-        page.getByRole('form', { name: 'MySQL settings' }).getByRole('textbox', { name: /^Port/ }),
-      ).toHaveValue(/^\d+$/);
-    },
-  },
-  {
     name: 'update-notes',
     setup: async (page) => {
-      await page.goto('/#/runtimes');
+      await page.goto('/#/php');
       await page.getByRole('button', { name: 'Update to 8.5.14' }).click();
       await expect(
         page.getByRole('dialog', { name: 'Update to 8.5.14?' }).getByRole('heading', {
@@ -356,6 +423,45 @@ const STATES: { name: string; scrolled?: boolean; setup: (page: Page) => Promise
     },
   },
   {
+    // The update offer with its notes, before Update.
+    name: 'about',
+    main: true,
+    scrolled: true,
+    setup: async (page) => {
+      await page.goto('/?mock-app-update=available#/about');
+      const update = page.getByRole('region', { name: 'App update', exact: true });
+      await expect(update).toContainText('CK Dev 0.2.0 is available');
+      await expect(update.getByRole('region', { name: 'Release notes' })).toBeVisible();
+    },
+  },
+  {
+    name: 'about-up-to-date',
+    setup: async (page) => {
+      await page.goto('/#/about');
+      await expect(page.getByRole('region', { name: 'App update', exact: true })).toContainText(
+        'CK Dev is up to date',
+      );
+    },
+  },
+  {
+    name: 'about-downloading',
+    setup: async (page) => {
+      await page.goto('/?mock-app-update=downloading#/about');
+      await expect(page.getByRole('region', { name: 'App update', exact: true })).toContainText(
+        'Downloading CK Dev 0.2.0',
+      );
+    },
+  },
+  {
+    name: 'about-failed',
+    setup: async (page) => {
+      await page.goto('/?mock-app-update=failed#/about');
+      const update = page.getByRole('region', { name: 'App update', exact: true });
+      await expect(update).toContainText('CK Dev 0.2.0 was not installed');
+      await expect(update.getByRole('button', { name: 'Try again' })).toBeVisible();
+    },
+  },
+  {
     name: 'banner-engine-updated',
     setup: async (page) => {
       await page.goto('/?mock-upgrade=engine#/dashboard');
@@ -367,13 +473,6 @@ const STATES: { name: string; scrolled?: boolean; setup: (page: Page) => Promise
     setup: async (page) => {
       await page.goto('/?mock-upgrade=app#/dashboard');
       await expect(page.getByRole('button', { name: 'Reopen CK Dev' })).toBeVisible();
-    },
-  },
-  {
-    name: 'version-notice',
-    setup: async (page) => {
-      await page.goto('/?mock-app-update=1#/dashboard');
-      await expect(page.getByText('CK Dev 0.2.0 is available')).toBeVisible();
     },
   },
   {
@@ -390,7 +489,7 @@ const STATES: { name: string; scrolled?: boolean; setup: (page: Page) => Promise
   {
     name: 'toast',
     setup: async (page) => {
-      await page.goto('/#/runtimes/nginx');
+      await page.goto('/#/runtimes/nginx?tab=service');
       await page
         .getByRole('dialog', { name: 'Nginx' })
         .getByRole('button', { name: 'Start', exact: true })
@@ -404,35 +503,41 @@ const STATES: { name: string; scrolled?: boolean; setup: (page: Page) => Promise
   },
 ];
 
+/** The schemes and sizes `state` is shot in. */
+function shotsOf(state: State) {
+  if (ALL) return SCHEMES.flatMap((scheme) => SIZES.map((size) => ({ scheme, size })));
+  if (!state.main) return [];
+  const sizes = state.main === 'wide' ? SIZES : SIZES.slice(0, 1);
+  return sizes.map((size) => ({ scheme: SCHEMES[0], size }));
+}
+
 for (const state of STATES) {
-  for (const scheme of SCHEMES) {
-    for (const size of SIZES) {
-      const file = `${state.name}-${scheme}-${size.name}`;
-      test(file, async ({ page }) => {
-        const errors: string[] = [];
-        page.on('pageerror', (error) => errors.push(`pageerror: ${error.message}`));
-        page.on('console', (message) => {
-          if (message.type() === 'error') errors.push(`console: ${message.text()}`);
-        });
-        // Matches the release build's `freezePrototype`.
-        await page.addInitScript(() => Object.freeze(Object.prototype));
-        await page.setViewportSize({ width: size.width, height: size.height });
-        await page.emulateMedia({ colorScheme: scheme, reducedMotion: 'reduce' });
-
-        await state.setup(page);
-        await page.evaluate(() => document.fonts.ready.then(() => undefined));
-        await page.locator('.app-content').evaluate((el) => el.scrollTo(0, 0));
-        await page.screenshot({ path: resolve(OUT, `${file}.png`), animations: 'disabled' });
-        if (state.scrolled) {
-          await page.locator('.app-content').evaluate((el) => el.scrollTo(0, el.scrollHeight));
-          await page.screenshot({
-            path: resolve(OUT, `${file}-bottom.png`),
-            animations: 'disabled',
-          });
-        }
-
-        expect(errors).toEqual([]);
+  for (const { scheme, size } of shotsOf(state)) {
+    const file = `${state.name}-${scheme}-${size.name}`;
+    test(file, async ({ page }) => {
+      const errors: string[] = [];
+      page.on('pageerror', (error) => errors.push(`pageerror: ${error.message}`));
+      page.on('console', (message) => {
+        if (message.type() === 'error') errors.push(`console: ${message.text()}`);
       });
-    }
+      // Matches the release build's `freezePrototype`.
+      await page.addInitScript(() => Object.freeze(Object.prototype));
+      await page.setViewportSize({ width: size.width, height: size.height });
+      await page.emulateMedia({ colorScheme: scheme, reducedMotion: 'reduce' });
+
+      await state.setup(page);
+      await page.evaluate(() => document.fonts.ready.then(() => undefined));
+      await page.locator('.app-content').evaluate((el) => el.scrollTo(0, 0));
+      await page.screenshot({ path: resolve(OUT, `${file}.png`), animations: 'disabled' });
+      if (state.scrolled) {
+        await page.locator('.app-content').evaluate((el) => el.scrollTo(0, el.scrollHeight));
+        await page.screenshot({
+          path: resolve(OUT, `${file}-bottom.png`),
+          animations: 'disabled',
+        });
+      }
+
+      expect(errors).toEqual([]);
+    });
   }
 }

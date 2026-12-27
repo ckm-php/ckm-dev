@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useEffectEvent, useRef, useState } from 'react';
 import type { Bridge, InstalledInfo, SiteDetect, SiteInfo } from '../bridge';
 import {
   Banner,
@@ -13,7 +13,7 @@ import {
   Switch,
   useToast,
 } from '../components';
-import { ChevronRight, ExternalLink, Folder, Globe, Plus, RotateCw } from '../components/icons';
+import { ExternalLink, Folder, Globe, Plus, RotateCw } from '../components/icons';
 import { pageHref, siteHref } from '../nav';
 import {
   createFlow,
@@ -40,7 +40,7 @@ import {
 
 interface SitesPageProps {
   bridge: Bridge;
-  /** `#/sites?add`: open the form and put focus on Browse. */
+  /** `#/sites?add`: open the form and the folder picker. */
   addRequested: boolean;
   /** The Add site flow, held by App so it outlives this page. */
   flowStore: AddSiteFlowStore;
@@ -54,12 +54,11 @@ function installedLines(installed: InstalledInfo[]): string[] {
 }
 
 /**
- * The sites this profile serves, each linking to its details, and the
- * one-click Add site: choose a site directory (its running directory and
- * routing are suggested), press Add, and the flow saves the site, installs
- * what it lacks, sets up hosts and HTTPS and starts the services, ending on
- * an Open button. A small banner points to Settings when the hosts file or
- * the local CA needs repair.
+ * The sites this profile serves, each row opening its details, and the one-click Add site: the
+ * folder picker opens first (its running directory and routing are suggested, under More
+ * options), press Add, and the flow saves the site, installs what it lacks, sets up hosts and
+ * HTTPS and starts the services, ending on an Open button. A small banner points to Settings when
+ * the hosts file or the local CA needs repair.
  */
 export function SitesPage({ bridge, addRequested, flowStore }: SitesPageProps) {
   const toast = useToast();
@@ -81,6 +80,8 @@ export function SitesPage({ bridge, addRequested, flowStore }: SitesPageProps) {
   const requestRef = useRef(0);
   const detectRef = useRef(0);
   const chooseRef = useRef<HTMLButtonElement>(null);
+  // The picker opens once per Add request, never again when the effect re-runs (StrictMode).
+  const pickedRef = useRef(false);
 
   // Only the newest reply is applied, so a refresh already in flight cannot overwrite the list
   // an action just changed. The catalog is read from the cache; only a computer that never
@@ -139,12 +140,6 @@ export function SitesPage({ bridge, addRequested, flowStore }: SitesPageProps) {
     setAddSeen(addRequested);
     if (addRequested) setFormOpen(true);
   }
-  // An explicit Add request replaces a finished flow still on show (a running one stays).
-  useEffect(() => {
-    if (!addRequested) return;
-    flowStore.close();
-    chooseRef.current?.focus();
-  }, [addRequested, flowStore]);
 
   // A new folder drops the last detect; its own answer, when it comes, preselects the running
   // directory and the routing.
@@ -184,6 +179,29 @@ export function SitesPage({ bridge, addRequested, flowStore }: SitesPageProps) {
     } catch (reason: unknown) {
       setError(mapError(reason));
     }
+  };
+
+  // An explicit Add request replaces a finished flow still on show (a running one stays) and
+  // opens the folder picker, unless a flow still runs.
+  const pickForRequest = useEffectEvent(() => {
+    flowStore.close();
+    chooseRef.current?.focus();
+    if (pickedRef.current || flowBusy) return;
+    pickedRef.current = true;
+    void chooseFolder();
+  });
+  useEffect(() => {
+    if (!addRequested) {
+      pickedRef.current = false;
+      return;
+    }
+    pickForRequest();
+  }, [addRequested]);
+
+  // The header and empty-state buttons: the form, with the picker already open over it.
+  const startAdd = () => {
+    setFormOpen(true);
+    void chooseFolder();
   };
 
   const resetForm = () => {
@@ -237,6 +255,11 @@ export function SitesPage({ bridge, addRequested, flowStore }: SitesPageProps) {
   const problem = slug.trim() === '' ? null : slugProblem(slug.trim());
   const canAdd =
     root.trim() !== '' && slug.trim() !== '' && problem === null && line !== '' && !flowBusy;
+  const moreSummary = [
+    webDir === '' ? 'Serves the site directory' : `Serves ${webDir}`,
+    frontController ? 'all requests to index.php' : 'files as they are',
+    https ? 'HTTPS on' : 'HTTP only',
+  ].join(' · ');
   const showForm = flow === null && (formOpen ?? (sites !== null && sites.length === 0));
 
   return (
@@ -247,7 +270,7 @@ export function SitesPage({ bridge, addRequested, flowStore }: SitesPageProps) {
         actions={
           !showForm &&
           flow === null && (
-            <Button variant="primary" icon={Plus} onClick={() => setFormOpen(true)}>
+            <Button variant="primary" icon={Plus} onClick={startAdd}>
               Add site
             </Button>
           )
@@ -305,21 +328,6 @@ export function SitesPage({ bridge, addRequested, flowStore }: SitesPageProps) {
                 </span>
               </label>
               <label className="field">
-                Running directory
-                <select
-                  className="input"
-                  value={webDir}
-                  onChange={(event) => setWebDir(event.target.value)}
-                >
-                  {runningDirChoices(detect?.subfolders ?? [], webDir).map((choice) => (
-                    <option key={choice.value} value={choice.value}>
-                      {choice.label}
-                    </option>
-                  ))}
-                </select>
-                <span className="field-hint">The folder the site serves, such as public.</span>
-              </label>
-              <label className="field">
                 Name
                 <span className="input-with-suffix">
                   <input
@@ -366,22 +374,44 @@ export function SitesPage({ bridge, addRequested, flowStore }: SitesPageProps) {
                     : 'You can change it later.'}
                 </span>
               </label>
-              <label className="field field-check field-wide">
-                <input
-                  type="checkbox"
-                  checked={frontController}
-                  onChange={(event) => setFrontController(event.target.checked)}
-                />
-                Route all requests to index.php (Laravel, Symfony)
-              </label>
-              <div className="field-wide">
-                <Switch
-                  label="SSL"
-                  description="Also serve the site over HTTPS with a local certificate."
-                  checked={https}
-                  onChange={setHttps}
-                />
-              </div>
+              <details className="field-wide site-more">
+                <summary>
+                  More options <span className="site-more-summary">{moreSummary}</span>
+                </summary>
+                <div className="form-grid site-more-body">
+                  <label className="field">
+                    Running directory
+                    <select
+                      className="input"
+                      value={webDir}
+                      onChange={(event) => setWebDir(event.target.value)}
+                    >
+                      {runningDirChoices(detect?.subfolders ?? [], webDir).map((choice) => (
+                        <option key={choice.value} value={choice.value}>
+                          {choice.label}
+                        </option>
+                      ))}
+                    </select>
+                    <span className="field-hint">The folder the site serves, such as public.</span>
+                  </label>
+                  <label className="field field-check field-wide">
+                    <input
+                      type="checkbox"
+                      checked={frontController}
+                      onChange={(event) => setFrontController(event.target.checked)}
+                    />
+                    Route all requests to index.php (Laravel, Symfony)
+                  </label>
+                  <div className="field-wide">
+                    <Switch
+                      label="SSL"
+                      description="Also serve the site over HTTPS with a local certificate."
+                      checked={https}
+                      onChange={setHttps}
+                    />
+                  </div>
+                </div>
+              </details>
             </div>
             <div className="form-actions">
               <Button type="submit" variant="primary" icon={Plus} disabled={!canAdd}>
@@ -411,19 +441,8 @@ export function SitesPage({ bridge, addRequested, flowStore }: SitesPageProps) {
               <ListRow
                 key={site.slug}
                 icon={Globe}
-                title={
-                  <>
-                    <a className="row-link" href={siteHref(site.slug)}>
-                      {site.domain}
-                    </a>
-                    {site.folder_missing && (
-                      <>
-                        {' '}
-                        <StatusPill status="failed" label={folderProblemText(site)?.label} />
-                      </>
-                    )}
-                  </>
-                }
+                title={site.domain}
+                href={siteHref(site.slug)}
                 subtitle={
                   <>
                     <span className="mono">{site.web_root}</span> · {siteLineText(site)}
@@ -431,6 +450,9 @@ export function SitesPage({ bridge, addRequested, flowStore }: SitesPageProps) {
                 }
                 trailing={
                   <>
+                    {site.folder_missing && (
+                      <StatusPill status="failed" label={folderProblemText(site)?.label} />
+                    )}
                     <Button
                       size="sm"
                       icon={ExternalLink}
@@ -439,7 +461,6 @@ export function SitesPage({ bridge, addRequested, flowStore }: SitesPageProps) {
                     >
                       Open
                     </Button>
-                    <ChevronRight size={16} className="list-row-chevron" aria-hidden="true" />
                   </>
                 }
               />
@@ -454,7 +475,7 @@ export function SitesPage({ bridge, addRequested, flowStore }: SitesPageProps) {
           title="No sites yet"
           hint="Add a site directory and CK Dev serves it at name.test."
           action={
-            <Button variant="primary" icon={Plus} onClick={() => setFormOpen(true)}>
+            <Button variant="primary" icon={Plus} onClick={startAdd}>
               Add site
             </Button>
           }

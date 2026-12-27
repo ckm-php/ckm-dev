@@ -18,9 +18,12 @@
 //! <data>/state/<slot>.active       the selected version of a slot: nginx, mysql, valkey,
 //!                                  mailpit or php-<line>
 //! <data>/state/<slot>.pending      an update between its install and its check (runtime)
+//! <data>/state/app-update.json     the app update the window started: from and to versions
 //! <data>/catalog/catalog.json      the accepted catalog: its exact signed envelope
 //! <data>/downloads/<name>-<version>.lock                 empty; locked for an install or uninstall
 //! <data>/downloads/<name>-<version>.<pid>.<n>.part       a download in progress
+//! <data>/downloads/app_<version>.<pid>.<n>.part          the app's own package, kept for the
+//!                                                        elevated install (app_update)
 //! <data>/runtimes/<name>/<version>/                      an installed runtime version
 //! <data>/runtimes/.staging/<name>-<version>.<pid>.<n>/   an unpack or removal in progress
 //! <data>/config/                   generated service configs (the config module)
@@ -40,7 +43,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::catalog::schema::{RuntimeName, RuntimeVersion};
+use crate::catalog::schema::{AppVersion, RuntimeName, RuntimeVersion};
 use crate::error::{Error, Result};
 use crate::paths::Paths;
 use crate::service::spec::ServiceId;
@@ -65,6 +68,9 @@ const MYSQL_DATA_DIR_NAME: &str = "mysql";
 const VALKEY_DATA_DIR_NAME: &str = "valkey";
 const MAILPIT_DATA_DIR_NAME: &str = "mailpit";
 const PART_SUFFIX: &str = ".part";
+/// Starts the app package's download name. A runtime name cannot hold `_`,
+/// so [`is_leftover`] never matches it and an install never removes it.
+const APP_PACKAGE_PREFIX: &str = "app_";
 /// The suffix of an update marker in `state/` ([`Paths::pending_update_file`]).
 pub(crate) const PENDING_SUFFIX: &str = ".pending";
 
@@ -160,6 +166,13 @@ impl Paths {
         self.state_dir().join(format!("{slot}{PENDING_SUFFIX}"))
     }
 
+    /// `<data>/state/app-update.json`: the app update the window started,
+    /// written before it elevates, so the reopened app can tell whether it
+    /// finished.
+    pub fn app_update_marker_file(&self) -> PathBuf {
+        self.state_dir().join("app-update.json")
+    }
+
     /// `<data>/state/catalog-state.json`
     pub fn catalog_state_file(&self) -> PathBuf {
         self.state_dir().join("catalog-state.json")
@@ -196,6 +209,20 @@ impl Paths {
     pub fn new_part_file(&self, name: &RuntimeName, version: &RuntimeVersion) -> PathBuf {
         self.downloads_dir()
             .join(format!("{}{PART_SUFFIX}", unique_name(name, version)))
+    }
+
+    /// `<data>/downloads/app_<major>.<minor>.<patch>.<pid>.<n>.part`: the
+    /// app's own package, a new name at every call like
+    /// [`Paths::new_part_file`].
+    pub fn new_app_package_file(&self, version: AppVersion) -> PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+
+        let (major, minor, patch) = version;
+        self.downloads_dir().join(format!(
+            "{APP_PACKAGE_PREFIX}{major}.{minor}.{patch}.{}.{}{PART_SUFFIX}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ))
     }
 
     /// `<data>/runtimes`
@@ -315,6 +342,26 @@ pub fn is_leftover(file_name: &OsStr, name: &RuntimeName, version: &RuntimeVersi
     };
     let is_number = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
     is_number(n) && is_number(pid) && rest == target(name, version)
+}
+
+/// Whether `file_name`, in `downloads/`, is an app package that any
+/// process left ([`Paths::new_app_package_file`]). Only the one window
+/// downloads it, so that window may remove what matches before its next
+/// download.
+pub fn is_app_package_leftover(file_name: &OsStr) -> bool {
+    let Some(stem) = file_name
+        .to_str()
+        .and_then(|name| name.strip_prefix(APP_PACKAGE_PREFIX))
+        .and_then(|name| name.strip_suffix(PART_SUFFIX))
+    else {
+        return false;
+    };
+    // `<major>.<minor>.<patch>.<pid>.<n>`: five whole numbers.
+    let parts: Vec<&str> = stem.split('.').collect();
+    parts.len() == 5
+        && parts
+            .iter()
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 /// `<name>-<version>`.
@@ -976,6 +1023,37 @@ mod tests {
             "node-8.2.1.2",
         ] {
             assert!(!is_leftover(OsStr::new(other), &php, &line), "{other}");
+        }
+    }
+
+    #[test]
+    fn an_app_package_is_never_a_runtime_leftover_nor_the_other_way_round() {
+        let root = TempDir::new("layout");
+        let paths = profile(&root);
+        let package = paths.new_app_package_file((0, 3, 1));
+        assert_ne!(package, paths.new_app_package_file((0, 3, 1)));
+        assert_eq!(package.parent(), Some(paths.downloads_dir().as_path()));
+        let file_name = package.file_name().unwrap();
+        assert!(is_app_package_leftover(file_name));
+        // No runtime name holds `_`, so no install ever claims it.
+        let app = RuntimeName::new("app").unwrap();
+        let version = RuntimeVersion::new("0.3.1").unwrap();
+        assert!(!is_leftover(file_name, &app, &version));
+
+        let php = RuntimeName::new("php").unwrap();
+        let line = RuntimeVersion::new("8.2").unwrap();
+        for other in [
+            paths.new_part_file(&php, &line),
+            paths.runtime_lock_file(&php, &line),
+            paths.downloads_dir().join("app_0.3.1.part"),
+            paths.downloads_dir().join("app_0.3.1.12.x.part"),
+            paths.downloads_dir().join("app_0.3.1.12.3.deb"),
+        ] {
+            assert!(
+                !is_app_package_leftover(other.file_name().unwrap()),
+                "{}",
+                other.display()
+            );
         }
     }
 }

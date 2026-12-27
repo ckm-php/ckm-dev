@@ -19,6 +19,15 @@
 //! With [`PayloadSpec::notes`], each runtime whose notes file
 //! `<name>-<version>.txt` is in that folder carries its note
 //! ([`crate::notes`]). Without it, no runtime carries notes.
+//!
+//! `--app <dir>` adds the signed `app` entry: the app's own release folder,
+//! named by its tag `v<X.Y.Z>` as `gh release download v<X.Y.Z> -D <dir>`
+//! writes it, outside `--releases` ([`read_app`]). Its URL is
+//! [`app_artifact_url`], `<prefix>v<X.Y.Z>/ck-dev_<X.Y.Z>_amd64.deb`, and its
+//! notes file `ck-dev-<X.Y.Z>.txt` is required. The entry depends only on
+//! that folder and that notes file, so every later build that passes the
+//! same `--app` carries the entry unchanged, and a build without it drops
+//! the entry.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File};
@@ -26,9 +35,10 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use ck_core::app_update::DEB;
 use ck_core::catalog::schema::{
-    self, ArchiveFormat, Artifact, Payload, Platform, Runtime, RuntimeName, RuntimeVersion,
-    Sha256Digest,
+    self, App, AppArtifact, ArchiveFormat, Artifact, Payload, Platform, Runtime, RuntimeName,
+    RuntimeVersion, Sha256Digest, parse_app_version,
 };
 use ck_core::download::policy::TransportPolicy;
 use serde::de::IgnoredAny;
@@ -38,8 +48,8 @@ use time::format_description::well_known::Rfc3339;
 use url::Url;
 
 use crate::{
-    Descriptor, Error, Result, archive_suffix, asset_file_name, check_archive_format, lock, notes,
-    to_pretty_json,
+    APP_PLATFORM, Descriptor, Error, Result, app_file_name, app_tag, archive_suffix,
+    asset_file_name, check_archive_format, lock, notes, parse_app_tag, to_pretty_json,
 };
 
 /// What every artifact URL prefix ends with.
@@ -59,17 +69,126 @@ pub struct PayloadSpec<'a> {
     pub notes: Option<&'a Path>,
 }
 
-/// Measures the release files under `releases` (see the module notes) and
-/// [`assemble`]s the payload from what was measured.
+/// Measures the release files under `releases` and, with `app`, the app's
+/// release folder (see the module notes), and assembles the payload from
+/// what was measured.
 ///
-/// Refuses, besides what [`assemble`] refuses: a folder whose name is not
-/// the tag of its descriptors, an archive whose SHA256 or size differs from
-/// its descriptor or from `SHA256SUMS`, and any file or folder that is not an
+/// Refuses, besides what [`assemble`] and [`read_app`] refuse: a folder
+/// whose name is not the tag of its descriptors, an app release folder
+/// inside `releases`, an archive whose SHA256 or size differs from its
+/// descriptor or from `SHA256SUMS`, and any file or folder that is not an
 /// archive, a descriptor or `SHA256SUMS`. `SHA256SUMS` lists every archive
 /// once and nothing else, in `sha256sum`'s text form with LF line ends.
-pub fn build(releases: &Path, spec: &PayloadSpec<'_>, policy: &TransportPolicy) -> Result<Payload> {
+pub fn build(
+    releases: &Path,
+    app: Option<&Path>,
+    spec: &PayloadSpec<'_>,
+    policy: &TransportPolicy,
+) -> Result<Payload> {
     let descriptors = read_releases(releases)?;
-    assemble(&descriptors, spec, policy)
+    let app = app.map(read_app).transpose()?;
+    assemble_with_app(&descriptors, app.as_ref(), spec, policy)
+}
+
+/// The app's own release, measured from its folder by [`read_app`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppRelease {
+    /// `X.Y.Z`, from the folder's tag `v<X.Y.Z>`.
+    pub version: String,
+    pub platform: Platform,
+    pub sha256: Sha256Digest,
+    pub size: u64,
+}
+
+/// Reads the app's release folder `dir`, as `gh release download v<X.Y.Z>
+/// -D <dir>` writes it: named by its tag `v<X.Y.Z>`, and holding exactly the
+/// deb ([`app_file_name`]) and a `SHA256SUMS` that lists that deb once and
+/// nothing else. The deb's measured SHA256 must equal `SHA256SUMS`. Links
+/// are refused, the folder's included.
+pub fn read_app(dir: &Path) -> Result<AppRelease> {
+    let metadata = fs::symlink_metadata(dir).map_err(|e| Error::io("read", dir, e))?;
+    if !metadata.is_dir() {
+        return Err(Error::Invalid(format!(
+            "{} is not a folder (a link to one is refused)",
+            dir.display()
+        )));
+    }
+    let Some(version) = dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(parse_app_tag)
+    else {
+        return Err(Error::Invalid(format!(
+            "{}: the app's release folder must be named by its tag, v<X.Y.Z>",
+            dir.display()
+        )));
+    };
+    let platform = APP_PLATFORM;
+    let Some(file) = app_file_name(version, platform) else {
+        return Err(Error::Invalid(format!(
+            "the app has no package for {platform}"
+        )));
+    };
+    let (mut has_deb, mut has_sums) = (false, false);
+    for (name, path, metadata) in entries(dir)? {
+        if !metadata.is_file() {
+            return Err(Error::Invalid(format!(
+                "{} is not a regular file (folders and links are refused)",
+                path.display()
+            )));
+        }
+        if name == SUMS {
+            has_sums = true;
+        } else if name == file {
+            has_deb = true;
+        } else {
+            return Err(Error::Invalid(format!(
+                "{} is not {file} or {SUMS}, the only files of the app's release",
+                path.display()
+            )));
+        }
+    }
+    let deb = dir.join(&file);
+    let sums_path = dir.join(SUMS);
+    for (present, path) in [(has_deb, &deb), (has_sums, &sums_path)] {
+        if !present {
+            return Err(Error::Invalid(format!("{} is missing", path.display())));
+        }
+    }
+    let mut summed = None;
+    for (line, name, digest) in read_sums(&sums_path)? {
+        if name != file {
+            return Err(Error::Invalid(format!(
+                "{}: line {line} lists a file that is not {file}",
+                sums_path.display()
+            )));
+        }
+        if summed.replace(digest).is_some() {
+            return Err(Error::Invalid(format!(
+                "{}: line {line} lists {file} a second time",
+                sums_path.display()
+            )));
+        }
+    }
+    let Some(summed) = summed else {
+        return Err(Error::Invalid(format!(
+            "{} does not list {file}",
+            sums_path.display()
+        )));
+    };
+    let (sha256, size) = measure(&deb)?;
+    if sha256 != summed {
+        return Err(Error::Invalid(format!(
+            "{}: its SHA256 is {sha256}, but {SUMS} says {summed}",
+            deb.display()
+        )));
+    }
+    Ok(AppRelease {
+        version: version.to_owned(),
+        platform,
+        sha256,
+        size,
+    })
 }
 
 /// The descriptors found under `releases`, each with the SHA256 and size
@@ -84,6 +203,12 @@ fn read_releases(releases: &Path) -> Result<Vec<Descriptor>> {
     }
     let mut descriptors = Vec::new();
     for (tag, folder, metadata) in entries(releases)? {
+        if parse_app_tag(&tag).is_some() {
+            return Err(Error::Invalid(format!(
+                "{} is the app's release: pass it with `--app`, outside `--releases`",
+                folder.display()
+            )));
+        }
         if !metadata.is_dir() {
             return Err(Error::Invalid(format!(
                 "{} is not a release folder: `--releases` holds only one folder per tag \
@@ -351,8 +476,21 @@ pub(crate) fn measure(path: &Path) -> Result<(Sha256Digest, u64)> {
 /// them), OS and CPU, one name and version with two licences, any URL
 /// [`artifact_url`] refuses, and a bad notes file for one of its runtimes.
 /// Runtimes are sorted by name and version, and artifacts by OS and CPU.
+/// The payload has no `app` entry.
 pub fn assemble(
     descriptors: &[Descriptor],
+    spec: &PayloadSpec<'_>,
+    policy: &TransportPolicy,
+) -> Result<Payload> {
+    assemble_with_app(descriptors, None, spec, policy)
+}
+
+/// [`assemble`], plus the `app` entry of `app` when given: its one package
+/// at [`app_artifact_url`] with kind `deb`, and the note of
+/// `ck-dev-<version>.txt` in [`PayloadSpec::notes`], which must exist.
+pub fn assemble_with_app(
+    descriptors: &[Descriptor],
+    app: Option<&AppRelease>,
     spec: &PayloadSpec<'_>,
     policy: &TransportPolicy,
 ) -> Result<Payload> {
@@ -436,11 +574,13 @@ pub fn assemble(
             runtime
         })
         .collect();
+    let app = app.map(|app| app_entry(app, spec, policy)).transpose()?;
     let payload = Payload {
         schema: schema::SCHEMA,
         sequence: spec.sequence,
         expires: spec.expires,
         runtimes,
+        app,
     };
 
     // What the app will read is what was built.
@@ -451,6 +591,41 @@ pub fn assemble(
         ));
     }
     Ok(payload)
+}
+
+/// The `app` entry for `app`: its one package at [`app_artifact_url`],
+/// with kind `deb`, and the note of `ck-dev-<version>.txt` in
+/// [`PayloadSpec::notes`]. The notes are required: an app update is never
+/// offered without them. The rest of the entry's rules are the app's own,
+/// applied when [`assemble_with_app`] parses its output again.
+fn app_entry(app: &AppRelease, spec: &PayloadSpec<'_>, policy: &TransportPolicy) -> Result<App> {
+    if parse_app_version(&app.version).is_none() {
+        return Err(Error::Invalid(format!(
+            "the app version {:?} is not X.Y.Z",
+            app.version
+        )));
+    }
+    let Some(dir) = spec.notes else {
+        return Err(Error::Invalid(format!(
+            "the app release {} needs its notes: pass `--notes` with the folder that holds {}",
+            app.version,
+            notes::app_file_name(&app.version)
+        )));
+    };
+    let note = notes::read_app(dir, &app.version)?;
+    let url = app_artifact_url(spec.prefix, &app.version, app.platform, policy)?;
+    Ok(App {
+        version: app.version.clone(),
+        notes: note,
+        artifacts: vec![AppArtifact {
+            os: app.platform.os,
+            arch: app.platform.arch,
+            url,
+            sha256: app.sha256,
+            size: app.size,
+            kind: DEB.to_owned(),
+        }],
+    })
 }
 
 /// `<prefix><name>-<version>/<file>`, where `<file>` is
@@ -466,13 +641,41 @@ pub fn artifact_url(
     platform: Platform,
     policy: &TransportPolicy,
 ) -> Result<String> {
+    let file = asset_file_name(name, version, platform);
+    release_url(prefix, &format!("{name}-{version}/{file}"), policy)
+}
+
+/// `<prefix>v<version>/<file>`, where `<file>` is [`app_file_name`]: the URL
+/// of the app's package on the app's own release. Refuses a version that is
+/// not `X.Y.Z`, a platform the app has no package for, and what
+/// [`artifact_url`] refuses.
+pub fn app_artifact_url(
+    prefix: &str,
+    version: &str,
+    platform: Platform,
+    policy: &TransportPolicy,
+) -> Result<String> {
+    if parse_app_version(version).is_none() {
+        return Err(Error::Invalid(format!(
+            "the app version {version:?} is not X.Y.Z"
+        )));
+    }
+    let Some(file) = app_file_name(version, platform) else {
+        return Err(Error::Invalid(format!(
+            "the app has no package for {platform}"
+        )));
+    };
+    release_url(prefix, &format!("{}/{file}", app_tag(version)), policy)
+}
+
+/// `<prefix><path>`, with the rules of [`artifact_url`].
+fn release_url(prefix: &str, path: &str, policy: &TransportPolicy) -> Result<String> {
     if !prefix.ends_with(RELEASE_DOWNLOAD) {
         return Err(Error::Invalid(format!(
             "the release prefix {prefix:?} must end in {RELEASE_DOWNLOAD:?}"
         )));
     }
-    let file = asset_file_name(name, version, platform);
-    let text = format!("{prefix}{name}-{version}/{file}");
+    let text = format!("{prefix}{path}");
     let url = Url::parse(&text)
         .map_err(|error| Error::Invalid(format!("the URL {text:?} does not parse: {error}")))?;
     if url.as_str() != text {
@@ -492,6 +695,12 @@ pub fn artifact_url(
 
 /// Checks every artifact's release format and that its URL in `payload`
 /// is exactly the [`artifact_url`] of its runtime and platform under `prefix`.
+///
+/// An `app` entry must have at least one package, each of kind `deb`, and
+/// each URL exactly the [`app_artifact_url`] of the entry's version and the
+/// package's platform: so only the app's own `v<X.Y.Z>` release under
+/// `prefix`, and only a platform the app is released for. The app's parser
+/// stays lenient about other kinds; this tool never signs one.
 pub fn check_urls(payload: &Payload, prefix: &str, policy: &TransportPolicy) -> Result<()> {
     for runtime in &payload.runtimes {
         for artifact in &runtime.artifacts {
@@ -510,6 +719,35 @@ pub fn check_urls(payload: &Payload, prefix: &str, policy: &TransportPolicy) -> 
                 return Err(Error::Invalid(format!(
                     "{} {} for {platform}: the URL {:?} is not {expected:?}",
                     runtime.name, runtime.version, artifact.url
+                )));
+            }
+        }
+    }
+    if let Some(app) = &payload.app {
+        if app.artifacts.is_empty() {
+            return Err(Error::Invalid(format!(
+                "the app entry {} has no package",
+                app.version
+            )));
+        }
+        for artifact in &app.artifacts {
+            let platform = Platform {
+                os: artifact.os,
+                arch: artifact.arch,
+            };
+            let what = format!("the app entry {} for {platform}", app.version);
+            if artifact.kind != DEB {
+                return Err(Error::Invalid(format!(
+                    "{what}: the kind {:?} is not {DEB:?}, the only package this tool releases",
+                    artifact.kind
+                )));
+            }
+            let expected = app_artifact_url(prefix, &app.version, platform, policy)
+                .map_err(|error| Error::Invalid(format!("{what}: {error}")))?;
+            if artifact.url != expected {
+                return Err(Error::Invalid(format!(
+                    "{what}: the URL {:?} is not {expected:?}",
+                    artifact.url
                 )));
             }
         }
@@ -540,8 +778,9 @@ pub fn write(payload: &Payload, out: &Path) -> Result<()> {
 /// The bytes must parse with `ck_core::catalog::schema::parse`, hold no field
 /// this tool does not write ([`check_known_fields`]), and be in canonical
 /// form: byte for byte what [`write`] writes for them, with one entry per
-/// name and version, runtimes sorted by name and version, and artifacts by
-/// OS and CPU, as [`assemble`] orders them.
+/// name and version, runtimes sorted by name and version, and the artifacts
+/// of each runtime and of the `app` entry by OS and CPU, as
+/// [`assemble_with_app`] orders them.
 pub fn read(path: &Path) -> Result<(Vec<u8>, Payload)> {
     let bytes = fs::read(path).map_err(|e| Error::io("read", path, e))?;
     let payload = schema::parse(&bytes)
@@ -556,6 +795,10 @@ pub fn read(path: &Path) -> Result<(Vec<u8>, Payload)> {
         && payload.runtimes.iter().all(|runtime| {
             runtime
                 .artifacts
+                .is_sorted_by_key(|artifact| (artifact.os.as_str(), artifact.arch.as_str()))
+        })
+        && payload.app.as_ref().is_none_or(|app| {
+            app.artifacts
                 .is_sorted_by_key(|artifact| (artifact.os.as_str(), artifact.arch.as_str()))
         });
     if bytes != canonical || !sorted {
@@ -595,6 +838,36 @@ struct KnownPayload {
     _expires: IgnoredAny,
     #[serde(rename = "runtimes")]
     _runtimes: Vec<KnownRuntime>,
+    #[serde(rename = "app", default)]
+    _app: Option<KnownApp>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KnownApp {
+    #[serde(rename = "version")]
+    _version: IgnoredAny,
+    #[serde(rename = "notes")]
+    _notes: IgnoredAny,
+    #[serde(rename = "artifacts")]
+    _artifacts: Vec<KnownAppArtifact>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KnownAppArtifact {
+    #[serde(rename = "os")]
+    _os: IgnoredAny,
+    #[serde(rename = "arch")]
+    _arch: IgnoredAny,
+    #[serde(rename = "url")]
+    _url: IgnoredAny,
+    #[serde(rename = "sha256")]
+    _sha256: IgnoredAny,
+    #[serde(rename = "size")]
+    _size: IgnoredAny,
+    #[serde(rename = "kind")]
+    _kind: IgnoredAny,
 }
 
 #[derive(serde::Deserialize)]
@@ -904,7 +1177,7 @@ pub(crate) mod tests {
     fn the_payload_holds_the_sizes_and_hashes_measured_from_the_release_files() {
         let temp = TempDir::new();
         let releases = good_releases(&temp.0);
-        let payload = build(&releases, &spec(PREFIX), &release()).unwrap();
+        let payload = build(&releases, None, &spec(PREFIX), &release()).unwrap();
         let listed: Vec<(&str, &str, Sha256Digest, u64)> = payload
             .runtimes
             .iter()
@@ -1003,7 +1276,7 @@ pub(crate) mod tests {
             notes: Some(&notes),
             ..spec(PREFIX)
         };
-        let payload = build(&releases, &with_notes, &release()).unwrap();
+        let payload = build(&releases, None, &with_notes, &release()).unwrap();
         let listed: Vec<(&str, Option<&str>)> = payload
             .runtimes
             .iter()
@@ -1016,13 +1289,13 @@ pub(crate) mod tests {
 
         // Without `--notes`, no runtime carries notes and the bytes hold no
         // `notes` key.
-        let plain = build(&releases, &spec(PREFIX), &release()).unwrap();
+        let plain = build(&releases, None, &spec(PREFIX), &release()).unwrap();
         assert!(plain.runtimes.iter().all(|runtime| runtime.notes.is_none()));
         let bytes = String::from_utf8(to_pretty_json(&plain).unwrap()).unwrap();
         assert!(!bytes.contains("\"notes\""), "{bytes}");
 
         fs::write(notes.join("php-7.4.33-ck1.txt"), "One.\r\nTwo.\n").unwrap();
-        let result = build(&releases, &with_notes, &release());
+        let result = build(&releases, None, &with_notes, &release());
         assert!(
             matches!(&result, Err(Error::Invalid(message)) if message.contains("php-7.4.33-ck1.txt")),
             "{result:?}"
@@ -1036,7 +1309,7 @@ pub(crate) mod tests {
                 notes.join("php-7.4.33-ck1.txt"),
             )
             .unwrap();
-            let result = build(&releases, &with_notes, &release());
+            let result = build(&releases, None, &with_notes, &release());
             assert!(
                 matches!(&result, Err(Error::Invalid(message)) if message.contains("not a regular file")),
                 "{result:?}"
@@ -1046,6 +1319,7 @@ pub(crate) mod tests {
         let missing = temp.0.join("no-notes");
         let result = build(
             &releases,
+            None,
             &PayloadSpec {
                 notes: Some(&missing),
                 ..spec(PREFIX)
@@ -1104,13 +1378,238 @@ pub(crate) mod tests {
         }
     }
 
+    const APP_DEB: &[u8] = b"ck-dev 0.3.0 for linux x86_64";
+    const APP_NOTE: &str = "Updates from inside the app.";
+
+    /// Writes the app's release folder `<root>/v0.3.0` as `gh release
+    /// download` leaves it, the deb and `SHA256SUMS`, and returns it.
+    pub(crate) fn write_app_release(root: &Path) -> PathBuf {
+        let folder = root.join("v0.3.0");
+        fs::create_dir_all(&folder).unwrap();
+        let file = "ck-dev_0.3.0_amd64.deb";
+        fs::write(folder.join(file), APP_DEB).unwrap();
+        let sums = format!("{}  {file}\n", Sha256Digest::of(APP_DEB));
+        fs::write(folder.join(SUMS), sums).unwrap();
+        folder
+    }
+
+    /// `<root>/notes`, holding the app release's notes file.
+    pub(crate) fn app_notes(root: &Path) -> PathBuf {
+        let notes = root.join("notes");
+        fs::create_dir_all(&notes).unwrap();
+        fs::write(notes.join("ck-dev-0.3.0.txt"), format!("{APP_NOTE}\n")).unwrap();
+        notes
+    }
+
+    #[test]
+    fn the_app_release_becomes_the_last_entry_and_reads_back_canonically() {
+        let temp = TempDir::new();
+        let releases = good_releases(&temp.0);
+        let app = write_app_release(&temp.0.join("app"));
+        let notes = app_notes(&temp.0);
+        let with_notes = PayloadSpec {
+            notes: Some(&notes),
+            ..spec(PREFIX)
+        };
+        let payload = build(&releases, Some(&app), &with_notes, &release()).unwrap();
+        assert_eq!(
+            payload.app,
+            Some(App {
+                version: "0.3.0".to_owned(),
+                notes: APP_NOTE.to_owned(),
+                artifacts: vec![AppArtifact {
+                    os: Os::Linux,
+                    arch: Arch::X86_64,
+                    url: format!("{PREFIX}v0.3.0/ck-dev_0.3.0_amd64.deb"),
+                    sha256: Sha256Digest::of(APP_DEB),
+                    size: APP_DEB.len() as u64,
+                    kind: "deb".to_owned(),
+                }],
+            })
+        );
+        check_urls(&payload, PREFIX, &release()).unwrap();
+
+        let path = temp.0.join("payload-v1.json");
+        write(&payload, &path).unwrap();
+        let (bytes, read_back) = read(&path).unwrap();
+        assert_eq!(read_back, payload);
+
+        // Without `--app` there is no entry and no `app` key; with it, the
+        // runtimes keep those bytes and the entry follows them.
+        let plain =
+            to_pretty_json(&build(&releases, None, &with_notes, &release()).unwrap()).unwrap();
+        assert!(
+            !String::from_utf8(plain.clone())
+                .unwrap()
+                .contains("\"app\"")
+        );
+        let runtimes = plain.len() - "\n}\n".len();
+        assert_eq!(bytes[..runtimes], plain[..runtimes]);
+
+        // A later build with the same `--app` carries the entry unchanged.
+        let later = PayloadSpec {
+            sequence: 4,
+            ..with_notes
+        };
+        let carried = build(&releases, Some(&app), &later, &release()).unwrap();
+        assert_eq!(carried.app, payload.app);
+    }
+
+    #[test]
+    fn the_app_release_needs_its_notes_its_own_folder_and_matching_files() {
+        let deb = "ck-dev_0.3.0_amd64.deb";
+        app_refuses(
+            "a flipped byte in the deb",
+            "but SHA256SUMS says",
+            |app, _| flip_first_byte(&app.join(deb)),
+        );
+        app_refuses(
+            "a stray file",
+            "the only files of the app's release",
+            |app, _| fs::write(app.join("notes.txt"), b"x").unwrap(),
+        );
+        app_refuses("no SHA256SUMS", "is missing", |app, _| {
+            fs::remove_file(app.join(SUMS)).unwrap()
+        });
+        app_refuses(
+            "a SHA256SUMS of another file",
+            "lists a file that is not",
+            |app, _| {
+                let sums = format!("{}  ck-dev_0.2.0_amd64.deb\n", Sha256Digest::of(APP_DEB));
+                fs::write(app.join(SUMS), sums).unwrap();
+            },
+        );
+        app_refuses("no notes file", "needs its notes", |_, notes| {
+            fs::remove_file(notes.join("ck-dev-0.3.0.txt")).unwrap()
+        });
+        app_refuses("a bad notes file", "ck-dev-0.3.0.txt", |_, notes| {
+            fs::write(notes.join("ck-dev-0.3.0.txt"), "One.\r\nTwo.\n").unwrap()
+        });
+
+        let temp = TempDir::new();
+        let releases = good_releases(&temp.0);
+        let app = write_app_release(&temp.0.join("app"));
+        let notes = app_notes(&temp.0);
+        let with_notes = PayloadSpec {
+            notes: Some(&notes),
+            ..spec(PREFIX)
+        };
+        let expect = |result: Result<Payload>, reason: &str, case: &str| {
+            assert!(
+                matches!(&result, Err(Error::Invalid(message)) if message.contains(reason)),
+                "{case}: {result:?}"
+            );
+        };
+        expect(
+            build(&releases, Some(&app), &spec(PREFIX), &release()),
+            "needs its notes",
+            "no `--notes`",
+        );
+        let untagged = temp.0.join("app").join("0.3.0");
+        fs::rename(&app, &untagged).unwrap();
+        expect(
+            build(&releases, Some(&untagged), &with_notes, &release()),
+            "named by its tag",
+            "a folder not named v<X.Y.Z>",
+        );
+        write_app_release(&releases);
+        expect(
+            build(&releases, None, &with_notes, &release()),
+            "`--app`",
+            "the app's release inside `--releases`",
+        );
+    }
+
+    #[test]
+    fn check_urls_allows_only_a_deb_on_the_apps_own_release() {
+        let temp = TempDir::new();
+        let releases = good_releases(&temp.0);
+        let app = write_app_release(&temp.0.join("app"));
+        let notes = app_notes(&temp.0);
+        let with_notes = PayloadSpec {
+            notes: Some(&notes),
+            ..spec(PREFIX)
+        };
+        let payload = build(&releases, Some(&app), &with_notes, &release()).unwrap();
+        check_urls(&payload, PREFIX, &release()).unwrap();
+        assert!(
+            check_urls(
+                &payload,
+                "https://github.com/other/repo/releases/download/",
+                &release()
+            )
+            .is_err()
+        );
+
+        let changed = |change: &dyn Fn(&mut App)| {
+            let mut payload = payload.clone();
+            change(payload.app.as_mut().unwrap());
+            payload
+        };
+        let cases: [(&str, Payload); 6] = [
+            (
+                "another repository",
+                changed(&|app| {
+                    app.artifacts[0].url = "https://github.com/someone/else/releases/download/\
+                                            v0.3.0/ck-dev_0.3.0_amd64.deb"
+                        .to_owned()
+                }),
+            ),
+            (
+                "a runtime's release",
+                changed(&|app| {
+                    app.artifacts[0].url = format!("{PREFIX}php-8.5.12-ck1/ck-dev_0.3.0_amd64.deb")
+                }),
+            ),
+            (
+                "another app release",
+                changed(&|app| {
+                    app.artifacts[0].url = format!("{PREFIX}v0.2.0/ck-dev_0.3.0_amd64.deb")
+                }),
+            ),
+            (
+                "another package kind",
+                changed(&|app| app.artifacts[0].kind = "msi".to_owned()),
+            ),
+            (
+                "a platform the app is not released for",
+                changed(&|app| app.artifacts[0].os = Os::Macos),
+            ),
+            ("no package", changed(&|app| app.artifacts.clear())),
+        ];
+        for (case, payload) in cases {
+            let result = check_urls(&payload, PREFIX, &release());
+            assert!(result.is_err(), "{case}: {result:?}");
+        }
+    }
+
+    /// Builds from [`good_releases`] and [`write_app_release`] with the
+    /// notes of [`app_notes`], after `change(app, notes)`, and expects a
+    /// refusal whose message holds `reason`.
+    fn app_refuses(case: &str, reason: &str, change: impl Fn(&Path, &Path)) {
+        let temp = TempDir::new();
+        let releases = good_releases(&temp.0);
+        let app = write_app_release(&temp.0.join("app"));
+        let notes = app_notes(&temp.0);
+        change(&app, &notes);
+        let with_notes = PayloadSpec {
+            notes: Some(&notes),
+            ..spec(PREFIX)
+        };
+        let result = build(&releases, Some(&app), &with_notes, &release());
+        assert!(
+            matches!(&result, Err(Error::Invalid(message)) if message.contains(reason)),
+            "{case}: {result:?}"
+        );
+    }
+
     /// Builds from [`good_releases`] after `change`, and expects a refusal
     /// whose message holds `reason`.
     fn refuses(case: &str, reason: &str, change: impl Fn(&Path)) {
         let temp = TempDir::new();
         let releases = good_releases(&temp.0);
         change(&releases);
-        let result = build(&releases, &spec(PREFIX), &release());
+        let result = build(&releases, None, &spec(PREFIX), &release());
         assert!(
             matches!(&result, Err(Error::Invalid(message)) if message.contains(reason)),
             "{case}: {result:?}"

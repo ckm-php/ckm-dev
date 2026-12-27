@@ -1,8 +1,6 @@
-import type { CatalogRow, CatalogUpdate } from '../bridge';
-import { TOOL_SLOTS, phpSlot } from '../nav';
+import type { CatalogRow, CatalogUpdate, SiteInfo } from '../bridge';
+import { TOOL_SLOTS, lineOfSlot, phpSlot } from '../nav';
 import { compareVersions } from '../operation';
-
-export type RuntimeFilter = 'installed' | 'all';
 
 /** What a slot's row offers besides Settings: fill the empty slot, or move it to `update`. */
 export type SlotAction =
@@ -64,6 +62,15 @@ export function connectionLines(name: string): readonly string[] {
       return ['REDIS_HOST=127.0.0.1', 'REDIS_PORT=16379', `REDIS_CLIENT=${REDIS_CLIENT}`];
     case 'mailpit':
       return ['MAIL_MAILER=smtp', 'MAIL_HOST=127.0.0.1', 'MAIL_PORT=11025'];
+    // D15 fixes the port; root has no password (D36: the stop helper relies on it).
+    case 'mysql':
+      return [
+        'DB_CONNECTION=mysql',
+        'DB_HOST=127.0.0.1',
+        'DB_PORT=13306',
+        'DB_USERNAME=root',
+        'DB_PASSWORD=',
+      ];
     default:
       return [];
   }
@@ -98,6 +105,15 @@ export function productOf(name: string): string {
     default:
       return name;
   }
+}
+
+/**
+ * A service's name from its id alone (`php-8-5` is `PHP 8.5`, `mysql` is `MySQL`), for rows that
+ * have a status but maybe no catalog listing yet.
+ */
+export function slotTitle(id: string): string {
+  const line = lineOfSlot(id);
+  return line !== null ? `PHP ${line}` : productOf(id);
 }
 
 function titleOf(row: Pick<CatalogRow, 'name' | 'version'>): string {
@@ -163,15 +179,87 @@ export function runtimeSlots(
   );
 }
 
-/** The slots a filter shows: `installed` keeps the slots with a version on disk. */
-export function filterSlots(slots: readonly RuntimeSlot[], filter: RuntimeFilter): RuntimeSlot[] {
-  return filter === 'installed' ? slots.filter((slot) => slot.current !== null) : [...slots];
+/** The sidebar item that holds a runtime: PHP, Database, Mail, or Runtimes for the rest. */
+export type NavGroup = 'php' | 'database' | 'mail' | 'runtimes';
+
+export function navGroupOf(name: string): NavGroup {
+  switch (name) {
+    case 'php':
+      return 'php';
+    case 'mysql':
+    case 'phpmyadmin':
+      return 'database';
+    case 'mailpit':
+      return 'mail';
+    default:
+      return 'runtimes';
+  }
 }
 
-/** How many slots each filter shows, for the Tabs counts. */
-export function filterCounts(slots: readonly RuntimeSlot[]): Record<RuntimeFilter, number> {
+/** Each sidebar item's update count, for its badge (none at 0). */
+export function updateCounts(
+  updates: readonly Pick<CatalogUpdate, 'name'>[],
+): Record<NavGroup, number> {
+  const counts: Record<NavGroup, number> = { php: 0, database: 0, mail: 0, runtimes: 0 };
+  for (const update of updates) counts[navGroupOf(update.name)] += 1;
+  return counts;
+}
+
+/** The slots one sidebar item holds, in `runtimeSlots` order. */
+export function groupSlots(slots: readonly RuntimeSlot[], group: NavGroup): RuntimeSlot[] {
+  return slots.filter((slot) => navGroupOf(slot.name) === group);
+}
+
+/** The slots with a version on disk, then those the catalog offers to install. */
+export function splitInstalled(slots: readonly RuntimeSlot[]): {
+  installed: RuntimeSlot[];
+  available: RuntimeSlot[];
+} {
   return {
-    installed: slots.filter((slot) => slot.current !== null).length,
-    all: slots.length,
+    installed: slots.filter((slot) => slot.current !== null),
+    available: slots.filter((slot) => slot.current === null),
   };
+}
+
+/** One row of the PHP page: a catalog line, its slot and how many sites use it. */
+export interface PhpLineRow {
+  /** `8.5`. */
+  line: string;
+  slot: RuntimeSlot;
+  /** The sites pinned to this line. */
+  sites: number;
+}
+
+/** The PHP lines, installed first, each group newest line first, with each line's site count. */
+export function phpLines(
+  slots: readonly RuntimeSlot[],
+  sites: readonly Pick<SiteInfo, 'php_line'>[],
+): PhpLineRow[] {
+  const rows = groupSlots(slots, 'php').map((slot): PhpLineRow => {
+    const line = phpLine(slot.newest.version);
+    return { line, slot, sites: sites.filter((site) => site.php_line === line).length };
+  });
+  return rows.sort(
+    (a, b) =>
+      Number(b.slot.current !== null) - Number(a.slot.current !== null) ||
+      compareVersions(b.line, a.line),
+  );
+}
+
+/**
+ * The line the PHP page shows: the requested one when it is installed, else the newest installed
+ * line; null when no line is installed.
+ */
+export function chosenPhpLine(
+  rows: readonly PhpLineRow[],
+  requested: string | null,
+): string | null {
+  const installed = rows.filter((row) => row.slot.current !== null);
+  const wanted = installed.find((row) => row.line === requested);
+  if (wanted) return wanted.line;
+  const newest = installed.reduce<PhpLineRow | null>(
+    (best, row) => (best === null || compareVersions(row.line, best.line) > 0 ? row : best),
+    null,
+  );
+  return newest?.line ?? null;
 }

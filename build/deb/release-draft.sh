@@ -142,11 +142,13 @@ create() {
         echo
         echo "## Upgrade"
         echo
-        echo "Install the new package over the old one. Running services keep running; the window then offers **Restart the engine**."
+        echo "From CK Dev 0.3.0 on, the app updates itself: **About → Update**, one password prompt; it then reopens on the new version and restarts the engine."
+        echo
+        echo "From 0.1.0 or 0.2.0, which cannot update themselves, install this package once by hand with the Install commands above (\`sudo apt install ./$deb_name\` installs it over the old one). Running services keep running; the window then offers **Restart the engine**."
         echo
         echo "## Uninstall"
         echo
-        echo "1. In the window: **Settings → Remove CK Dev from this computer** (stops the engine, takes the CA out of your browsers, removes the start-at-login entry and, if you choose, your data)."
+        echo "1. In the window: **About → Remove CK Dev from this computer** (in 0.1.0 and 0.2.0: Settings) (stops the engine, takes the CA out of your browsers, removes the start-at-login entry and, if you choose, your data)."
         echo "2. \`sudo apt remove ck-dev\` (stops every user's engine and removes the CA from the system store and the \`.test\` block from \`/etc/hosts\`)."
         echo
         echo "Details, including how to remove a leftover hosts block by hand: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$COMMIT/build/deb/README.md"
@@ -165,7 +167,8 @@ create() {
     } >"$notes"
     # A draft only. make_latest asks GitHub to make it the latest release once
     # the owner publishes it; the runbook still has the owner tick "Set as the
-    # latest release", because the app's update notice reads that address.
+    # latest release", because the update notice of 0.1.0 and 0.2.0 reads that
+    # address.
     reply=$(gh api "$repo/releases" --method POST -F draft=true -f make_latest=true \
         -f "tag_name=$tag" -f "target_commitish=$COMMIT" -f "name=$title" -F "body=@$notes")
     id=$(jq -er '.id | select(type == "number")' <<<"$reply")

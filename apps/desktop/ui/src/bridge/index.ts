@@ -279,12 +279,36 @@ export interface PortInfo {
   holder: string | null;
 }
 
-/** A newer CK Dev release (a notice only: nothing is downloaded). */
+/**
+ * Where the in-app update is: `available` (nothing started), `downloading` (the package, checked
+ * against the signed catalog's pins), `password` (the system prompt is open, then root checks it
+ * all again), `installing` (root installs its own copy), `installed` (the window is reopening on
+ * the new version; services pause a few seconds while the engine restarts) or `failed`.
+ */
+export type AppUpdatePhase =
+  'available' | 'downloading' | 'password' | 'installing' | 'installed' | 'failed';
+
+/** A newer CK Dev release from the signed catalog, and where its in-app update is. */
 export interface AppUpdate {
   /** `X.Y.Z`. */
   version: string;
-  /** The release page, built by the app core from the version. */
+  /** The release page, built by the app core from the version; the fallback for every failure. */
   url: string;
+  /** What changed, as signed; shown before Update. */
+  notes: string;
+  /** The package's size in bytes. */
+  size: number;
+  /**
+   * The window can install it itself (Linux, the installed package, pkexec present). When false,
+   * offer the release page only.
+   */
+  can_install: boolean;
+  phase: AppUpdatePhase;
+  /**
+   * Why it stopped (`failed`), or, for `installed`, that the window could not reopen; null
+   * otherwise.
+   */
+  error: string | null;
 }
 
 /** What "Remove CK Dev from this computer" did. */
@@ -527,9 +551,24 @@ export interface Bridge {
   openPhpMyAdmin(): Promise<void>;
   /** Opens the data folder in the file manager. */
   openDataFolder(): Promise<void>;
-  /** The notice of this app start's one version check; null when there is none. */
+  /**
+   * Opens the third-party notices the package installed (`/usr/share/doc/ck-dev/copyright` on the
+   * Linux deb) in the desktop's viewer. Rejects with the reason in a development build, when the
+   * file is missing and on an OS whose package ships none yet.
+   */
+  openNotices(): Promise<void>;
+  /** The update offer from this run's catalog refresh, with its phase; null when there is none. */
   appUpdate(): Promise<AppUpdate | null>;
-  /** Opens the notice's release page in the browser. */
+  /**
+   * Installs the offer: download, one password prompt, install, then CK Dev reopens on the new
+   * version and restarts the engine once. Each phase also arrives through `onAppUpdate`. Rejects
+   * when it stops (the offer then reads `failed` with the same `error`); a canceled prompt changes
+   * nothing. Linux only: elsewhere it rejects at once.
+   */
+  installAppUpdate(): Promise<void>;
+  /** Calls `listener` with the offer at each change; returns the unsubscribe. */
+  onAppUpdate(listener: (update: AppUpdate | null) => void): () => void;
+  /** Opens the offer's release page in the browser. */
   openAppUpdate(): Promise<void>;
   /** After an upgrade: stops the old engine and starts the new one with the services. */
   restartEngine(): Promise<StatusInfo>;

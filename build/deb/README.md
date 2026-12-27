@@ -22,6 +22,8 @@ The "Desktop build" workflow's `install-test` job installs the deb the `deb` job
 - **A clean `ubuntu:24.04` container.** apt must resolve `Depends`, then `ck --version` and `ck paths` run, a throwaway certificate is planted under the CA's reserved name, and a test user starts a supervisor. After `apt-get remove`: the supervisor has exited, the certificate and its links are gone, the package's files are gone and the user's data folder is kept. After `apt-get purge`: nothing of the package is left outside that home.
 - **The runner itself.** A container's `/etc/hosts` is a bind mount, so the hosts part runs here. Foreign lines are written around a marked block; after the removal the block is gone and the foreign lines are byte-identical. A malformed block (BEGIN with no END) is left untouched.
 
+The container part then upgrades the previous published deb (the committed catalog's `app` entry, else the pinned v0.2.0): it installs it, starts the test user's supervisor, and installs the new deb over it with the root helper's copy, `apt-get` flags and environment. The supervisor must still run.
+
 The script finds which place it is in and refuses if that disagrees with the part it was asked for. Never run it on a computer you keep.
 
 ## Release notes (v1)
@@ -29,13 +31,13 @@ The script finds which place it is in and refuses if that disagrees with the par
 CK Dev for Linux x86_64 (Ubuntu 24.04 and other Debian-based systems).
 
 - **Install:** download the deb and `SHA256SUMS` into one folder (`cd ~/Downloads`, then `curl -fLO` each file from the release), run `sha256sum --check SHA256SUMS` (it prints `<deb>: OK`), then `sudo apt install ./ck-dev_<version>_amd64.deb`. apt may print a notice that the download is performed unsandboxed as root because `_apt` cannot read your home folder; it is harmless. You get the window (CK Dev in the app menu) and the `ck` command. PHP, Nginx and MySQL are downloaded on demand from the signed catalog.
-- **Upgrade:** install the new package over the old one. Running services keep running. The window then offers **Restart the engine**, or **Reopen CK Dev** if it was open during the upgrade.
-- **Update notice:** at each start the app checks this repository's latest release once and shows a notice when a newer `v<version>` exists. It downloads nothing.
+- **Upgrade from 0.3.0 on:** **About → Update**. The app downloads the package, asks for your password once, installs it, reopens and restarts the engine; services pause for a few seconds. Without `pkexec` it links to the release page.
+- **Upgrade from 0.1.0 or 0.2.0 (once, by hand):** those cannot update themselves. Install the new package over the old one with the commands above (`sudo apt install ./ck-dev_<version>_amd64.deb`). Running services keep running. The window then offers **Restart the engine**, or **Reopen CK Dev** if it was open during the upgrade.
 - **Uninstall:** see below. The steps must run in that order.
 
 ## Uninstall
 
-1. In the window, open **Settings → Remove CK Dev from this computer** (or run `ck uninstall --all` in a terminal; add `--purge-data` to delete the data folder as well). This stops your engine, takes the CA out of your browsers' stores and removes the start-at-login entry. It deletes the data folder only if you choose to; that folder holds your databases and installed runtimes. Your site folders are never touched.
+1. In the window, open **About → Remove CK Dev from this computer** (0.1.0 and 0.2.0: under Settings) (or run `ck uninstall --all` in a terminal; add `--purge-data` to delete the data folder as well). This stops your engine, takes the CA out of your browsers' stores and removes the start-at-login entry. It deletes the data folder only if you choose to; that folder holds your databases and installed runtimes. Your site folders are never touched.
 2. Run `sudo apt remove ck-dev`. This stops every user's engine, removes the CA from the system store, and removes the `.test` block from `/etc/hosts`.
 3. Optionally, run `sudo apt purge ck-dev`.
 
@@ -50,15 +52,24 @@ CK Dev for Linux x86_64 (Ubuntu 24.04 and other Debian-based systems).
 
 ## Releasing (the owner)
 
-App releases are tagged `v<version>` (plain semver, Q1). The workflow builds, checks, install-tests, attests and creates a **draft**. It never publishes. Publishing is your click.
+App releases are tagged `v<version>` (plain semver, Q1). One command releases the app, and your only other step is the Publish click (D41).
 
-1. In the release commit, bump the workspace version in `Cargo.toml` (for example to `1.0.0`). Then run `cargo update --workspace` so `Cargo.lock` carries the new version, because every build step runs with `--locked`. Commit both files and push to `main`.
-2. Run `./release.sh desktop --release` from a clean `main` checkout (D34). It dispatches Desktop build with `release=true`, waits, and checks the draft `v<version>`. `./release.sh desktop` alone is the test mode (`release=false`: build and install test only), and `./release.sh status` shows where the job is. Run `./release.sh desktop --release` once more right before you publish: it checks the draft again, so a changed asset is caught (only while `main` is still at the build commit).
-   - The `release` job runs only on `main`. It refuses when a release, draft or tag `v<version>` already exists. It needs the `release` environment to hold `RELEASE_GATE=armed`, the same as the runtime publish jobs.
-3. The `release` environment has no required reviewer (D27), so the `release` job follows the install test by itself. Read the `install-test` job's result.
+1. Write `catalog/notes/ck-dev-<x.y.z>.txt` (rules in `catalog/notes/README.md`), commit it and push it to `main`. It is required, the app shows it before Update, and `release.sh` never adds files itself.
+2. From a clean `main` checkout run `./release.sh desktop --release <x.y.z>`. It:
+   - checks the version, the notes, that no release or tag `v<x.y.z>` exists, and the `release` environment (`RELEASE_GATE=armed`, the same as the runtime publish jobs);
+   - makes one commit, `App version <x.y.z>` (`Cargo.toml`, `Cargo.lock`, `MIN_SEQUENCE`), and pushes it;
+   - waits for CI, dispatches Desktop build with `release=true`, and checks the draft it makes;
+   - waits for you to publish, checking the draft again while it waits (Ctrl+C pauses; the same command resumes);
+   - checks the published release, adds the signed `app` entry to the catalog, signs, uploads, runs Catalog check, and commits and pushes the two catalog files.
+
+   `./release.sh desktop` alone is the test mode (`release=false`: build and install test only), and `./release.sh status` shows where the job is.
+
+3. The `release` environment has no required reviewer (D27), so the `release` job follows the install test by itself. Read the `install-test` job's result; its upgrade step installs this deb over the previous published one the way the app's root helper does.
 4. The command has already checked the draft; check it yourself in GitHub Releases too:
    - It holds exactly `ck-dev_<version>_amd64.deb` and `SHA256SUMS`.
    - `sha256sum --check SHA256SUMS` passes.
    - `gh attestation verify ck-dev_<version>_amd64.deb --repo ckm-php/ckm-dev --signer-workflow ckm-php/ckm-dev/.github/workflows/desktop-build.yml` passes.
-5. Only you publish: edit the draft, tick **Set as the latest release**, then publish it. Publishing creates the tag. The app's update notice reads the latest-release address, so a release that is not marked latest is never announced.
+5. Only you publish: edit the draft, keep **Set as the latest release** ticked (0.1.0 and 0.2.0 find the update through it), then publish it. Publishing creates the tag.
 6. If a run fails after creating the draft, its summary names the draft. Delete that draft by hand, but only while GitHub still labels it Draft, then run the command again with `--retry`. Never delete a published release. A bad release gets a new version.
+
+`./release.sh withdraw app <x.y.z>` signs the next catalog without the app entry. It stops the offer, but it is not a kill switch: see `catalog/README.md`.

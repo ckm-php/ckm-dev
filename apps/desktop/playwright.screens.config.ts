@@ -1,7 +1,8 @@
 import { defineConfig, devices } from '@playwright/test';
 
-// The visual check (`pnpm screens`): shoots every main state in light and dark at two window
-// sizes, for a person to read. Separate from `pnpm e2e`, which never runs ui/screens.
+// The visual check (`pnpm screens`), for a person to read: by default the main pages in light at
+// 1100 wide, and the Dashboard at 800 too; CK_SCREENS_ALL=1 shoots every state in light and dark
+// at both sizes. Separate from `pnpm e2e`, which never runs ui/screens.
 const baseURL = 'http://127.0.0.1:14201';
 
 export default defineConfig({

@@ -11,6 +11,10 @@
 //! An expired cached catalog still lists its entries with their age: the
 //! versions are worth showing, and [`Listing::expired`] (like the artifact
 //! check) is what stops an install from it.
+//!
+//! The listing also carries the app's own update offer ([`Listing::app`]),
+//! by [`app_update::offer`]'s rule for this build and computer, so the
+//! window reads it from the same verified catalog as the runtimes.
 
 use std::cmp::Ordering;
 use std::collections::HashSet;
@@ -18,6 +22,7 @@ use std::fs;
 use std::time::SystemTime;
 
 use super::{Catalog, cached, check_expiry, refresh};
+use crate::app_update::{self, AppUpdate};
 use crate::catalog::schema::{Platform, RuntimeName, RuntimeVersion};
 use crate::catalog::trust::Trust;
 use crate::config::PatchVersion;
@@ -113,6 +118,9 @@ pub struct Listing {
     pub runtimes: Vec<AvailableRuntime>,
     /// One per selected installed runtime with a newer version.
     pub updates: Vec<Update>,
+    /// A newer release of this app with a package for this computer;
+    /// never offered from an expired catalog.
+    pub app: Option<AppUpdate>,
 }
 
 /// The listing from the cached catalog only: no network. `Ok(None)` when
@@ -174,13 +182,20 @@ fn build(paths: &Paths, catalog: &Catalog, now: SystemTime) -> Result<Listing> {
             }
         })
         .collect();
+    let expired = check_expiry(catalog.expires(), now).is_err();
     Ok(Listing {
         sequence: catalog.sequence(),
         expires: catalog.expires(),
-        expired: check_expiry(catalog.expires(), now).is_err(),
+        expired,
         age_seconds: cache_age(paths, now),
         runtimes,
         updates: updates_of(&installed, &entries),
+        app: app_update::offer(
+            catalog.app(),
+            env!("CARGO_PKG_VERSION"),
+            Platform::current(),
+            expired,
+        ),
     })
 }
 
@@ -383,6 +398,11 @@ mod tests {
 
     impl Fixture {
         fn new(runtimes: Value) -> Self {
+            Self::signed(test_signing::payload(1, EXPIRES, runtimes))
+        }
+
+        /// The cache holds `payload`, signed.
+        fn signed(payload: Vec<u8>) -> Self {
             let root = TempDir::new("listing");
             let paths = Paths {
                 home: root.path().to_path_buf(),
@@ -392,7 +412,6 @@ mod tests {
             layout::ensure(&paths).unwrap();
             let key = TestKey::generate();
             let trust = Trust::new(vec![key.verifying_key()], 0).unwrap();
-            let payload = test_signing::payload(1, EXPIRES, runtimes);
             let envelope = key.sign(SIGNING_CONTEXT, &payload).to_bytes();
             accept(&paths, &trust, &envelope, at(NOW)).unwrap();
             Self {
@@ -694,6 +713,50 @@ mod tests {
         assert_eq!(listing.runtimes.len(), 1);
         assert_eq!(listing.runtimes[0].version.as_str(), "8.5.13-ck1");
         assert!(listing.age_seconds.is_some());
+    }
+
+    #[test]
+    fn the_app_is_offered_only_when_newer_for_this_computer_and_unexpired() {
+        let here = Platform::current().expect("a v1 computer");
+        // The only package kind built so far is the Linux x86_64 deb.
+        let has_package = here.os == Os::Linux && here.arch == Arch::X86_64;
+        // Far above and below any real version, so bumping this build's
+        // version never changes the outcome.
+        let with_app = |version: &str| {
+            let mut payload: Value =
+                serde_json::from_slice(&test_signing::payload(1, EXPIRES, json!([]))).unwrap();
+            payload["app"] = json!({
+                "version": version,
+                "notes": "Updates from inside the app.",
+                "artifacts": [{
+                    "os": "linux",
+                    "arch": "x86_64",
+                    "url": URL,
+                    "sha256": test_signing::sha256_hex(b"deb"),
+                    "size": 3,
+                    "kind": "deb",
+                }],
+            });
+            Fixture::signed(serde_json::to_vec(&payload).unwrap())
+        };
+
+        let newer = with_app("999.0.0");
+        let offered = newer.listing(NOW).app;
+        if has_package {
+            let offered = offered.expect("a newer deb is offered");
+            assert_eq!(offered.version, "999.0.0");
+            assert_eq!(offered.size, 3);
+            assert_eq!(offered.notes, "Updates from inside the app.");
+        } else {
+            assert_eq!(offered, None);
+        }
+        // An expired cache still lists, but offers no app.
+        assert_eq!(newer.listing(EXPIRES).app, None);
+
+        assert_eq!(with_app("0.0.0").listing(NOW).app, None);
+        // No entry at all.
+        let fixture = Fixture::new(json!([runtime_for(here, "php", "8.5.13-ck1", b"php")]));
+        assert_eq!(fixture.listing(NOW).app, None);
     }
 
     #[test]

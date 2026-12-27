@@ -2,6 +2,7 @@ export { Banner, type BannerKind, type BannerProps } from './Banner';
 export { Button, type ButtonProps, type ButtonVariant } from './Button';
 export { Card, type CardProps } from './Card';
 export { ConfirmDialog, ConfirmProvider, useConfirm, type ConfirmOptions } from './ConfirmDialog';
+export { CopyLines, type CopyLinesProps } from './CopyLines';
 export { cx } from './cx';
 export { ErrorBanner } from './ErrorBanner';
 export { EmptyState, type EmptyStateProps } from './EmptyState';
