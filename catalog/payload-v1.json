@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "sequence": 11,
+  "sequence": 12,
   "expires": 1806105600,
   "runtimes": [
     {
@@ -193,15 +193,15 @@
     }
   ],
   "app": {
-    "version": "0.3.0",
-    "notes": "CK Dev can now update itself: open About and click Update. New sidebar with PHP, Database, Mail and About pages, and a clearer Dashboard.",
+    "version": "0.3.1",
+    "notes": "Easier site settings (a Settings button on each site), running directory as / or a custom path, and PHP versions as tabs.",
     "artifacts": [
       {
         "os": "linux",
         "arch": "x86_64",
-        "url": "https://github.com/ckm-php/ckm-dev/releases/download/v0.3.0/ck-dev_0.3.0_amd64.deb",
-        "sha256": "1548cd1ce42a7f3e53b8c9288ba3d8f223137725986b3a936b582f8396b43520",
-        "size": 11698706,
+        "url": "https://github.com/ckm-php/ckm-dev/releases/download/v0.3.1/ck-dev_0.3.1_amd64.deb",
+        "sha256": "53b48e7ca6d99c929f67de77667498f7c6e56430c1e57fb8f53a8f85478addaf",
+        "size": 11699624,
         "kind": "deb"
       }
     ]
