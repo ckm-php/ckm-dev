@@ -8,6 +8,8 @@ import {
   runningDirChoices,
   slugFromFolder,
   slugProblem,
+  toWebDir,
+  webDirProblem,
 } from './siteForm';
 
 describe('slugFromFolder', () => {
@@ -87,6 +89,25 @@ describe('the running directory', () => {
       '',
       'web/public',
     ]);
+  });
+
+  test('stores a typed path without its outer slashes and refuses what the core refuses', () => {
+    expect(toWebDir(' /public/app/ ')).toBe('public/app');
+    expect(toWebDir('/')).toBe('');
+    expect(webDirProblem(toWebDir('/public/app/'))).toBeNull();
+    for (const typed of [
+      '..',
+      'public/../x',
+      './x',
+      'a\\b',
+      'a//b',
+      '//',
+      '//public',
+      'a$b',
+      'a\u0007b',
+    ]) {
+      expect(webDirProblem(toWebDir(typed)), typed).not.toBeNull();
+    }
   });
 
   test('suggests the parent folder only for a site directory named like a web root', () => {

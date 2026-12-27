@@ -1,5 +1,27 @@
 /* The PHP page. */
 
+/* A dot on each line's tab for its service's state. */
+.php-tab-state {
+  display: inline-flex;
+  color: var(--text-muted);
+}
+
+.php-tab-state.status-running {
+  color: var(--success);
+}
+
+.php-tab-state.status-starting {
+  color: var(--warning);
+}
+
+.php-tab-state.status-failed {
+  color: var(--danger);
+}
+
+.tabbar .php-tab-state {
+  background: transparent;
+}
+
 /* The chosen line: its controls, then its tabs. */
 .php-line .card-body {
   display: flex;
@@ -7,11 +29,12 @@
   gap: var(--space-3);
 }
 
-/* The pill is a label, not a control: a click on it falls through to the row's link. */
-.list-row:has(.row-link) .list-row-trailing > span.php-row-status {
-  pointer-events: none;
+.php-more summary {
+  cursor: pointer;
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
 }
 
-.php-row-status {
-  display: flex;
+.php-more .card {
+  margin-top: var(--space-3);
 }

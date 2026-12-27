@@ -36,13 +36,9 @@ import { pageHref, phpSlot, siteHref, slotHref, useRoute, type SiteTab } from '.
 import { mapError, type MappedError } from '../state/errorMap';
 import { siteLogId } from '../state/logView';
 import { certificateText, trustDetails, trustLine } from '../state/repairText';
-import {
-  folderProblemText,
-  parentSuggestion,
-  phpLineOf,
-  runningDirChoices,
-} from '../state/siteForm';
+import { folderProblemText, parentSuggestion, phpLineOf, webDirProblem } from '../state/siteForm';
 import { useLogFollow } from '../state/useLogFollow';
+import { RunningDirField } from './RunningDirField';
 
 interface SiteDetailsPageProps {
   bridge: Bridge;
@@ -373,7 +369,8 @@ interface DirectoriesSectionProps {
 function DirectoriesSection({ bridge, site, busy, onSave, onError }: DirectoriesSectionProps) {
   const [root, setRoot] = useState(site.root);
   const [webDir, setWebDir] = useState(site.web_dir);
-  const [subfolders, setSubfolders] = useState<string[]>([]);
+  // Null until a detect answers for the folder in the field.
+  const [subfolders, setSubfolders] = useState<string[] | null>(null);
   const detectRef = useRef(0);
 
   // Read-only; a folder that cannot be read (a missing one) just offers no subfolders.
@@ -404,7 +401,7 @@ function DirectoriesSection({ bridge, site, busy, onSave, onError }: Directories
       if (picked === null) return;
       setRoot(picked);
       setWebDir('');
-      setSubfolders([]);
+      setSubfolders(null);
       detect(picked, true);
     } catch (reason: unknown) {
       onError(reason);
@@ -412,6 +409,7 @@ function DirectoriesSection({ bridge, site, busy, onSave, onError }: Directories
   };
 
   const changed = root.trim() !== site.root || webDir !== site.web_dir;
+  const valid = webDirProblem(webDir) === null;
   const suggestion = parentSuggestion(site.root, site.web_dir);
   const save = (nextRoot: string, nextWebDir: string) =>
     onSave(
@@ -443,7 +441,7 @@ function DirectoriesSection({ bridge, site, busy, onSave, onError }: Directories
         <form
           onSubmit={(event) => {
             event.preventDefault();
-            if (changed && !busy) save(root.trim(), webDir);
+            if (changed && valid && !busy) save(root.trim(), webDir);
           }}
         >
           <div className="form-grid">
@@ -455,7 +453,7 @@ function DirectoriesSection({ bridge, site, busy, onSave, onError }: Directories
                   value={root}
                   onChange={(event) => {
                     setRoot(event.target.value);
-                    setSubfolders([]);
+                    setSubfolders(null);
                   }}
                   onBlur={() => {
                     if (root.trim() !== '') detect(root.trim(), false);
@@ -471,24 +469,15 @@ function DirectoriesSection({ bridge, site, busy, onSave, onError }: Directories
                 The project folder; Open folder and Open terminal use it.
               </span>
             </label>
-            <label className="field">
-              Running directory
-              <select
-                className="input"
-                value={webDir}
-                onChange={(event) => setWebDir(event.target.value)}
-              >
-                {runningDirChoices(subfolders, webDir).map((choice) => (
-                  <option key={choice.value} value={choice.value}>
-                    {choice.label}
-                  </option>
-                ))}
-              </select>
-              <span className="field-hint">The folder the site serves.</span>
-            </label>
+            <RunningDirField
+              value={webDir}
+              subfolders={subfolders}
+              hint="The folder the site serves."
+              onChange={setWebDir}
+            />
           </div>
           <div className="form-actions">
-            <Button type="submit" disabled={!changed || busy || root.trim() === ''}>
+            <Button type="submit" disabled={!changed || !valid || busy || root.trim() === ''}>
               Save
             </Button>
           </div>

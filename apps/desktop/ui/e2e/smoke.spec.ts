@@ -138,7 +138,7 @@ test('an update shows its notes first, then updates and clears its badge', async
   await expect(nav.getByRole('link', { name: /^Runtimes\W*1 update available$/ })).toBeVisible();
 
   await page
-    .getByRole('region', { name: 'PHP versions', exact: true })
+    .getByRole('region', { name: 'PHP 8.5', exact: true })
     .getByRole('button', { name: 'Update to 8.5.14' })
     .click();
   const php = page.getByRole('dialog', { name: 'Update to 8.5.14?' });
@@ -168,12 +168,12 @@ test('a php.ini value saves on the PHP page in two clicks', async ({ page }) => 
     'aria-selected',
     'true',
   );
-  // The chosen line's row is marked in the list above.
+  // The chosen line's tab is selected above its card.
   await expect(
     page
-      .getByRole('region', { name: 'PHP versions', exact: true })
-      .getByRole('link', { name: 'PHP 8.5' }),
-  ).toHaveAttribute('aria-current', 'true');
+      .getByRole('tablist', { name: 'PHP versions', exact: true })
+      .getByRole('tab', { name: 'PHP 8.5' }),
+  ).toHaveAttribute('aria-selected', 'true');
 
   const form = line.getByRole('form', { name: 'PHP 8.5 settings' });
   await form.getByRole('textbox', { name: /^Memory limit/ }).fill('512');
@@ -268,11 +268,12 @@ test('Add site opens the picker first and takes the folder to a running site', a
   await expect(progress.getByRole('button', { name: 'Open myapp.test' })).toBeVisible();
   await expect(page.getByRole('switch', { name: /CK Dev engine/ })).toBeChecked();
 
-  // The whole row leads to the site's page.
-  await page
-    .getByRole('region', { name: 'Your sites' })
-    .getByRole('link', { name: 'myapp.test' })
-    .click();
+  // The whole row leads to the site's page, and so does its Settings button.
+  const sites = page.getByRole('region', { name: 'Your sites' });
+  await sites.getByRole('link', { name: 'myapp.test', exact: true }).click();
+  await expect(page.getByRole('heading', { level: 1, name: 'myapp.test' })).toBeVisible();
+  await page.goto('/#/sites');
+  await sites.getByRole('link', { name: 'Settings for myapp.test' }).click();
   await expect(page.getByRole('heading', { level: 1, name: 'myapp.test' })).toBeVisible();
   await expect(page.getByText('All requests go to index.php.')).toBeVisible();
 });

@@ -254,7 +254,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::catalog::schema::{Arch, MAX_APP_ARTIFACT_BYTES, MAX_ARTIFACT_BYTES, Os};
+    use crate::catalog::schema::{Arch, MAX_APP_ARTIFACT_BYTES, MAX_ARTIFACT_BYTES, Os, Platform};
     use crate::catalog::trust::SIGNING_CONTEXT;
     use crate::catalog::trust::test_signing::{self, TestKey};
     use crate::paths::Profile;
@@ -485,13 +485,16 @@ mod tests {
                 p["app"] = app_entry();
                 p["app"]["artifacts"][0]["os"] = json!("freebsd");
             }),
-            ("two app packages for one platform", |p: &mut Value| {
-                p["app"] = app_entry();
-                p["app"]["artifacts"]
-                    .as_array_mut()
-                    .unwrap()
-                    .push(app_artifact("linux", "x86_64", "appimage"));
-            }),
+            (
+                "two app packages of one kind for one platform",
+                |p: &mut Value| {
+                    p["app"] = app_entry();
+                    p["app"]["artifacts"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(app_artifact("linux", "x86_64", "deb"));
+                },
+            ),
         ];
         for (case, break_rule) in cases {
             let mut payload = base.clone();
@@ -548,6 +551,8 @@ mod tests {
         artifacts.push(app_artifact("windows", "x86_64", "msi"));
         artifacts.push(app_artifact("macos", "aarch64", "dmg"));
         artifacts.push(app_artifact("linux", "aarch64", "appimage"));
+        // Another kind beside this app's own package on the same platform.
+        artifacts.push(app_artifact("linux", "x86_64", "appimage"));
         payload["app"] = app;
 
         let bytes = signed(&key, &serde_json::to_vec(&payload).unwrap());
@@ -563,12 +568,19 @@ mod tests {
             .iter()
             .map(|artifact| artifact.kind.as_str())
             .collect();
-        assert_eq!(kinds, ["deb", "msi", "dmg", "appimage"]);
+        assert_eq!(kinds, ["deb", "msi", "dmg", "appimage", "appimage"]);
+        // This app still picks its own deb beside the AppImage.
+        let linux = Platform {
+            os: Os::Linux,
+            arch: Arch::X86_64,
+        };
+        let package = crate::app_update::package_for(app, linux).unwrap();
+        assert_eq!(package.kind, "deb");
         // The cached copy reads back the same way.
         let catalog = cached(&paths, &trust).unwrap().unwrap();
         assert_eq!(catalog.sequence(), 5);
         assert!(catalog.runtimes()[0].notes.is_some());
-        assert_eq!(catalog.app().map(|app| app.artifacts.len()), Some(4));
+        assert_eq!(catalog.app().map(|app| app.artifacts.len()), Some(5));
 
         // A catalog without the entry has none.
         let six = php_catalog(&key, 6);

@@ -164,7 +164,7 @@ const STATES: State[] = [
       await expect(form.getByRole('textbox', { name: /^Site directory/ })).toHaveValue(
         '/mock-home/code/myapp',
       );
-      await expect(form).toContainText('Serves public');
+      await expect(form).toContainText('Running directory /public');
     },
   },
   {
@@ -173,7 +173,7 @@ const STATES: State[] = [
     setup: async (page) => {
       await page.goto('/#/sites?add');
       const form = page.getByRole('region', { name: 'Add a site' });
-      await expect(form).toContainText('Serves public');
+      await expect(form).toContainText('Running directory /public');
       await form.getByText('More options').click();
       await expect(form.getByLabel('Running directory')).toHaveValue('public');
     },

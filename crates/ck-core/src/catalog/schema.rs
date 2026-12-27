@@ -187,7 +187,7 @@ fn parse_version_part(text: &str) -> Option<u64> {
 /// - an `app` entry, when present, has a [`parse_app_version`] version,
 ///   notes that pass [`check_notes`], artifact URLs checked as above, sizes
 ///   of 1 byte to [`MAX_APP_ARTIFACT_BYTES`], and at most one artifact per
-///   OS and CPU, whatever its kind.
+///   OS, CPU and kind (a deb and an AppImage may share a platform).
 ///
 /// JSON that does not fit the types, or a broken rule, gives
 /// [`Error::CatalogInvalid`].
@@ -393,9 +393,9 @@ fn check_app(app: &App) -> Result<()> {
                 artifact.size
             )));
         }
-        if !seen.insert(platform) {
+        if !seen.insert((platform, artifact.kind.as_str())) {
             return Err(invalid(format!(
-                "the app entry {version} has more than one artifact for {platform}"
+                "the app entry {version} has more than one artifact of one kind for {platform}"
             )));
         }
     }

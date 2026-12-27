@@ -13,7 +13,7 @@ import {
   Switch,
   useToast,
 } from '../components';
-import { ExternalLink, Folder, Globe, Plus, RotateCw } from '../components/icons';
+import { ExternalLink, Folder, Globe, Plus, RotateCw, Settings } from '../components/icons';
 import { pageHref, siteHref } from '../nav';
 import {
   createFlow,
@@ -32,11 +32,12 @@ import {
   folderProblemText,
   phpChoices,
   phpLineOf,
-  runningDirChoices,
   slugFromFolder,
   slugProblem,
+  webDirProblem,
   type PhpChoice,
 } from '../state/siteForm';
+import { RunningDirField } from './RunningDirField';
 
 interface SitesPageProps {
   bridge: Bridge;
@@ -254,9 +255,14 @@ export function SitesPage({ bridge, addRequested, flowStore }: SitesPageProps) {
 
   const problem = slug.trim() === '' ? null : slugProblem(slug.trim());
   const canAdd =
-    root.trim() !== '' && slug.trim() !== '' && problem === null && line !== '' && !flowBusy;
+    root.trim() !== '' &&
+    slug.trim() !== '' &&
+    problem === null &&
+    webDirProblem(webDir) === null &&
+    line !== '' &&
+    !flowBusy;
   const moreSummary = [
-    webDir === '' ? 'Serves the site directory' : `Serves ${webDir}`,
+    `Running directory /${webDir}`,
     frontController ? 'all requests to index.php' : 'files as they are',
     https ? 'HTTPS on' : 'HTTP only',
   ].join(' · ');
@@ -379,21 +385,12 @@ export function SitesPage({ bridge, addRequested, flowStore }: SitesPageProps) {
                   More options <span className="site-more-summary">{moreSummary}</span>
                 </summary>
                 <div className="form-grid site-more-body">
-                  <label className="field">
-                    Running directory
-                    <select
-                      className="input"
-                      value={webDir}
-                      onChange={(event) => setWebDir(event.target.value)}
-                    >
-                      {runningDirChoices(detect?.subfolders ?? [], webDir).map((choice) => (
-                        <option key={choice.value} value={choice.value}>
-                          {choice.label}
-                        </option>
-                      ))}
-                    </select>
-                    <span className="field-hint">The folder the site serves, such as public.</span>
-                  </label>
+                  <RunningDirField
+                    value={webDir}
+                    subfolders={detect?.subfolders ?? null}
+                    hint="The folder the site serves, such as public."
+                    onChange={setWebDir}
+                  />
                   <label className="field field-check field-wide">
                     <input
                       type="checkbox"
@@ -453,6 +450,14 @@ export function SitesPage({ bridge, addRequested, flowStore }: SitesPageProps) {
                     {site.folder_missing && (
                       <StatusPill status="failed" label={folderProblemText(site)?.label} />
                     )}
+                    <a
+                      className="btn btn-secondary btn-sm"
+                      href={siteHref(site.slug)}
+                      aria-label={`Settings for ${site.domain}`}
+                    >
+                      <Settings size={14} aria-hidden="true" />
+                      Settings
+                    </a>
                     <Button
                       size="sm"
                       icon={ExternalLink}

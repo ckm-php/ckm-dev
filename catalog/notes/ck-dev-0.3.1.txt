@@ -1,0 +1,1 @@
+Easier site settings (a Settings button on each site), running directory as / or a custom path, and PHP versions as tabs.

@@ -2,9 +2,9 @@ import type { FolderReason, SiteDetect } from '../bridge';
 
 /**
  * The site forms' helpers: a site name from the chosen folder, the name
- * check, the running-directory choices and the PHP choices. The name rule mirrors
- * `ck_core::site::validate_slug`, which stays the authority: the window
- * only checks early so the user sees the problem before pressing Add.
+ * check, the running-directory choices and path rule, and the PHP choices. The name and
+ * running-directory rules mirror `ck_core::site`, which stays the authority: the window only
+ * checks early so the user sees the problem before saving.
  */
 
 const MAX_SLUG = 63;
@@ -113,10 +113,27 @@ export function runningDirChoices(
 ): RunningDirChoice[] {
   const values = [...subfolders];
   if (current !== '' && !values.includes(current)) values.push(current);
-  return [
-    { value: '', label: '(site directory itself)' },
-    ...values.map((value) => ({ value, label: value })),
-  ];
+  return ['', ...values].map((value) => ({ value, label: `/${value}` }));
+}
+
+/** A typed running directory as the store holds it: no outer `/`, so `/` is `''`. */
+export function toWebDir(typed: string): string {
+  return typed
+    .trim()
+    .replace(/^\//, '')
+    .replace(/(?<=.)\/$/, '');
+}
+
+/** Why the core would refuse a stored running directory, or null when it would not. */
+export function webDirProblem(webDir: string): string | null {
+  if (webDir === '') return null;
+  if (/\p{Cc}/u.test(webDir)) return 'The path holds a control character.';
+  if (webDir.includes('\\')) return 'Separate folders with /, not \\.';
+  if (webDir.includes('$')) return 'Nginx cannot serve a folder with $ in its name.';
+  if (webDir.split('/').some((part) => part === '' || part === '.' || part === '..')) {
+    return 'Name folders inside the site directory, without //, . or ..';
+  }
+  return null;
 }
 
 /** What the Add site form preselects from a detect: the suggested running directory and routing. */
