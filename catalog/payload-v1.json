@@ -1,7 +1,7 @@
 {
   "schema": 1,
-  "sequence": 10,
-  "expires": 1806019200,
+  "sequence": 11,
+  "expires": 1806105600,
   "runtimes": [
     {
       "name": "composer",
@@ -191,5 +191,19 @@
         }
       ]
     }
-  ]
+  ],
+  "app": {
+    "version": "0.3.0",
+    "notes": "CK Dev can now update itself: open About and click Update. New sidebar with PHP, Database, Mail and About pages, and a clearer Dashboard.",
+    "artifacts": [
+      {
+        "os": "linux",
+        "arch": "x86_64",
+        "url": "https://github.com/ckm-php/ckm-dev/releases/download/v0.3.0/ck-dev_0.3.0_amd64.deb",
+        "sha256": "1548cd1ce42a7f3e53b8c9288ba3d8f223137725986b3a936b582f8396b43520",
+        "size": 11698706,
+        "kind": "deb"
+      }
+    ]
+  }
 }
