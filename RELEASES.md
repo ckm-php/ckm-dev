@@ -1,3 +1,62 @@
 # Releases
 
 Every published release of CK Dev and its runtimes. `release.sh` rewrites this file in each catalog commit; do not edit it.
+
+Catalog sequence 13.
+
+## CK Dev
+
+| Version | Released | Status | Release |
+|---|---|---|---|
+| 1.00.000 | 2026-12-28 | offered in the app | [v1.0.0](https://github.com/ckm-php/ckm-dev/releases/tag/v1.0.0) |
+| 0.03.001 | 2026-12-27 | | [v0.3.1](https://github.com/ckm-php/ckm-dev/releases/tag/v0.3.1) |
+| 0.03.000 | 2026-12-27 | | [v0.3.0](https://github.com/ckm-php/ckm-dev/releases/tag/v0.3.0) |
+| 0.02.000 | 2026-12-26 | | [v0.2.0](https://github.com/ckm-php/ckm-dev/releases/tag/v0.2.0) |
+| 0.01.000 | 2026-12-11 | | [v0.1.0](https://github.com/ckm-php/ckm-dev/releases/tag/v0.1.0) |
+
+## PHP
+
+| Version | Released | Status | Release |
+|---|---|---|---|
+| 8.5.13-ck3 | 2026-12-26 | in the catalog | [php-8.5.13-ck3](https://github.com/ckm-php/ckm-dev/releases/tag/php-8.5.13-ck3) |
+| 8.5.13-ck2 | 2026-12-10 | in the catalog | [php-8.5.13-ck2](https://github.com/ckm-php/ckm-dev/releases/tag/php-8.5.13-ck2) |
+| 8.5.13-ck1 | 2026-11-28 | in the catalog | [php-8.5.13-ck1](https://github.com/ckm-php/ckm-dev/releases/tag/php-8.5.13-ck1) |
+| 8.5.12-ck1 | 2026-11-27 | not in the catalog | [php-8.5.12-ck1](https://github.com/ckm-php/ckm-dev/releases/tag/php-8.5.12-ck1) |
+| 7.4.33-ck1 | 2026-11-27 | not in the catalog | [php-7.4.33-ck1](https://github.com/ckm-php/ckm-dev/releases/tag/php-7.4.33-ck1) |
+
+## Nginx
+
+| Version | Released | Status | Release |
+|---|---|---|---|
+| 1.30.8-ck2 | 2026-12-07 | in the catalog | [nginx-1.30.8-ck2](https://github.com/ckm-php/ckm-dev/releases/tag/nginx-1.30.8-ck2) |
+| 1.30.8-ck1 | 2026-11-29 | in the catalog | [nginx-1.30.8-ck1](https://github.com/ckm-php/ckm-dev/releases/tag/nginx-1.30.8-ck1) |
+
+## MySQL
+
+| Version | Released | Status | Release |
+|---|---|---|---|
+| 8.4.13.1-ck1 | 2026-12-01 | in the catalog | [mysql-8.4.13.1-ck1](https://github.com/ckm-php/ckm-dev/releases/tag/mysql-8.4.13.1-ck1) |
+
+## Valkey
+
+| Version | Released | Status | Release |
+|---|---|---|---|
+| 9.2.2-ck1 | 2026-12-26 | in the catalog | [valkey-9.2.2-ck1](https://github.com/ckm-php/ckm-dev/releases/tag/valkey-9.2.2-ck1) |
+
+## Mailpit
+
+| Version | Released | Status | Release |
+|---|---|---|---|
+| 1.35.1-ck1 | 2026-12-26 | in the catalog | [mailpit-1.35.1-ck1](https://github.com/ckm-php/ckm-dev/releases/tag/mailpit-1.35.1-ck1) |
+
+## Composer
+
+| Version | Released | Status | Release |
+|---|---|---|---|
+| 2.11.4-ck1 | 2026-12-26 | in the catalog | [composer-2.11.4-ck1](https://github.com/ckm-php/ckm-dev/releases/tag/composer-2.11.4-ck1) |
+
+## phpMyAdmin
+
+| Version | Released | Status | Release |
+|---|---|---|---|
+| 5.2.3-ck1 | 2026-12-26 | in the catalog | [phpmyadmin-5.2.3-ck1](https://github.com/ckm-php/ckm-dev/releases/tag/phpmyadmin-5.2.3-ck1) |

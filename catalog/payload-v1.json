@@ -1,7 +1,7 @@
 {
   "schema": 1,
-  "sequence": 12,
-  "expires": 1806105600,
+  "sequence": 13,
+  "expires": 1806192000,
   "runtimes": [
     {
       "name": "composer",
@@ -193,15 +193,15 @@
     }
   ],
   "app": {
-    "version": "0.3.1",
-    "notes": "Easier site settings (a Settings button on each site), running directory as / or a custom path, and PHP versions as tabs.",
+    "version": "1.0.0",
+    "notes": "CK Dev 1.00.000: a Check for updates button in About, Open terminal in your default terminal (with a choice in Settings), php and composer without typing ck (in the site terminal, and an optional switch for ~/.local/bin), and support for the new dated runtime versions.",
     "artifacts": [
       {
         "os": "linux",
         "arch": "x86_64",
-        "url": "https://github.com/ckm-php/ckm-dev/releases/download/v0.3.1/ck-dev_0.3.1_amd64.deb",
-        "sha256": "53b48e7ca6d99c929f67de77667498f7c6e56430c1e57fb8f53a8f85478addaf",
-        "size": 11699624,
+        "url": "https://github.com/ckm-php/ckm-dev/releases/download/v1.0.0/ck-dev_1.0.0_amd64.deb",
+        "sha256": "ab8795a04538212b03942edc8024d4b0bbdc5c8797748586baa84b3a8dad408d",
+        "size": 11794924,
         "kind": "deb"
       }
     ]
