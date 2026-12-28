@@ -18,7 +18,7 @@ const row = (name: string, version: string, installed = false, selected = false)
     name,
     version,
     upstream: match?.[1] ?? version,
-    build: match ? Number(match[2]) : null,
+    build: match?.[2] ?? null,
     license: 'MIT',
     notes: null,
     installed,
@@ -43,7 +43,7 @@ const updates: CatalogUpdate[] = [
     newest: '1.30.8-ck2',
     newest_installed: false,
     kind: 'rebuild',
-    changes: [{ version: '1.30.8-ck2', upstream: '1.30.8', build: 2, notes: null }],
+    changes: [{ version: '1.30.8-ck2', upstream: '1.30.8', build: '2', notes: null }],
   },
   {
     name: 'php',
@@ -51,7 +51,7 @@ const updates: CatalogUpdate[] = [
     newest: '8.5.14-ck1',
     newest_installed: false,
     kind: 'upstream',
-    changes: [{ version: '8.5.14-ck1', upstream: '8.5.14', build: 1, notes: 'Fixes.' }],
+    changes: [{ version: '8.5.14-ck1', upstream: '8.5.14', build: '1', notes: 'Fixes.' }],
   },
 ];
 

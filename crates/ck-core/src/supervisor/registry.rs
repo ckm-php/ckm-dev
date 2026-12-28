@@ -24,6 +24,7 @@ use crate::runtime;
 use crate::service::adapters;
 use crate::service::spec::{ServiceId, ServiceSpec, StopSignal};
 use crate::site;
+use crate::version::Build;
 
 /// `state/dev-services.json`.
 ///
@@ -305,20 +306,22 @@ pub(crate) fn newest<'a>(
 }
 
 /// The rank of one version folder name among its siblings: its dotted
-/// numbers and `-ck<N>` build revision when it has the shape the builds
-/// ship (D24), and nothing when it does not, so any other folder name
-/// sorts below every shaped one. Ties break by the name itself in
-/// [`newest`].
-fn version_rank(version: &str) -> Option<(Vec<u64>, u64)> {
-    let (numbers, revision) = match version.split_once('-') {
-        Some((numbers, suffix)) => (numbers, suffix.strip_prefix("ck")?.parse().ok()?),
-        None => (version, 0),
+/// numbers, read laxly (any count, leading zeros allowed), then the build
+/// part as [`Build`] orders it, so it agrees with [`PatchVersion`] on which
+/// build is newest; nothing for any other name, which sorts below every
+/// shaped one. Ties break by the name itself in [`newest`].
+///
+/// [`PatchVersion`]: crate::version::PatchVersion
+fn version_rank(version: &str) -> Option<(Vec<u64>, Build)> {
+    let (numbers, build) = match version.split_once('-') {
+        Some((numbers, suffix)) => (numbers, Build::parse_suffix(suffix)?),
+        None => (version, Build::None),
     };
     let mut rank = Vec::new();
     for number in numbers.split('.') {
         rank.push(number.parse().ok()?);
     }
-    Some((rank, revision))
+    Some((rank, build))
 }
 
 /// The loader exists only in debug builds, so a release binary cannot read
@@ -632,11 +635,28 @@ mod tests {
         assert!(version_rank("8.5.13") < version_rank("8.5.13-ck1"));
         assert!(version_rank("8.5.13-ck1") < version_rank("8.5.13-ck2"));
         assert!(version_rank("8.5.13-ck2") < version_rank("8.5.14"));
+        // A dated build ranks above every `-ck<N>` of the same version,
+        // below the next.
+        assert!(version_rank("8.5.13-ck9") < version_rank("8.5.13-20261227-01"));
+        assert!(version_rank("8.5.13-20261227-01") < version_rank("8.5.13-20261227-02"));
+        assert!(version_rank("8.5.13-20261227-02") < version_rank("8.5.14"));
         // A name outside the shape sorts below every shaped one; equal
         // ranks break by name in `newest`.
         assert!(version_rank("snapshot") < version_rank("0.0"));
         assert_eq!(version_rank("1.0"), version_rank("1.00"));
-        for other in ["snapshot", "8.5.13-x1", "8.5.13-ck", "8..5", ""] {
+        // The build part has one spelling, as `PatchVersion` reads it.
+        for other in [
+            "snapshot",
+            "8.5.13-x1",
+            "8.5.13-ck",
+            "8.5.13-ck0",
+            "8.5.13-ck01",
+            "8.5.13-ck+1",
+            "8.5.13-20261327-01",
+            "8.5.13-20261227-1",
+            "8..5",
+            "",
+        ] {
             assert_eq!(version_rank(other), None, "{other}");
         }
     }

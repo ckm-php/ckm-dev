@@ -18,16 +18,16 @@
 PHP_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 
 # t_version <line>: the version the release plan expects for <line>, from the
-# real lock pin and the line's build_revision, so a revision bump needs no edit.
+# real lock pin and the line's build, so a new build needs no edit.
 t_version() {
-  local catalog="$PHP_DIR/../../catalog" pin rev
+  local catalog="$PHP_DIR/../../catalog" pin build
   pin=$(jq -r --arg l "$1." '[.entries[] | select(.name == "php" and (.version | startswith($l))) | .version] | .[0] // empty' "$catalog/sources.lock.json")
-  rev=$(jq -r --arg l "$1" '.lines[] | select(.line == $l) | .build_revision' "$catalog/php-lines.json")
-  if [ -z "$pin" ] || [ -z "$rev" ]; then
+  build=$(jq -r --arg l "$1" '.lines[] | select(.line == $l) | .build // empty' "$catalog/php-lines.json")
+  if [ -z "$pin" ] || [ -z "$build" ]; then
     echo "release-check-selftest: no version for $1" >&2
     exit 1
   fi
-  printf '%s-ck%s\n' "$pin" "$rev"
+  printf '%s-%s\n' "$pin" "$build"
 }
 T_V74=$(t_version 7.4)
 T_V82=$(t_version 8.2)

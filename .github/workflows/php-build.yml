@@ -142,6 +142,11 @@ jobs:
           done
           exit "$status"
 
+      # The release version patterns against the shared fixture, and no
+      # copy of them outside build/php/lib/version.sh.
+      - name: Version self-test
+        run: bash build/php/tests/version-selftest.sh
+
       # The pinned fetch with a stub curl and ck-release; no network.
       - name: Fetch self-test
         run: bash build/php/tests/fetch-selftest.sh

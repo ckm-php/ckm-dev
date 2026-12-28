@@ -26,7 +26,7 @@ CK_PHP_SH_LOADED=1
 CK_PHP_LINE=
 CK_PHP_VERSION=
 CK_PHP_RELEASE=
-CK_PHP_REVISION=
+CK_PHP_BUILD=
 CK_PHP_STACK=
 CK_PHP_LICENSE=
 CK_PHP_BUILTIN=
@@ -61,14 +61,14 @@ ck_php_line_load() {
   ck_check_line "$line"
   info=$(ck_release lock line "$line") || ck_die "ck-release lock line $line failed"
   [ -n "$info" ] || ck_die "ck-release lock line $line printed nothing"
-  CK_PHP_LINE='' CK_PHP_VERSION='' CK_PHP_RELEASE='' CK_PHP_REVISION='' CK_PHP_STACK=''
+  CK_PHP_LINE='' CK_PHP_VERSION='' CK_PHP_RELEASE='' CK_PHP_BUILD='' CK_PHP_STACK=''
   CK_PHP_LICENSE='' CK_PHP_BUILTIN='' CK_PHP_DEFAULT='' CK_PHP_OPTIONAL=''
   while IFS=$'\t' read -r key value; do
     case "$key" in
       line) CK_PHP_LINE=$value ;;
       php) CK_PHP_VERSION=$value ;;
       version) CK_PHP_RELEASE=$value ;;
-      revision) CK_PHP_REVISION=$value ;;
+      build) CK_PHP_BUILD=$value ;;
       stack) CK_PHP_STACK=$value ;;
       license) CK_PHP_LICENSE=$value ;;
       builtin) CK_PHP_BUILTIN=$value ;;
@@ -82,8 +82,9 @@ ck_php_line_load() {
     "$line".*) ;;
     *) ck_die "lock line $line: the php pin $CK_PHP_VERSION is not in the line" ;;
   esac
-  [ "$CK_PHP_RELEASE" = "$CK_PHP_VERSION-ck$CK_PHP_REVISION" ] ||
+  [ "$CK_PHP_RELEASE" = "$CK_PHP_VERSION-$CK_PHP_BUILD" ] ||
     ck_die "lock line $line: unexpected version $CK_PHP_RELEASE"
+  ck_check_release_version 3 "$CK_PHP_RELEASE" PHP
   ck_check_stack "$CK_PHP_STACK"
   [ -n "$CK_PHP_LICENSE" ] || ck_die "lock line $line: no licence"
   [ -n "$CK_PHP_BUILTIN" ] || ck_die "lock line $line: no built-in extensions"

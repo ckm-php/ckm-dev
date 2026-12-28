@@ -25,24 +25,26 @@ use super::{Catalog, cached, check_expiry, refresh};
 use crate::app_update::{self, AppUpdate};
 use crate::catalog::schema::{Platform, RuntimeName, RuntimeVersion};
 use crate::catalog::trust::Trust;
-use crate::config::PatchVersion;
 use crate::download::transport::Transport;
 use crate::error::Result;
 use crate::install::InstalledRuntime;
 use crate::paths::Paths;
 use crate::runtime;
+use crate::version::PatchVersion;
 
 /// One catalog version the picker shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AvailableRuntime {
     pub name: RuntimeName,
     pub version: RuntimeVersion,
-    /// The version without our build revision, the one the window shows:
-    /// "8.5.13" for `8.5.13-ck2`. The whole version when it has no such
-    /// shape.
+    /// The version without our build part, the one the window shows:
+    /// "8.5.13" for `8.5.13-ck2` or `8.5.13-20261227-01`. The whole version
+    /// when it has no such shape.
     pub upstream: String,
-    /// The N of `-ck<N>`; `None` when the version has none.
-    pub build: Option<u32>,
+    /// The build's label ([`crate::version::Build::label`]): "2" for
+    /// `-ck2`, "2026-12-27" or "2026-12-27 #2" for a dated build; `None`
+    /// without one.
+    pub build: Option<String>,
     /// The SPDX expression shown beside the row.
     pub license: String,
     /// The release notes the catalog carries for this version.
@@ -79,7 +81,8 @@ pub struct Update {
 pub enum UpdateKind {
     /// A newer upstream version ("8.5.12" to "8.5.13").
     Upstream,
-    /// The same upstream version, rebuilt (`-ck1` to `-ck2`).
+    /// The same upstream version, rebuilt (`-ck1` to `-ck2`, or `-ck3` to
+    /// a dated build).
     Rebuild,
 }
 
@@ -99,7 +102,10 @@ pub struct Change {
     /// As [`AvailableRuntime::upstream`].
     pub upstream: String,
     /// As [`AvailableRuntime::build`].
-    pub build: Option<u32>,
+    pub build: Option<String>,
+    /// The same upstream version as the step below it: the next older
+    /// change, or the installed version for the oldest change.
+    pub rebuild: bool,
     pub notes: Option<String>,
 }
 
@@ -245,17 +251,17 @@ pub(crate) fn newest(catalog: &Catalog, name: &RuntimeName) -> Option<RuntimeVer
         .map(|entry| entry.version)
 }
 
-/// A version's upstream part and build number; the whole version and no
+/// A version's upstream part and build label; the whole version and no
 /// build when it is not in the shape our builds use.
-fn split(version: &RuntimeVersion) -> (String, Option<u32>) {
+fn split(version: &RuntimeVersion) -> (String, Option<String>) {
     match PatchVersion::parse(version.as_str()) {
-        Some(parsed) => (parsed.upstream(), parsed.revision()),
+        Some(parsed) => (parsed.upstream(), parsed.build().label()),
         None => (version.as_str().to_owned(), None),
     }
 }
 
-/// Newest first: dotted versions and their `-ck<N>` revision compare as
-/// numbers; anything else sorts after them, by text.
+/// Newest first: dotted versions and their build part compare as
+/// [`PatchVersion`] orders them; anything else sorts after them, by text.
 fn newest_first(a: &RuntimeVersion, b: &RuntimeVersion) -> Ordering {
     match (
         PatchVersion::parse(a.as_str()),
@@ -295,39 +301,45 @@ fn updates_of(installed: &[(InstalledRuntime, bool)], entries: &[Entry]) -> Vec<
         };
         // `entries` is newest first per name, so the first change is the
         // newest.
-        let changes: Vec<(PatchVersion, Change)> = entries
+        let allowed: Vec<(PatchVersion, &Entry)> = entries
             .iter()
             .filter(|entry| entry.name == runtime.name)
             .filter_map(|entry| {
                 let candidate = PatchVersion::parse(entry.version.as_str())?;
-                if !runtime::update_allowed(runtime.name.as_str(), &current, &candidate) {
-                    return None;
-                }
-                let change = Change {
-                    version: entry.version.clone(),
-                    upstream: candidate.upstream(),
-                    build: candidate.revision(),
-                    notes: entry.notes.clone(),
-                };
-                Some((candidate, change))
+                runtime::update_allowed(runtime.name.as_str(), &current, &candidate)
+                    .then_some((candidate, entry))
             })
             .collect();
-        let Some((newest_parsed, newest)) = changes.first() else {
+        let Some((newest_parsed, newest_entry)) = allowed.first() else {
             continue;
         };
-        let kind = if newest_parsed.upstream() == current.upstream() {
+        let kind = if newest_parsed.same_upstream(&current) {
             UpdateKind::Rebuild
         } else {
             UpdateKind::Upstream
         };
-        let newest = newest.version.clone();
+        let changes = allowed
+            .iter()
+            .enumerate()
+            .map(|(index, (candidate, entry))| {
+                let below = allowed.get(index + 1).map_or(&current, |(older, _)| older);
+                Change {
+                    version: entry.version.clone(),
+                    upstream: candidate.upstream(),
+                    build: candidate.build().label(),
+                    rebuild: candidate.same_upstream(below),
+                    notes: entry.notes.clone(),
+                }
+            })
+            .collect();
+        let newest = newest_entry.version.clone();
         updates.push(Update {
             newest_installed: on_disk.contains(&(runtime.name.as_str(), newest.as_str())),
             name: runtime.name.clone(),
             installed: runtime.version.clone(),
             newest,
             kind,
-            changes: changes.into_iter().map(|(_, change)| change).collect(),
+            changes,
         });
     }
     updates
@@ -374,11 +386,18 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn change(text: &str, upstream: &str, build: u32, notes: Option<&str>) -> Change {
+    fn change(
+        text: &str,
+        upstream: &str,
+        build: &str,
+        rebuild: bool,
+        notes: Option<&str>,
+    ) -> Change {
         Change {
             version: version(text),
             upstream: upstream.to_owned(),
-            build: Some(build),
+            build: Some(build.to_owned()),
+            rebuild,
             notes: notes.map(str::to_owned),
         }
     }
@@ -555,7 +574,7 @@ mod tests {
         // The window shows the upstream version and the build apart.
         let newest_php = row("php", "8.5.13-ck1");
         assert_eq!(newest_php.upstream, "8.5.13");
-        assert_eq!(newest_php.build, Some(1));
+        assert_eq!(newest_php.build.as_deref(), Some("1"));
         assert_eq!(newest_php.notes.as_deref(), Some("PHP 8.5.13."));
         assert_eq!(row("php", "8.5.12-ck1").notes, None);
 
@@ -568,7 +587,13 @@ mod tests {
                     newest: version("1.30.8-ck2"),
                     newest_installed: false,
                     kind: UpdateKind::Rebuild,
-                    changes: vec![change("1.30.8-ck2", "1.30.8", 2, Some("Adds HTTPS."))],
+                    changes: vec![change(
+                        "1.30.8-ck2",
+                        "1.30.8",
+                        "2",
+                        true,
+                        Some("Adds HTTPS.")
+                    )],
                 },
                 Update {
                     name: name("php"),
@@ -577,11 +602,12 @@ mod tests {
                     newest_installed: false,
                     kind: UpdateKind::Upstream,
                     changes: vec![
-                        change("8.5.13-ck1", "8.5.13", 1, Some("PHP 8.5.13.")),
+                        change("8.5.13-ck1", "8.5.13", "1", false, Some("PHP 8.5.13.")),
                         change(
                             "8.5.12-ck2",
                             "8.5.12",
-                            2,
+                            "2",
+                            true,
                             Some("Rebuilt against zlib 1.3.2.")
                         ),
                     ],
@@ -659,7 +685,7 @@ mod tests {
                     newest: version("2.11.4-ck1"),
                     newest_installed: false,
                     kind: UpdateKind::Upstream,
-                    changes: vec![change("2.11.4-ck1", "2.11.4", 1, None)],
+                    changes: vec![change("2.11.4-ck1", "2.11.4", "1", false, None)],
                 },
                 Update {
                     name: name("mailpit"),
@@ -667,7 +693,7 @@ mod tests {
                     newest: version("1.36.0-ck1"),
                     newest_installed: false,
                     kind: UpdateKind::Upstream,
-                    changes: vec![change("1.36.0-ck1", "1.36.0", 1, None)],
+                    changes: vec![change("1.36.0-ck1", "1.36.0", "1", false, None)],
                 },
                 Update {
                     name: name("mysql"),
@@ -676,7 +702,7 @@ mod tests {
                     newest_installed: false,
                     kind: UpdateKind::Upstream,
                     // The next line is never a change of this one.
-                    changes: vec![change("8.4.14-ck1", "8.4.14", 1, None)],
+                    changes: vec![change("8.4.14-ck1", "8.4.14", "1", false, None)],
                 },
                 Update {
                     name: name("phpmyadmin"),
@@ -684,7 +710,7 @@ mod tests {
                     newest: version("6.0.0-ck1"),
                     newest_installed: false,
                     kind: UpdateKind::Upstream,
-                    changes: vec![change("6.0.0-ck1", "6.0.0", 1, None)],
+                    changes: vec![change("6.0.0-ck1", "6.0.0", "1", false, None)],
                 },
                 Update {
                     name: name("valkey"),
@@ -692,7 +718,7 @@ mod tests {
                     newest: version("9.2.3-ck1"),
                     newest_installed: false,
                     kind: UpdateKind::Upstream,
-                    changes: vec![change("9.2.3-ck1", "9.2.3", 1, None)],
+                    changes: vec![change("9.2.3-ck1", "9.2.3", "1", false, None)],
                 },
             ]
         );
@@ -757,6 +783,96 @@ mod tests {
         // No entry at all.
         let fixture = Fixture::new(json!([runtime_for(here, "php", "8.5.13-ck1", b"php")]));
         assert_eq!(fixture.listing(NOW).app, None);
+    }
+
+    // A catalog with a dated build is accepted (an app at 0.3.x accepts it
+    // too and skips the row), it keeps the app's own update offer, and the
+    // dated build is a rebuild of the same upstream `-ck<N>`, never the
+    // other way.
+    #[cfg(unix)]
+    #[test]
+    fn a_dated_build_is_a_rebuild_of_ck_builds_and_never_the_reverse() {
+        let here = Platform::current().expect("a v1 computer");
+        let mut payload: Value = serde_json::from_slice(&test_signing::payload(
+            1,
+            EXPIRES,
+            json!([
+                runtime_for(here, "php", "8.5.13-ck2", b"ck2"),
+                runtime_for(here, "php", "8.5.13-ck3", b"ck3"),
+                runtime_for(here, "php", "8.5.13-20261227-01", b"dated"),
+                runtime_for(here, "php", "8.5.13-20261227-02", b"dated 2"),
+            ]),
+        ))
+        .unwrap();
+        payload["app"] = json!({
+            "version": "999.0.0",
+            "notes": "Dated builds.",
+            "artifacts": [{
+                "os": "linux",
+                "arch": "x86_64",
+                "url": URL,
+                "sha256": test_signing::sha256_hex(b"deb"),
+                "size": 3,
+                "kind": "deb",
+            }],
+        });
+        let fixture = Fixture::signed(serde_json::to_vec(&payload).unwrap());
+        fixture.install_folder("php", "8.5.13-ck3");
+
+        let listing = fixture.listing(NOW);
+        let rows: Vec<(&str, Option<&str>)> = listing
+            .runtimes
+            .iter()
+            .map(|row| (row.version.as_str(), row.build.as_deref()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("8.5.13-20261227-02", Some("2026-12-27 #2")),
+                ("8.5.13-20261227-01", Some("2026-12-27")),
+                ("8.5.13-ck3", Some("3")),
+                ("8.5.13-ck2", Some("2")),
+            ]
+        );
+        assert_eq!(
+            listing.updates,
+            [Update {
+                name: name("php"),
+                installed: version("8.5.13-ck3"),
+                newest: version("8.5.13-20261227-02"),
+                newest_installed: false,
+                kind: UpdateKind::Rebuild,
+                changes: vec![
+                    change("8.5.13-20261227-02", "8.5.13", "2026-12-27 #2", true, None),
+                    change("8.5.13-20261227-01", "8.5.13", "2026-12-27", true, None),
+                ],
+            }]
+        );
+        let has_package = here.os == Os::Linux && here.arch == Arch::X86_64;
+        assert_eq!(
+            listing.app.map(|app| app.version),
+            has_package.then(|| "999.0.0".to_owned())
+        );
+
+        // Installed dated: a later `-ck<N>` of the same version is older.
+        let fixture = Fixture::new(json!([
+            runtime_for(here, "php", "8.5.13-20261227-01", b"dated"),
+            runtime_for(here, "php", "8.5.13-ck4", b"ck4"),
+        ]));
+        fixture.install_folder("php", "8.5.13-20261227-01");
+        assert!(fixture.listing(NOW).updates.is_empty());
+
+        // The first dated build of a new upstream version is no rebuild.
+        let fixture = Fixture::new(json!([runtime_for(
+            here,
+            "php",
+            "8.5.14-20270110-01",
+            b"dated"
+        ),]));
+        fixture.install_folder("php", "8.5.13-ck3");
+        let updates = fixture.listing(NOW).updates;
+        assert_eq!(updates[0].kind, UpdateKind::Upstream);
+        assert!(!updates[0].changes[0].rebuild);
     }
 
     #[test]

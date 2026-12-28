@@ -37,7 +37,7 @@ CK Dev for Linux x86_64 (Ubuntu 24.04 and other Debian-based systems).
 
 ## Uninstall
 
-1. In the window, open **About → Remove CK Dev from this computer** (0.1.0 and 0.2.0: under Settings) (or run `ck uninstall --all` in a terminal; add `--purge-data` to delete the data folder as well). This stops your engine, takes the CA out of your browsers' stores and removes the start-at-login entry. It deletes the data folder only if you choose to; that folder holds your databases and installed runtimes. Your site folders are never touched.
+1. In the window, open **About → Remove CK Dev from this computer** (0.1.0 and 0.2.0: under Settings) (or run `ck uninstall --all` in a terminal; add `--purge-data` to delete the data folder as well). This stops your engine, takes the CA out of your browsers' stores and removes the start-at-login entry and CK Dev's `php` and `composer` commands. It deletes the data folder only if you choose to; that folder holds your databases and installed runtimes. Your site folders are never touched.
 2. Run `sudo apt remove ck-dev`. This stops every user's engine, removes the CA from the system store, and removes the `.test` block from `/etc/hosts`.
 3. Optionally, run `sudo apt purge ck-dev`.
 
@@ -60,7 +60,7 @@ App releases are tagged `v<version>` (plain semver, Q1). One command releases th
    - makes one commit, `App version <x.y.z>` (`Cargo.toml`, `Cargo.lock`, `MIN_SEQUENCE`), and pushes it;
    - waits for CI, dispatches Desktop build with `release=true`, and checks the draft it makes;
    - waits for you to publish, checking the draft again while it waits (Ctrl+C pauses; the same command resumes);
-   - checks the published release, adds the signed `app` entry to the catalog, signs, uploads, runs Catalog check, and commits and pushes the two catalog files.
+   - checks the published release, adds the signed `app` entry to the catalog, signs, uploads, runs Catalog check, and commits and pushes the two catalog files and `RELEASES.md`.
 
    `./release.sh desktop` alone is the test mode (`release=false`: build and install test only), and `./release.sh status` shows where the job is.
 

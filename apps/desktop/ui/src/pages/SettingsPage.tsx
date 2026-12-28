@@ -5,6 +5,7 @@ import type {
   Settings as StoredSettings,
   SettingsInfo,
   StatusInfo,
+  TerminalChoices,
   Theme,
 } from '../bridge';
 import {
@@ -27,6 +28,7 @@ import { applyTheme } from '../state/theme';
 import { useLogFollow } from '../state/useLogFollow';
 import type { StatusState } from '../state/useStatus';
 import { RepairCard } from './RepairCard';
+import { ShimsSwitch } from './ShimsSwitch';
 
 export interface SettingsPageProps {
   bridge: Bridge;
@@ -64,7 +66,8 @@ function portLine(port: PortInfo): string {
 }
 
 /**
- * General (start at login, bring services back at login, close to tray and the theme), the ports,
+ * General (start at login, bring services back at login, close to tray and the theme), the command
+ * line (terminal, `php` and `composer`), the ports,
  * the data folder, the engine with its log, and the hosts file and local CA (System integration).
  */
 export function SettingsPage({ bridge, status, run, busy }: SettingsPageProps) {
@@ -74,6 +77,7 @@ export function SettingsPage({ bridge, status, run, busy }: SettingsPageProps) {
   const [saving, setSaving] = useState(false);
   const [ports, setPorts] = useState<PortInfo[] | null>(null);
   const [dataFolder, setDataFolder] = useState<string | null>(null);
+  const [terminals, setTerminals] = useState<TerminalChoices | null>(null);
   const portsRequest = useRef(0);
 
   const fail = useCallback(
@@ -95,6 +99,20 @@ export function SettingsPage({ bridge, status, run, busy }: SettingsPageProps) {
       active = false;
     };
   }, [bridge]);
+
+  // The command line settings exist where start at login does (Linux only this round).
+  const commandLine = info?.start_at_login_supported ?? false;
+  useEffect(() => {
+    if (!commandLine) return;
+    let active = true;
+    bridge.terminalChoices().then(
+      (next) => active && setTerminals(next),
+      (reason: unknown) => active && setError(mapError(reason)),
+    );
+    return () => {
+      active = false;
+    };
+  }, [bridge, commandLine]);
 
   const checkPorts = useCallback(() => {
     const request = ++portsRequest.current;
@@ -132,6 +150,19 @@ export function SettingsPage({ bridge, status, run, busy }: SettingsPageProps) {
 
   const openFolder = () => {
     bridge.openDataFolder().catch(fail);
+  };
+
+  const chooseTerminal = (id: string) => {
+    setSaving(true);
+    bridge
+      .setTerminal(id)
+      .then(async (next) => {
+        setTerminals(next);
+        // The settings hold the choice too: read them again, so a later save keeps it.
+        setInfo(await bridge.settings());
+      })
+      .catch(fail)
+      .finally(() => setSaving(false));
   };
 
   const stored = info?.settings;
@@ -173,8 +204,8 @@ export function SettingsPage({ bridge, status, run, busy }: SettingsPageProps) {
             disabled={!stored || saving}
             onChange={(on) => stored && save({ ...stored, close_to_tray: on })}
           />
-          <div className="settings-theme">
-            <span className="settings-theme-label">Theme</span>
+          <div className="settings-choice">
+            <span className="settings-choice-label">Theme</span>
             <Tabs
               label="Theme"
               options={THEMES}
@@ -184,6 +215,32 @@ export function SettingsPage({ bridge, status, run, busy }: SettingsPageProps) {
           </div>
         </div>
       </Card>
+
+      {commandLine && (
+        <Card title="Command line" aria-label="Command line">
+          <div className="settings-switches">
+            <label className="settings-choice">
+              <span className="settings-choice-label">Terminal</span>
+              <select
+                className="input"
+                value={terminals?.selected ?? 'system'}
+                disabled={!terminals || saving}
+                onChange={(event) => chooseTerminal(event.target.value)}
+              >
+                {terminals && !terminals.choices.some((c) => c.id === terminals.selected) && (
+                  <option value={terminals.selected}>{terminals.selected} (not found)</option>
+                )}
+                {terminals?.choices.map((choice) => (
+                  <option key={choice.id} value={choice.id}>
+                    {choice.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <ShimsSwitch bridge={bridge} />
+          </div>
+        </Card>
+      )}
 
       <Card
         title="Ports"

@@ -1,0 +1,1 @@
+CK Dev 1.00.000: a Check for updates button in About, Open terminal in your default terminal (with a choice in Settings), php and composer without typing ck (in the site terminal, and an optional switch for ~/.local/bin), and support for the new dated runtime versions.

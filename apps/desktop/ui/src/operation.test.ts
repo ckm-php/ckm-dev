@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'vitest';
-import { catalogAgeText, formatElapsed, operationLabel } from './operation';
+import { catalogAgeText, compareVersions, formatElapsed, operationLabel } from './operation';
 
 describe('operationLabel', () => {
   test('names the action and its exact target', () => {
@@ -33,5 +33,21 @@ describe('the catalog wording', () => {
     expect(catalogAgeText(60)).toBe('1 minute old');
     expect(catalogAgeText(125)).toBe('2 minutes old');
     expect(catalogAgeText(7200)).toBe('2 hours old');
+  });
+});
+
+describe('compareVersions', () => {
+  test('orders upstream first, then no tag, `ck` builds and dated builds', () => {
+    const ascending = [
+      '8.5.13',
+      '8.5.13-ck2',
+      '8.5.13-ck12',
+      '8.5.13-20260101-01',
+      '8.5.13-20260101-02',
+      '8.5.13-20261227-01',
+      '8.5.14-ck1',
+      '8.10.0-ck1',
+    ];
+    expect([...ascending].reverse().sort(compareVersions)).toEqual(ascending);
   });
 });

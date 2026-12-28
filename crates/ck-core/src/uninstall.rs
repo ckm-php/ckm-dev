@@ -2,7 +2,8 @@
 //!
 //! - **User level** ([`user_cleanup`], "Remove CK Dev from this computer"
 //!   and `ck uninstall --all`): stops the engine, takes the CA out of the
-//!   user's own stores, removes the autostart entry and, with `purge`,
+//!   user's own stores, removes the autostart entry and our `php` and
+//!   `composer` shims (`~/.local/bin` and the session folder) and, with `purge`,
 //!   deletes the data folder `Paths` names (only a real, private folder,
 //!   never a link, and only after the engine stopped; site folders are never
 //!   touched). No prompt.
@@ -23,7 +24,11 @@ use crate::paths::Paths;
 
 /// The executables the deb installs; only a supervisor run by one of them
 /// is stopped at package removal.
-pub const PACKAGED_PROGRAMS: [&str; 2] = ["/usr/bin/ck-desktop", "/usr/bin/ck"];
+pub const PACKAGED_PROGRAMS: [&str; 2] = ["/usr/bin/ck-desktop", PACKAGED_CK];
+
+/// The packaged `ck`, which the `php` and `composer` shims call by this
+/// absolute path.
+pub const PACKAGED_CK: &str = "/usr/bin/ck";
 
 /// Whether this OS has the cleanup (D26).
 pub const SUPPORTED: bool = cfg!(target_os = "linux");
@@ -45,6 +50,9 @@ pub struct UserCleanup {
     /// An engine was running and stopped.
     pub engine_stopped: bool,
     pub autostart_removed: bool,
+    /// One of our `php` or `composer` shims, or the session folder, was
+    /// removed.
+    pub shims_removed: bool,
     pub data_removed: bool,
     /// Each step that could not finish ("<store>: <reason>"); the others
     /// still ran.
@@ -125,7 +133,7 @@ mod imp {
     use crate::paths::Paths;
     use crate::service::identity::{self, IdentityCheck};
     use crate::service::record;
-    use crate::{autostart, client, hosts, layout, site, trust};
+    use crate::{autostart, client, hosts, layout, shims, site, trust};
 
     /// How often the wait looks again.
     const POLL: Duration = Duration::from_millis(250);
@@ -150,6 +158,12 @@ mod imp {
         match autostart::disable(paths) {
             Ok(removed) => done.autostart_removed = removed,
             Err(error) => done.problems.push(format!("start at login: {error}")),
+        }
+        match shims::remove_all(paths) {
+            Ok(removed) => done.shims_removed = removed,
+            Err(error) => done
+                .problems
+                .push(format!("php and composer commands: {error}")),
         }
         if purge {
             if engine.is_err() {

@@ -76,13 +76,13 @@ lib/<soname>             bundled libraries, under their soname, no symlinks
 etc/php.ini-development  etc/php.ini-production  etc/ssl/cert.pem
 licenses/<component>/    the licence and notice of PHP and of each library;
                          licenses/php/ also holds README.REDIST.BINS
-ck-runtime.json          version, line, build revision, OS, CPU, thread safety,
+ck-runtime.json          version, line, build, OS, CPU, thread safety,
                          module API, extension classes, each library's version
                          and SHA256, each out-of-tree extension's source,
                          baseline, toolchain, runner image
 ```
 
-- **Version:** `<php version>-ck<build revision>`, such as `8.5.12-ck1`. A rebuild of the same PHP raises the revision. A version folder is never overwritten.
+- **Version:** `<php version>-<build>`, where `build` is the line's string in `catalog/php-lines.json`: `ck<N>` (`8.5.12-ck1`) or a date and a number, `YYYYMMDD-NN` (UTC; `8.5.13-20261228-01`). A rebuild of the same PHP takes a new dated build. A version folder is never overwritten.
 - **Thread safety:** NTS only.
 - **Linux:** `DT_RPATH` is `$ORIGIN/../lib` for `bin/` and `ext/`, and `$ORIGIN` for `lib/`. The only system libraries allowed are the glibc family, `libstdc++.so.6` and `libgcc_s.so.1`. PHP's bundled crypt is forced, so `libcrypt.so.1` is never linked.
 - **macOS:** `@rpath` install names with `@loader_path/../lib`, then an ad-hoc `codesign`. Only an explicit allow-list of `/usr/lib` libraries and system frameworks may be linked.
@@ -115,7 +115,7 @@ Every other string under `/opt` fails, as do home, temporary, `/usr/local` and `
 ## Workflows
 
 - **`php-build.yml` ("PHP build")** builds, audits, smoke-tests and packs each line on each OS. It then runs the contract install on a fresh runner and lays out the release set and an unsigned payload. Nothing is published. Its jobs:
-  - **`plan`** calls `plan-matrix.sh` and uploads the `build-info` artifact (`build-info.json`: `commit`, `run_id`, `run_attempt`, `workflow`, `event`, `ref`, `clean`, the normalized `lines` and `oses`, and `publishable`). The planner reads eligibility and stacks from `catalog/php-lines.json`, and combines the source pin in `catalog/sources.lock.json` with the build revision to get each expected release version. Only the planner's static OS/arch/runner combinations can run.
+  - **`plan`** calls `plan-matrix.sh` and uploads the `build-info` artifact (`build-info.json`: `commit`, `run_id`, `run_attempt`, `workflow`, `event`, `ref`, `clean`, the normalized `lines` and `oses`, and `publishable`). The planner reads eligibility and stacks from `catalog/php-lines.json`, and combines the source pin in `catalog/sources.lock.json` with the line's `build` to get each expected release version. Only the planner's static OS/arch/runner combinations can run.
   - **`lint`** runs shellcheck, `bash -n` and the self-tests below.
   - **`tool`, `deps`, `php` and `contract`** build `ck-release`, the library stacks, PHP, and the contract install.
   - **`payload`** merges the `php-*` artifacts into one flat folder, runs `release-set.sh` and `ck-release payload build` (sequence 1, 90 days). A publishable run replays its planned `lines` and `oses` with `--scope`; a test run uses the full `push` policy with `--allow-partial`. `release-set.sh` derives expected tags and platforms from `plan-matrix.sh` in both cases. It uploads the `release-set` and `catalog-payload-candidate` artifacts.
@@ -137,7 +137,7 @@ The owner's steps around these workflows are in `catalog/README.md`.
 ### Before enabling a different release scope
 
 - **Release set and payload:** Done for mixed Unix lines and the Windows ZIP substrate: `release-set.sh` takes expected tags and platforms from `plan-matrix.sh`, either the all-publishable `release` plan or the clean dispatch's recorded `--scope`, and compares the entire set (missing and extra versions). It accepts `.tar.gz` on Unix and `.zip` on Windows. `ck-release payload build` and `assets verify` use each descriptor's format and keep the descriptor, size, hash and SHA256SUMS checks. A new OS still needs a planner platform entry and its own build path.
-- **Publish:** The publish workflow carries the checked set's tags and scope through preparation, approval and upload; the tags come from the scoped release set and are checked against that same scoped planner result. It still attests only `*.tar.gz`; generalize that line and add a Windows install/CLI/FastCGI contract before publishing Windows. Recompute expectations from the candidate commit and keep the clean-run, immutable-tag, owner-approval and post-upload gates. Do not change an existing release to add a platform; use a new build revision.
+- **Publish:** The publish workflow carries the checked set's tags and scope through preparation, approval and upload; the tags come from the scoped release set and are checked against that same scoped planner result. It still attests only `*.tar.gz`; generalize that line and add a Windows install/CLI/FastCGI contract before publishing Windows. Recompute expectations from the candidate commit and keep the clean-run, immutable-tag, owner-approval and post-upload gates. Do not change an existing release to add a platform; use a new build.
 - **Catalog smoke:** Check actual catalog entries against the release-specific expected platforms, not the latest build matrix applied retroactively to older immutable releases. Replace the Windows fetch-only fallback with an install and CLI/FastCGI smoke once a signed release actually includes Windows. Keep catalog signing offline.
 - **New PHP lines:** Recheck upstream security support immediately before publication. PHP 8.2's support ends 2026-12-31; EOL 7.4/8.0/8.1 stay blocked unless a pinned, redistributable patch stream is proven. The first signed catalog is the Unix-only 8.5 set from a clean `lines='8.5'`, `oses='linux macos'` dispatch; 8.2/8.3/8.4 remain publishable for later scoped catalogs.
 
@@ -147,6 +147,7 @@ They run in the PHP build's `lint` job and in `/verify`, with no network:
 
 | Script                            | Tests                                                                                                                                                      |
 | --------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `tests/version-selftest.sh`       | The release-version helper (`lib/version.sh`) against the shared fixture, and no copy of its patterns elsewhere in `build/` or the workflows               |
 | `tests/fetch-selftest.sh`         | `lib/fetch.sh` and the pin refresh checks, with a stub `curl` and `ck-release`                                                                             |
 | `tests/audit-selftest.sh`         | The audit's string rules (`ck_audit_strings`, `ck_audit_null_dir`) on synthetic object files                                                               |
 | `tests/release-check-selftest.sh` | Run, scope and release-set checks, plus draft ID handling, asset verification and failure reporting through a fake GitHub API                              |
@@ -164,9 +165,9 @@ They run in the PHP build's `lint` job and in `/verify`, with no network:
   - `license`: SPDX, 1 to 128 bytes, no control characters.
   - `signature`: what the pin refresh checked upstream besides the hash: `gpg`, `minisig`, `sha256-file` or `none`.
   - No two entries share a name and version (versions compare ignoring case). Unknown fields are refused.
-- **`catalog/php-lines.json`:** hand-edited, holds no pins. `{"schema": 1, "stacks": {<stack>: {<library>: <series>}}, "lines": [...]}`. Each line is `{line, stack, platforms, ci_only, build_revision, license, extensions: {builtin, default, optional}}`.
+- **`catalog/php-lines.json`:** hand-edited, holds no pins. `{"schema": 1, "stacks": {<stack>: {<library>: <series>}}, "lines": [...]}`. Each line is `{line, stack, platforms, ci_only, build, license, extensions: {builtin, default, optional}}`.
   - `platforms` is the nonempty list of unique `<os>-<arch>` IDs eligible for that line, chosen from the planner's allow-list. `ci_only: true` allows test builds but not clean candidates.
-  - `build_revision` starts at 1. `license` is the catalog licence, PHP's own (`PHP-3.01`); library licences ship inside the archive.
+  - `build` is a string, `ck<N>` or `YYYYMMDD-NN` (such as `"20261228-01"`). For a new dated build, take the date part of what `ck-release version next php <line>` prints. `license` is the catalog licence, PHP's own (`PHP-3.01`); library licences ship inside the archive.
   - Extension names are lower case, as configure and the `.so` files spell them. `builtin` is compiled in, `default` is shared and on, `optional` is shared and off. A name is in one class only.
   - A series matches a version that equals it, or starts with it followed by anything but a digit: `3.5` matches `3.5.9` but not `3.50.1`, and `1.1.1` matches `1.1.1w`.
 
@@ -183,10 +184,15 @@ ck-release lock [...] set <name> <version> --url <url> --sha256 <hex> --size <by
 ck-release pack <root> --out <file.tar.gz> --descriptor <file.json>
                 --name <name> --version <version> --os <linux|macos>
                 --cpu <x86_64|aarch64> --license <spdx>
-ck-release payload build --releases <dir> --sequence <n> --expires <rfc3339>
-                         --out <file.json> [--notes <dir>] [--app <dir>]
+ck-release payload build [--base <envelope.json>] [--releases <dir>] [--sequence <n>]
+                         --expires <rfc3339> --out <file.json> [--notes <dir>]
+                         [--app <dir>] [--drop <name>-<version>]... [--drop-app]
 ck-release notes check [<dir>]
-ck-release assets verify --payload <file.json> --releases <dir> [--app <dir>]
+ck-release assets verify --payload <file.json> [--base <envelope.json>]
+                         [--releases <dir>] [--app <dir>]
+ck-release version next <name> [<line>] [--catalog <payload.json>] [--lock <file>]
+                        [--manifest <file>]
+ck-release version check <name> <version> [--catalog <payload.json>] [--restore]
 ck-release sign --payload <file.json> --key <file|-> --out <file.json>
                 (--previous <envelope.json> | --first)
 ck-release verify <envelope.json> [--payload <file.json>]
@@ -199,13 +205,16 @@ ck-release key check --key <file|->
 - `set` adds or replaces the entry with that name and version, checks both files, then replaces the lock atomically. It prints nothing.
 - `pack` requires the archive's file name to be `<name>-<version>-<os>-<cpu>.tar.gz`, and writes the descriptor.
 - `payload build` reads `--releases`: one folder per runtime release, named by its tag `<name>-<version>` (D25), holding what `gh release download <tag> -D <dir>/<tag>` writes: the archives, their descriptors and `SHA256SUMS`, and nothing else. Archives are `<stem>.tar.gz` on Linux/macOS and `<stem>.zip` on Windows; each descriptor's `format` must agree with its OS. It measures each archive's SHA256 and size, which must equal its descriptor and `SHA256SUMS`, and writes the unsigned payload in `ck-core`'s catalog schema 1 as two-space JSON with a trailing newline (the canonical form). Each URL is `<prefix><name>-<version>/<file>`, where the prefix is the release download folder of `ck-core`'s compiled `CATALOG_URL` (`https://github.com/ckm-php/ckm-dev/releases/download/`), and must pass the app's download policy (HTTPS on `github.com`). The old `--descriptors <dir> --base-url <url>` form is gone.
-- `payload build --app <dir>` (needs `--notes`) adds the app's signed `app` entry. `<dir>` is the app's release folder, outside `--releases`, named by its tag `v<X.Y.Z>` and holding exactly `ck-dev_<X.Y.Z>_amd64.deb` and a `SHA256SUMS` listing that deb, which its measured SHA256 must equal. The URL is `<prefix>v<X.Y.Z>/ck-dev_<X.Y.Z>_amd64.deb` with kind `deb`, and `ck-dev-<X.Y.Z>.txt` in the notes folder is required. A later build carries the entry unchanged by passing the same `--app`; without it the entry is dropped. A `v<X.Y.Z>` folder inside `--releases` is refused.
+- `payload build --app <dir>` (needs `--notes`) adds the app's signed `app` entry. `<dir>` is the app's release folder, outside `--releases`, named by its tag `v<X.Y.Z>` and holding exactly `ck-dev_<X.Y.Z>_amd64.deb` and a `SHA256SUMS` listing that deb, which its measured SHA256 must equal. The URL is `<prefix>v<X.Y.Z>/ck-dev_<X.Y.Z>_amd64.deb` with kind `deb`, and `ck-dev-<X.Y.Z>.txt` in the notes folder is required. In a full build, a later build carries the entry unchanged by passing the same `--app`; without it the entry is dropped. With `--base`, the entry is carried and `--app` names only a newer app release. A `v<X.Y.Z>` folder inside `--releases` is refused.
+- With `--base` (the served envelope), `payload build` verifies it under the compiled keys, refuses an expired one, carries every other entry byte for byte, and takes the sequence from it (+ 1), so `--releases` holds only new releases and may be left out. `--drop` leaves out one base release, `--drop-app` the app entry; both need `--base`. It prints `sequence`, `carried` and `new` lines. A release the base already lists is refused.
+- With `--base`, `assets verify` requires the sequence to be the base's + 1, treats an entry equal in every field as carried, refuses one that differs from the base's, and prints `ok: <m> artifacts match the release files, <c> carried from the base catalog (sequence <n>)`.
+- `version next` prints the next dated version (php needs the line). `version check` refuses a version that is not newer than the catalog's of its line (not with `--restore`), or a dated one while the catalog offers no app 1.0.0 or newer and holds no dated runtime. `--catalog` defaults to `catalog/payload-v1.json`.
 - `assets verify` needs `--app` exactly when the payload has an `app` entry, and checks that entry's deb by kind, size and SHA256.
 - `assets verify` checks the format for each artifact's OS and that every artifact in the payload matches `<releases>/<name>-<version>/<file>` by size and SHA256. It prints `ok: <n> artifacts match the release files`.
 - `sign` and `key check` refuse to run when `CI` or `GITHUB_ACTIONS` is set (to any value), before reading the key, and run on Linux and macOS only.
   - `--key -` reads the key from stdin: the unencrypted PKCS#8 PEM that `openssl pkey -in <encrypted key>` prints, so the tool never sees the passphrase and the decrypted key never touches the disk. It refuses stdin that is a terminal, so a key is never typed or pasted. `--key <file>` is for throwaway test keys: a regular file (not a link) owned by the current user, mode 0600, outside this repository.
   - The PEM must hold exactly one `PRIVATE KEY` block whose DER is the 16-byte Ed25519 prefix `302e020100300506032b657004220420` plus the 32-byte seed. Key material is never printed, and no error quotes it.
-- `sign` refuses, and writes nothing, unless: the payload parses with `ck-core`'s schema and is in canonical form; every URL is exactly where `payload build` puts it (the app's deb only on its own `v<X.Y.Z>` release); the expiry is 7 to 100 days from now; the sequence is at least the compiled `MIN_SEQUENCE` (the app refuses a lower one as outdated); `--previous` verifies under the compiled keys and the new sequence is higher than its sequence, or with `--first` the output does not exist yet; and the new envelope verifies under the compiled `RELEASE_KEYS` and holds the same payload bytes. The write is atomic, and `--out` may be the `--previous` file.
+- `sign` refuses, and writes nothing, unless: the payload parses with `ck-core`'s schema and is in canonical form; every URL is exactly where `payload build` puts it (the app's deb only on its own `v<X.Y.Z>` release); the expiry is 7 to 100 days from now; every version is one the app can order; the first catalog with a dated runtime has an `app` entry of 1.0.0 or newer; the sequence is at least the compiled `MIN_SEQUENCE` (the app refuses a lower one as outdated); `--previous` verifies under the compiled keys and the new sequence is higher than its sequence, or with `--first` the output does not exist yet; and the new envelope verifies under the compiled `RELEASE_KEYS` and holds the same payload bytes. The write is atomic, and `--out` may be the `--previous` file.
 - `sign` and `verify` print `key<TAB>value` lines: `key_id`, `sequence`, `expires` (RFC 3339), `runtimes` and `artifacts`, in that order. `verify` checks the envelope with the compiled keys only, then its payload, and refuses an expired one. With `--payload`, the signed bytes must equal that file byte for byte.
 - `key check` prints `key<TAB>value` lines: `public_key` (64 lower-case hex, the line for `RELEASE_KEYS`), `key_id`, and `trust`, which is `compiled release key` or `not compiled in`. Both exit 0.
 - The owner's commands for publishing and signing, in order, are in `catalog/README.md`.
@@ -220,9 +229,9 @@ release-set.sh [--allow-partial | --scope <lines> <oses>] <artifacts-dir> <out-d
 release-set.sh [--allow-partial | --scope <lines> <oses>] --check <dir>
 ```
 
-- **`plan-matrix.sh`** is the only reader of line and platform eligibility. It prints one JSON object with `tool`, `deps` and `php` matrices, the normalized `lines` and `oses`, and a `publishable` flag; it needs no network, build tools or build root. `push` and `pull_request` select all configured pairs. `workflow_dispatch` takes whitespace-delimited `lines` and `oses` filters plus a `true|false` clean flag; a clean dispatch is publishable. `release` selects every non-CI-only line on all its eligible platforms as an all-publishable planning mode, but publication uses the candidate's exact `--scope`. The static platform allow-list still has only Linux x86_64 on `ubuntu-24.04` and macOS aarch64 on `macos-15`; Windows waits for its own build path. A clean or release plan refuses CI-only lines, missing platforms, an OS the switch has not activated and a line whose OS scope differs from the others. A test (non-clean) dispatch may still pick `macos`. `build/platforms.sh` reads the switch and fails closed. Each PHP version comes from the lock pin and the line's `build_revision`.
+- **`plan-matrix.sh`** is the only reader of line and platform eligibility. It prints one JSON object with `tool`, `deps` and `php` matrices, the normalized `lines` and `oses`, and a `publishable` flag; it needs no network, build tools or build root. `push` and `pull_request` select all configured pairs. `workflow_dispatch` takes whitespace-delimited `lines` and `oses` filters plus a `true|false` clean flag; a clean dispatch is publishable. `release` selects every non-CI-only line on all its eligible platforms as an all-publishable planning mode, but publication uses the candidate's exact `--scope`. The static platform allow-list still has only Linux x86_64 on `ubuntu-24.04` and macOS aarch64 on `macos-15`; Windows waits for its own build path. A clean or release plan refuses CI-only lines, missing platforms, an OS the switch has not activated and a line whose OS scope differs from the others. A test (non-clean) dispatch may still pick `macos`. `build/platforms.sh` reads the switch and fails closed. Each PHP version comes from the lock pin and the line's `build`.
 
-- **`release-set.sh`** builds the release set: one folder per tag, `php-<X.Y.Z>-ck<N>`, which `payload build --releases` reads and the publish workflow uploads.
+- **`release-set.sh`** builds the release set: one folder per tag, `php-<version>`, which `payload build --releases` reads and the publish workflow uploads.
   - **Input:** `<artifacts-dir>` is flat. It holds the run's `php-<os>-<X.Y>` artifacts merged into one folder (`download-artifact` with `merge-multiple`), and only archives `php-<version>-<os>-<cpu>.tar.gz` (`.zip` for Windows) with their descriptors.
   - **Output:** `<out-dir>` must not exist. Each version's folder gets its archives, their descriptors and `SHA256SUMS`, which is byte for byte what `sha256sum` writes for the archives, in name order.
   - **Checks:** it then checks the result as `--check` does. Each folder must hold exactly the archive and descriptor of each expected platform plus `SHA256SUMS`. Each descriptor must name its archive, version and platform, and its SHA256 and size must equal the archive's.
@@ -257,7 +266,7 @@ done <<<"$pins"
 line      8.5
 php       8.5.12
 version   8.5.12-ck1
-revision  1
+build     ck1
 stack     current
 license   PHP-3.01
 builtin   bcmath calendar core ...

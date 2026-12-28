@@ -757,7 +757,7 @@ pub fn line_installed(paths: &Paths, line: &str) -> bool {
     };
     installed.iter().any(|runtime| {
         runtime.name.as_str() == "php"
-            && crate::config::PatchVersion::parse(runtime.version.as_str())
+            && crate::version::PatchVersion::parse(runtime.version.as_str())
                 .is_some_and(|parsed| parsed.line() == line)
     })
 }
@@ -765,12 +765,12 @@ pub fn line_installed(paths: &Paths, line: &str) -> bool {
 /// The newest installed PHP line, the friendly default a site is added on.
 pub fn newest_installed_line(paths: &Paths) -> Option<String> {
     let installed = crate::install::installed(paths).ok()?;
-    let mut newest: Option<(crate::config::PatchVersion, String)> = None;
+    let mut newest: Option<(crate::version::PatchVersion, String)> = None;
     for runtime in installed {
         if runtime.name.as_str() != "php" {
             continue;
         }
-        if let Some(parsed) = crate::config::PatchVersion::parse(runtime.version.as_str()) {
+        if let Some(parsed) = crate::version::PatchVersion::parse(runtime.version.as_str()) {
             let line = parsed.line().to_owned();
             if newest.as_ref().is_none_or(|(kept, _)| parsed > *kept) {
                 newest = Some((parsed, line));

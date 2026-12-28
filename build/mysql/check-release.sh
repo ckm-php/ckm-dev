@@ -13,7 +13,7 @@ platforms=$(bash "$mysql_dir/../platforms.sh" runtime mysql) ||
   ck_die "cannot read the active MySQL platforms from catalog/platforms.json"
 [[ $platforms == linux-x86_64 ]] || ck_die "the active MySQL platforms are not exactly linux-x86_64: $platforms"
 version=$(cat "$mysql_dir/version")
-[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+-ck[1-9][0-9]*$ ]] || ck_die "invalid MySQL version"
+ck_check_release_version 4 "$version" MySQL
 tag="mysql-$version"
 folder="$set_dir/$tag"
 linux="$tag-linux-x86_64"

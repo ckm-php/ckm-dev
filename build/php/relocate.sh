@@ -290,7 +290,7 @@ ck_php_runner() {
 # ck_php_runtime_json <root>: writes <root>/ck-runtime.json.
 ck_php_runtime_json() {
   local root=$1 os cpu toolchain baseline name version sha license sep='' cacert_sha runner
-  local s_release s_php s_line s_os s_cpu s_api s_tool s_src l_builtin l_default l_optional l_patches
+  local s_release s_build s_php s_line s_os s_cpu s_api s_tool s_src l_builtin l_default l_optional l_patches
   local s_name s_version s_license s_sha libs='' s_ca_version s_ca_sha s_ca_license s_runner
   local ext commit s_ext s_commit sources='' sep_sources=''
   os=$(ck_os)
@@ -303,6 +303,7 @@ ck_php_runtime_json() {
   esac
   cacert_sha=$(ck_sha256 "$root/etc/ssl/cert.pem") || exit 1
   s_release=$(ck_json_str "$CK_PHP_RELEASE") || exit 1
+  s_build=$(ck_json_str "$CK_PHP_BUILD") || exit 1
   s_php=$(ck_json_str "$CK_PHP_VERSION") || exit 1
   s_line=$(ck_json_str "$CK_PHP_LINE") || exit 1
   s_os=$(ck_json_str "$os") || exit 1
@@ -348,7 +349,7 @@ ck_php_runtime_json() {
   "version": $s_release,
   "php_version": $s_php,
   "line": $s_line,
-  "build_revision": $CK_PHP_REVISION,
+  "build": $s_build,
   "os": $s_os,
   "cpu": $s_cpu,
   "thread_safety": "nts",

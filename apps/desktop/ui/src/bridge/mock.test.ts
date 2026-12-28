@@ -191,7 +191,7 @@ describe('the mock catalog and one-click actions', () => {
     });
     expect(rows.find((row) => row.version === '1.30.8-ck2')).toMatchObject({
       upstream: '1.30.8',
-      build: 2,
+      build: '2',
     });
     expect(listing!.updates).toMatchObject([
       {
@@ -200,7 +200,7 @@ describe('the mock catalog and one-click actions', () => {
         newest: '8.5.14-ck1',
         newest_installed: false,
         kind: 'upstream',
-        changes: [{ version: '8.5.14-ck1', upstream: '8.5.14', build: 1 }],
+        changes: [{ version: '8.5.14-ck1', upstream: '8.5.14', build: '1' }],
       },
       {
         name: 'nginx',

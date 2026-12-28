@@ -12,12 +12,12 @@ Catalog sequence 1 is published. The owner's two public keys are compiled into `
 
 ## Tracked files
 
-| File                | What it holds                                                                                                                                                                                                                  | Who writes it                                                                                                                                                   |
-| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `sources.lock.json` | One pin for each source file the PHP build downloads: name, version, URL, SHA256, size, licence, and what the pin refresh checked upstream besides the hash (`gpg`, `minisig`, `sha256-file` or `none`).                       | Only `ck-release lock set`, which `build/php/refresh-pins.sh` calls when a person refreshes a pin. The owner reviews the diff. The build and CI never write it. |
-| `php-lines.json`    | The PHP lines we build. Each line has its library stack, build revision, catalog licence and extension classes (built in, default, optional). Each stack names the version series of the libraries that differ between stacks. | By hand, through a plan. It holds no pins.                                                                                                                      |
-| `payload-v1.json`   | The unsigned payload of the published catalog: the exact bytes that were signed. It arrives with the first data-only commit (runbook step 9).                                                                                  | Only `ck-release payload build`, run by the owner. Prettier ignores it.                                                                                         |
-| `catalog-v1.json`   | The signed envelope that is uploaded to the `catalog-v1` release. The next signing reads it as `--previous`. It arrives with the first data-only commit.                                                                       | Only `ck-release sign`, run by the owner. Prettier ignores it.                                                                                                  |
+| File                | What it holds                                                                                                                                                                                                           | Who writes it                                                                                                                                                   |
+| ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `sources.lock.json` | One pin for each source file the PHP build downloads: name, version, URL, SHA256, size, licence, and what the pin refresh checked upstream besides the hash (`gpg`, `minisig`, `sha256-file` or `none`).                | Only `ck-release lock set`, which `build/php/refresh-pins.sh` calls when a person refreshes a pin. The owner reviews the diff. The build and CI never write it. |
+| `php-lines.json`    | The PHP lines we build. Each line has its library stack, `build`, catalog licence and extension classes (built in, default, optional). Each stack names the version series of the libraries that differ between stacks. | By hand, through a plan. It holds no pins.                                                                                                                      |
+| `payload-v1.json`   | The unsigned payload of the published catalog: the exact bytes that were signed. It arrives with the first data-only commit (runbook step 9).                                                                           | Only `ck-release payload build`, run by the owner. Prettier ignores it.                                                                                         |
+| `catalog-v1.json`   | The signed envelope that is uploaded to the `catalog-v1` release. The next signing reads it as `--previous`. It arrives with the first data-only commit.                                                                | Only `ck-release sign`, run by the owner. Prettier ignores it.                                                                                                  |
 
 - The rules for the first two files are in `build/php/README.md` ("Frozen interfaces"). `ck-release` refuses a lock that is not in its canonical form, an unknown field, a URL outside `APPROVED_HOSTS` in `crates/ck-release/src/lock.rs`, and duplicates.
 - Check both: `cargo run -p ck-release -- lock check`.
@@ -122,33 +122,65 @@ From a clean checkout of `main`, a release is one command (D34):
 ./release.sh desktop --release <x.y.z>            # the app release: see build/deb/README.md
 ./release.sh withdraw app <x.y.z>                 # the catalog without the app entry
 ./release.sh valkey mailpit composer phpmyadmin   # several runtimes in one command
+./release.sh php 8.5 --full      # measure every release again, not only the new one
 ./release.sh status              # every job's phase and next action; read-only
 ```
+
+### A dated release, step by step
+
+New builds take a dated version (D43), such as `8.5.13-20261228-01` (UTC date, then a number).
+
+1. Print the next version:
+
+   ```bash
+   cargo run -p ck-release --locked -- version next php 8.5   # or: version next nginx
+   ```
+
+2. Write it down:
+   - **PHP:** only the date part goes into the line's `build` in `catalog/php-lines.json`, such as `"20261228-01"`.
+   - **Every other runtime:** the whole version goes into `build/<name>/version`. For a new upstream version, write the new upstream number there first, then run `version next`.
+3. Write `catalog/notes/<name>-<version>.txt` (the whole version).
+4. Commit, push, and run `./release.sh php 8.5` (or `./release.sh nginx`).
+
+**Preview.** Before it dispatches anything, the command checks that the version is newer than the catalog's and, for a dated build, that the catalog offers app 1.0.0 or newer. It checks again before it takes the catalog. So the first dated runtime is refused until the app release is done (`./release.sh desktop --release <x.y.z>`, 1.0.0 or newer). `ck-release sign` is the authority.
+
+### Incremental or `--full`
+
+By default a job downloads and attests only its own release (the app release: its deb; `withdraw`: nothing). Every other entry is carried from the served catalog exactly as signed, notes included. `withdraw` and `restore` work the same way.
+
+Add `--full` to measure everything again:
+
+- when the served catalog has expired (the command refuses it and names the command);
+- after anything that may have changed a published release, or to publish a fixed note of an old version (`re-sign` does both too).
+
+`--full` goes with a runtime job, `desktop --release`, `withdraw` or `restore`. `re-sign` is always full. It is refused with a test-mode `desktop`, in a several-job command, and once the catalog is prepared. The job remembers it when it resumes.
+
+**CI is skipped on catalog commits.** A push that changes only the two catalog files and `RELEASES.md` runs no CI. The command takes the run of the nearest commit below that changed something else.
 
 **A new runtime needs an app that knows it.** Publish the app release that adds a runtime before that runtime's first release enters the catalog: an older app lists it as a row that installs but never runs. For Valkey, Mailpit, Composer and phpMyAdmin that is deb 0.2.0, so the order is `./release.sh desktop --release <x.y.z>` and publishing its draft, then `./release.sh valkey mailpit composer phpmyadmin`.
 
 **Before a runtime release, write its notes:** `catalog/notes/<name>-<version>.txt` (rules in `catalog/notes/README.md`), committed with the version bump. `cargo run -p ck-release --locked -- notes check` checks the folder, and the command refuses a new runtime that has no notes file. The note is signed into the catalog and shown in the window before Update.
 
-A runtime job checks CI, dispatches the clean build, waits for it, verifies the candidate's release set, dispatches the component's publish workflow and waits for that too (D27: the `release` environment has no required reviewers, so nothing pauses in the GitHub UI; `RELEASE_GATE=armed` is the standing switch), prepares the catalog payload with the notes, **signs and uploads it with the default key A** (D28: `~/.ck-dev-keys/ck-catalog-key-a.pem`, passphrase-free), dispatches the final `Catalog check · mode=run`, waits for it, then commits the two catalog files (`chore(catalog): catalog sequence N (…)`) and pushes them to `main`. `--build-only` stops once the candidate is built and checked. Without a passphrase-free default key it stops at the printed sign block and waits for your offline sign, continuing on its own the moment the signed envelope lands.
+A runtime job checks CI, dispatches the clean build, waits for it, verifies the candidate's release set, dispatches the component's publish workflow and waits for that too (D27: the `release` environment has no required reviewers, so nothing pauses in the GitHub UI; `RELEASE_GATE=armed` is the standing switch), prepares the catalog payload with the notes, **signs and uploads it with the default key A** (D28: `~/.ck-dev-keys/ck-catalog-key-a.pem`, passphrase-free), dispatches the final `Catalog check · mode=run`, waits for it, then commits the two catalog files and the rewritten `RELEASES.md` (`chore(catalog): catalog sequence N (…)`) and pushes them to `main`. `RELEASES.md` lists every published release; do not edit it. `--build-only` stops once the candidate is built and checked. Without a passphrase-free default key it stops at the printed sign block and waits for your offline sign, continuing on its own the moment the signed envelope lands.
 
-**Commit and push (D41).** The command pushes only as a fast-forward, never forced, from a checkout on `main` at the commit the catalog was prepared at, with no other change and an origin that is this repository on GitHub, and while no other runtime job has a candidate waiting to be published. Otherwise it stops and prints the two commands; run the same command again afterwards and it finds the catalog on `main`.
+**Commit and push (D41).** The command pushes only as a fast-forward, never forced, from a checkout on `main` at the commit the catalog was prepared at, with no other change and an origin that is this repository on GitHub, and while no other runtime job has a candidate waiting to be published. `RELEASES.md` must be a tracked file (the repository ships a placeholder); an untracked one stops the command. Otherwise it stops and prints the two commands; run the same command again afterwards and it finds the catalog on `main`.
 
 **Several runtimes at once.** Two or more runtime jobs in one command (`./release.sh php 8.5 nginx`, `./release.sh valkey mailpit`) run the checks of all, every build and every publish, then each catalog step in turn. It stops at the first failure and says what was released and what is left; the same command resumes, and a runtime already released is skipped. `--build-only`, `--retry` and `--restart` go with one job at a time.
 
-**The app release.** `./release.sh desktop --release <x.y.z>` (runbook in [build/deb](../build/deb/README.md)) makes and pushes the version commit, builds the draft, waits for your Publish click, checks the published release, then builds the catalog with `--app`, signs, uploads, checks, commits and pushes. Every later catalog job and `re-sign` keeps the `app` entry: it downloads the published `v<version>` release again, and the version and package must be unchanged (only the notes may change).
+**The app release.** `./release.sh desktop --release <x.y.z>` (runbook in [build/deb](../build/deb/README.md)) makes and pushes the version commit, builds the draft, waits for your Publish click, checks the published release, then builds the catalog with `--app`, signs, uploads, checks, commits and pushes. Every later catalog job keeps the `app` entry as signed. `re-sign` and `--full` download the published `v<version>` release again, and the version and package must be unchanged (only the notes may change).
 
-The catalog payload is always built over the **whole** published set at one sequence higher, each archive attested against the workflow that published it: `php-*` against `php-publish.yml`, `nginx-*` against `nginx-publish.yml`, `mysql-*` against `mysql-publish.yml`, `valkey-*` against `valkey-publish.yml`, and the repacked runtimes (`mailpit-*`, `composer-*` and `phpmyadmin-*`) against `repack-publish.yml`. A runtime's signer is permanent once its first release is published. `withdraw` leaves a version out of the next catalog and `restore` signs it back from its still-published release; neither deletes a release.
+The new payload is one sequence higher than the served one. Each archive the job downloads (all of them for `re-sign` and `--full`) is attested against the workflow that published it: `php-*` against `php-publish.yml`, `nginx-*` against `nginx-publish.yml`, `mysql-*` against `mysql-publish.yml`, `valkey-*` against `valkey-publish.yml`, and the repacked runtimes (`mailpit-*`, `composer-*` and `phpmyadmin-*`) against `repack-publish.yml`. A runtime's signer is permanent once its first release is published. `withdraw` leaves a version out of the next catalog and `restore` signs it back from its still-published release; neither deletes a release.
 
 - **Withdraw:** the last version of a name (PHP: of a line) goes only with `--last`. So does the last one that carries an active platform of `catalog/platforms.json`: withdrawing the only PHP 8.5 with a macOS archive while macOS is active needs `--last`, even with a Linux-only 8.5 left. A platform the withdrawn version does not carry is not counted.
 - **Withdraw app:** `./release.sh withdraw app <x.y.z>` signs the next catalog without the app entry, so windows that refresh stop offering it. It is not a kill switch: until it expires, an older signed catalog at or above the compiled floor that still lists the entry passes the root helper's checks, and an install already done stays installed. A bad app release is replaced by a newer one.
-- **Restore:** only a version that a signed catalog committed on `main` listed can come back, and only as it was listed (owner, 2026-12-11). The command reads `catalog/catalog-v1.json` at each commit of `main`'s history (read-only git), keeps only envelopes that verify under the compiled keys (`ck-release verify`, which also refuses an expired one), and takes the newest one that lists the tag. The rebuilt entry must equal that listing: the url, sha256 and size of every archive, none more or less. A version that was never listed gets a normal release instead. Because `verify` refuses an expired envelope, a version whose last listing has expired (90 days after its signing) can no longer be restored either; release it again under a new `-ckN`.
+- **Restore:** only a version that a signed catalog committed on `main` listed can come back, and only as it was listed (owner, 2026-12-11). The command reads `catalog/catalog-v1.json` at each commit of `main`'s history (read-only git), keeps only envelopes that verify under the compiled keys (`ck-release verify`, which also refuses an expired one), and takes the newest one that lists the tag. The rebuilt entry must equal that listing: the url, sha256 and size of every archive, none more or less. A version that was never listed gets a normal release instead. Because `verify` refuses an expired envelope, a version whose last listing has expired (90 days after its signing) can no longer be restored either; release it again as a new version.
 - **The switch after a build:** a runtime job re-reads `catalog/platforms.json` before it takes the catalog. If the switch changed since the build, it stops with "the platform switch changed after this build" and leaves the catalog free, so re-signs and other jobs keep working. The release is published by then, so `--restart` is refused: put `catalog/platforms.json` back and run the same command again.
 
 Run the same command again to resume at any phase. After a failed build, publish, desktop build or catalog check, `--retry` dispatches again; `--restart` archives the job's state and starts over (refused while a publish or desktop build runs, for ten minutes after a publish request that no run carries yet, once anything is published, and once a catalog operation is signed). State is one file per job in `~/ck-release-work/jobs/`; an old `release-state.json` archives itself. Only one command works on a job at a time; a second one on the same job is refused.
 
 **Never upload `catalog-v1.json` by hand while a job sits at `catalog-signed`** (`./release.sh status` shows it). That job takes a missing served catalog for its own failed upload. Finish it with its own command instead.
 
-The command does **not** create, publish, edit or delete a release, and does not test from the app. Those stay owner-only. Its git writes are the two kinds of commit above. The phases are covered by `catalog/tests/release-selftest.sh` (stubbed `gh`), which CI runs on every push. The detailed runbook below is the fallback when a phase needs manual recovery.
+The command does **not** create, publish, edit or delete a release, and does not test from the app. Those stay owner-only. Its git writes are the two kinds of commit above. The phases are covered by `catalog/tests/release-selftest.sh` (stubbed `gh`), which CI runs on every push except a catalog-only one. The detailed runbook below is the fallback when a phase needs manual recovery.
 
 ## Publishing and signing: the owner's runbook
 
@@ -156,7 +188,7 @@ The command does **not** create, publish, edit or delete a release, and does not
 
 - **Tags cannot be reused.** Once immutable releases are on, a published runtime release can never be changed, and the tag of a deleted one can never be used again. So:
   - Publishing creates the tags last, after every check passed.
-  - Never delete, edit or re-upload a published runtime release. A bad build gets a new build revision (`-ck2`) instead.
+  - Never delete, edit or re-upload a published runtime release. A bad build gets a new dated version (see "A dated release") instead.
 - **The private keys never enter the repository, CI, or logs.** Key A lives passphrase-free at `~/.ck-dev-keys/ck-catalog-key-a.pem` (D28, amends D25's "always encrypted": the owner chose a passphrase-free local key so the release command can sign unattended; the cloud copies stay passphrase-encrypted). It stays **outside every repository** — never move it into one, and never list it in any `.gitignore`-protected folder; agents never read or copy it. `sign` and `key check` still refuse to run when `CI` or `GITHUB_ACTIONS` is set.
 - **Where to run:** from the repository root, with `gh` signed in as the owner. `sign` and `key check` run on Linux and macOS only, and refuse when `CI` or `GITHUB_ACTIONS` is set.
 - **OpenSSL 3** (`openssl version`). On macOS the system `openssl` is LibreSSL, which may not make Ed25519 keys. Homebrew's `openssl@3` does.
@@ -542,7 +574,7 @@ CI, the weekly catalog check, clean PHP builds, the Nginx build and `release.sh`
 
 1. Edit `catalog/platforms.json`, for example `"active":["linux","macos"]`. `build/platforms.sh active` must print the list you meant. Check that each runtime supports the OS (`build/platforms.sh runtime php`).
 2. Push it. `ci.yml` now gates on the new OS, and the weekly catalog check covers it.
-3. The next release of each runtime carries every active platform: `./release.sh php <line>`, `./release.sh nginx` (MySQL, Valkey, Mailpit, Composer and phpMyAdmin stay Linux only). A release of a version that is already published needs a new `-ckN` (a new `build_revision` or upstream version), as always.
+3. The next release of each runtime carries every active platform: `./release.sh php <line>`, `./release.sh nginx` (MySQL, Valkey, Mailpit, Composer and phpMyAdmin stay Linux only). A release of a version that is already published needs a new version (a new dated `build` or upstream version), as always.
 4. The Linux-only tags already in the catalog stay valid. Re-signs, withdraws and other releases keep working while they are listed; they go when a newer version replaces them or you withdraw them as usual (`./release.sh withdraw <name> <version>`).
 
 Order matters:

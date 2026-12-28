@@ -33,7 +33,7 @@ ck_require_cmd jq
 active=$(bash "$CK_REPO_ROOT/build/platforms.sh" active)
 jq -cen \
   --arg event "$event" --arg lines "$lines" --arg oses "$oses" --argjson clean "$clean" \
-  --arg active "$active" \
+  --arg active "$active" --arg build_re "$CK_VERSION_BUILD_RE" \
   --slurpfile manifests "$CK_REPO_ROOT/catalog/php-lines.json" \
   --slurpfile locks "$CK_REPO_ROOT/catalog/sources.lock.json" '
   def require($ok; $message): if $ok then . else error("plan: " + $message) end;
@@ -56,11 +56,11 @@ jq -cen \
       (.line | type == "string" and test("\\A(\($number))\\.(\($number))\\z"))
       and (.stack | . == "legacy" or . == "current")
       and (.stack as $stack | $manifest.stacks | has($stack))
-      and (.build_revision | type == "number" and . >= 1 and . <= 4294967295 and . == floor)
+      and (.build | type == "string" and test("\\A" + $build_re + "\\z"))
       and (.ci_only | type == "boolean")
       and (.platforms | type == "array" and length > 0 and unique == sort
         and all(.[]; . as $id | type == "string" and ($platforms | has($id)))));
-      "invalid line, stack, build revision, CI-only flag or platform policy")
+      "invalid line, stack, build, CI-only flag or platform policy")
   | ($manifest.lines | map(.line)) as $known_lines
   | require(($known_lines | unique | length) == ($known_lines | length); "duplicate PHP line")
   | ($manifest.lines | map(.platforms[]) | unique | map($platforms[.].os) | unique) as $known_oses
@@ -95,7 +95,7 @@ jq -cen \
         | .version | select(type == "string" and (split(".")[:-1] | join(".")) == $line)] as $pins
      | require(($pins | length == 1) and ($pins[0] | test("\\A([0-9]+\\.){2}(\($number))\\z"));
          "PHP \($line) needs exactly one valid source pin")
-     | {key: $line, value: "\($pins[0])-ck\(.build_revision)"}] | from_entries as $versions
+     | {key: $line, value: "\($pins[0])-\(.build)"}] | from_entries as $versions
   | {
       tool: {include: [$platforms["linux-x86_64"], ($pairs[] | {os, arch, runner})] | unique_by(.os, .arch)},
       deps: {include: [$pairs[] | {os, arch, runner, stack}] | unique_by(.os, .arch, .stack)},

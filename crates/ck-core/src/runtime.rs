@@ -46,13 +46,14 @@ use serde::{Deserialize, Serialize};
 use crate::catalog::schema::{RuntimeName, RuntimeVersion};
 use crate::catalog::trust::Trust;
 use crate::catalog::{self, Catalog};
-use crate::config::{self, PatchVersion};
+use crate::config;
 use crate::download::transport::Transport;
 use crate::install::{self, InstallOutcome, InstalledRuntime};
 use crate::layout;
 use crate::paths::Paths;
 use crate::service::spec::ServiceId;
 use crate::supervisor::{lock::InstanceLock, registry};
+use crate::version::PatchVersion;
 use crate::{Error, Result};
 
 /// One runtime install path over an isolated profile.
@@ -1260,6 +1261,39 @@ mod tests {
             "8.4.14-ck1\n"
         );
         assert!(prune_extras(&paths, &[]).unwrap().is_empty());
+    }
+
+    /// A dated build is newer than every `-ck<N>` of its version: with the
+    /// `-ck<N>` selected it is the switch target and nothing is pruned, and
+    /// once it is selected the `-ck<N>` folder goes. A dated PHP patch has
+    /// a slot like any other.
+    #[cfg(unix)]
+    #[test]
+    fn prune_removes_the_ck_build_below_a_dated_one_and_never_the_dated() {
+        let (_root, paths) = planted(
+            "prune-dated",
+            &[("nginx", "1.30.8-ck2"), ("nginx", "1.30.8-20261227-01")],
+        );
+        let all = versions(&paths);
+        fs::write(registry::selection_path(&paths, "nginx"), "1.30.8-ck2\n").unwrap();
+        assert!(prune_extras(&paths, &[]).unwrap().is_empty());
+        assert_eq!(versions(&paths), all);
+        let targets = switch_targets(&paths, &[]).unwrap();
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].version.as_str(), "1.30.8-20261227-01");
+
+        fs::write(
+            registry::selection_path(&paths, "nginx"),
+            "1.30.8-20261227-01\n",
+        )
+        .unwrap();
+        prune_extras(&paths, &[]).unwrap();
+        assert_eq!(versions(&paths), ["nginx 1.30.8-20261227-01"]);
+
+        let php = RuntimeName::new("php").unwrap();
+        let dated = RuntimeVersion::new("8.5.13-20261227-01").unwrap();
+        let (slot, _) = VersionSlot::new(&php, &dated).unwrap();
+        assert_eq!(slot.stem(), "php-8.5");
     }
 
     /// The launch's switch targets: for each single slot, the newest

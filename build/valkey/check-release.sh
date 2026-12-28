@@ -13,7 +13,7 @@ platforms=$(bash "$valkey_dir/../platforms.sh" runtime valkey) ||
   ck_die "cannot read the active Valkey platforms from catalog/platforms.json"
 [[ $platforms == linux-x86_64 ]] || ck_die "the active Valkey platforms are not exactly linux-x86_64: $platforms"
 version=$(cat "$valkey_dir/version")
-[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+-ck[1-9][0-9]*$ ]] || ck_die "invalid Valkey version"
+ck_check_release_version 3 "$version" Valkey
 tag="valkey-$version"
 folder="$set_dir/$tag"
 linux="$tag-linux-x86_64"

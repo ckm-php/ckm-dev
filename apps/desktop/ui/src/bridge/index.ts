@@ -112,12 +112,15 @@ export interface SiteDetect {
 /** One version the signed catalog offers this computer. */
 export interface CatalogRow {
   name: string;
-  /** The full version, `8.5.13-ck1`: what the bridge's runtime actions take. */
+  /**
+   * The full version, `8.5.13-ck1` or `8.5.13-20261227-01`: what the bridge's runtime actions
+   * take.
+   */
   version: string;
-  /** The version without `-ck<N>`, the one the window shows: `8.5.13`. */
+  /** The version without our build tag, the one the window shows: `8.5.13`. */
   upstream: string;
-  /** The N of `-ck<N>`; null when the version has none. */
-  build: number | null;
+  /** The build as the window words it: `2`, `2026-12-27`, `2026-12-27 #2`; null without one. */
+  build: string | null;
   license: string;
   /** Plain text from the signed catalog; never rendered as markup. */
   notes: string | null;
@@ -125,14 +128,17 @@ export interface CatalogRow {
   selected: boolean;
 }
 
-/** A new upstream version, or the same one rebuilt (`-ck1` to `-ck2`). */
+/** A new upstream version, or the same one in a newer build of ours. */
 export type UpdateKind = 'upstream' | 'rebuild';
 
 /** One catalog version an update moves past. */
 export interface CatalogChange {
   version: string;
   upstream: string;
-  build: number | null;
+  /** As `CatalogRow.build`. */
+  build: string | null;
+  /** Only our build differs from the version below it (the next older change, or the installed one). */
+  rebuild?: boolean;
   /** Plain text; null when the catalog has no notes for this version. */
   notes: string | null;
 }
@@ -262,6 +268,32 @@ export interface SettingsInfo {
   start_at_login_supported: boolean;
   /** The tray was created this run, so close to tray applies. */
   tray: boolean;
+}
+
+export interface TerminalChoice {
+  /** `system` or a terminal found on this computer. */
+  id: string;
+  label: string;
+}
+
+/** The terminal Open terminal uses, and what can be chosen. */
+export interface TerminalChoices {
+  selected: string;
+  choices: TerminalChoice[];
+}
+
+export type ShimTool = 'php' | 'composer';
+
+/** CK Dev's file in the user's bin folder: not there, ours, or someone else's (left alone). */
+export type ShimState = 'missing' | 'ours' | 'foreign';
+
+/** The `php` and `composer` commands in `~/.local/bin`. */
+export interface ShimsStatus {
+  dir: string;
+  dir_on_path: boolean;
+  /** The `php` that PATH finds first; null when there is none. */
+  first_php: string | null;
+  tools: { tool: ShimTool; state: ShimState }[];
 }
 
 /** `free`, `ck` (held by CK Dev), `other` (another program) or `unknown`. */
@@ -539,6 +571,16 @@ export interface Bridge {
   saveSettings(settings: Settings): Promise<Settings>;
   /** Writes or removes the login entry; returns the new state. */
   setStartAtLogin(enabled: boolean): Promise<boolean>;
+  /** The terminals to choose from (Linux only this round). */
+  terminalChoices(): Promise<TerminalChoices>;
+  /** Stores the terminal that Open terminal uses. */
+  setTerminal(id: string): Promise<TerminalChoices>;
+  /** Whether the `php` and `composer` commands are in place (Linux only this round). */
+  shimsStatus(): Promise<ShimsStatus>;
+  /** Writes CK Dev's commands; a file that is not ours is left alone and reads `foreign`. */
+  shimsEnable(): Promise<ShimsStatus>;
+  /** Removes CK Dev's commands only. */
+  shimsDisable(): Promise<ShimsStatus>;
   /** The ports the services need (HTTP, HTTPS, MySQL, Valkey, Mailpit) and who holds each. */
   checkPorts(): Promise<PortInfo[]>;
   /** Opens Mailpit's inbox (its fixed loopback address) in the default browser. */

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { AppUpdate, AppUpdatePhase } from '../bridge';
-import { SERVICES_PAUSE, appUpdateView, sizeText } from './appUpdateView';
+import { SERVICES_PAUSE, appUpdateView, displayVersion, sizeText } from './appUpdateView';
 
 function offer(phase: AppUpdatePhase, extra: Partial<AppUpdate> = {}): AppUpdate {
   return {
@@ -23,6 +23,21 @@ describe('sizeText', () => {
   });
 });
 
+describe('displayVersion', () => {
+  it('pads a plain version and leaves anything else alone', () => {
+    const cases = [
+      ['1.0.1', '1.00.001'],
+      ['1.1.0', '1.01.000'],
+      ['2.0.0', '2.00.000'],
+      ['1.100.1000', '1.100.1000'],
+      ['0.0.0-mock', '0.0.0-mock'],
+      ['1.0', '1.0'],
+      ['1..0', '1..0'],
+    ] as const;
+    for (const [version, shown] of cases) expect(displayVersion(version)).toBe(shown);
+  });
+});
+
 describe('appUpdateView', () => {
   it('says up to date and offers nothing without an update', () => {
     const view = appUpdateView(null);
@@ -32,9 +47,26 @@ describe('appUpdateView', () => {
     expect(view.working).toBe(false);
   });
 
+  it('says the version is the latest, or why the check failed and when one last worked', () => {
+    const checkedAt = new Date(2026, 11, 27, 14, 5).getTime();
+    const latest = appUpdateView(null, { version: '1.0.0', checkedAt, error: null });
+    expect(latest.title).toBe('CK Dev 1.00.000 is the latest version · checked 14:05');
+    expect(latest.error).toBeNull();
+
+    const failed = appUpdateView(null, { version: '1.0.0', checkedAt, error: 'no network' });
+    expect(failed.title).toBe('Could not check for updates');
+    expect(failed.detail).toBe('Last checked 14:05');
+    expect(failed.error).toBe('no network');
+
+    const never = appUpdateView(null, { version: '1.0.0', checkedAt: null, error: 'no network' });
+    expect(never.detail).toBeNull();
+    const pending = appUpdateView(null, { version: '1.0.0', checkedAt: null, error: null });
+    expect(pending.title).toBe('Checking for updates…');
+  });
+
   it('shows the notes, the size and the services pause before Update', () => {
     const view = appUpdateView(offer('available'));
-    expect(view.title).toBe('CK Dev 0.3.0 is available');
+    expect(view.title).toBe('CK Dev 0.03.000 is available');
     expect(view.install).toBe('Update');
     expect(view.notes).toBe('CK Dev 0.3.0\n\n- Fixes.');
     expect(view.detail).toContain('11.5 MB');
@@ -77,7 +109,7 @@ describe('appUpdateView', () => {
   it('shows why it failed with Try again and the release page', () => {
     const reason = 'apt-get could not install CK Dev 0.3.0 (exit 100)';
     const view = appUpdateView(offer('failed', { error: reason }));
-    expect(view.title).toBe('CK Dev 0.3.0 was not installed');
+    expect(view.title).toBe('CK Dev 0.03.000 was not installed');
     expect(view.error).toBe(reason);
     expect(view.install).toBe('Try again');
     expect(view.releasePage).toBe(true);

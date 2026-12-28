@@ -3,6 +3,7 @@ import type { AppInfo, AppUpdate, Bridge, PathsInfo, StatusInfo } from '../bridg
 import { Button, Card, ListRow, PageHeader, useToast } from '../components';
 import { BookOpen, FileText, FolderOpen, Scale } from '../components/icons';
 import { catalogAgeText } from '../operation';
+import { displayVersion } from '../state/appUpdateView';
 import { mapError } from '../state/errorMap';
 import { runtimeSlots } from '../state/runtimeGroups';
 import type { CatalogState } from '../state/useCatalog';
@@ -18,13 +19,22 @@ interface AboutPageProps {
   catalog: CatalogState;
   /** The app's own update; null while there is none. */
   appUpdate: AppUpdate | null;
+  /** A runtime install or update runs. */
+  installing?: boolean;
 }
 
 /**
  * The app itself: its version and update, build details, licences with the third-party notices,
  * docs and "Remove CK Dev from this computer".
  */
-export function AboutPage({ bridge, info, status, catalog, appUpdate }: AboutPageProps) {
+export function AboutPage({
+  bridge,
+  info,
+  status,
+  catalog,
+  appUpdate,
+  installing = false,
+}: AboutPageProps) {
   const toast = useToast();
   const [paths, setPaths] = useState<PathsInfo | null>(null);
   useEffect(() => {
@@ -48,16 +58,25 @@ export function AboutPage({ bridge, info, status, catalog, appUpdate }: AboutPag
 
   return (
     <>
-      <PageHeader title="About" subtitle={info ? `${info.name} ${info.version}` : 'Loading…'} />
-      <UpdateCard bridge={bridge} appUpdate={appUpdate} />
+      <PageHeader
+        title="About"
+        subtitle={info ? `${info.name} ${displayVersion(info.version)}` : 'Loading…'}
+      />
+      <UpdateCard
+        bridge={bridge}
+        appUpdate={appUpdate}
+        catalog={catalog}
+        version={info?.version ?? null}
+        installing={installing}
+      />
       <Card title="Details" aria-label="Details">
         <dl className="runtime-facts">
           <dt>Version</dt>
-          <dd>{info?.version ?? '—'}</dd>
+          <dd>{info ? displayVersion(info.version) : '—'}</dd>
           <dt>Build</dt>
           <dd>{paths?.build ?? '—'}</dd>
           <dt>Engine</dt>
-          <dd>{status?.supervisor ? status.supervisor.version : 'Not running'}</dd>
+          <dd>{status?.supervisor ? displayVersion(status.supervisor.version) : 'Not running'}</dd>
           <dt>Catalog</dt>
           <dd>
             {listing ? `Sequence ${listing.sequence}, ${catalogAgeText(listing.age_seconds)}` : '—'}

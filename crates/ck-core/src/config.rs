@@ -92,6 +92,7 @@ use crate::service::spec::ServiceId;
 use crate::service_settings::{self, MysqlSettings, NginxSettings, Service, invalid_store};
 use crate::site::Site;
 use crate::supervisor::registry;
+use crate::version::PatchVersion;
 
 /// Generates every service config for the installed runtimes and the
 /// user's sites.
@@ -268,7 +269,7 @@ pub(crate) fn service_stores(paths: &Paths) -> Result<ServiceStores> {
 /// is listed. A line with no fixed FPM port is an error.
 pub(crate) fn php_lines(paths: &Paths, installed: &[InstalledRuntime]) -> Result<Vec<PhpLine>> {
     // (major, minor) -> (rank, version, root), so each line keeps
-    // its highest version and build revision.
+    // its highest version and build.
     let mut newest: BTreeMap<(u32, u32), (PatchVersion, RuntimeVersion, PathBuf)> = BTreeMap::new();
     for runtime in installed {
         if runtime.name.as_str() != "php" {
@@ -277,7 +278,7 @@ pub(crate) fn php_lines(paths: &Paths, installed: &[InstalledRuntime]) -> Result
         let Some(parsed) = PatchVersion::parse(runtime.version.as_str()) else {
             continue;
         };
-        let key = (parsed.numbers[0], parsed.numbers[1]);
+        let key = parsed.major_minor();
         let kept = newest.get(&key).map(|(rank, ..)| rank);
         if kept.is_none_or(|kept| &parsed > kept) {
             newest.insert(
@@ -369,72 +370,6 @@ pub(crate) fn check_php_port(line: &str) -> Result<()> {
         )));
     }
     Ok(())
-}
-
-/// One runtime version in the shape our builds and official archives ship:
-/// dotted numbers with an optional `-ck<N>` build revision, such as
-/// `8.5.13-ck1` or MySQL's four-part `8.4.13.1-ck1`.
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct PatchVersion {
-    /// The dotted numbers, compared lexicographically; 3 to 4 of them.
-    numbers: Vec<u32>,
-    revision: u32,
-}
-
-impl PatchVersion {
-    /// `None` when the version is not 3 to 4 dotted numbers with an
-    /// optional `-ck<N>` (N at least 1): a line id such as `8.5`, or any
-    /// other folder name, gets no config. Each number is plain ASCII digits
-    /// with no sign and no leading zero, so one version has one spelling.
-    pub(crate) fn parse(text: &str) -> Option<Self> {
-        let (dotted, revision) = match text.split_once('-') {
-            Some((dotted, suffix)) => {
-                let revision = number(suffix.strip_prefix("ck")?)?;
-                (dotted, (revision >= 1).then_some(revision)?)
-            }
-            None => (text, 0),
-        };
-        let numbers: Vec<u32> = dotted.split('.').map(number).collect::<Option<_>>()?;
-        // A line id such as `8.5` is not a runtime version; MySQL's four
-        // parts are.
-        if !(3..=4).contains(&numbers.len()) {
-            return None;
-        }
-        Some(Self { numbers, revision })
-    }
-
-    /// The line the version belongs to: its first two numbers ("8.5").
-    pub(crate) fn line(&self) -> String {
-        format!("{}.{}", self.numbers[0], self.numbers[1])
-    }
-
-    /// The upstream version without our build revision: "8.5.13" for
-    /// `8.5.13-ck2`, "8.4.13.1" for `8.4.13.1-ck1`.
-    pub(crate) fn upstream(&self) -> String {
-        self.numbers
-            .iter()
-            .map(u32::to_string)
-            .collect::<Vec<_>>()
-            .join(".")
-    }
-
-    /// The N of `-ck<N>`; `None` for a version with no build revision (an
-    /// official archive), since our builds start at `-ck1`.
-    pub(crate) fn revision(&self) -> Option<u32> {
-        (self.revision > 0).then_some(self.revision)
-    }
-}
-
-/// A canonical decimal number: ASCII digits only, and no leading zero
-/// except `0` itself.
-fn number(text: &str) -> Option<u32> {
-    let canonical = !text.is_empty()
-        && text.bytes().all(|byte| byte.is_ascii_digit())
-        && (text == "0" || !text.starts_with('0'));
-    if !canonical {
-        return None;
-    }
-    text.parse().ok()
 }
 
 /// Every generated file, in write order: (path, contents), except
@@ -2022,65 +1957,6 @@ mod tests {
         let mut out = Vec::new();
         walk(dir, &mut out);
         out
-    }
-
-    #[test]
-    fn php_versions_parse_the_d24_shape() {
-        let cases = [
-            ("8.5.13", vec![8, 5, 13], 0),
-            ("8.5.13-ck1", vec![8, 5, 13], 1),
-            ("7.4.33-ck12", vec![7, 4, 33], 12),
-            // MySQL's four-part refresh shape, the same parse.
-            ("8.4.13.1-ck1", vec![8, 4, 13, 1], 1),
-            // A zero on its own is a number.
-            ("8.0.0", vec![8, 0, 0], 0),
-            ("1.30.10-ck10", vec![1, 30, 10], 10),
-        ];
-        for (text, numbers, revision) in cases {
-            assert_eq!(
-                PatchVersion::parse(text),
-                Some(PatchVersion { numbers, revision }),
-                "{text}"
-            );
-        }
-        for other in [
-            "8.5",
-            "8",
-            "8.5.13.1.2.1",
-            "8.5.13-x1",
-            "8.5.13-ck",
-            "x.y.z",
-            "",
-            // One spelling per version: no sign, no leading zero, no
-            // non-ASCII digit, and a build revision starts at 1.
-            "+8.5.13",
-            "8.+5.13",
-            "8.5.13-ck+1",
-            "8.05.13",
-            "08.5.13",
-            "8.5.013",
-            "8.5.13-ck01",
-            "8.5.13-ck0",
-            "8.5.\u{0663}",
-            "8..13",
-        ] {
-            assert_eq!(PatchVersion::parse(other), None, "{other}");
-        } // The line is the first two numbers, whatever the length.
-        assert_eq!(PatchVersion::parse("8.4.13.1-ck1").unwrap().line(), "8.4");
-        // The window shows the upstream version and the build number apart.
-        let split = |text: &str| {
-            let version = PatchVersion::parse(text).unwrap();
-            (version.upstream(), version.revision())
-        };
-        assert_eq!(split("8.5.13-ck2"), ("8.5.13".to_owned(), Some(2)));
-        assert_eq!(split("8.4.13.1-ck1"), ("8.4.13.1".to_owned(), Some(1)));
-        assert_eq!(split("8.5.13"), ("8.5.13".to_owned(), None));
-        // Lexicographic ordering: a four-part refresh outranks its
-        // three-part base, and the prefix order keeps ranks sane.
-        let base = PatchVersion::parse("8.4.13").unwrap();
-        let refresh = PatchVersion::parse("8.4.13.1").unwrap();
-        assert!(refresh > base);
-        assert!(PatchVersion::parse("8.4.14").unwrap() > refresh);
     }
 
     #[test]

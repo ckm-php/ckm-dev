@@ -54,7 +54,7 @@ test('the shell shows the brand, the nav, the mock label, and old links land on 
 
   await nav.getByRole('link', { name: 'About', exact: true }).click();
   await expect(page.getByRole('heading', { level: 1, name: 'About' })).toBeVisible();
-  await expect(page.getByText('CK Dev 0.0.0-mock')).toBeVisible();
+  await expect(page.getByText('CK Dev 0.0.0-mock', { exact: true })).toBeVisible();
 
   // Folded pages and the old runtime dialogs land where their controls are now.
   await page.goto('/#/logs?source=engine');
@@ -148,9 +148,9 @@ test('an update shows its notes first, then updates and clears its badge', async
 
   await page.goto('/#/runtimes');
   await runtimeRow(page, 'Installed', 'Nginx')
-    .getByRole('button', { name: 'Update (rebuild 2)' })
+    .getByRole('button', { name: 'Update (build 2)' })
     .click();
-  const nginx = page.getByRole('dialog', { name: 'Update (rebuild 2)?' });
+  const nginx = page.getByRole('dialog', { name: 'Update (build 2)?' });
   await expect(nginx).toContainText('No change notes for this update.');
   await nginx.getByRole('button', { name: 'Update', exact: true }).click();
 
@@ -223,12 +223,12 @@ test('About installs the app update, opens the notices and removes CK Dev', asyn
   await expect(nav.getByRole('link', { name: /^About\W*update available$/ })).toBeVisible();
 
   const update = page.getByRole('region', { name: 'App update', exact: true });
-  await expect(update).toContainText('CK Dev 0.2.0 is available');
+  await expect(update).toContainText('CK Dev 0.02.000 is available');
   await expect(update.getByRole('region', { name: 'Release notes' })).toContainText(
     'Updates install from inside the app',
   );
   await update.getByRole('button', { name: 'Update', exact: true }).click();
-  await expect(update).toContainText('CK Dev 0.2.0 is installed');
+  await expect(update).toContainText('CK Dev 0.02.000 is installed');
   await expect(update.getByRole('button', { name: 'Update', exact: true })).toHaveCount(0);
 
   const licences = page.getByRole('region', { name: 'Licences', exact: true });

@@ -13,15 +13,18 @@ use ck_core::catalog::schema::{Arch, Os, Platform, RuntimeName, RuntimeVersion, 
 use ck_core::catalog::trust::Trust;
 use ck_core::download::policy::TransportPolicy;
 use ck_core::paths::Profile;
+use ck_release::assets::{self, Files};
 use ck_release::key::{self, KeySource};
 use ck_release::lock::{
     Inputs, LockEntry, SignatureKind, Stack, default_lock_path, default_manifest_path,
 };
 use ck_release::pack::{self, PackSpec};
-use ck_release::payload::{self, PayloadSpec};
+use ck_release::payload::{self, AppChange, Change, PayloadSpec};
 use ck_release::sign::{self, Previous, SignRequest};
-use ck_release::{Error, Result, assets, notes, parse_cpu, parse_os, release_prefix};
-use clap::{Args, Parser, Subcommand};
+use ck_release::{Error, Result, base, notes, parse_cpu, parse_os, release_prefix, version};
+use clap::error::ErrorKind;
+use clap::{Args, CommandFactory as _, Parser, Subcommand};
+use time::OffsetDateTime;
 
 /// Release tool for ck-dev's own runtime builds.
 #[derive(Parser)]
@@ -113,6 +116,12 @@ enum Command {
         #[command(subcommand)]
         command: KeyCommand,
     },
+    /// Print the next dated version of a runtime, or check one before its
+    /// release.
+    Version {
+        #[command(subcommand)]
+        command: VersionCommand,
+    },
 }
 
 #[derive(Args)]
@@ -171,12 +180,18 @@ enum LockCommand {
 enum PayloadCommand {
     /// Measure the downloaded release files and write one unsigned payload.
     Build {
+        /// The served catalog envelope to build on: its entries are carried
+        /// as signed, only the new releases are measured, and the sequence
+        /// is its sequence + 1. Without it, every release is measured.
+        #[arg(long)]
+        base: Option<PathBuf>,
         /// One folder per release tag, as `gh release download` writes them.
-        #[arg(long)]
-        releases: PathBuf,
-        /// Higher than every catalog published before.
-        #[arg(long)]
-        sequence: u64,
+        /// With --base, only the new releases.
+        #[arg(long, required_unless_present = "base")]
+        releases: Option<PathBuf>,
+        /// Higher than every catalog published before; derived with --base.
+        #[arg(long, required_unless_present = "base", conflicts_with = "base")]
+        sequence: Option<u64>,
         /// RFC 3339 time, such as 2027-01-31T00:00:00Z.
         #[arg(long)]
         expires: String,
@@ -192,9 +207,16 @@ enum PayloadCommand {
         /// writes it: its deb becomes the signed `app` entry, with the
         /// required notes file ck-dev-<X.Y.Z>.txt from --notes. Pass it to
         /// every build after an app release to carry the entry; leaving it
-        /// out drops the entry.
+        /// out drops the entry. With --base, the entry of a newer app
+        /// release; leaving it out carries the base's entry.
         #[arg(long, requires = "notes")]
         app: Option<PathBuf>,
+        /// A base release to leave out, by its tag <name>-<version>.
+        #[arg(long, value_name = "NAME-VERSION", requires = "base")]
+        drop: Vec<String>,
+        /// Leave out the base's app entry.
+        #[arg(long, requires = "base", conflicts_with = "app")]
+        drop_app: bool,
     },
 }
 
@@ -215,13 +237,54 @@ enum AssetsCommand {
         /// The payload, as `payload build` wrote it.
         #[arg(long)]
         payload: PathBuf,
-        /// One folder per release tag, as `gh release download` writes them.
+        /// The served catalog envelope `payload build --base` built on:
+        /// entries equal to its own are carried and need no file.
         #[arg(long)]
-        releases: PathBuf,
+        base: Option<PathBuf>,
+        /// One folder per release tag, as `gh release download` writes them.
+        #[arg(long, required_unless_present = "base")]
+        releases: Option<PathBuf>,
         /// The app's release folder `payload build --app` read; required
-        /// exactly when the payload has an `app` entry.
+        /// exactly when the payload has an `app` entry that is not the
+        /// base's.
         #[arg(long)]
         app: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum VersionCommand {
+    /// Print the next dated version, <upstream>-<YYYYMMDD>-<NN> (UTC).
+    Next {
+        #[arg(value_parser = parse_name)]
+        name: RuntimeName,
+        /// The PHP minor line, such as 8.5: php only.
+        line: Option<String>,
+        /// The payload whose versions count [default: catalog/payload-v1.json].
+        #[arg(long)]
+        catalog: Option<PathBuf>,
+        /// The lock file, for php [default: catalog/sources.lock.json].
+        #[arg(long)]
+        lock: Option<PathBuf>,
+        /// The PHP lines, for php [default: catalog/php-lines.json].
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+    },
+    /// Check that a version may be released: one the app can order, newer
+    /// than the catalog's, dated no later than tomorrow (UTC), and dated
+    /// only once the catalog offers an app that reads it.
+    Check {
+        #[arg(value_parser = parse_name)]
+        name: RuntimeName,
+        #[arg(value_parser = parse_version)]
+        version: RuntimeVersion,
+        /// The payload to check against [default: catalog/payload-v1.json].
+        #[arg(long)]
+        catalog: Option<PathBuf>,
+        /// A restore of a released version: only the orderable and
+        /// dated-build checks.
+        #[arg(long)]
+        restore: bool,
     },
 }
 
@@ -236,12 +299,57 @@ enum KeyCommand {
 }
 
 fn main() -> ExitCode {
-    match run(Cli::parse().command) {
+    let cli = Cli::parse();
+    if let Err(error) = check_usage(&cli.command) {
+        error.exit();
+    }
+    match run(cli.command) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("ck-release: {error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// The usage rules clap cannot state: `version next` takes a line for php
+/// and for no other name, and `payload build --drop`/`--drop-app` need
+/// `--base` (clap waives a `requires` whose target conflicts with a given
+/// argument, and `--sequence` conflicts with `--base`). Exit code 2, as for
+/// clap's own usage errors.
+fn check_usage(command: &Command) -> std::result::Result<(), clap::Error> {
+    if let Command::Payload {
+        command:
+            PayloadCommand::Build {
+                base: None,
+                drop,
+                drop_app,
+                ..
+            },
+    } = command
+        && (!drop.is_empty() || *drop_app)
+    {
+        return Err(Cli::command().error(
+            ErrorKind::MissingRequiredArgument,
+            "--drop and --drop-app name entries of a base catalog: pass --base",
+        ));
+    }
+    let Command::Version {
+        command: VersionCommand::Next { name, line, .. },
+    } = command
+    else {
+        return Ok(());
+    };
+    match (name.as_str() == "php", line) {
+        (true, None) => Err(Cli::command().error(
+            ErrorKind::MissingRequiredArgument,
+            "`version next php` needs the PHP line, such as `version next php 8.5`",
+        )),
+        (false, Some(line)) => Err(Cli::command().error(
+            ErrorKind::ArgumentConflict,
+            format!("`version next {name}` takes no line ({line:?}): only php has lines"),
+        )),
+        _ => Ok(()),
     }
 }
 
@@ -310,25 +418,72 @@ fn run(command: Command) -> Result<()> {
         Command::Payload {
             command:
                 PayloadCommand::Build {
+                    base,
                     releases,
                     sequence,
                     expires,
                     out,
                     notes,
                     app,
+                    drop,
+                    drop_app,
                 },
         } => {
+            let prefix = release_prefix()?;
+            let expires = payload::parse_expires(&expires)?;
+            let policy = TransportPolicy::current(Profile::Standard);
+            let Some(base) = base else {
+                let (Some(releases), Some(sequence)) = (releases, sequence) else {
+                    return Err(Error::Invalid(
+                        "`--releases` and `--sequence` are required without `--base`".to_owned(),
+                    ));
+                };
+                let spec = PayloadSpec {
+                    prefix,
+                    sequence,
+                    expires,
+                    notes: notes.as_deref(),
+                };
+                return payload::write(
+                    &payload::build(&releases, app.as_deref(), &spec, &policy)?,
+                    &out,
+                );
+            };
+            let base = base::load(&base, &Trust::release()?, SystemTime::now())?;
+            let sequence = base.sequence.checked_add(1).ok_or_else(|| {
+                Error::Invalid(format!(
+                    "the base catalog's sequence {} is the last one",
+                    base.sequence
+                ))
+            })?;
             let spec = PayloadSpec {
-                prefix: release_prefix()?,
+                prefix,
                 sequence,
-                expires: payload::parse_expires(&expires)?,
+                expires,
                 notes: notes.as_deref(),
             };
-            let policy = TransportPolicy::current(Profile::Standard);
-            payload::write(
-                &payload::build(&releases, app.as_deref(), &spec, &policy)?,
-                &out,
-            )
+            let app = match (drop_app, app.as_deref()) {
+                (true, _) => AppChange::Drop,
+                (false, Some(dir)) => AppChange::New(dir),
+                (false, None) => AppChange::Keep,
+            };
+            let change = Change {
+                releases: releases.as_deref(),
+                drop: &drop,
+                app,
+            };
+            let built = payload::build_on(&base, &change, &spec, &policy)?;
+            payload::write(&built, &out)?;
+            let carried = built
+                .runtimes
+                .iter()
+                .filter(|runtime| base.payload.runtimes.contains(runtime))
+                .count();
+            print(&format!(
+                "sequence\t{}\ncarried\t{carried}\nnew\t{}\n",
+                built.sequence,
+                built.runtimes.len() - carried
+            ))
         }
         Command::Notes {
             command: NotesCommand::Check { dir },
@@ -341,12 +496,31 @@ fn run(command: Command) -> Result<()> {
             command:
                 AssetsCommand::Verify {
                     payload,
+                    base,
                     releases,
                     app,
                 },
         } => {
-            let count = assets::verify(&payload, &releases, app.as_deref())?;
-            print(&format!("ok: {count} artifacts match the release files\n"))
+            let base = base
+                .map(|path| base::load(&path, &Trust::release()?, SystemTime::now()))
+                .transpose()?;
+            let files = Files {
+                releases: releases.as_deref(),
+                app: app.as_deref(),
+                base: base.as_ref(),
+            };
+            let report = assets::verify(&payload, &files)?;
+            match &base {
+                Some(base) => print(&format!(
+                    "ok: {} artifacts match the release files, {} carried from the base catalog \
+                     (sequence {})\n",
+                    report.matched, report.carried, base.sequence
+                )),
+                None => print(&format!(
+                    "ok: {} artifacts match the release files\n",
+                    report.matched
+                )),
+            }
         }
         Command::Sign {
             payload,
@@ -387,6 +561,59 @@ fn run(command: Command) -> Result<()> {
             let secret = key::load(&key)?;
             print(&key::check(&secret, &Trust::release()?).render())
         }
+        Command::Version {
+            command:
+                VersionCommand::Next {
+                    name,
+                    line,
+                    catalog,
+                    lock,
+                    manifest,
+                },
+        } => {
+            let (_, catalog) =
+                payload::read(&catalog.unwrap_or_else(version::default_catalog_path))?;
+            let (upstream, current) = match (name.as_str() == "php", line) {
+                (true, Some(line)) => {
+                    let inputs = Inputs::load(
+                        &lock.unwrap_or_else(default_lock_path),
+                        &manifest.unwrap_or_else(default_manifest_path),
+                    )?;
+                    let info = inputs.line_info(&line)?;
+                    (info.php.version.as_str().to_owned(), info.version)
+                }
+                (false, None) => version::read_version_file(&version::version_file(&name))?,
+                // `check_usage` refuses these before `run`.
+                _ => {
+                    return Err(Error::Invalid(
+                        "`version next` takes a line for php and for no other name".to_owned(),
+                    ));
+                }
+            };
+            let today = OffsetDateTime::now_utc().date();
+            let next = version::next(&name, &upstream, Some(&current), &catalog, today)?;
+            print(&format!("{next}\n"))
+        }
+        Command::Version {
+            command:
+                VersionCommand::Check {
+                    name,
+                    version,
+                    catalog,
+                    restore,
+                },
+        } => {
+            let (_, catalog) =
+                payload::read(&catalog.unwrap_or_else(version::default_catalog_path))?;
+            version::check_version_orderable(&name, &version)?;
+            if !restore {
+                version::check_newer(&name, &version, &catalog)?;
+                let today = OffsetDateTime::now_utc().date();
+                version::check_not_future(&name, &version, today)?;
+            }
+            version::check_dated_ready(&name, &version, &catalog)?;
+            print(&format!("ok: {name} {version} may be released\n"))
+        }
     }
 }
 
@@ -413,7 +640,6 @@ fn parse_sha256(text: &str) -> Result<Sha256Digest> {
 
 #[cfg(test)]
 mod tests {
-    use clap::CommandFactory as _;
     use clap::error::ErrorKind;
 
     use super::*;
@@ -458,6 +684,177 @@ mod tests {
         }
         let error = build(&[]).err().unwrap();
         assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
+    }
+
+    fn parse(args: &[&str]) -> std::result::Result<Cli, clap::Error> {
+        Cli::try_parse_from([&["ck-release"][..], args].concat())
+    }
+
+    #[test]
+    fn payload_build_and_assets_verify_take_a_base_in_place_of_releases_and_a_sequence() {
+        let build = |extra: &[&str]| {
+            let base = [
+                "payload",
+                "build",
+                "--expires",
+                "2027-03-01T00:00:00Z",
+                "--out",
+                "p.json",
+            ];
+            let cli = parse(&[&base[..], extra].concat())?;
+            check_usage(&cli.command).map(|()| cli)
+        };
+        for (case, extra) in [
+            ("full", &["--releases", "r", "--sequence", "11"][..]),
+            ("on a base", &["--base", "c.json"][..]),
+            (
+                "new releases and drops on a base",
+                &[
+                    "--base",
+                    "c.json",
+                    "--releases",
+                    "r",
+                    "--drop",
+                    "php-8.5.13-ck1",
+                    "--drop-app",
+                ][..],
+            ),
+            (
+                "a new app on a base",
+                &["--base", "c.json", "--app", "app/v1.0.0", "--notes", "n"][..],
+            ),
+        ] {
+            if let Err(error) = build(extra) {
+                panic!("{case}: {error}");
+            }
+        }
+        match build(&["--base", "c.json", "--drop", "a-1", "--drop", "b-2"])
+            .unwrap()
+            .command
+        {
+            Command::Payload {
+                command:
+                    PayloadCommand::Build {
+                        drop,
+                        drop_app,
+                        sequence,
+                        releases,
+                        ..
+                    },
+            } => assert_eq!(
+                (drop, drop_app, sequence, releases),
+                (vec!["a-1".to_owned(), "b-2".to_owned()], false, None, None)
+            ),
+            _ => panic!("not payload build"),
+        }
+        for (case, extra, kind) in [
+            (
+                "no releases",
+                &["--sequence", "11"][..],
+                ErrorKind::MissingRequiredArgument,
+            ),
+            (
+                "no sequence",
+                &["--releases", "r"][..],
+                ErrorKind::MissingRequiredArgument,
+            ),
+            (
+                "a sequence beside a base",
+                &["--base", "c.json", "--sequence", "14"][..],
+                ErrorKind::ArgumentConflict,
+            ),
+            (
+                "--drop without a base",
+                &[
+                    "--releases",
+                    "r",
+                    "--sequence",
+                    "11",
+                    "--drop",
+                    "php-8.5.13-ck1",
+                ][..],
+                ErrorKind::MissingRequiredArgument,
+            ),
+            (
+                "--drop-app without a base",
+                &["--releases", "r", "--sequence", "11", "--drop-app"][..],
+                ErrorKind::MissingRequiredArgument,
+            ),
+            (
+                "--drop-app beside --app",
+                &[
+                    "--base",
+                    "c.json",
+                    "--drop-app",
+                    "--app",
+                    "app/v1.0.0",
+                    "--notes",
+                    "n",
+                ][..],
+                ErrorKind::ArgumentConflict,
+            ),
+        ] {
+            let error = build(extra).err().unwrap_or_else(|| panic!("{case}"));
+            assert_eq!(error.kind(), kind, "{case}");
+        }
+
+        let verify = |extra: &[&str]| {
+            parse(&[&["assets", "verify", "--payload", "p.json"][..], extra].concat())
+        };
+        assert!(verify(&["--base", "c.json"]).is_ok());
+        assert!(verify(&["--releases", "r"]).is_ok());
+        assert_eq!(
+            verify(&[]).err().unwrap().kind(),
+            ErrorKind::MissingRequiredArgument
+        );
+    }
+
+    #[test]
+    fn version_next_takes_a_line_for_php_only_and_version_check_a_restore_switch() {
+        let next = |extra: &[&str]| {
+            let cli = parse(&[&["version", "next"][..], extra].concat()).unwrap();
+            check_usage(&cli.command)
+        };
+        assert!(next(&["php", "8.5"]).is_ok());
+        assert!(next(&["nginx", "--catalog", "p.json"]).is_ok());
+        for (case, extra, kind) in [
+            (
+                "php without a line",
+                &["php"][..],
+                ErrorKind::MissingRequiredArgument,
+            ),
+            (
+                "nginx with a line",
+                &["nginx", "8.5"][..],
+                ErrorKind::ArgumentConflict,
+            ),
+        ] {
+            let error = next(extra).err().unwrap_or_else(|| panic!("{case}"));
+            assert_eq!((error.kind(), error.exit_code()), (kind, 2), "{case}");
+        }
+
+        match parse(&["version", "check", "php", "8.5.13-20261227-01", "--restore"])
+            .unwrap()
+            .command
+        {
+            Command::Version {
+                command:
+                    VersionCommand::Check {
+                        name,
+                        version,
+                        catalog,
+                        restore,
+                    },
+            } => assert_eq!(
+                (name.as_str(), version.as_str(), catalog, restore),
+                ("php", "8.5.13-20261227-01", None, true)
+            ),
+            _ => panic!("not version check"),
+        }
+        let error = parse(&["version", "check", "php", "8.5..13"])
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), ErrorKind::ValueValidation);
     }
 
     #[test]

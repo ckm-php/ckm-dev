@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 
 use ck_core::catalog::schema::{MAX_ARTIFACT_BYTES, RuntimeName, RuntimeVersion, Sha256Digest};
 use ck_core::extract::names::is_reserved_component;
+use ck_core::version::{Build, PatchVersion};
 use serde::{Deserialize, Serialize};
 use url::{Host, Url};
 
@@ -332,8 +333,10 @@ pub struct Line {
     pub platforms: Vec<String>,
     /// When true, the build planner allows smoke runs but not clean candidates.
     pub ci_only: bool,
-    /// The `N` in `8.5.12-ckN`. Raised for a rebuild of the same PHP patch.
-    pub build_revision: u32,
+    /// The build part of the release version (D24, D43): `ck<N>` or a dated
+    /// `YYYYMMDD-NN`, as in `8.5.12-ck3` or `8.5.12-20261227-01`. A rebuild
+    /// of the same PHP patch gets a newer one.
+    pub build: String,
     /// The catalog licence: PHP's own. Library licences ship in the archive.
     pub license: String,
     pub extensions: Extensions,
@@ -367,7 +370,7 @@ impl Manifest {
     }
 
     /// The schema; each series; and for each line its syntax, its stack, a
-    /// build revision of 1 or more, its licence, and extension names that are
+    /// build part the app can read, its licence, and extension names that are
     /// valid and in one class only.
     pub fn validate(&self) -> Result<()> {
         if self.schema != MANIFEST_SCHEMA {
@@ -413,8 +416,11 @@ impl Manifest {
             {
                 return Err(wrap("platforms must be nonempty and unique".to_owned()));
             }
-            if line.build_revision == 0 {
-                return Err(wrap("build_revision starts at 1".to_owned()));
+            if Build::parse_suffix(&line.build).is_none() {
+                return Err(wrap(format!(
+                    "build {:?} is not ck<N> or YYYYMMDD-NN, such as \"20261227-01\"",
+                    line.build
+                )));
             }
             check_license(&line.license).map_err(wrap)?;
             let mut names = HashSet::new();
@@ -547,7 +553,14 @@ impl Inputs {
             .manifest
             .line(line)
             .ok_or_else(|| Error::Invalid(format!("line {line:?} is not in {MANIFEST_FILE}")))?;
-        let version = RuntimeVersion::new(format!("{}-ck{}", php.version, line.build_revision))?;
+        let version = format!("{}-{}", php.version, line.build);
+        if PatchVersion::parse(&version).is_none() {
+            return Err(Error::Invalid(format!(
+                "PHP line {:?}: {version} is not a release version the app can order",
+                line.line
+            )));
+        }
+        let version = RuntimeVersion::new(version)?;
         Ok(LineInfo { line, php, version })
     }
 
@@ -616,7 +629,7 @@ impl Inputs {
 pub struct LineInfo<'a> {
     pub line: &'a Line,
     pub php: &'a LockEntry,
-    /// The release version, `<php version>-ck<build revision>`.
+    /// The release version, `<php version>-<build>`.
     pub version: RuntimeVersion,
 }
 
@@ -628,7 +641,7 @@ impl LineInfo<'_> {
     /// line      8.5
     /// php       8.5.12
     /// version   8.5.12-ck1
-    /// revision  1
+    /// build     ck1
     /// stack     current
     /// license   PHP-3.01
     /// builtin   ctype date ...
@@ -644,7 +657,7 @@ impl LineInfo<'_> {
         field("line", &self.line.line);
         field("php", self.php.version.as_str());
         field("version", self.version.as_str());
-        field("revision", &self.line.build_revision.to_string());
+        field("build", &self.line.build);
         field("stack", self.line.stack.as_str());
         field("license", &self.line.license);
         field("builtin", &extensions.builtin.join(" "));
@@ -995,7 +1008,7 @@ mod tests {
                 "schema": 1,
                 "stacks": {"legacy": {"openssl": "1.1.1"}, "current": {"openssl": "3.5"}},
                 "lines": [{
-                    "line": "8.5", "stack": "current", "build_revision": 2, "license": "PHP-3.01",
+                    "line": "8.5", "stack": "current", "build": "ck2", "license": "PHP-3.01",
                     "platforms": ["linux-x86_64", "macos-aarch64"], "ci_only": false,
                     "extensions": {"builtin": ["ctype"], "default": ["curl", "intl"], "optional": []}
                 }]
@@ -1037,7 +1050,7 @@ mod tests {
         );
         assert_eq!(
             inputs.line_info("8.5").unwrap().export(),
-            "line\t8.5\nphp\t8.5.12\nversion\t8.5.12-ck2\nrevision\t2\nstack\tcurrent\n\
+            "line\t8.5\nphp\t8.5.12\nversion\t8.5.12-ck2\nbuild\tck2\nstack\tcurrent\n\
              license\tPHP-3.01\nbuiltin\tctype\ndefault\tcurl intl\noptional\t\n"
         );
         assert!(inputs.line_info("7.4").is_err(), "unknown line");
@@ -1067,6 +1080,77 @@ mod tests {
             Inputs::new(lock(php_without_line), manifest).is_err(),
             "php line not in manifest"
         );
+    }
+
+    /// A line's `build` is `ck<N>` or `YYYYMMDD-NN`, exactly what the app's
+    /// parser reads, and the release version joins it to the php pin.
+    #[test]
+    fn line_build_values() {
+        let lock = Lock::parse(
+            json!({"schema": 1, "entries": [
+                entry("openssl", "3.5.9", OPENSSL_URL),
+                entry(
+                    "php",
+                    "8.5.12",
+                    "https://www.php.net/distributions/php-8.5.12.tar.xz",
+                ),
+            ]})
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+        let cases = [
+            ("ck1", Some("8.5.12-ck1")),
+            ("ck12", Some("8.5.12-ck12")),
+            ("20261227-01", Some("8.5.12-20261227-01")),
+            ("20261231-99", Some("8.5.12-20261231-99")),
+            ("", None),
+            ("1", None),
+            ("ck", None),
+            ("ck0", None),
+            ("ck01", None),
+            ("CK1", None),
+            ("20261327-01", None),
+            ("20261200-01", None),
+            ("20261232-01", None),
+            ("20261227-00", None),
+            ("20261227-1", None),
+            ("20261227-100", None),
+            ("2026127-01", None),
+            ("20261227", None),
+            ("20261227-01-ck1", None),
+            ("ck1-20261227-01", None),
+        ];
+        for (build, version) in cases {
+            let manifest = json!({
+                "schema": 1,
+                "stacks": {"current": {"openssl": "3.5"}},
+                "lines": [{
+                    "line": "8.5", "stack": "current", "build": build, "license": "PHP-3.01",
+                    "platforms": ["linux-x86_64"], "ci_only": false,
+                    "extensions": {"builtin": ["ctype"], "default": [], "optional": []}
+                }]
+            });
+            let parsed = Manifest::parse(manifest.to_string().as_bytes());
+            match version {
+                Some(version) => {
+                    let inputs = Inputs::new(lock.clone(), parsed.unwrap()).unwrap();
+                    let info = inputs.line_info("8.5").unwrap();
+                    assert_eq!(info.version.as_str(), version, "{build}");
+                    assert!(
+                        info.export().contains(&format!("\nbuild\t{build}\n")),
+                        "{build}"
+                    );
+                }
+                None => {
+                    let error = parsed.expect_err(build).to_string();
+                    assert!(
+                        error.contains("is not ck<N> or YYYYMMDD-NN"),
+                        "{build}: {error}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

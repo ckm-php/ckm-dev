@@ -22,7 +22,7 @@ platforms=$(bash "$repack_dir/../platforms.sh" runtime "$name") ||
   ck_die "cannot read the active $title platforms from catalog/platforms.json"
 [[ $platforms == linux-x86_64 ]] || ck_die "the active $title platforms are not exactly linux-x86_64: $platforms"
 version=$(cat "$repack_dir/../$name/version")
-[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+-ck[1-9][0-9]*$ ]] || ck_die "invalid $title version"
+ck_check_release_version 3 "$version" "$title"
 tag="$name-$version"
 folder="$set_dir/$tag"
 linux="$tag-linux-x86_64"

@@ -28,6 +28,11 @@
 //! that folder and that notes file, so every later build that passes the
 //! same `--app` carries the entry unchanged, and a build without it drops
 //! the entry.
+//!
+//! [`build_on`] is the incremental build: it starts from a verified
+//! [`Base`] (the served catalog) at its sequence + 1, measures only the new
+//! releases, and carries every other base entry, notes included, exactly as
+//! it was signed.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File};
@@ -47,9 +52,10 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use url::Url;
 
+use crate::base::Base;
 use crate::{
     APP_PLATFORM, Descriptor, Error, Result, app_file_name, app_tag, archive_suffix,
-    asset_file_name, check_archive_format, lock, notes, parse_app_tag, to_pretty_json,
+    asset_file_name, check_archive_format, lock, notes, parse_app_tag, to_pretty_json, version,
 };
 
 /// What every artifact URL prefix ends with.
@@ -88,6 +94,150 @@ pub fn build(
     let descriptors = read_releases(releases)?;
     let app = app.map(read_app).transpose()?;
     assemble_with_app(&descriptors, app.as_ref(), spec, policy)
+}
+
+/// What happens to the base catalog's app entry in [`build_on`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppChange<'a> {
+    /// Carry the base's entry, or none when it has none.
+    Keep,
+    /// `--drop-app`: leave the base's entry out; the base must have one.
+    Drop,
+    /// `--app <dir>`: the entry of this app release, newer than the base's.
+    New(&'a Path),
+}
+
+/// What an incremental build changes on top of its base.
+#[derive(Debug, Clone, Copy)]
+pub struct Change<'a> {
+    /// The new releases, one folder per tag, as for [`build`].
+    pub releases: Option<&'a Path>,
+    /// Base releases to leave out, by tag `<name>-<version>`.
+    pub drop: &'a [String],
+    pub app: AppChange<'a>,
+}
+
+/// The payload at `base.sequence + 1`: the base's runtimes minus
+/// `change.drop`, carried whole (notes included), plus the releases under
+/// `change.releases`, measured as [`build`] measures them; and the app
+/// entry `change.app` gives.
+///
+/// Refuses a `spec.sequence` that is not the base's + 1; a `--drop` tag the
+/// base does not list once, or named twice; a new release whose name and
+/// version (ignoring case) the base lists, dropped ones included, since a
+/// carried entry is never measured again; `--drop-app` without a base
+/// entry; a new app release that is not newer than the base's; a payload
+/// with no runtime; and what [`build`] and `sign`'s dated-build guard
+/// refuse, against the base as the previous catalog.
+pub fn build_on(
+    base: &Base,
+    change: &Change<'_>,
+    spec: &PayloadSpec<'_>,
+    policy: &TransportPolicy,
+) -> Result<Payload> {
+    let sequence = base.sequence;
+    if base.sequence.checked_add(1) != Some(spec.sequence) {
+        return Err(Error::Invalid(format!(
+            "the payload's sequence {} is not the base catalog's {sequence} + 1",
+            spec.sequence
+        )));
+    }
+    let mut dropped = BTreeSet::new();
+    for tag in change.drop {
+        let listed = base
+            .payload
+            .runtimes
+            .iter()
+            .filter(|runtime| release_tag(runtime) == *tag)
+            .count();
+        if listed != 1 {
+            return Err(Error::Invalid(format!(
+                "`--drop {tag}`: the base catalog (sequence {sequence}) lists no such release"
+            )));
+        }
+        if !dropped.insert(tag.as_str()) {
+            return Err(Error::Invalid(format!("`--drop {tag}` is named twice")));
+        }
+    }
+    let descriptors = change
+        .releases
+        .map(read_releases)
+        .transpose()?
+        .unwrap_or_default();
+    for descriptor in &descriptors {
+        let listed = base.payload.runtimes.iter().any(|runtime| {
+            runtime.name == descriptor.name
+                && runtime
+                    .version
+                    .as_str()
+                    .eq_ignore_ascii_case(descriptor.version.as_str())
+        });
+        if listed {
+            return Err(Error::Invalid(format!(
+                "{} {} is in the base catalog (sequence {sequence}) already: a carried entry is \
+                 never rebuilt; run a full build to measure it again",
+                descriptor.name, descriptor.version
+            )));
+        }
+    }
+
+    let mut runtimes = if descriptors.is_empty() {
+        Vec::new()
+    } else {
+        runtimes_from(&descriptors, spec, policy)?
+    };
+    runtimes.extend(
+        base.payload
+            .runtimes
+            .iter()
+            .filter(|runtime| !dropped.contains(release_tag(runtime).as_str()))
+            .cloned(),
+    );
+
+    let app = match change.app {
+        AppChange::Keep => base.payload.app.clone(),
+        AppChange::Drop => {
+            if base.payload.app.is_none() {
+                return Err(Error::Invalid(
+                    "`--drop-app`: the base catalog has no app entry".to_owned(),
+                ));
+            }
+            None
+        }
+        AppChange::New(dir) => {
+            let release = read_app(dir)?;
+            if let Some(current) = &base.payload.app {
+                let newer = matches!(
+                    (
+                        parse_app_version(&release.version),
+                        parse_app_version(&current.version),
+                    ),
+                    (Some(new), Some(old)) if new > old
+                );
+                if !newer {
+                    return Err(Error::Invalid(format!(
+                        "the app release {} is not newer than the base catalog's {}",
+                        release.version, current.version
+                    )));
+                }
+            }
+            Some(app_entry(&release, spec, policy)?)
+        }
+    };
+
+    if runtimes.is_empty() {
+        return Err(Error::Invalid(
+            "the payload would list no runtime".to_owned(),
+        ));
+    }
+    let payload = finish(runtimes, app, spec)?;
+    version::check_dated_guard(&payload, Some(&base.payload))?;
+    Ok(payload)
+}
+
+/// `<name>-<version>`: the tag of a runtime's release (D25).
+fn release_tag(runtime: &Runtime) -> String {
+    format!("{}-{}", runtime.name, runtime.version)
 }
 
 /// The app's own release, measured from its folder by [`read_app`].
@@ -487,7 +637,8 @@ pub fn assemble(
 
 /// [`assemble`], plus the `app` entry of `app` when given: its one package
 /// at [`app_artifact_url`] with kind `deb`, and the note of
-/// `ck-dev-<version>.txt` in [`PayloadSpec::notes`], which must exist.
+/// `ck-dev-<version>.txt` in [`PayloadSpec::notes`], which must exist. A
+/// runtime version the app cannot order is refused.
 pub fn assemble_with_app(
     descriptors: &[Descriptor],
     app: Option<&AppRelease>,
@@ -497,15 +648,18 @@ pub fn assemble_with_app(
     if descriptors.is_empty() {
         return Err(Error::Invalid("there are no descriptors".to_owned()));
     }
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs());
-    if spec.expires <= now {
-        return Err(Error::Invalid(format!(
-            "the expiry {} is not in the future",
-            spec.expires
-        )));
-    }
+    let runtimes = runtimes_from(descriptors, spec, policy)?;
+    let app = app.map(|app| app_entry(app, spec, policy)).transpose()?;
+    finish(runtimes, app, spec)
+}
+
+/// One runtime per name and version of `descriptors`, with one artifact per
+/// OS and CPU sorted by OS and CPU, and its note from [`PayloadSpec::notes`].
+fn runtimes_from(
+    descriptors: &[Descriptor],
+    spec: &PayloadSpec<'_>,
+    policy: &TransportPolicy,
+) -> Result<Vec<Runtime>> {
     let notes = match spec.notes {
         Some(dir) => {
             let wanted = descriptors
@@ -565,7 +719,7 @@ pub fn assemble_with_app(
             format: descriptor.format,
         });
     }
-    let runtimes = runtimes
+    Ok(runtimes
         .into_values()
         .map(|mut runtime| {
             runtime
@@ -573,8 +727,24 @@ pub fn assemble_with_app(
                 .sort_by_key(|artifact| (artifact.os.as_str(), artifact.arch.as_str()));
             runtime
         })
-        .collect();
-    let app = app.map(|app| app_entry(app, spec, policy)).transpose()?;
+        .collect())
+}
+
+/// The payload of `runtimes` and `app`: refuses an expiry that is not in
+/// the future, sorts the runtimes by name and version (their artifacts are
+/// left as they are), parses the result again as the app does, and refuses
+/// a version the app cannot order.
+fn finish(mut runtimes: Vec<Runtime>, app: Option<App>, spec: &PayloadSpec<'_>) -> Result<Payload> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    if spec.expires <= now {
+        return Err(Error::Invalid(format!(
+            "the expiry {} is not in the future",
+            spec.expires
+        )));
+    }
+    runtimes.sort_by(|a, b| (&a.name, &a.version).cmp(&(&b.name, &b.version)));
     let payload = Payload {
         schema: schema::SCHEMA,
         sequence: spec.sequence,
@@ -590,6 +760,7 @@ pub fn assemble_with_app(
             "the payload reads back differently from how it was built".to_owned(),
         ));
     }
+    version::check_orderable(&payload)?;
     Ok(payload)
 }
 
@@ -597,7 +768,7 @@ pub fn assemble_with_app(
 /// with kind `deb`, and the note of `ck-dev-<version>.txt` in
 /// [`PayloadSpec::notes`]. The notes are required: an app update is never
 /// offered without them. The rest of the entry's rules are the app's own,
-/// applied when [`assemble_with_app`] parses its output again.
+/// applied when the payload is parsed again.
 fn app_entry(app: &AppRelease, spec: &PayloadSpec<'_>, policy: &TransportPolicy) -> Result<App> {
     if parse_app_version(&app.version).is_none() {
         return Err(Error::Invalid(format!(
@@ -1384,11 +1555,16 @@ pub(crate) mod tests {
     /// Writes the app's release folder `<root>/v0.3.0` as `gh release
     /// download` leaves it, the deb and `SHA256SUMS`, and returns it.
     pub(crate) fn write_app_release(root: &Path) -> PathBuf {
-        let folder = root.join("v0.3.0");
+        write_app_version(root, "0.3.0", APP_DEB)
+    }
+
+    /// [`write_app_release`] for release `version` with the deb `deb`.
+    pub(crate) fn write_app_version(root: &Path, version: &str, deb: &[u8]) -> PathBuf {
+        let folder = root.join(format!("v{version}"));
         fs::create_dir_all(&folder).unwrap();
-        let file = "ck-dev_0.3.0_amd64.deb";
-        fs::write(folder.join(file), APP_DEB).unwrap();
-        let sums = format!("{}  {file}\n", Sha256Digest::of(APP_DEB));
+        let file = format!("ck-dev_{version}_amd64.deb");
+        fs::write(folder.join(&file), deb).unwrap();
+        let sums = format!("{}  {file}\n", Sha256Digest::of(deb));
         fs::write(folder.join(SUMS), sums).unwrap();
         folder
     }
@@ -1581,6 +1757,260 @@ pub(crate) mod tests {
             let result = check_urls(&payload, PREFIX, &release());
             assert!(result.is_err(), "{case}: {result:?}");
         }
+    }
+
+    pub(crate) const LINUX_8_5_13: &[u8] = b"php 8.5.13 for linux x86_64";
+
+    /// A new release folder `<root>/new-<version>/php-<version>` for Linux
+    /// only, and the `--releases` folder that holds it.
+    pub(crate) fn new_release(root: &Path, version: &str) -> PathBuf {
+        let releases = root.join(format!("new-{version}"));
+        write_release(
+            &releases,
+            version,
+            &[(Os::Linux, Arch::X86_64, LINUX_8_5_13)],
+        );
+        releases
+    }
+
+    /// The base of [`good_releases`] at sequence 3, with the note
+    /// "Fixes." on 8.5.12-ck1 and, with `app`, the app entry 0.3.0.
+    pub(crate) fn good_base(root: &Path, app: bool) -> Base {
+        let releases = good_releases(root);
+        let notes = app_notes(root);
+        fs::write(notes.join("php-8.5.12-ck1.txt"), "Fixes.\n").unwrap();
+        let app = app.then(|| write_app_release(&root.join("app")));
+        let spec = PayloadSpec {
+            notes: Some(&notes),
+            ..spec(PREFIX)
+        };
+        Base {
+            sequence: 3,
+            payload: build(&releases, app.as_deref(), &spec, &release()).unwrap(),
+        }
+    }
+
+    fn next_spec(notes: &Path) -> PayloadSpec<'_> {
+        PayloadSpec {
+            sequence: 4,
+            notes: Some(notes),
+            ..spec(PREFIX)
+        }
+    }
+
+    fn change<'a>(
+        releases: Option<&'a Path>,
+        drop: &'a [String],
+        app: AppChange<'a>,
+    ) -> Change<'a> {
+        Change {
+            releases,
+            drop,
+            app,
+        }
+    }
+
+    fn expect_refusal(result: Result<Payload>, reason: &str, case: &str) {
+        assert!(
+            matches!(&result, Err(Error::Invalid(message)) if message.contains(reason)),
+            "{case}: {result:?}"
+        );
+    }
+
+    #[test]
+    fn an_incremental_payload_carries_the_base_as_signed_and_adds_only_new_releases() {
+        let temp = TempDir::new();
+        let base = good_base(&temp.0, false);
+        let notes = temp.0.join("notes");
+        // A note fixed after signing reaches a carried entry only through a
+        // full build.
+        fs::write(notes.join("php-8.5.12-ck1.txt"), "Fixed later.\n").unwrap();
+        fs::write(notes.join("php-8.5.13-ck1.txt"), "Newer.\n").unwrap();
+        let new = new_release(&temp.0, "8.5.13-ck1");
+
+        let payload = build_on(
+            &base,
+            &change(Some(new.as_path()), &[], AppChange::Keep),
+            &next_spec(&notes),
+            &release(),
+        )
+        .unwrap();
+        assert_eq!(payload.sequence, 4);
+        let listed: Vec<(&str, Option<&str>)> = payload
+            .runtimes
+            .iter()
+            .map(|runtime| (runtime.version.as_str(), runtime.notes.as_deref()))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("7.4.33-ck1", None),
+                ("8.5.12-ck1", Some("Fixes.")),
+                ("8.5.13-ck1", Some("Newer.")),
+            ]
+        );
+        for carried in &base.payload.runtimes {
+            assert!(payload.runtimes.contains(carried), "{}", carried.version);
+        }
+        assert_eq!(payload.app, None);
+        let path = temp.0.join("payload-v1.json");
+        write(&payload, &path).unwrap();
+        assert_eq!(read(&path).unwrap().1, payload);
+
+        let wrong = PayloadSpec {
+            sequence: 5,
+            ..next_spec(&notes)
+        };
+        expect_refusal(
+            build_on(
+                &base,
+                &change(Some(new.as_path()), &[], AppChange::Keep),
+                &wrong,
+                &release(),
+            ),
+            "the payload's sequence 5 is not the base catalog's 3 + 1",
+            "a sequence other than the base's + 1",
+        );
+
+        // A release the base lists is never measured again, whatever its
+        // case, and even when it is dropped in the same build.
+        let listed = good_releases(&temp.0.join("again"));
+        let cased = new_release(&temp.0, "8.5.12-CK1");
+        let drop_7_4 = ["php-7.4.33-ck1".to_owned()];
+        for (case, releases, drop) in [
+            ("a base release", &listed, &[][..]),
+            ("a base release in another case", &cased, &[][..]),
+            ("a dropped base release", &listed, &drop_7_4[..]),
+        ] {
+            expect_refusal(
+                build_on(
+                    &base,
+                    &change(Some(releases.as_path()), drop, AppChange::Keep),
+                    &next_spec(&notes),
+                    &release(),
+                ),
+                "is in the base catalog (sequence 3) already: a carried entry is never rebuilt",
+                case,
+            );
+        }
+    }
+
+    #[test]
+    fn an_incremental_payload_drops_releases_and_changes_the_app_entry() {
+        let temp = TempDir::new();
+        let base = good_base(&temp.0, true);
+        let notes = temp.0.join("notes");
+        let spec = next_spec(&notes);
+        let versions = |payload: &Payload| -> Vec<String> {
+            payload
+                .runtimes
+                .iter()
+                .map(|runtime| runtime.version.as_str().to_owned())
+                .collect()
+        };
+
+        let drop_7_4 = ["php-7.4.33-ck1".to_owned()];
+        let dropped = build_on(
+            &base,
+            &change(None, &drop_7_4, AppChange::Keep),
+            &spec,
+            &release(),
+        )
+        .unwrap();
+        assert_eq!(versions(&dropped), ["8.5.12-ck1"]);
+        assert_eq!(dropped.app, base.payload.app);
+
+        let no_app = build_on(
+            &base,
+            &change(None, &[], AppChange::Drop),
+            &spec,
+            &release(),
+        )
+        .unwrap();
+        assert_eq!(
+            (&no_app.runtimes, &no_app.app),
+            (&base.payload.runtimes, &None)
+        );
+
+        // The app-only case: a newer app release and nothing else.
+        fs::write(notes.join("ck-dev-1.0.0.txt"), "Reads dated builds.\n").unwrap();
+        let v1 = write_app_version(&temp.0.join("app"), "1.0.0", b"ck-dev 1.0.0");
+        let updated = build_on(
+            &base,
+            &change(None, &[], AppChange::New(&v1)),
+            &spec,
+            &release(),
+        )
+        .unwrap();
+        assert_eq!(updated.runtimes, base.payload.runtimes);
+        assert_eq!(
+            updated.app.as_ref().map(|app| app.version.as_str()),
+            Some("1.0.0")
+        );
+
+        let v0_3 = temp.0.join("app").join("v0.3.0");
+        let unknown = ["php-9.9.9-ck1".to_owned()];
+        let twice = ["php-7.4.33-ck1".to_owned(), "php-7.4.33-ck1".to_owned()];
+        let both = ["php-7.4.33-ck1".to_owned(), "php-8.5.12-ck1".to_owned()];
+        let plain_base = Base {
+            sequence: 3,
+            payload: Payload {
+                app: None,
+                ..base.payload.clone()
+            },
+        };
+        let dated = new_release(&temp.0, "8.5.13-20261227-01");
+        let cases = [
+            (
+                "an unknown release",
+                &base,
+                change(None, &unknown, AppChange::Keep),
+                "`--drop php-9.9.9-ck1`: the base catalog (sequence 3) lists no such release",
+            ),
+            (
+                "a release dropped twice",
+                &base,
+                change(None, &twice, AppChange::Keep),
+                "`--drop php-7.4.33-ck1` is named twice",
+            ),
+            (
+                "every release dropped",
+                &base,
+                change(None, &both, AppChange::Keep),
+                "the payload would list no runtime",
+            ),
+            (
+                "no app entry to drop",
+                &plain_base,
+                change(None, &[], AppChange::Drop),
+                "`--drop-app`: the base catalog has no app entry",
+            ),
+            (
+                "the same app release again",
+                &base,
+                change(None, &[], AppChange::New(&v0_3)),
+                "the app release 0.3.0 is not newer than the base catalog's 0.3.0",
+            ),
+            (
+                "the first dated build beside app 0.3.0",
+                &base,
+                change(Some(dated.as_path()), &[], AppChange::Keep),
+                "would be the first dated build in the catalog",
+            ),
+        ];
+        for (case, base, change, reason) in cases {
+            expect_refusal(build_on(base, &change, &spec, &release()), reason, case);
+        }
+
+        // Beside the app update that reads it, the first dated build passes.
+        let opener = build_on(
+            &base,
+            &change(Some(dated.as_path()), &[], AppChange::New(&v1)),
+            &spec,
+            &release(),
+        )
+        .unwrap();
+        assert!(versions(&opener).contains(&"8.5.13-20261227-01".to_owned()));
     }
 
     /// Builds from [`good_releases`] and [`write_app_release`] with the

@@ -18,6 +18,8 @@
 #   ./release.sh status                      every job's phase (read-only)
 #   ./release.sh <job> --retry               dispatch again after a failed run
 #   ./release.sh <job> --restart             archive the job's state, start over
+#   ./release.sh <job> --full                build the catalog from every release
+#                                            again, not on the served one
 #
 # Each job keeps its own state in ~/ck-release-work/jobs/<job>.json, and the
 # same command resumes it at any phase. One driver loop runs exactly one step
@@ -31,11 +33,11 @@
 # workflow dispatches, one asset (it replaces catalog-v1.json on the fixed
 # release catalog-v1) and two kinds of commit, each pushed to main as a
 # fast-forward, never forced: after a green catalog check, one commit of
-# exactly the two catalog files; for an app release, one version commit of
-# Cargo.toml, Cargo.lock and MIN_SEQUENCE. A checkout that is not exactly
-# that stops before committing. It never creates, publishes, edits or
-# deletes a release (an app draft is the owner's to publish) and never runs
-# the app.
+# exactly the two catalog files and RELEASES.md; for an app release, one
+# version commit of Cargo.toml, Cargo.lock and MIN_SEQUENCE. A checkout that
+# is not exactly that stops before committing. It never creates, publishes,
+# edits or deletes a release (an app draft is the owner's to publish) and
+# never runs the app.
 set -euo pipefail
 shopt -s inherit_errexit
 IFS=$'\n\t'
@@ -43,11 +45,20 @@ IFS=$'\n\t'
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 cd "$ROOT"
 export PATH="$HOME/.cargo/bin:$PATH"
+# The release version patterns (D43), shared with the build scripts.
+# shellcheck source=build/php/lib/version.sh
+. "$ROOT/build/php/lib/version.sh"
 
 REPO='ckm-php/ckm-dev'
 # The checkout's origin must be this repository on GitHub before a push.
 ORIGIN_RE='^(https://github\.com/|git@github\.com:|ssh://git@github\.com/)'"$REPO"'(\.git)?$'
 CI_WORKFLOW='ci.yml'
+# The paths ci.yml's push trigger ignores (`paths-ignore`): a push that
+# changes only these runs no CI, so the run of an earlier commit speaks for
+# it. Kept equal to ci.yml's list (the self-test compares them).
+CI_IGNORED='catalog/payload-v1.json catalog/catalog-v1.json RELEASES.md'
+# How far below main's head a CI run is looked for.
+CI_CHAIN_MAX=50
 CHECK_WORKFLOW='catalog-check.yml'
 CATALOG_TAG='catalog-v1'
 MAX_CANDIDATE_AGE_DAYS=7
@@ -114,7 +125,7 @@ PUBLISH_WAIT="${CK_RELEASE_PUBLISH_WAIT:-}"
 
 # The job at hand, set by main and configure_job.
 JOB='' KIND='' LINE='' MODE='' BUILD_ONLY=false
-RELEASE=false LAST=false CATALOG_ONLY=false TARGET_NAME='' TARGET_VERSION=''
+RELEASE=false LAST=false FULL=false CATALOG_ONLY=false TARGET_NAME='' TARGET_VERSION=''
 STATE_FILE='' WORK='' LOCK_FILE=''
 TITLE='' BUILD_WORKFLOW='' PUBLISH_WORKFLOW='' BUILD_BUDGET=0 VERSION_RE=''
 # The `name` input of the shared repack workflows; empty for a runtime with
@@ -212,12 +223,14 @@ job_command() {
 }
 
 runtime_version_re() { # <name>
+  local re
   case $1 in
-    php | nginx | valkey | mailpit | composer | phpmyadmin) printf '%s\n' '^[0-9]+\.[0-9]+\.[0-9]+-ck[1-9][0-9]*$' ;;
+    php | nginx | valkey | mailpit | composer | phpmyadmin) re=$(ck_release_version_re 3) ;;
     # MySQL's versions have four numbers.
-    mysql) printf '%s\n' '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+-ck[1-9][0-9]*$' ;;
+    mysql) re=$(ck_release_version_re 4) ;;
     *) die "not a runtime name: ${1:-none} (php, nginx, mysql, valkey, mailpit, composer or phpmyadmin)" ;;
   esac
+  printf '^%s$\n' "$re"
 }
 
 # ------------------------------------------------------------------ state
@@ -443,9 +456,9 @@ load_state() {
       return 0
     fi
     [[ $identity == "$wanted" ]] ||
-      die "job $JOB finished $stored at $commit, and its two catalog files are not on main yet; run $stored first: it commits and pushes them"
+      die "job $JOB finished $stored at $commit, and its catalog commit is not on main yet; run $stored first: it commits and pushes it"
     if [[ $KIND != desktop && -z $pushed ]]; then
-      note "job $JOB passed its catalog check before this command committed for you; it commits and pushes the two catalog files now"
+      note "job $JOB passed its catalog check before this command committed for you; it commits and pushes the two catalog files and RELEASES.md now"
       set_fields phase checked
       phase=checked
     fi
@@ -648,18 +661,58 @@ dispatch_run() { # <prefix> <workflow> <commit> [-f key=value...]
   record_run "$prefix" "$commit" "$id" "$sha"
 }
 
-# A push's CI run can take a while to be listed, so its absence is polled
-# for a bounded time before the command stops.
+# <commit>, then each first parent while the commit above it changed only
+# CI_IGNORED paths (each the same path exactly; a rename counts as both of
+# its paths), one per line: the commits whose CI run speaks for
+# <commit>, since a push of only those paths runs none. A commit whose
+# changes cannot be read, or that changed nothing, ends the chain.
+ci_chain() { # <commit>
+  local c=$1 names name ignored parent steps=0 kept
+  local -a changed=() ignored_list=()
+  IFS=' ' read -r -a ignored_list <<<"$CI_IGNORED"
+  printf '%s\n' "$c"
+  while ((steps < CI_CHAIN_MAX)); do
+    if ! names=$(git diff --no-renames --name-only "$c~1" "$c" 2>/dev/null); then
+      return 0
+    fi
+    [[ -n $names ]] || return 0
+    mapfile -t changed <<<"$names"
+    for name in "${changed[@]}"; do
+      kept=no
+      for ignored in "${ignored_list[@]}"; do
+        if [[ $name == "$ignored" ]]; then
+          kept=yes
+        fi
+      done
+      [[ $kept == yes ]] || return 0
+    done
+    if ! parent=$(git rev-parse "$c~1" 2>/dev/null); then
+      return 0
+    fi
+    [[ $parent =~ ^[0-9a-f]{40}$ ]] || return 0
+    printf '%s\n' "$parent"
+    c=$parent
+    steps=$((steps + 1))
+  done
+}
+
+# The newest push run on the first commit of <commit>'s chain that has one
+# must succeed. A push's CI run can take a while to be listed, so its absence
+# is polled for a bounded time before the command stops.
 wait_ci_green() { # <commit>
-  local commit=$1 json id conclusion deadline polls=0
+  local commit=$1 chain json found id at conclusion deadline polls=0
+  chain=$(ci_chain "$commit")
   deadline=$(($(date +%s) + WAIT_CI_START * 60))
   while :; do
     json=$(gh run list -R "$REPO" --workflow "$CI_WORKFLOW" --branch main --event push -L 20 \
       --json databaseId,headSha,createdAt) || die 'cannot list the CI runs'
-    id=$(jq -r --arg commit "$commit" \
-      '[.[] | select(.headSha == $commit)] | sort_by(.createdAt, .databaseId) | last | .databaseId // "" | tostring' \
+    found=$(jq -r --arg chain "$chain" '
+      . as $runs
+      | first(($chain | split("\n") | map(select(length > 0)))[] as $sha
+          | [$runs[] | select(.headSha == $sha)] | select(length > 0)
+          | sort_by(.createdAt, .databaseId) | last | "\(.databaseId)\t\(.headSha)") // ""' \
       <<<"$json") || die 'cannot read the CI runs'
-    if [[ -n $id ]]; then
+    if [[ -n $found ]]; then
       break
     fi
     polls=$((polls + 1))
@@ -672,8 +725,13 @@ wait_ci_green() { # <commit>
     note "waiting for the CI run on main for $commit to start"
     sleep "$POLL_SECONDS"
   done
-  conclusion=$(wait_run "$id" CI "$commit" "$WAIT_CI")
-  [[ $conclusion == success ]] || die "CI run $id at $commit ended with $conclusion; fix main first"
+  IFS=$'\t' read -r id at <<<"$found"
+  [[ $id =~ ^[1-9][0-9]*$ ]] || die "the CI run list holds a bad id: $id"
+  if [[ $at != "$commit" ]]; then
+    note "main's head $commit changed only the catalog files since $at; CI run $id there speaks for it"
+  fi
+  conclusion=$(wait_run "$id" CI "$at" "$WAIT_CI")
+  [[ $conclusion == success ]] || die "CI run $id at $at ended with $conclusion; fix main first"
 }
 
 check_publish_gate() {
@@ -963,7 +1021,7 @@ check_tag_unused() {
   releases=$(gh api --paginate "repos/$REPO/releases?per_page=100") || die 'cannot list the releases'
   count=$(jq -rs --arg tag "$tag" --arg title "$TITLE $version" \
     '[.[][] | select(.tag_name == $tag or .name == $title)] | length' <<<"$releases") || die 'cannot read the releases'
-  [[ $count == 0 ]] || die "a release or draft for $tag already exists; a new build needs a new revision (-ckN)"
+  [[ $count == 0 ]] || die "a release or draft for $tag already exists; a new build needs a new version (ck-release version next prints one)"
   refs=$(gh api "repos/$REPO/git/matching-refs/tags/$tag") || die 'cannot list the tags'
   count=$(jq -r --arg ref "refs/tags/$tag" '[.[] | select(.ref == $ref)] | length' <<<"$refs") || die 'cannot read the tags'
   [[ $count == 0 ]] || die "a tag $tag already exists"
@@ -978,6 +1036,22 @@ check_not_in_catalog() {
     '.payload | @base64d | fromjson | any(.runtimes[]; "\(.name)-\(.version)" == $tag)' \
     "$served") || die 'cannot read the published catalog'
   [[ $listed == false ]] || die "$tag is already in the published catalog"
+}
+
+# Whether <name> <version> may go into the catalog GitHub serves (D43):
+# newer than every version of its line there (not for --restore), and a
+# dated build only once the catalog offers an app that reads one. A preview
+# of what `ck-release sign` refuses, run before anything is dispatched and
+# before the catalog marker is taken, so a refusal never holds the marker
+# against the app release that would satisfy it. Fails with ck-release's own
+# message on stderr.
+version_ready() { # <name> <version> [--restore] -> succeeds or fails
+  local served="$WORK/version-served.json" payload="$WORK/version-payload.json"
+  # A job resumed past its preflight has not built ck-release in this run.
+  build_ck
+  fetch_served "$served"
+  jq -j '.payload | @base64d' "$served" >"$payload" || die 'cannot read the published catalog'
+  "$CK" version check "$@" --catalog "$payload" >&2
 }
 
 # The published catalog's payload into $WORK/served-payload.json; prints
@@ -1051,12 +1125,19 @@ check_withdraw_set() { # <tag> <last> <payload file>
 }
 
 check_withdraw() {
-  local tag listed
+  local tag listed dated
   served_payload >/dev/null
   if [[ $TARGET_NAME == app ]]; then
     listed=$(jq -r '.app.version // ""' "$WORK/served-payload.json") || die 'cannot read the published catalog'
     [[ $listed == "$TARGET_VERSION" ]] ||
       die "CK Dev $TARGET_VERSION is not the app entry of the published catalog (it offers ${listed:-none}); there is nothing to withdraw"
+    # A warning, not a refusal: the guard only stops the first dated build.
+    # A dated build part starts with its date's digits, a ck build with "ck".
+    dated=$(jq -r '[.runtimes[] | select(.version | test("\\A[^-]+-[0123456789]")) | "\(.name)-\(.version)"]
+      | join(", ")' "$WORK/served-payload.json") || die 'cannot read the published catalog'
+    if [[ -n $dated ]]; then
+      note "warning: the catalog lists dated builds ($dated). Without an app entry, apps older than 1.0.0 get no update offer and cannot read those builds"
+    fi
     set_fields tag "v$TARGET_VERSION" summary "withdraw app $TARGET_VERSION"
     return 0
   fi
@@ -1130,6 +1211,8 @@ check_restore() {
   listing=$(signed_listing "$tag")
   [[ -n $listing ]] ||
     die "$tag was never listed by a signed catalog committed on main that still verifies (catalogs expire after 90 days); a restore brings back only what one listed. Release it as a new version instead"
+  version_ready "$TARGET_NAME" "$TARGET_VERSION" --restore ||
+    die "$tag cannot be restored yet (see above); run $(job_command) once the catalog can take it"
   set_fields tag "$tag" summary "restore $TARGET_NAME $TARGET_VERSION"
 }
 
@@ -1146,12 +1229,20 @@ workspace_version() {
   printf '%s\n' "$version"
 }
 
+# The draft's title for a plain x.y.z version, as build/deb/release-draft.sh
+# writes it (1.0.1 -> CK Dev 1.00.001).
+app_title() { # <version>
+  local major minor patch
+  IFS=. read -r major minor patch <<<"$1"
+  printf 'CK Dev %s.%02d.%03d\n' "$major" "$minor" "$patch"
+}
+
 # As build/deb/release-draft.sh's preflight: no release v<version>, no draft
 # of that tag or title, and no tag, so the build is not wasted.
 check_app_tag_unused() {
   local tag title releases count refs
   tag=$(field app_tag)
-  title="CK Dev $(field app_version)"
+  title=$(app_title "$(field app_version)")
   releases=$(gh api --paginate "repos/$REPO/releases?per_page=100") || die 'cannot list the releases'
   count=$(jq -rs --arg tag "$tag" --arg title "$title" \
     '[.[][] | select(.tag_name == $tag or (.draft and .name == $title))] | length' <<<"$releases") ||
@@ -1405,7 +1496,7 @@ check_app_assets() { # <release json> <dir>
 # The draft's own fields: still a draft of this run's commit, under this
 # version's title, with this tag or a temporary one, in this repository.
 check_draft_fields() { # <release json>
-  local release=$1 id draft target tag_name name url tag version commit
+  local release=$1 id draft target tag_name name title url tag version commit
   commit=$(field build_commit)
   tag=$(field app_tag)
   version=$(field app_version)
@@ -1419,7 +1510,8 @@ check_draft_fields() { # <release json>
   [[ $tag_name == "$tag" || -z $tag_name || $tag_name =~ ^untagged-[0-9a-f]+$ ]] ||
     die "draft $id names the tag $tag_name, not $tag"
   name=$(jq -r '.name // ""' <<<"$release") || die "cannot read release $id"
-  [[ $name == "CK Dev $version" ]] || die "draft $id is titled ${name:-nothing}, not CK Dev $version"
+  title=$(app_title "$version")
+  [[ $name == "$title" ]] || die "draft $id is titled ${name:-nothing}, not $title"
   url=$(jq -r '.html_url // ""' <<<"$release") || die "cannot read release $id"
   [[ $url == "https://github.com/$REPO/releases/"* ]] || die "draft $id has no address in $REPO"
 }
@@ -1635,6 +1727,105 @@ catalog_message() {
   printf 'chore(catalog): catalog sequence %s (%s)\n' "$target" "$summary"
 }
 
+# RELEASES.md, the list of every published release of the app and its
+# runtimes, from GitHub's releases (drafts left out), the signed payload and
+# every catalog committed on main. Rewritten in each catalog commit; the same
+# inputs give the same bytes (no time stamp). The history is read without
+# checking signatures, so an expired catalog still counts: it only says
+# whether a tag was ever listed.
+write_releases_md() {
+  local commits c file entry out="$WORK/RELEASES.md" history="$WORK/history.jsonl" releases="$WORK/releases-list.json"
+  local -a history_commits=()
+  gh api --paginate "repos/$REPO/releases?per_page=100" >"$releases" || die 'cannot list the releases'
+  commits=$(git log --full-history --format=%H -- catalog/catalog-v1.json) || die 'cannot read the history of catalog/catalog-v1.json'
+  mapfile -t history_commits <<<"$commits"
+  file="$WORK/historic.json"
+  : >"$history" || die "cannot write $history"
+  for c in "${history_commits[@]}"; do
+    [[ $c =~ ^[0-9a-f]{40}$ ]] || continue
+    if ! git show "$c:catalog/catalog-v1.json" >"$file" 2>/dev/null; then
+      continue
+    fi
+    if ! entry=$(jq -c '.payload | @base64d | fromjson
+      | {tags: [.runtimes[] | "\(.name)-\(.version)"], apps: [.app.version // empty]}' "$file" 2>/dev/null); then
+      continue
+    fi
+    printf '%s\n' "$entry" >>"$history" || die "cannot write $history"
+  done
+  rm -f -- "$file"
+  jq -rn --slurpfile releases "$releases" --slurpfile history "$history" \
+    --slurpfile payload catalog/payload-v1.json --arg repo "$REPO" \
+    --arg re3 "$(ck_release_version_re 3)" --arg re4 "$(ck_release_version_re 4)" '
+    def pad($n): if length >= $n then . else ("0" * ($n - length)) + . end;
+    def parts: split(".") | map(tonumber);
+    def cell: if . == "" then " " else " \(.) " end;
+    def row: "|" + (map(cell) | join("|")) + "|";
+    def link: "[\(.)](https://github.com/\($repo)/releases/tag/\(.))";
+    $payload[0] as $p
+    | ([$history[].tags[]] | unique) as $ever
+    | ([$history[].apps[]] | unique) as $offered
+    | [$p.runtimes[] | "\(.name)-\(.version)"] as $now
+    | ($p.app.version // null) as $app
+    | [$releases[][] | select((.draft | not) and ((.tag_name // "") != ""))
+        | {tag: .tag_name, at: (.published_at // "")}] as $published
+    | [ $published[] | select(.tag | test("\\Av(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\z"))
+        | (.tag | ltrimstr("v")) as $v
+        | . + {section: "app", version: ($v | split(".") | "\(.[0]).\(.[1] | pad(2)).\(.[2] | pad(3))"),
+            status: (if $v == $app then "offered in the app"
+                     elif ($offered | index($v)) != null and ($app == null or ($v | parts) > ($app | parts))
+                     then "withdrawn" else "" end)} ] as $apps
+    | [ $published[]
+        | (.tag | capture("\\A(?<name>php|nginx|mysql|valkey|mailpit|composer|phpmyadmin)-(?<version>.+)\\z")) as $t
+        | select($t.version | test("\\A" + (if $t.name == "mysql" then $re4 else $re3 end) + "\\z"))
+        | .tag as $tag
+        | . + {section: $t.name, version: $t.version,
+            status: (if ($now | index($tag)) != null then "in the catalog"
+                     elif ($ever | index($tag)) != null then "withdrawn"
+                     else "not in the catalog" end)} ] as $runtimes
+    | ($apps + $runtimes) as $rows
+    | ["# Releases", "",
+       "Every published release of CK Dev and its runtimes. `release.sh` rewrites this file in each catalog commit; do not edit it.",
+       "", "Catalog sequence \($p.sequence)."]
+      + ([["app", "CK Dev"], ["php", "PHP"], ["nginx", "Nginx"], ["mysql", "MySQL"], ["valkey", "Valkey"],
+          ["mailpit", "Mailpit"], ["composer", "Composer"], ["phpmyadmin", "phpMyAdmin"]]
+         | map(.[0] as $s | .[1] as $title
+             | [$rows[] | select(.section == $s)] | sort_by([.at, .tag]) | reverse
+             | select(length > 0)
+             | ["", "## \($title)", "", "| Version | Released | Status | Release |", "|---|---|---|---|"]
+               + map([.version, .at[0:10], .status, (.tag | link)] | row))
+         | add // [])
+    | .[]' >"$out" || die 'cannot write RELEASES.md'
+  cat -- "$out" >RELEASES.md || die 'cannot write RELEASES.md'
+}
+
+# RELEASES.md in the checkout: "clean", "modified", or "other" (untracked,
+# deleted, added or unmerged), from git status.
+releases_state() {
+  local status line state=clean
+  local -a lines=()
+  status=$(git status --porcelain) || die 'cannot read the checkout status'
+  [[ -n $status ]] || {
+    printf 'clean\n'
+    return 0
+  }
+  mapfile -t lines <<<"$status"
+  for line in "${lines[@]}"; do
+    case $line in
+      ' M RELEASES.md' | 'M  RELEASES.md' | 'MM RELEASES.md')
+        if [[ $state == clean ]]; then
+          state=modified
+        fi
+        ;;
+      *)
+        if [[ ${line:3} == RELEASES.md || $line == *' -> RELEASES.md' ]]; then
+          state=other
+        fi
+        ;;
+    esac
+  done
+  printf '%s\n' "$state"
+}
+
 # The two files are the ones this job signed, and GitHub serves exactly that
 # envelope, so the commit can only record what was checked.
 check_catalog_served() {
@@ -1647,7 +1838,8 @@ check_catalog_served() {
 
 # The checkout's status as one word: "two" when it is exactly the two catalog
 # files modified, "none" when neither catalog file is changed (other changes
-# may remain), "other" for anything else.
+# may remain), "other" for anything else. A modified RELEASES.md goes with
+# the catalog commit, so it counts as neither.
 catalog_status() {
   local status line catalog=0 other=0
   local -a lines=()
@@ -1668,6 +1860,7 @@ catalog_status() {
         catalog=$((catalog + 1))
         other=$((other + 1))
         ;;
+      ' M RELEASES.md' | 'M  RELEASES.md' | 'MM RELEASES.md') ;;
       *) other=$((other + 1)) ;;
     esac
   done
@@ -1724,13 +1917,13 @@ catalog_jobs_in_flight() {
 # Stops before any commit, with the commands that do it by hand.
 manual_commit() { # <reason>
   cat <<EOF
-CATALOG CHECK GREEN, but the two catalog files were not committed. This
-command commits and pushes them only from a checkout on main, at the commit
-the catalog was prepared at, holding no other change, while no other runtime
-job has a candidate waiting to be published.
+CATALOG CHECK GREEN, but the two catalog files and RELEASES.md were not
+committed. This command commits and pushes them only from a checkout on main,
+at the commit the catalog was prepared at, holding no other change, while no
+other runtime job has a candidate waiting to be published.
 To commit and push them yourself:
 
-  git commit -m "$(catalog_message)" -- catalog/payload-v1.json catalog/catalog-v1.json && \\
+  git commit -m "$(catalog_message)" -- catalog/payload-v1.json catalog/catalog-v1.json RELEASES.md && \\
   git push origin HEAD:refs/heads/main
 
 Then run $(job_command) again: it finds the catalog on main and finishes.
@@ -1771,6 +1964,10 @@ step_preflight() {
   fi
   head=$(main_head)
   require_clean_checkout "$head"
+  if [[ $CATALOG_ONLY != true ]]; then
+    version_ready "$KIND" "$(field runtime_version)" ||
+      die "$KIND $(field runtime_version) cannot be released yet (see above); for a version that is not newer, set the next one (ck-release version next $KIND${LINE:+ $LINE}), commit it, then run: $(job_command)"
+  fi
   case $KIND in
     re-sign) set_fields summary 're-sign' ;;
     withdraw) check_withdraw ;;
@@ -1945,21 +2142,40 @@ step_catalog_pin() {
   want=$(LC_ALL=C sort <<<"$PLATFORMS") || die 'cannot sort the active platforms'
   [[ $found == "$want" ]] ||
     die "the platform switch changed after this build: $tag holds ${found//$'\n'/, }, and catalog/platforms.json now asks for ${want//$'\n'/, }; put catalog/platforms.json back, then run: $(job_command) (--restart is refused once a release is published)"
+  # Checked again before the marker: the catalog may have changed since the
+  # up-front checks, and a refusal here holds nothing.
+  version_ready "$KIND" "$(field runtime_version)" ||
+    die "$tag is published, but the catalog cannot take it yet (see above). The job keeps it and holds no catalog marker, so the app release can go first; then run: $(job_command)"
   acquire_marker
   set_fields catalog_commit "$head" phase catalog-pinned
   note "the catalog phase is pinned to $head"
 }
 
 # The payload is built and checked outside the checkout, and moved into
-# catalog/payload-v1.json only once every check passed.
+# catalog/payload-v1.json only once every check passed. By default it is
+# built on the served catalog (ck-release payload build --base): every entry
+# the job does not change is carried as signed, and only the job's own
+# release is downloaded and measured. A re-sign, and a job given --full,
+# measure every release again.
 step_catalog_prepare() {
   local head served base_payload list base target tag t expiry sorted expected new_tag sha baseline summary same last rules
-  local listed rebuilt base_app app app_mode order deb_sha
-  local -a current=() tags=() app_args=()
+  local listed rebuilt base_app app app_mode order deb_sha full fetch_tag
+  local -a current=() tags=() build_args=() verify_args=()
   head=$(main_head)
   require_clean_checkout "$head"
   if [[ $CATALOG_ONLY != true && $KIND != desktop ]]; then
     PLATFORMS=$(runtime_platforms "$KIND")
+  fi
+  # --full given now counts as well as the one stored before.
+  full=$(field full)
+  if [[ $FULL == true ]]; then
+    full=true
+    set_fields full true
+  fi
+  if [[ $KIND == re-sign ]]; then
+    full=true
+  elif [[ $full != true ]]; then
+    full=false
   fi
   build_ck
   served="$WORK/served.json"
@@ -1976,6 +2192,7 @@ step_catalog_prepare() {
   mapfile -t current <<<"$list"
   tags=("${current[@]}")
   new_tag=''
+  fetch_tag=''
   tag=$(field tag)
   base_app=$(jq -r '.app.version // ""' "$base_payload") || die 'cannot read the published catalog'
   case $KIND in
@@ -2008,6 +2225,7 @@ step_catalog_prepare() {
         [[ $t != "$tag" ]] || die "$tag is already in the published catalog"
       done
       tags+=("$tag")
+      fetch_tag=$tag
       # A restored version keeps whatever notes file it has; a new release
       # must carry one.
       if [[ $KIND != restore ]]; then
@@ -2032,15 +2250,44 @@ step_catalog_prepare() {
   elif [[ -z $base_app ]]; then
     app_mode=none
   fi
-  fetch_releases "$new_tag" "${tags[@]}"
-  if [[ -n $app ]]; then
-    fetch_app "$app"
-    app_args=(--app "$WORK/app/v$app")
+  expiry=$(expiry_90_days)
+  build_args=(--expires "$expiry" --notes "$NOTES_DIR" --out "$WORK/payload.json")
+  verify_args=(--payload "$WORK/payload.json")
+  if [[ $full == true ]]; then
+    fetch_releases "$new_tag" "${tags[@]}"
+    build_args+=(--releases "$WORK/releases" --sequence "$target")
+    verify_args+=(--releases "$WORK/releases")
+    if [[ -n $app ]]; then
+      fetch_app "$app"
+      build_args+=(--app "$WORK/app/v$app")
+      verify_args+=(--app "$WORK/app/v$app")
+    fi
+  else
+    build_args+=(--base "$served")
+    verify_args+=(--base "$served")
+    if [[ -n $fetch_tag ]]; then
+      fetch_releases "$new_tag" "$fetch_tag"
+      build_args+=(--releases "$WORK/releases")
+      verify_args+=(--releases "$WORK/releases")
+    fi
+    if [[ $KIND == withdraw && $TARGET_NAME == app ]]; then
+      build_args+=(--drop-app)
+    elif [[ $KIND == withdraw ]]; then
+      build_args+=(--drop "$tag")
+    fi
+    if [[ $app_mode == new ]]; then
+      fetch_app "$app"
+      build_args+=(--app "$WORK/app/v$app")
+      verify_args+=(--app "$WORK/app/v$app")
+    fi
+  fi
+  if [[ $full == true ]]; then
+    "$CK" payload build "${build_args[@]}" >&2 || die 'ck-release payload build failed'
+  else
+    "$CK" payload build "${build_args[@]}" >&2 ||
+      die "ck-release payload build failed; if the served catalog has expired, run: $(job_command) --full"
   fi
   rules=$(platform_rules "${tags[@]}")
-  expiry=$(expiry_90_days)
-  "$CK" payload build --releases "$WORK/releases" --sequence "$target" --expires "$expiry" \
-    --notes "$NOTES_DIR" --out "$WORK/payload.json" "${app_args[@]}" >&2 || die 'ck-release payload build failed'
   sorted=$(printf '%s\n' "${tags[@]}" | LC_ALL=C sort) || die 'cannot sort the runtime set'
   expected=${sorted//$'\n'/,}
   jq -e --argjson target "$target" --arg expected "$expected" --arg new "$new_tag" --argjson rules "$rules" '
@@ -2059,18 +2306,19 @@ step_catalog_prepare() {
       (.url | startswith("https://github.com/ckm-php/ckm-dev/releases/download/"))) and
     ($new == "" or any(.runtimes[]; "\(.name)-\(.version)" == $new and ((.notes // "") | length > 0)))
   ' "$WORK/payload.json" >/dev/null || die "the payload is not sequence $target over exactly $expected, the new release with exactly the active platforms and every other with one or more known ones, and the new release's notes"
-  # Every job re-signs entries it did not build: each one it keeps must be
-  # the published entry, only its notes free to change. So a kept release
-  # keeps the archives it was published with (D37).
-  jq -e --slurpfile base "$base_payload" '
+  # Every entry the job keeps must be the published one. Carried on the
+  # served catalog, it is that entry exactly, notes included; measured
+  # again (--full, re-sign), only its notes are free to change. So a kept
+  # release keeps the archives it was published with (D37).
+  jq -e --slurpfile base "$base_payload" --argjson full "$full" '
     def key: "\(.name)-\(.version)";
-    def core: {name, version, license, artifacts};
+    def core: if $full then {name, version, license, artifacts} else . end;
     ([$base[0].runtimes[] | {key: key, value: core}] | from_entries) as $old
     | all(.runtimes[]; $old[key] == null or $old[key] == core)
   ' "$WORK/payload.json" >/dev/null ||
-    die 'a kept runtime differs from the published catalog in its name, version, licence or artifacts; stop and check its release'
-  # The same rule for the app entry: kept as published but for its notes,
-  # new only in the desktop job, gone only after withdraw app.
+    die 'a kept runtime differs from the published catalog in its name, version, licence or artifacts (or, carried, its notes); stop and check its release'
+  # The same rule for the app entry: kept as published, new only in the
+  # desktop job, gone only after withdraw app.
   case $app_mode in
     new)
       deb_sha=$(field deb_sha256)
@@ -2083,16 +2331,16 @@ step_catalog_prepare() {
         die "the payload's app entry is not CK Dev $app with its notes and exactly the checked deb of release v$app"
       ;;
     kept)
-      jq -e --slurpfile base "$base_payload" \
-        '(.app | {version, artifacts}) == ($base[0].app | {version, artifacts})' "$WORK/payload.json" >/dev/null ||
-        die "the app entry differs from the published catalog in its version or package; stop and check release v$app"
+      jq -e --slurpfile base "$base_payload" --argjson full "$full" '
+        def core: if $full then {version, artifacts} else . end;
+        (.app | core) == ($base[0].app | core)' "$WORK/payload.json" >/dev/null ||
+        die "the app entry differs from the published catalog in its version or package (or, carried, its notes); stop and check release v$app"
       ;;
     none)
       jq -e 'has("app") | not' "$WORK/payload.json" >/dev/null || die 'the payload carries an app entry this job does not sign'
       ;;
   esac
-  "$CK" assets verify --payload "$WORK/payload.json" --releases "$WORK/releases" "${app_args[@]}" >&2 ||
-    die 'ck-release assets verify failed'
+  "$CK" assets verify "${verify_args[@]}" >&2 || die 'ck-release assets verify failed'
   if [[ $KIND == restore ]]; then
     listed=$(signed_listing "$tag")
     [[ -n $listed ]] ||
@@ -2230,12 +2478,13 @@ step_check_failed() {
   die "Catalog check run $run ended with $conclusion. For a passing failure run: $(job_command) --retry. A real fault in the published catalog is fixed by a new sequence: commit these two catalog files, fix the cause, then run ./release.sh re-sign"
 }
 
-# One commit of exactly the two catalog files, on top of the commit the
-# catalog was prepared at. A clean checkout already one commit ahead is a
-# commit made before the last command stopped (or by hand), and is taken as
-# it is: nothing is ever committed twice.
+# One commit of exactly the two catalog files and the rewritten RELEASES.md,
+# on top of the commit the catalog was prepared at. A clean checkout already
+# one commit ahead is a commit made before the last command stopped (or by
+# hand), and is taken as it is: nothing is ever committed twice.
 step_commit() {
-  local commit verdict local_head head parent names branch problem hold message new
+  local commit verdict local_head head parent names branch problem hold message new releases what
+  local -a files=()
   commit=$(field catalog_commit)
   check_catalog_served
   verdict=$(catalog_status)
@@ -2248,13 +2497,19 @@ step_commit() {
       return 0
     fi
     parent=$(git rev-parse HEAD~1 2>/dev/null) || parent=''
-    names=$(git diff --name-only HEAD~1 HEAD 2>/dev/null | LC_ALL=C sort) || names=''
-    [[ $parent == "$commit" && $names == $'catalog/catalog-v1.json\ncatalog/payload-v1.json' ]] ||
-      die "the checkout holds the signed catalog at $local_head, which is not one commit of only the two catalog files on top of $commit, and main is at $head; push it to main yourself, then run: $(job_command)"
+    names=$(git diff --no-renames --name-only HEAD~1 HEAD 2>/dev/null | LC_ALL=C sort) || names=''
+    [[ $parent == "$commit" && ($names == $'catalog/catalog-v1.json\ncatalog/payload-v1.json' ||
+      $names == $'RELEASES.md\ncatalog/catalog-v1.json\ncatalog/payload-v1.json') ]] ||
+      die "the checkout holds the signed catalog at $local_head, which is not one commit of only the two catalog files (and RELEASES.md) on top of $commit, and main is at $head; push it to main yourself, then run: $(job_command)"
     note "found the catalog commit $local_head"
     set_fields catalog_push_commit "$local_head" phase committed
     return 0
   fi
+  write_releases_md
+  releases=$(releases_state)
+  [[ $releases != other ]] ||
+    manual_commit "RELEASES.md is not a tracked, modified file of this checkout (add it with git add RELEASES.md first):
+$(git status --porcelain)"
   branch=$(git symbolic-ref -q --short HEAD) || branch=''
   [[ $branch == main ]] || manual_commit "the checkout is on ${branch:-no branch}, not main"
   problem=$(origin_problem)
@@ -2263,19 +2518,27 @@ step_commit() {
   head=$(main_head)
   [[ $head == "$commit" ]] || manual_commit "main moved from $commit to $head since the catalog was prepared"
   if [[ $verdict != two ]]; then
-    manual_commit "the checkout holds other changes than the two catalog files:
+    manual_commit "the checkout holds other changes than the two catalog files and RELEASES.md:
 $(git status --porcelain)"
   fi
   hold=$(unpublished_jobs)
   [[ -z $hold ]] || manual_commit "$hold, and pushing moves main so its candidate could no longer be published. Publish it first with its own command (it stops before its catalog step while these files are not committed), then run $(job_command) again"
   message=$(catalog_message)
-  note "committing the two catalog files: $message"
-  git commit --only -m "$message" -- catalog/payload-v1.json catalog/catalog-v1.json >&2 ||
+  files=(catalog/payload-v1.json catalog/catalog-v1.json)
+  what='the two catalog files'
+  if [[ $releases == modified ]]; then
+    files+=(RELEASES.md)
+    what='the two catalog files and RELEASES.md'
+  fi
+  note "committing $what: $message"
+  git commit --only -m "$message" -- "${files[@]}" >&2 ||
     die "git commit failed, so nothing was committed or pushed; fix the cause, then run: $(job_command)"
   new=$(git rev-parse HEAD) || die 'cannot read the checkout head'
   [[ $new =~ ^[0-9a-f]{40}$ && $new != "$commit" ]] || die "git commit made no new commit; the checkout is at ${new:-nothing}"
   verdict=$(catalog_status)
-  [[ $verdict == none ]] || die "after the commit $new the catalog files still differ from it; stop and check the checkout"
+  releases=$(releases_state)
+  [[ $verdict == none && $releases == clean ]] ||
+    die "after the commit $new the catalog files or RELEASES.md still differ from it; stop and check the checkout"
   set_fields catalog_push_commit "$new" phase committed
 }
 
@@ -2370,7 +2633,7 @@ step_desktop_bump() {
   local_head=$(git rev-parse HEAD) || die 'cannot read the checkout head'
   if [[ $local_head != "$base" ]]; then
     parent=$(git rev-parse HEAD~1 2>/dev/null) || parent=''
-    names=$(git diff --name-only HEAD~1 HEAD 2>/dev/null | LC_ALL=C sort) || names=''
+    names=$(git diff --no-renames --name-only HEAD~1 HEAD 2>/dev/null | LC_ALL=C sort) || names=''
     status=$(git status --porcelain) || die 'cannot read the checkout status'
     [[ $parent == "$base" && -z $status && -n $names ]] ||
       die "the checkout is at $local_head, neither $base, where the version commit is made, nor one clean commit on top of it. Put the checkout back at $base, then run: $(job_command)"
@@ -2709,6 +2972,16 @@ apply_mode() {
     retry) apply_retry "$phase" ;;
     restart) apply_restart "$phase" ;;
   esac
+  # Stored, so the job stays full when it resumes without the option.
+  if [[ $FULL == true ]]; then
+    phase=$(field phase)
+    case $phase in
+      catalog-prepared | catalog-signed | catalog-uploaded | check-* | checked | committed | done)
+        die "--full: $JOB has prepared its catalog already (phase $phase); run ./release.sh re-sign for a full check"
+        ;;
+    esac
+    set_fields full true
+  fi
 }
 
 # Whether <phase> is <stop> or later in a runtime job: yes or no.
@@ -2845,16 +3118,28 @@ options:
                   publish or desktop build runs, for ten minutes after a
                   publish request no run carries yet, once anything is
                   published, and once a catalog operation is signed)
+  --full          build the catalog by downloading and measuring every
+                  release again, instead of carrying the served catalog's
+                  entries as signed (runtime jobs, desktop --release,
+                  withdraw, restore; a re-sign always does). Needed once the
+                  served catalog has expired; refused once the catalog is
+                  prepared
 
---build-only, --retry and --restart go with one job at a time.
+--build-only, --retry, --restart and --full go with one job at a time.
+
+A runtime version must be newer than the catalog's of its line, and a dated
+build (such as 8.5.13-20261227-01) goes in only once the catalog offers app
+1.0.0 or newer; both are checked before anything is dispatched.
 
 After a green catalog check, every job but a test-mode desktop build commits
-the two catalog files with the message "chore(catalog): catalog sequence N
-(...)" and pushes that commit to main, never forced. It does so only from a
-clean checkout on main at the commit the catalog was prepared at; otherwise
-it stops and prints the commands to do it by hand. An app release first
-commits "App version <x.y.z>" the same way. Every catalog keeps the app
-entry as published, except the app release's own and withdraw app.
+the two catalog files and the rewritten RELEASES.md with the message
+"chore(catalog): catalog sequence N (...)" and pushes that commit to main,
+never forced. It does so only from a clean checkout on main at the commit the
+catalog was prepared at; otherwise it stops and prints the commands to do it
+by hand. An app release first commits "App version <x.y.z>" the same way.
+Every catalog keeps the app entry as published, except the app release's own
+and withdraw app. CI does not run on a catalog commit; the run of the commit
+below it speaks for it.
 
 A new runtime release holds exactly the active platforms of
 catalog/platforms.json; releases already in the catalog keep theirs.
@@ -2921,7 +3206,7 @@ show_status() {
        elif $p == "check-failed" then
          "catalog check run \(run("check_run_id")) ended with \(run("check_conclusion")); run \($c) --retry"
        elif $p == "checked" then
-         "run \($c) to commit and push catalog/payload-v1.json and catalog/catalog-v1.json (sequence \(run("target_sequence")))"
+         "run \($c) to commit and push catalog/payload-v1.json, catalog/catalog-v1.json and RELEASES.md (sequence \(run("target_sequence")))"
        elif $p == "committed" then "run \($c) to push catalog commit \(run("catalog_push_commit")) to main"
        elif $p == "bumping" then "run \($c) to commit the version files (Cargo.toml, Cargo.lock, MIN_SEQUENCE)"
        elif $p == "bump-committed" then "run \($c) to push version commit \(run("bump_commit")) to main"
@@ -2936,9 +3221,9 @@ show_status() {
        elif $p == "done" and ($legacy | startswith("on-main ")) then
          "nothing to do; sequence \(run("target_sequence")) is on main at \($legacy | ltrimstr("on-main "))"
        elif $p == "done" and $legacy == "pending" then
-         "run \($c) to commit and push catalog/payload-v1.json and catalog/catalog-v1.json (sequence \(run("target_sequence")))"
+         "run \($c) to commit and push catalog/payload-v1.json, catalog/catalog-v1.json and RELEASES.md (sequence \(run("target_sequence")))"
        elif $p == "done" then
-         "check that main holds sequence \(run("target_sequence")); if it does not, run \($c) to commit and push the two catalog files"
+         "check that main holds sequence \(run("target_sequence")); if it does not, run \($c) to commit and push the two catalog files and RELEASES.md"
        else "unknown phase; check the state file" end) as $next |
       "  \(.job // "?"): \(if $p == "" then "?" else $p end) (\($c), updated \(run("updated_at")))\n    next: \($next)"
     ' "$file" || die "cannot read $file"
@@ -3064,7 +3349,7 @@ batch_main() { # <command words>...
         shift
         ;;
       nginx | mysql | valkey | mailpit | composer | phpmyadmin) ;;
-      --build-only | --retry | --restart)
+      --build-only | --retry | --restart | --full)
         die "$word goes with one job at a time: ./release.sh <job> $word"
         ;;
       --*) die "not an option of a several-job command: $word" ;;
@@ -3117,7 +3402,7 @@ main() {
     re-sign) KIND=re-sign JOB=catalog-op ;;
     withdraw | restore)
       if (($# < 2)) || [[ $1 == --* || $2 == --* ]]; then
-        die "usage: ./release.sh $command <name> <version> (such as php 8.5.13-ck1)"
+        die "usage: ./release.sh $command <name> <version> (such as php 8.5.13-ck3 or php 8.5.13-20261227-01)"
       fi
       TARGET_NAME=$1 TARGET_VERSION=$2
       shift 2
@@ -3152,6 +3437,18 @@ main() {
         [[ $KIND == withdraw ]] || die '--last is for withdraw'
         LAST=true
         ;;
+      --full)
+        case $KIND in
+          # A re-sign measures every release anyway.
+          re-sign) ;;
+          withdraw | restore) FULL=true ;;
+          desktop)
+            [[ $RELEASE == true ]] || die '--full is for desktop --release, runtime jobs, withdraw and restore; a test-mode build signs no catalog'
+            FULL=true
+            ;;
+          *) FULL=true ;;
+        esac
+        ;;
       --retry | --restart)
         [[ -z $MODE ]] || die '--retry and --restart go one at a time'
         MODE=${arg#--}
@@ -3171,8 +3468,8 @@ main() {
     publish) STOP_AT=published ;;
     catalog) STOP_AT='' ;;
   esac
-  if [[ -n $BATCH_STEP && ($BUILD_ONLY == true || -n $MODE) ]]; then
-    die '--build-only, --retry and --restart go with one job at a time'
+  if [[ -n $BATCH_STEP && ($BUILD_ONLY == true || -n $MODE || $FULL == true) ]]; then
+    die '--build-only, --retry, --restart and --full go with one job at a time'
   fi
   if [[ $KIND == desktop && $RELEASE != true ]]; then
     need gh jq git sha256sum od awk sed mktemp flock

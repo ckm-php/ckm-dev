@@ -155,8 +155,9 @@ enum Command {
     /// restarted around it, except for Composer. Valkey's data folder is
     /// kept. With `--all`, take CK
     /// Dev off this computer for you instead (Linux): stop the engine, take
-    /// the local CA out of your browsers' stores and remove start at login;
-    /// then `sudo apt remove ck-dev` removes the rest.
+    /// the local CA out of your browsers' stores and remove start at login
+    /// and CK Dev's php and composer commands; then `sudo apt remove
+    /// ck-dev` removes the rest.
     #[cfg(feature = "net")]
     Uninstall {
         #[arg(required_unless_present = "all")]
@@ -190,6 +191,40 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<OsString>,
     },
+    /// Run a tool on the PHP line of the current folder, picked as for `ck
+    /// composer` (Linux this round). `ck exec php …` runs that line's PHP
+    /// with its settings; every argument after the tool goes to it.
+    // No help flag of our own, so `ck exec php --help` reaches PHP.
+    #[command(disable_help_flag = true)]
+    Exec {
+        tool: ExecTool,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<OsString>,
+    },
+    /// The `php` and `composer` commands in ~/.local/bin, which run CK
+    /// Dev's PHP and Composer without `ck` (Linux). Shell profiles and PATH
+    /// are never edited.
+    Shims {
+        #[command(subcommand)]
+        command: ShimsCommand,
+    },
+}
+
+/// The tools `ck exec` runs: PHP only this round.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum ExecTool {
+    Php,
+}
+
+#[derive(Subcommand)]
+enum ShimsCommand {
+    /// The folder, whether it is on PATH, the first php on PATH and each
+    /// command's state.
+    Status(JsonFlag),
+    /// Write the commands; a file that is not CK Dev's is left alone.
+    On(JsonFlag),
+    /// Remove CK Dev's commands; anything else stays.
+    Off(JsonFlag),
 }
 
 #[derive(Subcommand)]
@@ -273,6 +308,9 @@ enum SiteCommand {
         #[command(flatten)]
         flag: JsonFlag,
     },
+    /// Start your shell in the site's folder, with `php` and `composer` on
+    /// the site's PHP line first on PATH for that shell only (Linux).
+    Shell { slug: String },
 }
 
 #[derive(Subcommand)]
@@ -368,6 +406,8 @@ impl Command {
                 | SiteCommand::Https { flag, .. }
                 | SiteCommand::Line { flag, .. }
                 | SiteCommand::Remove { flag, .. } => flag.json,
+                // The shell owns the terminal; our error is plain text.
+                SiteCommand::Shell { .. } => false,
             },
             Self::Php { command } => match command {
                 PhpCommand::Set { flag, .. } => flag.json,
@@ -393,8 +433,13 @@ impl Command {
             | Self::Use { flag, .. }
             | Self::Uninstall { flag, .. }
             | Self::Installed(flag) => flag.json,
-            // Composer owns the terminal; our error is plain text.
-            Self::Composer { .. } => false,
+            Self::Shims { command } => match command {
+                ShimsCommand::Status(flag) | ShimsCommand::On(flag) | ShimsCommand::Off(flag) => {
+                    flag.json
+                }
+            },
+            // Composer and PHP own the terminal; our error is plain text.
+            Self::Composer { .. } | Self::Exec { .. } => false,
             #[cfg(target_os = "linux")]
             Self::HostsApply { .. } => false,
             #[cfg(all(target_os = "linux", feature = "certs"))]
@@ -443,9 +488,16 @@ fn run(command: Command) -> Result<()> {
         supervisor::detach()?;
     }
     let paths = Paths::current()?;
-    // Composer replaces this process, so no async runtime is built for it.
+    // These replace this process, so no async runtime is built for them.
     let command = match command {
         Command::Composer { args } => return commands::composer(&paths, &args),
+        Command::Exec {
+            tool: ExecTool::Php,
+            args,
+        } => return commands::exec_php(&paths, &args),
+        Command::Site {
+            command: SiteCommand::Shell { slug },
+        } => return commands::site_shell(&paths, &slug),
         command => command,
     };
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -504,6 +556,8 @@ async fn dispatch(command: Command, paths: Paths) -> Result<()> {
                 commands::site_line(paths, &slug, &line, flag.json)
             }
             SiteCommand::Remove { slug, flag } => commands::site_remove(paths, &slug, flag.json),
+            // `run` handles it before the async runtime starts.
+            SiteCommand::Shell { slug } => commands::site_shell(&paths, &slug),
         },
         Command::Php { command } => match command {
             PhpCommand::Set {
@@ -585,8 +639,21 @@ async fn dispatch(command: Command, paths: Paths) -> Result<()> {
         },
         #[cfg(feature = "net")]
         Command::Installed(flag) => commands::installed(&paths, flag.json),
-        // `run` handles it before the async runtime starts.
+        // `run` handles these before the async runtime starts.
         Command::Composer { args } => commands::composer(&paths, &args),
+        Command::Exec {
+            tool: ExecTool::Php,
+            args,
+        } => commands::exec_php(&paths, &args),
+        Command::Shims { command } => match command {
+            ShimsCommand::Status(flag) => {
+                commands::shims(&paths, commands::ShimsAction::Status, flag.json)
+            }
+            ShimsCommand::On(flag) => commands::shims(&paths, commands::ShimsAction::On, flag.json),
+            ShimsCommand::Off(flag) => {
+                commands::shims(&paths, commands::ShimsAction::Off, flag.json)
+            }
+        },
     }
 }
 
@@ -594,7 +661,9 @@ async fn dispatch(command: Command, paths: Paths) -> Result<()> {
 mod tests {
     use clap::Parser as _;
 
-    use super::{Cli, Command, ExtCommand, PhpCommand, SiteCommand, Switch};
+    use super::{
+        Cli, Command, ExecTool, ExtCommand, PhpCommand, ShimsCommand, SiteCommand, Switch,
+    };
     use crate::commands::{Confirm, confirmation};
 
     #[test]
@@ -793,6 +862,73 @@ mod tests {
         ] {
             assert_eq!(args(list), list, "{list:?}");
         }
+    }
+
+    /// `ck exec php` hands every argument to PHP as given; the shims call
+    /// it (and `ck composer`) with a leading `--`, which only ends our own
+    /// options. `ck shims` and `ck site shell` parse too.
+    #[test]
+    fn exec_shims_and_site_shell_parse() {
+        let exec = |list: &[&str]| -> Vec<std::ffi::OsString> {
+            let cli = Cli::try_parse_from(["ck", "exec", "php"].iter().chain(list).copied())
+                .expect("parse exec");
+            assert!(!cli.command.json());
+            let Command::Exec {
+                tool: ExecTool::Php,
+                args,
+            } = cli.command
+            else {
+                panic!("exec was not parsed");
+            };
+            args
+        };
+        for list in [
+            &["-v"][..],
+            &["--help"][..],
+            &["--json"][..],
+            &["-r", "echo 1;"][..],
+            &["artisan", "serve", "--port=8000"][..],
+            &[][..],
+        ] {
+            assert_eq!(exec(list), list, "{list:?}");
+        }
+        assert_eq!(
+            exec(&["--", "-d", "a b", "--", "x"]),
+            ["-d", "a b", "--", "x"]
+        );
+        let cli = Cli::try_parse_from(["ck", "composer", "--", "--", "install"])
+            .expect("parse composer with the shim's separator");
+        let Command::Composer { args } = cli.command else {
+            panic!("composer was not parsed");
+        };
+        assert_eq!(args, ["--", "install"]);
+        assert!(Cli::try_parse_from(["ck", "exec", "node"]).is_err());
+
+        let cli = Cli::try_parse_from(["ck", "shims", "status", "--json"]).expect("parse shims");
+        assert!(cli.command.json());
+        let cli = Cli::try_parse_from(["ck", "shims", "on"]).expect("parse shims on");
+        assert!(matches!(
+            cli.command,
+            Command::Shims {
+                command: ShimsCommand::On(_)
+            }
+        ));
+        let cli = Cli::try_parse_from(["ck", "shims", "off"]).expect("parse shims off");
+        assert!(matches!(
+            cli.command,
+            Command::Shims {
+                command: ShimsCommand::Off(_)
+            }
+        ));
+
+        let cli = Cli::try_parse_from(["ck", "site", "shell", "myapp"]).expect("parse site shell");
+        assert!(!cli.command.json());
+        assert!(matches!(
+            cli.command,
+            Command::Site {
+                command: SiteCommand::Shell { ref slug }
+            } if slug == "myapp"
+        ));
     }
 
     #[test]

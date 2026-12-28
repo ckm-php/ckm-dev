@@ -30,6 +30,7 @@ pub mod settings;
 /// The combined hosts-and-trust helper: Linux only, like the two it joins.
 #[cfg(target_os = "linux")]
 pub mod setup;
+pub mod shims;
 pub mod site;
 pub mod supervisor;
 /// The system trust store: Linux only this round (D26). The profile check
@@ -38,6 +39,7 @@ pub mod supervisor;
 pub mod trust;
 pub mod uninstall;
 pub mod upgrade;
+pub mod version;
 
 #[cfg(test)]
 mod test_support;

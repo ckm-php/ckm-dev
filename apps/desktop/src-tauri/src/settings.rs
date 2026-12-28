@@ -1,12 +1,14 @@
 //! The Settings and About pages' commands: the stored settings, start at
 //! login, the port check, Open data folder and the third-party notices.
-//! Theme, close to tray and "bring services back at login" are
-//! `ck_core::settings`; start at login is the autostart entry itself
+//! Theme, close to tray, "bring services back at login" and the terminal
+//! (`crate::terminal`) are `ck_core::settings`; the `php` and `composer`
+//! commands are `ck_core::shims`; start at login is the autostart entry itself
 //! (`ck_core::autostart`).
 
 use ck_core::portcheck::{self, Holder};
 use ck_core::service::ServiceState;
 use ck_core::settings::{self, Settings};
+use ck_core::shims::{self, ShimState, ShimStatus};
 use ck_core::{Error, ErrorBody, autostart, hosts, layout, ports};
 use serde::Serialize;
 
@@ -57,10 +59,15 @@ pub fn settings_get(shell: tauri::State<'_, Shell>) -> Result<SettingsInfo, Erro
     })
 }
 
-/// Stores the page's settings and returns them as stored.
+/// Stores the page's settings and returns them as stored. The terminal
+/// choice is `set_terminal`'s alone: the stored one is kept, so a page
+/// that sends an older or missing `terminal` never resets it.
 #[tauri::command]
-pub fn settings_set(settings: Settings) -> Result<Settings, ErrorBody> {
+pub fn settings_set(mut settings: Settings) -> Result<Settings, ErrorBody> {
     let paths = current_paths()?;
+    settings.terminal = settings::load(&paths)
+        .map(|stored| stored.terminal)
+        .unwrap_or_else(|_| settings::TERMINAL_SYSTEM.to_owned());
     settings::save(&paths, &settings).map_err(|error| body(&error))?;
     Ok(settings)
 }
@@ -153,6 +160,76 @@ fn port_info(
         service,
         holder,
     }
+}
+
+/// The `php` and `composer` commands in `~/.local/bin` (D44), as the
+/// Settings page shows them.
+#[derive(Debug, Serialize)]
+pub struct ShimsInfo {
+    dir: String,
+    /// The folder is on this app's `PATH` (a new login puts it there).
+    dir_on_path: bool,
+    /// The `php` found first on `PATH`.
+    first_php: Option<String>,
+    tools: Vec<ShimToolInfo>,
+}
+
+/// One command's file.
+#[derive(Debug, Serialize)]
+pub struct ShimToolInfo {
+    /// `php` or `composer`.
+    tool: &'static str,
+    /// `missing`, `ours` or `foreign` (a file or link that is not ours,
+    /// left as it is).
+    state: &'static str,
+}
+
+fn shims_info(status: ShimStatus) -> ShimsInfo {
+    ShimsInfo {
+        dir: status.dir.display().to_string(),
+        dir_on_path: status.dir_on_path,
+        first_php: status.first_php.map(|path| path.display().to_string()),
+        tools: status
+            .tools
+            .into_iter()
+            .map(|tool| ShimToolInfo {
+                tool: tool.tool,
+                state: match tool.state {
+                    ShimState::Missing => "missing",
+                    ShimState::Ours => "ours",
+                    ShimState::Foreign => "foreign",
+                },
+            })
+            .collect(),
+    }
+}
+
+/// Whether our `php` and `composer` files are in `~/.local/bin`.
+#[tauri::command]
+pub fn shims_status() -> Result<ShimsInfo, ErrorBody> {
+    let paths = current_paths()?;
+    shims::status(&paths)
+        .map(shims_info)
+        .map_err(|error| body(&error))
+}
+
+/// Writes our `php` and `composer` files; a file that is not ours is left
+/// alone and reported.
+#[tauri::command]
+pub fn shims_enable() -> Result<ShimsInfo, ErrorBody> {
+    let paths = current_paths()?;
+    shims::enable(&paths)
+        .map(shims_info)
+        .map_err(|error| body(&error))
+}
+
+/// Removes our `php` and `composer` files only.
+#[tauri::command]
+pub fn shims_disable() -> Result<ShimsInfo, ErrorBody> {
+    let paths = current_paths()?;
+    shims::disable(&paths)
+        .map(shims_info)
+        .map_err(|error| body(&error))
 }
 
 /// Opens the data folder in the file manager.

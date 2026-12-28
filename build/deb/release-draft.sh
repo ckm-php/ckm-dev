@@ -41,7 +41,11 @@ done
 [[ ${GITHUB_SERVER_URL:-} = https://github.com ]] || die "GITHUB_SERVER_URL is not https://github.com"
 
 tag="v$VERSION"
-title="CK Dev $VERSION"
+# The shown version (1.0.1 -> 1.00.001, as ck_core::branding::display_version);
+# the tag and the deb keep the plain one. release.sh checks this title.
+IFS=. read -r major minor patch <<<"$VERSION"
+shown=$(printf '%s.%02d.%03d' "$major" "$minor" "$patch")
+title="CK Dev $shown"
 deb_name="ck-dev_${VERSION}_amd64.deb"
 repo="repos/$GITHUB_REPOSITORY"
 state="${RUNNER_TEMP:?}/release-draft"
@@ -122,7 +126,7 @@ create() {
     [[ $sha =~ ^[0-9a-f]{64}$ ]] || die "SHA256SUMS has no line for $deb_name"
     notes="$state/notes.md"
     {
-        echo "CK Dev $VERSION for Linux x86_64: Ubuntu 24.04 and other Debian-based systems."
+        echo "CK Dev $shown for Linux x86_64: Ubuntu 24.04 and other Debian-based systems."
         echo
         echo "## Install"
         echo

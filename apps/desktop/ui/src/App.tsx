@@ -321,6 +321,7 @@ function renderPage(route: Route, context: PageContext) {
           status={state.status}
           catalog={catalog}
           appUpdate={appUpdate}
+          installing={actions.busy}
         />
       );
   }

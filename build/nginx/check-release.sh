@@ -10,7 +10,7 @@ nginx_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 [ "$#" -eq 1 ] || ck_die "usage: check-release.sh <release-set directory>"
 set_dir=$1
 version=$(cat "$nginx_dir/version")
-[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+-ck[1-9][0-9]*$ ]] || ck_die "invalid Nginx version"
+ck_check_release_version 3 "$version" Nginx
 tag="nginx-$version"
 folder="$set_dir/$tag"
 

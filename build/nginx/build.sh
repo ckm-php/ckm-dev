@@ -18,8 +18,8 @@ trap 'rm -rf -- "$work"' EXIT
 export CK_CACHE_DIR="$work/cache"
 
 version=$(cat "$nginx_dir/version")
-[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+-ck[1-9][0-9]*$ ]] || ck_die "invalid Nginx version"
-upstream=${version%-ck*}
+ck_check_release_version 3 "$version" Nginx
+upstream=$(ck_release_upstream "$version")
 pcre_version=10.49
 os=$(ck_os)
 cpu=$(ck_cpu)

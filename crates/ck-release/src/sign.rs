@@ -17,11 +17,9 @@ use ck_core::catalog::trust::{SIGNING_CONTEXT, Trust, key_id};
 use ck_core::download::policy::TransportPolicy;
 use ck_core::paths::Profile;
 use serde::{Deserialize, Serialize};
-use time::OffsetDateTime;
-use time::format_description::well_known::Rfc3339;
 
 use crate::key::SecretKey;
-use crate::{Error, Result, lock, payload, release_prefix, to_pretty_json};
+use crate::{Error, Result, lock, payload, release_prefix, rfc3339, to_pretty_json, version};
 
 /// The shortest lifetime `sign` accepts: the payload must expire at least
 /// this long after now.
@@ -91,13 +89,9 @@ impl Summary {
     /// artifacts  <n>
     /// ```
     pub fn render(&self) -> Result<String> {
-        let expires = i64::try_from(self.expires)
-            .ok()
-            .and_then(|seconds| OffsetDateTime::from_unix_timestamp(seconds).ok())
-            .and_then(|time| time.format(&Rfc3339).ok())
-            .ok_or_else(|| {
-                Error::Invalid(format!("the expiry {} is out of range", self.expires))
-            })?;
+        let expires = rfc3339(self.expires).ok_or_else(|| {
+            Error::Invalid(format!("the expiry {} is out of range", self.expires))
+        })?;
         Ok(format!(
             "key_id\t{}\nsequence\t{}\nexpires\t{expires}\nruntimes\t{}\nartifacts\t{}\n",
             self.key_id, self.sequence, self.runtimes, self.artifacts
@@ -118,12 +112,18 @@ impl Summary {
 ///    refuses below. With [`Previous::Envelope`], that envelope must verify
 ///    under `trust` and the new sequence must be higher than its sequence;
 ///    with [`Previous::First`], `request.out` must not exist.
-/// 3. The signature: `key` signs `SIGNING_CONTEXT` followed by the payload
+/// 3. The versions: every runtime version is one the app can order, the
+///    first dated build waits for an app entry that reads it, and the app
+///    entry is not older than the previous one (`version::check_orderable`,
+///    `version::check_dated_guard` and `version::check_app_forward` against
+///    the previous envelope's payload; with [`Previous::First`] there is
+///    none).
+/// 4. The signature: `key` signs `SIGNING_CONTEXT` followed by the payload
 ///    bytes, into envelope format 1.
-/// 4. The self-check: the envelope must pass
+/// 5. The self-check: the envelope must pass
 ///    `ck_core::catalog::envelope::verify` with `trust.keys()` and give back
 ///    the same payload bytes. A key that `trust` does not hold fails here.
-/// 5. The envelope is written atomically.
+/// 6. The envelope is written atomically.
 ///
 /// It runs anywhere; the CLI adds the CI and platform refusals before it
 /// reads the key.
@@ -150,7 +150,7 @@ pub fn sign(
         )));
     }
 
-    match request.previous {
+    let previous = match request.previous {
         Previous::First => match fs::symlink_metadata(request.out) {
             Ok(_) => {
                 return Err(Error::Invalid(format!(
@@ -159,7 +159,7 @@ pub fn sign(
                     request.out.display()
                 )));
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(Error::io("inspect", request.out, e)),
         },
         Previous::Envelope(path) => {
@@ -177,8 +177,12 @@ pub fn sign(
                     payload.sequence, previous.sequence
                 )));
             }
+            Some(previous)
         }
-    }
+    };
+    version::check_orderable(&payload)?;
+    version::check_dated_guard(&payload, previous.as_ref())?;
+    version::check_app_forward(&payload, previous.as_ref())?;
 
     let public = key.verifying_key();
     let id = key_id(&public);
@@ -796,6 +800,217 @@ mod tests {
             let error = verify(&signed, None, &trust, now).unwrap_err().to_string();
             assert!(error.contains("never writes"), "{at:?}: {error}");
         }
+    }
+
+    /// Writes the canonical payload `dir/<file>` of PHP builds `versions`
+    /// on Linux x86_64, with the app entry of release `app` when given.
+    fn write_versions(
+        dir: &Path,
+        file: &str,
+        sequence: u64,
+        versions: &[&str],
+        app: Option<&str>,
+    ) -> PathBuf {
+        let descriptors: Vec<Descriptor> = versions
+            .iter()
+            .map(|text| {
+                let name = RuntimeName::new("php").unwrap();
+                let version = RuntimeVersion::new(*text).unwrap();
+                Descriptor {
+                    schema: DESCRIPTOR_SCHEMA,
+                    file: asset_file_name(&name, &version, APP_PLATFORM),
+                    name,
+                    version,
+                    license: "PHP-3.01".to_owned(),
+                    os: APP_PLATFORM.os,
+                    cpu: APP_PLATFORM.arch,
+                    sha256: Sha256Digest::of(text.as_bytes()),
+                    size: 31_457_280,
+                    format: ArchiveFormat::TarGz,
+                }
+            })
+            .collect();
+        let notes = dir.join("versions-notes");
+        fs::create_dir_all(&notes).unwrap();
+        let app = app.map(|version| {
+            fs::write(
+                notes.join(format!("ck-dev-{version}.txt")),
+                "Reads dated builds.\n",
+            )
+            .unwrap();
+            AppRelease {
+                version: version.to_owned(),
+                platform: APP_PLATFORM,
+                sha256: Sha256Digest::of(version.as_bytes()),
+                size: 11_450_168,
+            }
+        });
+        let spec = PayloadSpec {
+            prefix: release_prefix().unwrap(),
+            sequence,
+            expires: EXPIRES,
+            notes: Some(&notes),
+        };
+        let built = payload::assemble_with_app(
+            &descriptors,
+            app.as_ref(),
+            &spec,
+            &TransportPolicy::current(Profile::Standard),
+        )
+        .unwrap();
+        let path = dir.join(file);
+        payload::write(&built, &path).unwrap();
+        path
+    }
+
+    #[test]
+    fn the_first_dated_build_is_signed_only_beside_app_1_0_0_or_after_another() {
+        let temp = TempDir::new();
+        let key = new_key();
+        let trust = trusting(&key);
+        let now = days_before_expiry(90);
+        let sign_to = |payload: &Path, out: &str, previous: Previous<'_>| {
+            let out = temp.0.join(out);
+            let request = SignRequest {
+                payload,
+                out: &out,
+                previous,
+            };
+            sign(&request, &key, &trust, now).map(|_| out)
+        };
+        let ck = write_versions(&temp.0, "ck-1.json", 1, &["8.5.13-ck3"], None);
+        let previous_ck = sign_to(&ck, "previous-ck.json", Previous::First).unwrap();
+        let opener = write_versions(
+            &temp.0,
+            "opener-1.json",
+            1,
+            &["8.5.13-20261227-01"],
+            Some("1.0.0"),
+        );
+        let previous_dated = sign_to(&opener, "previous-dated.json", Previous::First).unwrap();
+
+        let dated = &["8.5.13-20261227-02"];
+        let dated_no_app = write_versions(&temp.0, "dated-2.json", 2, dated, None);
+        let dated_old_app = write_versions(&temp.0, "old-app-2.json", 2, dated, Some("0.3.1"));
+        let dated_new_app = write_versions(&temp.0, "new-app-2.json", 2, dated, Some("1.0.0"));
+        let ck_next = write_versions(&temp.0, "ck-2.json", 2, &["8.5.13-ck4"], None);
+
+        let passes = [
+            (
+                "after a dated catalog",
+                &dated_no_app,
+                Previous::Envelope(&previous_dated),
+            ),
+            (
+                "beside app 1.0.0",
+                &dated_new_app,
+                Previous::Envelope(&previous_ck),
+            ),
+            ("no dated build", &ck_next, Previous::Envelope(&previous_ck)),
+        ];
+        for (index, (case, payload, previous)) in passes.into_iter().enumerate() {
+            sign_to(payload, &format!("pass-{index}.json"), previous)
+                .unwrap_or_else(|error| panic!("{case}: {error}"));
+        }
+
+        let refusals = [
+            (
+                "--first, no app entry",
+                &dated_no_app,
+                Previous::First,
+                "(this payload has no app entry)",
+            ),
+            (
+                "an app older than 1.0.0",
+                &dated_old_app,
+                Previous::Envelope(&previous_ck),
+                "php 8.5.13-20261227-02 would be the first dated build in the catalog",
+            ),
+            (
+                "no app entry after an undated catalog",
+                &dated_no_app,
+                Previous::Envelope(&previous_ck),
+                "(this payload has no app entry)",
+            ),
+        ];
+        for (index, (case, payload, previous, reason)) in refusals.into_iter().enumerate() {
+            let out = format!("refused-{index}.json");
+            let error = sign_to(payload, &out, previous).unwrap_err().to_string();
+            assert!(error.contains(reason), "{case}: {error}");
+            assert!(fs::symlink_metadata(temp.0.join(&out)).is_err(), "{case}");
+        }
+
+        // A version the app cannot order, at the URL its name and version
+        // give it.
+        let (_, mut unorderable) = payload::read(&ck_next).unwrap();
+        let runtime = &mut unorderable.runtimes[0];
+        runtime.version = RuntimeVersion::new("8.5-ck1").unwrap();
+        runtime.artifacts[0].url = payload::artifact_url(
+            release_prefix().unwrap(),
+            &runtime.name,
+            &runtime.version,
+            APP_PLATFORM,
+            &TransportPolicy::current(Profile::Standard),
+        )
+        .unwrap();
+        let path = temp.0.join("unorderable.json");
+        payload::write(&unorderable, &path).unwrap();
+        let error = sign_to(
+            &path,
+            "unorderable-out.json",
+            Previous::Envelope(&previous_ck),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("php 8.5-ck1 is not a version the app can order"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn an_app_entry_older_than_the_previous_catalogs_is_refused() {
+        let temp = TempDir::new();
+        let key = new_key();
+        let trust = trusting(&key);
+        let now = days_before_expiry(90);
+        let sign_to = |payload: &Path, out: &str, previous: Previous<'_>| {
+            let out = temp.0.join(out);
+            let request = SignRequest {
+                payload,
+                out: &out,
+                previous,
+            };
+            sign(&request, &key, &trust, now).map(|_| out)
+        };
+        let runtimes = &["8.5.13-ck3"];
+        let v1 = write_versions(&temp.0, "app-1.json", 1, runtimes, Some("1.0.0"));
+        let previous = sign_to(&v1, "previous-app.json", Previous::First).unwrap();
+
+        let same = write_versions(&temp.0, "same-2.json", 2, runtimes, Some("1.0.0"));
+        let newer = write_versions(&temp.0, "newer-2.json", 2, runtimes, Some("1.0.1"));
+        let none = write_versions(&temp.0, "none-2.json", 2, runtimes, None);
+        for (case, payload) in [
+            ("the same app", &same),
+            ("a newer app", &newer),
+            ("no app entry", &none),
+        ] {
+            sign_to(payload, "pass.json", Previous::Envelope(&previous))
+                .unwrap_or_else(|error| panic!("{case}: {error}"));
+        }
+
+        let older = write_versions(&temp.0, "older-2.json", 2, runtimes, Some("0.3.1"));
+        let error = sign_to(&older, "older-out.json", Previous::Envelope(&previous))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(
+                "the app entry 0.3.1 is older than the previous catalog's 1.0.0; an app release \
+                 only moves forward"
+            ),
+            "{error}"
+        );
+        assert!(fs::symlink_metadata(temp.0.join("older-out.json")).is_err());
     }
 
     #[test]

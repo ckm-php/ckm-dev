@@ -20,7 +20,7 @@
       "stack": "legacy",
       "platforms": ["linux-x86_64", "macos-aarch64"],
       "ci_only": true,
-      "build_revision": 1,
+      "build": "ck1",
       "license": "PHP-3.01",
       "extensions": {
         "builtin": [
@@ -75,7 +75,7 @@
       "stack": "current",
       "platforms": ["linux-x86_64", "macos-aarch64"],
       "ci_only": false,
-      "build_revision": 1,
+      "build": "ck1",
       "license": "PHP-3.01",
       "extensions": {
         "builtin": [
@@ -131,7 +131,7 @@
       "stack": "current",
       "platforms": ["linux-x86_64", "macos-aarch64"],
       "ci_only": false,
-      "build_revision": 1,
+      "build": "ck1",
       "license": "PHP-3.01",
       "extensions": {
         "builtin": [
@@ -187,7 +187,7 @@
       "stack": "current",
       "platforms": ["linux-x86_64", "macos-aarch64"],
       "ci_only": false,
-      "build_revision": 1,
+      "build": "ck1",
       "license": "PHP-3.01",
       "extensions": {
         "builtin": [
@@ -243,7 +243,7 @@
       "stack": "current",
       "platforms": ["linux-x86_64", "macos-aarch64"],
       "ci_only": false,
-      "build_revision": 3,
+      "build": "ck3",
       "license": "PHP-3.01",
       "extensions": {
         "builtin": [

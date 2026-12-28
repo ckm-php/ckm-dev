@@ -15,3 +15,5 @@ catalog/catalog-v1.json
 # Rendered by the Tauri bundler: one Desktop Entry key per line, so never
 # reformatted.
 build/deb/*.hbs
+# Rewritten by release.sh in each catalog commit, in its own table form.
+RELEASES.md

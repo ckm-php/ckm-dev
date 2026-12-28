@@ -1,0 +1,35 @@
+# Release versions of ours: <ok|bad><TAB><dotted numbers, 3 or 4><TAB><version>.
+# "ok" means a release version with that many dotted numbers and a build
+# part, -ck<N> or -YYYYMMDD-NN (D43). build/php/lib/version.sh and
+# ck-release's version module both read this file.
+ok	3	8.5.13-ck3
+ok	3	7.4.33-ck12
+ok	3	1.30.10-ck10
+ok	3	8.5.13-20261227-01
+ok	3	8.5.13-20261231-99
+ok	4	8.4.13.1-ck1
+ok	4	8.4.13.1-20261227-02
+bad	4	8.4.13-ck1
+bad	3	8.5.13
+bad	3	8.5-ck1
+bad	3	8.4.13.1-ck1
+bad	3	8.5.13-ck0
+bad	3	8.5.13-ck01
+bad	3	8.5.13-ck
+bad	3	8.05.13-ck1
+bad	3	8.5.13-CK1
+bad	3	v8.5.13-ck1
+bad	3	8.5.13-20261327-01
+bad	3	8.5.13-20261200-01
+bad	3	8.5.13-20261232-01
+bad	3	8.5.13-20261227-00
+bad	3	8.5.13-20261227-1
+bad	3	8.5.13-20261227-100
+bad	3	8.5.13-2026127-01
+bad	3	8.5.13-20261227
+bad	3	8.5.13-20261227-01-ck1
+bad	3	8.5.13-ck1-20261227-01
+# Digits of other scripts (Arabic-Indic, fullwidth) are not digits here.
+bad	3	8.5.١٣-ck3
+bad	3	8.5.13-ck٣
+bad	3	８.5.13-ck3

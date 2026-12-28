@@ -58,19 +58,21 @@ ck_bare_unpack() {
   ck_run tar -xzf "$archive" -C "$dest"
 }
 
-# ck_bare_version <archive>: prints the PHP version its file name gives:
-# php-<X.Y.Z>-ck<n>-<os>-<cpu>.tar.gz.
+# ck_bare_version <archive>: prints the upstream PHP version its file name
+# gives: php-<release version>-<os>-<cpu>.tar.gz, such as
+# php-8.5.13-20261227-01-linux-x86_64.tar.gz.
 ck_bare_version() {
   local base=${1##*/} os cpu rest
   os=$(ck_os)
   cpu=$(ck_cpu)
   case "$base" in
-    php-*-ck*-"$os-$cpu".tar.gz) ;;
+    php-*-"$os-$cpu".tar.gz) ;;
     *) ck_die "bare root: not a PHP archive for $os-$cpu: $base" ;;
   esac
   rest=${base#php-}
   rest=${rest%-"$os-$cpu".tar.gz}
-  printf '%s\n' "${rest%-ck*}"
+  ck_check_release_version 3 "$rest" "PHP archive"
+  ck_release_upstream "$rest"
 }
 
 # ck_bare_host_lib <soname>: prints the path the host's loader resolves the

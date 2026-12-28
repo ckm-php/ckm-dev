@@ -3,6 +3,12 @@ name: CI
 on:
   push:
     branches: [main]
+    # A push that changes only these files (release.sh's catalog commit)
+    # runs nothing; release.sh takes the run of the nearest earlier commit.
+    paths-ignore:
+      - catalog/payload-v1.json
+      - catalog/catalog-v1.json
+      - RELEASES.md
   pull_request:
   workflow_dispatch:
     inputs:
@@ -62,6 +68,9 @@ jobs:
             (cd "$(dirname "$file")" && shellcheck -x -P SCRIPTDIR "$(basename "$file")") || status=1
           done
           exit "$status"
+
+      - name: Version self-test
+        run: bash build/php/tests/version-selftest.sh
 
       - name: Fetch self-test
         run: bash build/php/tests/fetch-selftest.sh

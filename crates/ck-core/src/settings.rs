@@ -1,9 +1,11 @@
 //! The window's settings: `<data>/state/settings.json`.
 //!
 //! ```json
-//! {"close_to_tray":true,"theme":"system","restore_at_login":true}
+//! {"close_to_tray":true,"restore_at_login":true,"terminal":"konsole","theme":"system"}
 //! ```
 //!
+//! - **`terminal`** is written only when it is not [`TERMINAL_SYSTEM`], so an
+//!   app version from before the field can still read the file.
 //! - **Missing file or field:** its default ([`Settings::default`]), so a
 //!   first run and an older file both read.
 //! - **Unknown field:** refused, like every store the app keeps.
@@ -21,6 +23,9 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Error, Result};
 use crate::layout;
 use crate::paths::Paths;
+
+/// The stored word for "the system order" of terminals.
+pub const TERMINAL_SYSTEM: &str = "system";
 
 /// The window's colour scheme. `System` follows the desktop's.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,6 +47,10 @@ pub struct Settings {
     /// A launch at login (`--background`) brings back the services the
     /// user last left running, like a normal launch.
     pub restore_at_login: bool,
+    /// Open terminal's terminal: `system` (the system order) or one id of
+    /// the desktop's list; an unknown id or one not installed reads as
+    /// `system`.
+    pub terminal: String,
 }
 
 impl Default for Settings {
@@ -50,6 +59,7 @@ impl Default for Settings {
             close_to_tray: true,
             theme: Theme::System,
             restore_at_login: true,
+            terminal: TERMINAL_SYSTEM.to_owned(),
         }
     }
 }
@@ -68,8 +78,15 @@ pub fn load(paths: &Paths) -> Result<Settings> {
 /// Stores `settings`, creating the data folder privately first.
 pub fn save(paths: &Paths, settings: &Settings) -> Result<()> {
     layout::ensure(paths)?;
-    let mut bytes = serde_json::to_vec(settings)
-        .map_err(|e| Error::Internal(format!("cannot encode the settings: {e}")))?;
+    let encode = |e: serde_json::Error| Error::Internal(format!("cannot encode the settings: {e}"));
+    let mut value = serde_json::to_value(settings).map_err(encode)?;
+    // Not `skip_serializing_if`: the window is sent the same struct whole.
+    if settings.terminal == TERMINAL_SYSTEM
+        && let Some(fields) = value.as_object_mut()
+    {
+        fields.remove("terminal");
+    }
+    let mut bytes = serde_json::to_vec(&value).map_err(encode)?;
     bytes.push(b'\n');
     layout::write_atomic(&paths.settings_file(), &bytes)
 }
@@ -97,21 +114,39 @@ mod tests {
                 close_to_tray: true,
                 theme: Theme::System,
                 restore_at_login: true,
+                terminal: TERMINAL_SYSTEM.to_owned(),
             }
         );
         assert!(!paths.data.exists());
 
         // A save creates the private folders and writes the lowercase words.
+        let stored = || -> serde_json::Value {
+            serde_json::from_slice(&fs::read(paths.settings_file()).unwrap()).unwrap()
+        };
         let chosen = Settings {
             close_to_tray: false,
             theme: Theme::Dark,
             restore_at_login: false,
+            terminal: TERMINAL_SYSTEM.to_owned(),
         };
         save(&paths, &chosen).unwrap();
         assert_eq!(
-            fs::read_to_string(paths.settings_file()).unwrap(),
-            "{\"close_to_tray\":false,\"theme\":\"dark\",\"restore_at_login\":false}\n"
+            stored(),
+            serde_json::json!({
+                "close_to_tray": false,
+                "theme": "dark",
+                "restore_at_login": false,
+            })
         );
+        assert_eq!(load(&paths).unwrap(), chosen);
+
+        // A chosen terminal is kept in the file.
+        let chosen = Settings {
+            terminal: "konsole".to_owned(),
+            ..chosen
+        };
+        save(&paths, &chosen).unwrap();
+        assert_eq!(stored()["terminal"], "konsole");
         assert_eq!(load(&paths).unwrap(), chosen);
 
         // A file written before a field existed reads that field's default.

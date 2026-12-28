@@ -149,14 +149,17 @@ jobs:
           "$ck" payload build --releases "$set_dir" --sequence 1 --expires "$expires" \
             --out "$RUNNER_TEMP/check-payload.json"
           "$ck" assets verify --payload "$RUNNER_TEMP/check-payload.json" --releases "$set_dir"
+          . build/php/lib/version.sh
+          version_re=$(ck_release_version_re 3)
           tags=
           for folder in "$set_dir"/*; do
             tag=$(basename "$folder")
-            if ! [[ $tag =~ ^php-([0-9]+)\.([0-9]+)\.[0-9]+-ck[1-9][0-9]*$ ]]; then
+            if ! [[ $tag =~ ^php-${version_re}$ ]]; then
               echo "::error::$tag is not a PHP release tag"
               exit 1
             fi
-            line="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
+            upstream=$(ck_release_upstream "${tag#php-}")
+            line=${upstream%.*}
             info=$("$ck" lock line "$line")
             want=
             while IFS=$'\t' read -r key value; do
@@ -278,10 +281,12 @@ jobs:
             echo "::error::this run is not on main at the checked commit"
             exit 1
           fi
+          . build/php/lib/version.sh
+          version_re=$(ck_release_version_re 3)
           tags=
           for folder in "$set_dir"/*; do
             tag=$(basename "$folder")
-            if ! [[ $tag =~ ^php-[0-9]+\.[0-9]+\.[0-9]+-ck[1-9][0-9]*$ ]]; then
+            if ! [[ $tag =~ ^php-${version_re}$ ]]; then
               echo "::error::$tag is not a PHP release tag"
               exit 1
             fi

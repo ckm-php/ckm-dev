@@ -1,10 +1,11 @@
-//! `ck composer`: Composer run by the PHP line a project uses (D11).
+//! `ck composer` and `ck exec php`: Composer and PHP run by the PHP line a
+//! project uses (D11).
 //!
 //! The line is resolved in D11's order: the nearest `.php-version` walking
-//! up from the current folder, else the site whose site directory holds
-//! the current folder (the deepest one), else the newest installed line. A
-//! line that is not installed is an error naming it, never a silent fall
-//! back to another one.
+//! up from the current folder (on Unix only one the current user owns),
+//! else the site whose site directory holds the current folder (the deepest
+//! one), else the newest installed line. A line that is not installed is an
+//! error naming it, never a silent fall back to another one.
 //!
 //! [`command`] only builds the program and its arguments; the caller runs
 //! them. The command is the line's selected PHP with the line's generated
@@ -14,6 +15,9 @@
 //! `self-update` is refused, because it would overwrite the verified
 //! `composer.phar` in place; Composer is updated from CK Dev.
 //!
+//! [`php_command`] is the line's PHP with the same ini, plus `PHPRC`
+//! naming that ini so the PHP processes it starts read it too.
+//!
 //! Linux and macOS only (PHP is not built for Windows).
 
 use std::ffi::{OsStr, OsString};
@@ -21,12 +25,13 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use crate::config::{self, PatchVersion};
+use crate::config;
 use crate::error::{Error, Result, escape_untrusted};
 use crate::install;
 use crate::paths::Paths;
 use crate::site::{self, Site};
 use crate::supervisor::registry;
+use crate::version::PatchVersion;
 
 /// The file name D11 reads first.
 const VERSION_FILE: &str = ".php-version";
@@ -36,16 +41,29 @@ const VERSION_FILE: &str = ".php-version";
 const VERSION_FILE_LIMIT: u64 = 256;
 
 /// The command `ck composer` runs: `program` with `args`, in the caller's
-/// folder and environment.
+/// folder and its own environment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ComposerCommand {
     /// The line's PHP: `<data>/runtimes/php/<patch>/bin/php`.
     pub program: PathBuf,
     /// `-c <ini> <composer.phar> <user arguments…>`.
     pub args: Vec<OsString>,
-    /// The PHP line it runs on ("8.4").
-    pub line: String,
 }
+
+/// The command `ck exec php` runs: `program` with `args`, in the caller's
+/// folder and environment plus `env`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PhpCommand {
+    /// The line's PHP: `<data>/runtimes/php/<patch>/bin/php`.
+    pub program: PathBuf,
+    /// `-c <ini> <user arguments…>`.
+    pub args: Vec<OsString>,
+    /// `PHPRC=<ini>`; see [`php_command`].
+    pub env: Vec<(OsString, OsString)>,
+}
+
+/// The variable PHP reads for its ini file.
+const PHPRC_VAR: &str = "PHPRC";
 
 /// Where a PHP line came from, for the messages.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,11 +92,7 @@ impl LineSource {
 /// it); a line that is not installed; no Composer installed; a line whose
 /// ini was never generated (CK Dev writes it at every engine start).
 pub fn command(paths: &Paths, cwd: &Path, args: &[OsString]) -> Result<ComposerCommand> {
-    if !cfg!(unix) {
-        return Err(Error::Internal(
-            "`ck composer` is available on Linux only this round".to_owned(),
-        ));
-    }
+    unix_only("`ck composer`")?;
     if let Some(name) = refused_command(args) {
         return Err(Error::Internal(format!(
             "`composer {}` is not run here: update Composer from {}",
@@ -86,19 +100,8 @@ pub fn command(paths: &Paths, cwd: &Path, args: &[OsString]) -> Result<ComposerC
             crate::branding::DISPLAY_NAME
         )));
     }
-    let sites = site::load(paths)?;
-    let (line, source) = resolve_line(paths, cwd, &sites)?;
     let installed = install::installed(paths)?;
-    let php = config::php_lines(paths, &installed)?
-        .into_iter()
-        .find(|php| php.line == line)
-        .ok_or_else(|| {
-            Error::Internal(format!(
-                "PHP {line} (from {}) is not installed; install it in {} first",
-                source.describe(),
-                crate::branding::DISPLAY_NAME
-            ))
-        })?;
+    let (line, program) = line_program(paths, cwd, &installed)?;
     let composer = registry::newest(&installed, "composer").ok_or_else(|| {
         Error::Internal(format!(
             "Composer is not installed; install it in {} first",
@@ -116,13 +119,7 @@ pub fn command(paths: &Paths, cwd: &Path, args: &[OsString]) -> Result<ComposerC
             phar.display()
         )));
     }
-    let ini = config::php_ini_path(paths, &line);
-    if !ini.is_file() {
-        return Err(Error::Internal(format!(
-            "the settings for PHP {line} do not exist yet; start {} once so they are written",
-            crate::branding::DISPLAY_NAME
-        )));
-    }
+    let ini = line_ini(paths, &line)?;
     let mut full = vec![
         OsString::from("-c"),
         ini.into_os_string(),
@@ -130,20 +127,93 @@ pub fn command(paths: &Paths, cwd: &Path, args: &[OsString]) -> Result<ComposerC
     ];
     full.extend(args.iter().cloned());
     Ok(ComposerCommand {
-        program: config::php_program(&php.root),
+        program,
         args: full,
-        line,
     })
 }
 
+/// Builds the PHP command for `args`, run from `cwd` (absolute), on the
+/// line [`resolve_line`] picks.
+///
+/// `PHPRC` names the ini because a script's children started through
+/// `PHP_BINARY` (Composer scripts, `artisan serve`, PHPUnit isolation) get no
+/// `-c`. Every child inherits it, so another PHP started by absolute path
+/// (such as `/usr/bin/php8.3`) also reads CK Dev's ini; a `php` started by
+/// name goes through the shim, whose `-c` wins.
+///
+/// Refused: on Windows; a line that is not installed (never a fall back to
+/// another PHP); a line whose ini was never generated.
+pub fn php_command(paths: &Paths, cwd: &Path, args: &[OsString]) -> Result<PhpCommand> {
+    unix_only("`ck exec php`")?;
+    let installed = install::installed(paths)?;
+    let (line, program) = line_program(paths, cwd, &installed)?;
+    let ini = line_ini(paths, &line)?;
+    let mut full = vec![OsString::from("-c"), ini.clone().into_os_string()];
+    full.extend(args.iter().cloned());
+    Ok(PhpCommand {
+        program,
+        args: full,
+        env: vec![(OsString::from(PHPRC_VAR), ini.into_os_string())],
+    })
+}
+
+/// PHP is not built for Windows.
+fn unix_only(what: &str) -> Result<()> {
+    if cfg!(unix) {
+        Ok(())
+    } else {
+        Err(Error::Internal(format!(
+            "{what} is not supported on this OS yet"
+        )))
+    }
+}
+
+/// The line for `cwd` and its installed PHP program; a line that is not
+/// installed is named with where it came from.
+fn line_program(
+    paths: &Paths,
+    cwd: &Path,
+    installed: &[install::InstalledRuntime],
+) -> Result<(String, PathBuf)> {
+    let sites = site::load(paths)?;
+    let (line, source) = resolve_line(paths, cwd, &sites)?;
+    let php = config::php_lines(paths, installed)?
+        .into_iter()
+        .find(|php| php.line == line)
+        .ok_or_else(|| {
+            Error::Internal(format!(
+                "PHP {line} (from {}) is not installed; install it in {} first",
+                source.describe(),
+                crate::branding::DISPLAY_NAME
+            ))
+        })?;
+    let program = config::php_program(&php.root);
+    Ok((line, program))
+}
+
+/// The line's generated ini, which must exist.
+fn line_ini(paths: &Paths, line: &str) -> Result<PathBuf> {
+    let ini = config::php_ini_path(paths, line);
+    if ini.is_file() {
+        Ok(ini)
+    } else {
+        Err(Error::Internal(format!(
+            "the settings for PHP {line} do not exist yet; start {} once so they are written",
+            crate::branding::DISPLAY_NAME
+        )))
+    }
+}
+
 /// The PHP line for `cwd`, in D11's order, and where it came from. Does
-/// not check that the line is installed; [`command`] does. `Err` when a
-/// `.php-version` is unreadable or holds no version, or when no line can
-/// be resolved at all.
+/// not check that the line is installed; [`command`] does. Every ancestor
+/// of `cwd` is searched, because sites may live outside the home folder; on
+/// Unix a `.php-version` owned by another user (not root) is passed over,
+/// so it cannot choose the PHP of a folder below it. `Err` when a `.php-version` is
+/// unreadable or holds no version, or when no line can be resolved at all.
 pub fn resolve_line(paths: &Paths, cwd: &Path, sites: &[Site]) -> Result<(String, LineSource)> {
     for folder in cwd.ancestors() {
         let file = folder.join(VERSION_FILE);
-        if file.is_file() {
+        if honoured(&file) {
             return Ok((read_version_file(&file)?, LineSource::VersionFile(file)));
         }
     }
@@ -158,6 +228,33 @@ pub fn resolve_line(paths: &Paths, cwd: &Path, sites: &[Site]) -> Result<(String
                 crate::branding::DISPLAY_NAME
             ))
         })
+}
+
+/// Whether the `.php-version` at `file` counts.
+#[cfg(unix)]
+fn honoured(file: &Path) -> bool {
+    owned_file(file, ck_sys::unix::effective_uid())
+}
+
+/// Whether the `.php-version` at `file` counts.
+#[cfg(not(unix))]
+fn honoured(file: &Path) -> bool {
+    file.is_file()
+}
+
+/// Whether `file` is a regular file owned by the user `uid` or by root.
+/// Root's counts because `sudo` and containers often write project files,
+/// and another user cannot plant one.
+#[cfg(unix)]
+fn owned_file(file: &Path, uid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+
+    std::fs::metadata(file).is_ok_and(|meta| meta.is_file() && trusted_owner(meta.uid(), uid))
+}
+
+#[cfg(unix)]
+fn trusted_owner(owner: u32, uid: u32) -> bool {
+    owner == uid || owner == 0
 }
 
 /// The line a `.php-version` names: its first line, trimmed, a minor line
@@ -354,6 +451,21 @@ mod tests {
         assert!(error.contains("no PHP line is installed"), "{error}");
     }
 
+    /// Only a regular file of the asking user is a version file.
+    #[test]
+    fn a_version_file_counts_for_its_owner_or_root() {
+        let (root, _paths) = profile("composer-owner");
+        let file = root.path().join(VERSION_FILE);
+        let user = ck_sys::unix::effective_uid();
+        assert!(!owned_file(&file, user));
+        fs::write(&file, "8.4\n").unwrap();
+        assert!(owned_file(&file, user));
+        assert!(!owned_file(root.path(), user));
+        assert!(trusted_owner(1000, 1000));
+        assert!(trusted_owner(0, 1000));
+        assert!(!trusted_owner(1001, 1000));
+    }
+
     /// The command is the line's PHP with its ini, then the newest
     /// Composer's phar, then the user's arguments untouched; a line that is
     /// not installed is named, and a missing ini asks for a start first.
@@ -379,7 +491,6 @@ mod tests {
         fs::write(&ini, "").unwrap();
         let built = command(&paths, &project, &args).unwrap();
         assert_eq!(built.program, php.join("bin").join("php"));
-        assert_eq!(built.line, "8.4");
         assert_eq!(
             built.args,
             [
@@ -395,6 +506,33 @@ mod tests {
         let error = command(&paths, &project, &args).unwrap_err().to_string();
         assert!(error.contains("PHP 8.2"), "{error}");
         assert!(error.contains("is not installed"), "{error}");
+    }
+
+    /// `ck exec php` runs the resolved line's PHP with its ini, the user's
+    /// arguments untouched, and `PHPRC` naming the same ini; with no line
+    /// installed it is an error, never another PHP.
+    #[test]
+    fn the_php_command_runs_the_resolved_line_with_its_ini() {
+        let (root, paths) = profile("composer-php");
+        let project = root.path().join("project");
+        fs::create_dir_all(&project).unwrap();
+        let args = os(&["-r", "echo 1;", "--", "a b"]);
+
+        let error = php_command(&paths, &project, &args)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("no PHP line is installed"), "{error}");
+
+        let php = plant(&paths, "php", "8.5.13-ck1");
+        let ini = config::php_ini_path(&paths, "8.5");
+        fs::create_dir_all(ini.parent().unwrap()).unwrap();
+        fs::write(&ini, "").unwrap();
+        let built = php_command(&paths, &project, &args).unwrap();
+        assert_eq!(built.program, php.join("bin").join("php"));
+        let mut expected = vec![OsString::from("-c"), ini.clone().into_os_string()];
+        expected.extend(args.iter().cloned());
+        assert_eq!(built.args, expected);
+        assert_eq!(built.env, [(OsString::from("PHPRC"), ini.into_os_string())]);
     }
 
     /// `self-update` is refused however Composer would read it: its alias,

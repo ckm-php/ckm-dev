@@ -22,41 +22,41 @@ rd_signer="$rd_runtime-publish.yml"
 case "$rd_runtime" in
   php)
     rd_title=PHP
-    rd_version_re='[0-9]+\.[0-9]+\.[0-9]+-ck[1-9][0-9]*'
+    rd_version_re=$(ck_release_version_re 3)
     rd_tags_re="^php-$rd_version_re( php-$rd_version_re)*$"
     ;;
   nginx)
     rd_title=Nginx
-    rd_version_re='[0-9]+\.[0-9]+\.[0-9]+-ck[1-9][0-9]*'
+    rd_version_re=$(ck_release_version_re 3)
     rd_tags_re="^nginx-$rd_version_re$"
     ;;
   mysql)
     rd_title=MySQL
     # MySQL's refresh shape: four dotted numbers (8.4.13.1-ck1).
-    rd_version_re='[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+-ck[1-9][0-9]*'
+    rd_version_re=$(ck_release_version_re 4)
     rd_tags_re="^mysql-$rd_version_re$"
     ;;
   valkey)
     rd_title=Valkey
-    rd_version_re='[0-9]+\.[0-9]+\.[0-9]+-ck[1-9][0-9]*'
+    rd_version_re=$(ck_release_version_re 3)
     rd_tags_re="^valkey-$rd_version_re$"
     ;;
   mailpit)
     rd_title=Mailpit
     rd_signer=repack-publish.yml
-    rd_version_re='[0-9]+\.[0-9]+\.[0-9]+-ck[1-9][0-9]*'
+    rd_version_re=$(ck_release_version_re 3)
     rd_tags_re="^mailpit-$rd_version_re$"
     ;;
   composer)
     rd_title=Composer
     rd_signer=repack-publish.yml
-    rd_version_re='[0-9]+\.[0-9]+\.[0-9]+-ck[1-9][0-9]*'
+    rd_version_re=$(ck_release_version_re 3)
     rd_tags_re="^composer-$rd_version_re$"
     ;;
   phpmyadmin)
     rd_title=phpMyAdmin
     rd_signer=repack-publish.yml
-    rd_version_re='[0-9]+\.[0-9]+\.[0-9]+-ck[1-9][0-9]*'
+    rd_version_re=$(ck_release_version_re 3)
     rd_tags_re="^phpmyadmin-$rd_version_re$"
     ;;
   *) ck_die "release drafts: unsupported runtime" ;;

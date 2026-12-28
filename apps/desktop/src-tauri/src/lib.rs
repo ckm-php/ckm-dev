@@ -18,6 +18,7 @@ mod logs;
 mod pkg;
 mod runtime_settings;
 mod settings;
+mod terminal;
 mod tray;
 mod update;
 
@@ -707,9 +708,11 @@ fn catalog_url() -> Result<&'static str, Error> {
 struct ListingRow {
     name: String,
     version: String,
-    /// The version without `-ck<N>`, the one the window shows.
+    /// The version without its build part, the one the window shows.
     upstream: String,
-    build: Option<u32>,
+    /// The build's label from the core: "2", "2026-12-27" or
+    /// "2026-12-27 #2"; `None` without a build part.
+    build: Option<String>,
     license: String,
     /// Plain text from the signed catalog; never rendered as markup.
     notes: Option<String>,
@@ -735,7 +738,9 @@ struct UpdateInfo {
 struct ChangeInfo {
     version: String,
     upstream: String,
-    build: Option<u32>,
+    build: Option<String>,
+    /// The same upstream version as the step below it.
+    rebuild: bool,
     notes: Option<String>,
 }
 
@@ -787,6 +792,7 @@ impl From<Listing> for ListingInfo {
                             version: change.version.as_str().to_owned(),
                             upstream: change.upstream,
                             build: change.build,
+                            rebuild: change.rebuild,
                             notes: change.notes,
                         })
                         .collect(),
@@ -1203,83 +1209,6 @@ async fn app_quit(
     Ok(())
 }
 
-/// The terminals tried for Open terminal, in order, each with the flag that
-/// names its working folder. `x-terminal-emulator` (Debian's alternative)
-/// has no portable flag, so it gets the folder as its working directory
-/// only, which every candidate also gets.
-#[cfg(target_os = "linux")]
-const TERMINALS: &[(&str, Option<&str>)] = &[
-    ("x-terminal-emulator", None),
-    ("gnome-terminal", Some("--working-directory=")),
-    ("konsole", Some("--workdir")),
-    ("xfce4-terminal", Some("--working-directory=")),
-];
-
-/// Opens the user's terminal in the site's folder: the first of
-/// [`TERMINALS`] found in an absolute `PATH` folder ([`find_program`]),
-/// spawned by that absolute path, so a program in the site's folder (the
-/// child's working folder) is never the one started. Spawned with an
-/// argument list, never a shell; the child drops the `GDK_BACKEND=x11`
-/// this app pins for itself (D26), so the terminal starts on the session's
-/// own backend. The child is reaped on a thread of its own.
-#[cfg(target_os = "linux")]
-#[tauri::command]
-fn site_open_terminal(slug: String) -> Result<(), ErrorBody> {
-    let paths = current_paths()?;
-    let folder = site_folder(&paths, &slug)?;
-    let search = std::env::var_os("PATH");
-    for (program, flag) in TERMINALS {
-        let Some(exe) = find_program(program, search.as_deref()) else {
-            continue;
-        };
-        let mut command = std::process::Command::new(exe);
-        command
-            .current_dir(&folder)
-            .env_remove("GDK_BACKEND")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        match flag {
-            Some(flag) if flag.ends_with('=') => {
-                let mut arg = std::ffi::OsString::from(flag);
-                arg.push(folder.as_os_str());
-                command.arg(arg);
-            }
-            Some(flag) => {
-                command.arg(flag).arg(&folder);
-            }
-            None => {}
-        }
-        match command.spawn() {
-            Ok(mut child) => {
-                std::thread::spawn(move || child.wait());
-                return Ok(());
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(body(&Error::os("start a terminal", error))),
-        }
-    }
-    Err(body(&Error::Internal(
-        "no terminal was found; install gnome-terminal, konsole or xfce4-terminal".to_owned(),
-    )))
-}
-
-/// The first absolute folder in `search` (a `PATH` value) that holds
-/// `program` as an executable file. Relative and empty entries, which name
-/// the current folder, are skipped.
-#[cfg(target_os = "linux")]
-fn find_program(program: &str, search: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
-
-    std::env::split_paths(search?)
-        .filter(|dir| dir.is_absolute())
-        .map(|dir| dir.join(program))
-        .find(|candidate| {
-            std::fs::metadata(candidate)
-                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-        })
-}
-
 /// Changes a site's PHP line (`ck site line`).
 #[tauri::command]
 fn site_line(slug: String, line: String) -> Result<SiteInfo, ErrorBody> {
@@ -1576,14 +1505,6 @@ fn linux_only_this_round(what: &str) -> ErrorBody {
 #[tauri::command]
 fn system_setup() -> Result<(), ErrorBody> {
     Err(linux_only_this_round("the site setup"))
-}
-
-/// Opening a terminal in a site's folder is Linux only this round.
-#[cfg(not(target_os = "linux"))]
-#[tauri::command]
-fn site_open_terminal(slug: String) -> Result<(), ErrorBody> {
-    let _ = slug;
-    Err(linux_only_this_round("Open terminal"))
 }
 
 /// Runs blocking `work` on the blocking executor, mapping both the join
@@ -1990,7 +1911,9 @@ pub fn run() -> tauri::Result<()> {
             site_scaffold,
             site_open,
             site_open_folder,
-            site_open_terminal,
+            terminal::site_open_terminal,
+            terminal::terminal_choices,
+            terminal::set_terminal,
             open_mail_inbox,
             open_phpmyadmin,
             site_line,
@@ -2012,6 +1935,9 @@ pub fn run() -> tauri::Result<()> {
             runtime_settings::config_view,
             settings::settings_get,
             settings::settings_set,
+            settings::shims_status,
+            settings::shims_enable,
+            settings::shims_disable,
             settings::autostart_set,
             settings::ports_check,
             settings::data_open_folder,
@@ -2110,8 +2036,6 @@ pub fn run() -> tauri::Result<()> {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
-
     use super::*;
 
     /// The root helpers' parsers take each path only when it is absolute.
@@ -2170,48 +2094,5 @@ mod tests {
         assert!(phpmyadmin_missing(&wanted).is_empty());
         let wanted = phpmyadmin_services(&ids(&["valkey", "nginx"]));
         assert_eq!(phpmyadmin_missing(&wanted), ["MySQL", "a PHP line"]);
-    }
-
-    /// Open terminal looks only in absolute `PATH` folders, for an
-    /// executable file, so a planted program in the site's folder (a
-    /// relative or empty entry) is never the one found.
-    #[test]
-    fn a_terminal_is_found_only_in_absolute_path_folders() {
-        let root = std::env::temp_dir().join(format!("ck-desktop-find-{}", std::process::id()));
-        let bin = root.join("bin");
-        let other = root.join("other");
-        std::fs::create_dir_all(&bin).unwrap();
-        std::fs::create_dir_all(&other).unwrap();
-        let tool = bin.join("konsole");
-        std::fs::write(&tool, b"").unwrap();
-        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let plain = other.join("konsole");
-        std::fs::write(&plain, b"").unwrap();
-        std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o644)).unwrap();
-
-        // A relative entry that does lead to an executable `konsole`.
-        let planted = root.join("planted");
-        std::fs::create_dir_all(&planted).unwrap();
-        let fake = planted.join("konsole");
-        std::fs::write(&fake, b"").unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let cwd = std::env::current_dir().unwrap();
-        let up = PathBuf::from("../".repeat(cwd.components().count()));
-        let relative = up.join(planted.strip_prefix("/").unwrap());
-        assert!(relative.is_relative() && relative.join("konsole").is_file());
-
-        let search = std::env::join_paths([
-            Path::new(""),
-            relative.as_path(),
-            other.as_path(),
-            bin.as_path(),
-        ])
-        .unwrap();
-        assert_eq!(find_program("konsole", Some(&search)), Some(tool));
-        assert_eq!(find_program("konsole", None), None);
-        let only_relative = std::env::join_paths([relative.as_path()]).unwrap();
-        assert_eq!(find_program("konsole", Some(&only_relative)), None);
-
-        std::fs::remove_dir_all(&root).unwrap();
     }
 }

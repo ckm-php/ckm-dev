@@ -9,6 +9,10 @@ export interface CatalogState {
   refreshing: boolean;
   /** The last network refresh failed; the cached rows are shown. */
   offline: boolean;
+  /** When the last network refresh of this window run succeeded (ms since the epoch). */
+  checkedAt: number | null;
+  /** Why the last network refresh failed; null when it did not. */
+  checkError: MappedError | null;
   /** The verified cache could not be read (for example it failed verification). */
   error: MappedError | null;
   clearError: () => void;
@@ -34,6 +38,8 @@ export function useCatalog(bridge: Bridge): CatalogState {
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [offline, setOffline] = useState(false);
+  const [checkedAt, setCheckedAt] = useState<number | null>(null);
+  const [checkError, setCheckError] = useState<MappedError | null>(null);
   const [error, setError] = useState<MappedError | null>(null);
   const requestRef = useRef(0);
   const refreshingRef = useRef(false);
@@ -65,8 +71,11 @@ export function useCatalog(bridge: Bridge): CatalogState {
         setError(null);
       }
       setOffline(false);
+      setCheckedAt(Date.now());
+      setCheckError(null);
     } catch (reason: unknown) {
       setOffline(true);
+      setCheckError(mapError(reason));
       throw reason;
     } finally {
       refreshingRef.current = false;
@@ -99,6 +108,8 @@ export function useCatalog(bridge: Bridge): CatalogState {
     loading,
     refreshing,
     offline,
+    checkedAt,
+    checkError,
     error,
     clearError,
     reload,

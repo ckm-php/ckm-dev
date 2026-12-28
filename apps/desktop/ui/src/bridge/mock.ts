@@ -20,13 +20,18 @@ import type {
   ServiceInfo,
   ServiceSettingsInfo,
   Settings,
+  ShimsStatus,
+  ShimState,
   SiteDetect,
   SiteInfo,
   StatusInfo,
+  TerminalChoice,
+  TerminalChoices,
   TrustInfo,
   TrustStores,
   Upgrade,
 } from './index';
+import { compareVersions, parseVersion } from '../operation';
 
 /**
  * The mock bridge behind the "Mock data" label: a tiny in-memory app core
@@ -55,7 +60,9 @@ import type {
  * `?mock-folder-missing=<slug>` (that site's folder is gone when it is added;
  * `&mock-folder-reason=links_outside`, `inside_data` or `dollar` names another folder rule),
  * `?mock-settings-rollback=1` (a valid settings save fails its check after the restart and the
- * previous settings come back, with the service's last log lines) and
+ * previous settings come back, with the service's last log lines),
+ * `?mock-shim-foreign=composer` (`~/.local/bin/composer` is the user's own file),
+ * `?mock-shim-off-path=1` (`~/.local/bin` is not on PATH) and
  * `?mock-http-only=1` (the trust word follows the real rule: `not_needed` while no site uses
  * HTTPS and the CA is not trusted, and the site setup leaves the CA out).
  */
@@ -183,6 +190,14 @@ const MOCK_CERTIFICATE_EXPIRES = 1_924_905_600;
 
 let storedSettings: Settings = { close_to_tray: true, theme: 'system', restore_at_login: true };
 let startAtLogin = false;
+const MOCK_TERMINALS: TerminalChoice[] = [
+  { id: 'system', label: 'System default' },
+  { id: 'gnome-terminal', label: 'GNOME Terminal' },
+  { id: 'ptyxis', label: 'Ptyxis' },
+];
+let terminal = 'system';
+const MOCK_BIN = '/home/you/.local/bin';
+let shimsOn = false;
 let engineRestarted = false;
 let setupFailed = false;
 /** Requests "served" since the start, so Follow on a site's access log has lines to add. */
@@ -435,27 +450,17 @@ function entry(name: string, version: string): InstalledInfo {
   return found;
 }
 
-/** Dotted numbers first, then the `-ck<N>` revision, as the core reads them. */
-function compareVersions(a: string, b: string): number {
-  const [coreA, revisionA = '0'] = a.split('-ck');
-  const [coreB, revisionB = '0'] = b.split('-ck');
-  const numbersA = coreA.split('.').map(Number);
-  const numbersB = coreB.split('.').map(Number);
-  for (let index = 0; index < Math.max(numbersA.length, numbersB.length); index += 1) {
-    const difference = (numbersA[index] ?? 0) - (numbersB[index] ?? 0);
-    if (difference !== 0) {
-      return difference;
-    }
+/** A version's upstream part and build label (`2`, `2026-12-27`, `2026-12-27 #2`), as the core's. */
+function splitVersion(version: string): { upstream: string; build: string | null } {
+  const { upstream, build } = parseVersion(version);
+  if (build === null) {
+    return { upstream, build: null };
   }
-  return Number(revisionA) - Number(revisionB);
-}
-
-/** `8.5.13-ck2` is upstream `8.5.13`, build 2, as the core splits it. */
-function splitVersion(version: string): { upstream: string; build: number | null } {
-  const match = /^(.*)-ck(\d+)$/.exec(version);
-  return match
-    ? { upstream: match[1], build: Number(match[2]) }
-    : { upstream: version, build: null };
+  if (build.kind === 'ck') {
+    return { upstream, build: String(build.number) };
+  }
+  const date = `${build.date.slice(0, 4)}-${build.date.slice(4, 6)}-${build.date.slice(6)}`;
+  return { upstream, build: build.number === 1 ? date : `${date} #${build.number}` };
 }
 
 /** The catalog's list, with the installed and selected marks read fresh. */
@@ -485,11 +490,16 @@ function catalogView(): CatalogListing {
       if (!newest) {
         return [];
       }
-      const changes: CatalogChange[] = newer.map((version) => ({
-        version: version.version,
-        ...splitVersion(version.version),
-        notes: version.notes,
-      }));
+      const changes: CatalogChange[] = newer.map((version, index) => {
+        const split = splitVersion(version.version);
+        const below = newer[index + 1]?.version ?? row.version;
+        return {
+          version: version.version,
+          ...split,
+          rebuild: split.upstream === splitVersion(below).upstream,
+          notes: version.notes,
+        };
+      });
       return [
         {
           name: row.name,
@@ -637,6 +647,28 @@ function addSite(
   sites.push(site);
   hostsCurrent = false;
   return { ...site };
+}
+
+function terminalChoices(): TerminalChoices {
+  return { selected: terminal, choices: MOCK_TERMINALS.map((choice) => ({ ...choice })) };
+}
+
+function shimsStatus(): ShimsStatus {
+  const state = (tool: string): ShimState => {
+    if (mockSwitch('mock-shim-foreign') === tool) return 'foreign';
+    return shimsOn ? 'ours' : 'missing';
+  };
+  const onPath = mockSwitch('mock-shim-off-path') !== '1';
+  const phpFirst = onPath && state('php') !== 'missing';
+  return {
+    dir: MOCK_BIN,
+    dir_on_path: onPath,
+    first_php: phpFirst ? `${MOCK_BIN}/php` : '/usr/bin/php',
+    tools: [
+      { tool: 'php', state: state('php') },
+      { tool: 'composer', state: state('composer') },
+    ],
+  };
 }
 
 export const mockBridge: Bridge = {
@@ -953,6 +985,23 @@ export const mockBridge: Bridge = {
     startAtLogin = enabled;
     return Promise.resolve(startAtLogin);
   },
+  terminalChoices: () => Promise.resolve(terminalChoices()),
+  setTerminal: async (id) => {
+    if (!MOCK_TERMINALS.some((choice) => choice.id === id)) {
+      throw new Error(`unknown terminal: ${id}`);
+    }
+    terminal = id;
+    return terminalChoices();
+  },
+  shimsStatus: () => Promise.resolve(shimsStatus()),
+  shimsEnable: () => {
+    shimsOn = true;
+    return Promise.resolve(shimsStatus());
+  },
+  shimsDisable: () => {
+    shimsOn = false;
+    return Promise.resolve(shimsStatus());
+  },
   checkPorts: () => Promise.resolve(portsView()),
   openMailInbox: () => Promise.resolve(),
   openPhpMyAdmin: () => {
@@ -1025,6 +1074,7 @@ export const mockBridge: Bridge = {
       entry.pid = null;
     }
     startAtLogin = false;
+    shimsOn = false;
     return Promise.resolve({
       engine_stopped: engineStopped,
       autostart_removed: autostartRemoved,

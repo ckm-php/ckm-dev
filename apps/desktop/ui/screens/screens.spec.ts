@@ -393,8 +393,8 @@ const STATES: State[] = [
     name: 'update-no-notes',
     setup: async (page) => {
       await page.goto('/#/runtimes');
-      await page.getByRole('button', { name: 'Update (rebuild 2)' }).click();
-      await expect(page.getByRole('dialog', { name: 'Update (rebuild 2)?' })).toContainText(
+      await page.getByRole('button', { name: 'Update (build 2)' }).click();
+      await expect(page.getByRole('dialog', { name: 'Update (build 2)?' })).toContainText(
         'No change notes for this update.',
       );
     },
@@ -408,6 +408,17 @@ const STATES: State[] = [
       await expect(page.getByRole('region', { name: 'System integration' })).toContainText(
         /Ready|Needs repair/,
       );
+    },
+  },
+  {
+    // The commands switched on, with composer left alone and the folder not on PATH.
+    name: 'settings-commands',
+    setup: async (page) => {
+      await page.goto('/?mock-shim-foreign=composer&mock-shim-off-path=1#/settings');
+      const card = page.getByRole('region', { name: 'Command line' });
+      await card.getByRole('switch', { name: 'php and composer commands' }).click();
+      await expect(card).toContainText('composer: your own file is there, left alone');
+      await expect(card).toContainText('php runs /usr/bin/php first');
     },
   },
   {
@@ -430,7 +441,7 @@ const STATES: State[] = [
     setup: async (page) => {
       await page.goto('/?mock-app-update=available#/about');
       const update = page.getByRole('region', { name: 'App update', exact: true });
-      await expect(update).toContainText('CK Dev 0.2.0 is available');
+      await expect(update).toContainText('CK Dev 0.02.000 is available');
       await expect(update.getByRole('region', { name: 'Release notes' })).toBeVisible();
     },
   },
@@ -439,7 +450,7 @@ const STATES: State[] = [
     setup: async (page) => {
       await page.goto('/#/about');
       await expect(page.getByRole('region', { name: 'App update', exact: true })).toContainText(
-        'CK Dev is up to date',
+        /CK Dev 0\.0\.0-mock is the latest version · checked \d\d:\d\d/,
       );
     },
   },
@@ -448,7 +459,7 @@ const STATES: State[] = [
     setup: async (page) => {
       await page.goto('/?mock-app-update=downloading#/about');
       await expect(page.getByRole('region', { name: 'App update', exact: true })).toContainText(
-        'Downloading CK Dev 0.2.0',
+        'Downloading CK Dev 0.02.000',
       );
     },
   },
@@ -457,7 +468,7 @@ const STATES: State[] = [
     setup: async (page) => {
       await page.goto('/?mock-app-update=failed#/about');
       const update = page.getByRole('region', { name: 'App update', exact: true });
-      await expect(update).toContainText('CK Dev 0.2.0 was not installed');
+      await expect(update).toContainText('CK Dev 0.02.000 was not installed');
       await expect(update.getByRole('button', { name: 'Try again' })).toBeVisible();
     },
   },

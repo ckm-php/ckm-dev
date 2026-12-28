@@ -17,7 +17,7 @@ manifest=$CK_REPO_ROOT/catalog/php-lines.json
 tree() {
   mkdir -p "$1/build/php/lib" "$1/catalog"
   cp "$TEST_DIR/../plan-matrix.sh" "$1/build/php/"
-  cp "$TEST_DIR/../lib/common.sh" "$1/build/php/lib/"
+  cp "$TEST_DIR/../lib/common.sh" "$TEST_DIR/../lib/version.sh" "$1/build/php/lib/"
   cp "$CK_REPO_ROOT/build/platforms.sh" "$1/build/"
   cp "$manifest" "$lock" "$1/catalog/"
   printf '{"schema": 1, "active": %s}\n' "$2" >"$1/catalog/platforms.json"
@@ -169,12 +169,12 @@ done
 printf 'plan self-test: push/PR smoke, stable order and deduplication OK\n'
 
 version=$(jq -er '.entries[] | select(.name == "php" and (.version | startswith("8.5."))) | .version' "$lock")
-revision=$(jq -er '.lines[] | select(.line == "8.5") | .build_revision' "$manifest")
+build=$(jq -er '.lines[] | select(.line == "8.5") | .build' "$manifest")
 
 # Linux only: a clean build holds exactly the Linux platform; macOS is paused
 # for publishing but still builds for tests.
 plan=$tmp/linux/build/php/plan-matrix.sh
-bash "$plan" workflow_dispatch '8.5' linux true | jq -e --arg version "$version-ck$revision" '
+bash "$plan" workflow_dispatch '8.5' linux true | jq -e --arg version "$version-$build" '
   .publishable
   and ([.php.include[] | [.os, .arch, .line, .version]] == [["linux", "x86_64", "8.5", $version]])
   and ([.deps.include[] | [.os, .stack]] == [["linux", "current"]])
@@ -197,7 +197,7 @@ printf 'plan self-test: Linux only: a clean Linux build is publishable, a paused
 # Linux and macOS: the two-OS path still works.
 plan=$tmp/both/build/php/plan-matrix.sh
 clean=$(bash "$plan" workflow_dispatch '8.5' 'linux macos' true)
-jq -e --arg version "$version-ck$revision" '
+jq -e --arg version "$version-$build" '
   (.php.include | length == 2)
   and all(.php.include[]; .line == "8.5" and .stack == "current" and .version == $version)
   and ([.deps.include[] | [.os, .stack]] == [["linux", "current"], ["macos", "current"]])
@@ -218,7 +218,7 @@ jq -e --slurpfile manifest "$manifest" --slurpfile lock "$lock" '
          | $lock[0].entries[] as $pin
          | select($pin.name == "php"
                   and (($pin.version | split(".")[:-1] | join(".")) == $line.line))
-         | "\($pin.version)-ck\($line.build_revision)")
+         | "\($pin.version)-\($line.build)")
    | sort) as $versions
   | (.php.include | length == 8)
   and (([.php.include[].version] | unique | sort) == $versions)
@@ -242,9 +242,10 @@ reject "$tmp/both" 'CI-only PHP line' workflow_dispatch '7.4 8.5' 'linux macos' 
 printf 'plan self-test: empty/unknown filters, partial clean and CI-only clean refused\n'
 
 # Add a synthetic line without touching the production policy. Its stack is
-# only needed on Linux, and the version must follow the lock and revision.
+# only needed on Linux, and the version must follow the lock and its dated
+# build.
 syn=$tmp/both
-jq '.lines += [{line: "9.9", stack: "current", platforms: ["linux-x86_64"], ci_only: false, build_revision: 3}]' \
+jq '.lines += [{line: "9.9", stack: "current", platforms: ["linux-x86_64"], ci_only: false, build: "20261227-01"}]' \
   "$manifest" >"$syn/catalog/php-lines.json"
 jq '.entries += [{name: "php", version: "9.9.7"}]' "$lock" >"$syn/catalog/sources.lock.json"
 bash "$plan" workflow_dispatch '7.4 9.9' 'linux macos' false | jq -e '
@@ -252,7 +253,7 @@ bash "$plan" workflow_dispatch '7.4 9.9' 'linux macos' false | jq -e '
   and ([.deps.include[] | [.os, .stack]] == [
     ["linux", "current"], ["linux", "legacy"], ["macos", "legacy"]
   ])
-  and ([.php.include[] | select(.line == "9.9") | [.os, .version]] == [["linux", "9.9.7-ck3"]])
+  and ([.php.include[] | select(.line == "9.9") | [.os, .version]] == [["linux", "9.9.7-20261227-01"]])
 ' >/dev/null
 reject "$syn" 'no eligible build' workflow_dispatch '9.9' macos false
 reject "$syn" 'one shared OS scope' workflow_dispatch '8.5 9.9' 'linux macos' true
@@ -263,5 +264,10 @@ printf '{"schema": 1, "active": ["linux", "macos"]}\n' >"$syn/catalog/platforms.
 cp "$lock" "$syn/catalog/sources.lock.json"
 reject "$syn" 'exactly one valid source pin' workflow_dispatch '9.9' linux false
 jq '.lines[0].platforms += ["windows-x86_64"]' "$manifest" >"$syn/catalog/php-lines.json"
-reject "$syn" 'invalid line, stack, build revision, CI-only flag or platform policy' push
-printf 'plan self-test: manifest changes affect pairings; mixed clean scope, paused-only line, missing pin and unsupported platform refused\n'
+reject "$syn" 'invalid line, stack, build, CI-only flag or platform policy' push
+# A build part the app cannot read, or the old numeric revision, is refused.
+for bad in '"ck0"' '"20261232-01"' '"20261227-01-ck1"' '3'; do
+  jq --argjson build "$bad" '.lines[0].build = $build' "$manifest" >"$syn/catalog/php-lines.json"
+  reject "$syn" 'invalid line, stack, build, CI-only flag or platform policy' push
+done
+printf 'plan self-test: manifest changes affect pairings; mixed clean scope, paused-only line, missing pin, unsupported platform and bad build refused\n'

@@ -39,8 +39,11 @@ RS_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 # Glob order is byte order, as `ck-release` and SHA256SUMS sort names.
 export LC_ALL=C
 
-RS_TAG_RE='^php-[0-9]+\.[0-9]+\.[0-9]+-ck[1-9][0-9]*$'
-RS_STEM_RE='^(php-[0-9]+\.[0-9]+\.[0-9]+-ck[1-9][0-9]*)-(linux|macos|windows)-(x86_64|aarch64)$'
+# The version pattern holds groups: take a stem's parts with parameter
+# expansion, never BASH_REMATCH.
+RS_VERSION_RE=$(ck_release_version_re 3)
+RS_TAG_RE="^php-$RS_VERSION_RE"'$'
+RS_STEM_RE="^php-$RS_VERSION_RE-(linux|macos|windows)-(x86_64|aarch64)"'$'
 RS_PARTIAL=0
 RS_REQUIRE_ALL=1
 RS_POLICY_MODE=release
@@ -183,7 +186,7 @@ rs_check() {
     [ -e "$folder" ] || [ -L "$folder" ] || continue
     tag=$(basename "$folder")
     rs_real_dir "$folder"
-    [[ $tag =~ $RS_TAG_RE ]] || ck_die "release-set: $folder is not named php-<X.Y.Z>-ck<N>"
+    [[ $tag =~ $RS_TAG_RE ]] || ck_die "release-set: $folder is not named php-<X.Y.Z>-<build> (ck<N> or YYYYMMDD-NN)"
     platforms=$(rs_platforms_of "$tag")
     [ -n "$platforms" ] || ck_die "release-set: $tag is not an expected release in the $RS_POLICY_LABEL plan"
 
@@ -255,8 +258,9 @@ rs_build() {
       *) ck_die "release-set: $entry is neither an archive nor a descriptor" ;;
     esac
     [[ $stem =~ $RS_STEM_RE ]] ||
-      ck_die "release-set: $entry is not named php-<X.Y.Z>-ck<N>-<os>-<cpu>"
-    os=${BASH_REMATCH[2]}
+      ck_die "release-set: $entry is not named php-<X.Y.Z>-<build>-<os>-<cpu>"
+    os=${stem%-*}
+    os=${os##*-}
     format=$(rs_format_of "$os")
     case "$format" in
       tar.gz) suffix=.tar.gz ;;
@@ -274,10 +278,11 @@ rs_build() {
       *.tar.gz) stem=${name%.tar.gz} ;;
       *.zip) stem=${name%.zip} ;;
     esac
-    [[ $stem =~ $RS_STEM_RE ]] || ck_die "release-set: $archive is not named php-<X.Y.Z>-ck<N>-<os>-<cpu>"
-    tag=${BASH_REMATCH[1]}
-    os=${BASH_REMATCH[2]}
-    cpu=${BASH_REMATCH[3]}
+    [[ $stem =~ $RS_STEM_RE ]] || ck_die "release-set: $archive is not named php-<X.Y.Z>-<build>-<os>-<cpu>"
+    cpu=${stem##*-}
+    tag=${stem%-*}
+    os=${tag##*-}
+    tag=${tag%-*}
     [ "$cpu" = "$(rs_cpu_of "$os")" ] ||
       ck_die "release-set: $archive is not for a supported platform"
     platforms=$(rs_platforms_of "$tag")

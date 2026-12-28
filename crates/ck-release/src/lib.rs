@@ -11,7 +11,12 @@
 //! - [`notes`]: the release notes files, `catalog/notes/<name>-<version>.txt`
 //!   for a runtime and `catalog/notes/ck-dev-<X.Y.Z>.txt` for the app, that
 //!   `payload build --notes` puts into the payload and `notes check` checks.
-//! - [`assets`]: checks a payload against the downloaded release files.
+//! - [`base`]: the served catalog an incremental payload builds on, checked
+//!   under the compiled keys so that carried entries are signed ones.
+//! - [`assets`]: checks a payload against the downloaded release files, and
+//!   its carried entries against the base.
+//! - [`version`]: which runtime versions the app can order, the guard for
+//!   the first dated build, and the next dated version of a runtime.
 //! - [`key`]: reads the owner's signing key (Linux and macOS only, never in
 //!   CI) and reports what it is.
 //! - [`sign`]: signs a payload into an envelope (D25), and verifies one with
@@ -29,14 +34,18 @@ use ck_core::catalog::schema::{
     Arch, ArchiveFormat, Os, Platform, RuntimeName, RuntimeVersion, Sha256Digest,
 };
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 
 pub mod assets;
+pub mod base;
 pub mod key;
 pub mod lock;
 pub mod notes;
 pub mod pack;
 pub mod payload;
 pub mod sign;
+pub mod version;
 
 /// Result with [`Error`] as the default error.
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -262,6 +271,16 @@ pub(crate) fn to_pretty_json<T: Serialize>(value: &T) -> Result<Vec<u8>> {
         .map_err(|error| Error::Invalid(format!("cannot serialize: {error}")))?;
     bytes.push(b'\n');
     Ok(bytes)
+}
+
+/// Unix seconds as an RFC 3339 time, such as `2027-01-31T00:00:00Z`;
+/// `None` when out of range.
+pub(crate) fn rfc3339(seconds: u64) -> Option<String> {
+    let seconds = i64::try_from(seconds).ok()?;
+    OffsetDateTime::from_unix_timestamp(seconds)
+        .ok()?
+        .format(&Rfc3339)
+        .ok()
 }
 
 /// Helpers shared by the unit tests of every module.

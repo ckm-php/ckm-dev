@@ -71,7 +71,7 @@ function fakeBridge(options: { installed?: InstalledInfo[]; failOnce?: string } 
         name: 'php',
         version,
         upstream: version.replace(/-ck\d+$/, ''),
-        build: 1,
+        build: '1',
         license: 'PHP-3.01',
         notes: null,
         installed: false,

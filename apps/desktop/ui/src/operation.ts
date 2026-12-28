@@ -33,17 +33,50 @@ export function catalogAgeText(seconds: number | null): string {
   return `${hours} hour${hours === 1 ? '' : 's'} old`;
 }
 
-/** Dotted numbers first, then the `-ck<N>` revision, as the core orders versions. */
+/** Our build tag after the upstream version: `-ck<N>`, or `-YYYYMMDD-NN`. */
+type VersionBuild =
+  { kind: 'ck'; number: number } | { kind: 'dated'; date: string; number: number };
+
+// The core's rules (`ck_core::version`): the build starts at the first `-`, and `ck` from 1 with no
+// leading zero.
+const CK_BUILD = /^([^-]*)-ck([1-9]\d*)$/;
+const DATED_BUILD = /^([^-]*)-(\d{4}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01]))-(0[1-9]|[1-9]\d)$/;
+
+/** Splits a version at its build tag; any other text stays in `upstream`. */
+export function parseVersion(version: string): { upstream: string; build: VersionBuild | null } {
+  const ck = CK_BUILD.exec(version);
+  if (ck) {
+    return { upstream: ck[1], build: { kind: 'ck', number: Number(ck[2]) } };
+  }
+  const dated = DATED_BUILD.exec(version);
+  if (dated) {
+    const [, upstream, date, number] = dated;
+    return { upstream, build: { kind: 'dated', date, number: Number(number) } };
+  }
+  return { upstream: version, build: null };
+}
+
+/** No tag, then every `ck<N>`, then every dated build. */
+function buildRank(build: VersionBuild | null): [number, number, number] {
+  if (build === null) {
+    return [0, 0, 0];
+  }
+  return build.kind === 'ck' ? [1, 0, build.number] : [2, Number(build.date), build.number];
+}
+
+/** Dotted numbers first, then the build tag, as the core orders versions. */
 export function compareVersions(a: string, b: string): number {
-  const [coreA, revisionA = '0'] = a.split('-ck');
-  const [coreB, revisionB = '0'] = b.split('-ck');
-  const numbersA = coreA.split('.').map(Number);
-  const numbersB = coreB.split('.').map(Number);
+  const parsedA = parseVersion(a);
+  const parsedB = parseVersion(b);
+  const numbersA = parsedA.upstream.split('.').map(Number);
+  const numbersB = parsedB.upstream.split('.').map(Number);
   for (let index = 0; index < Math.max(numbersA.length, numbersB.length); index += 1) {
-    const difference = (numbersA[index] ?? 0) - (numbersB[index] ?? 0);
+    const difference = (numbersA[index] || 0) - (numbersB[index] || 0);
     if (difference !== 0) {
       return difference;
     }
   }
-  return Number(revisionA) - Number(revisionB);
+  const rankA = buildRank(parsedA.build);
+  const rankB = buildRank(parsedB.build);
+  return rankA[0] - rankB[0] || rankA[1] - rankB[1] || rankA[2] - rankB[2];
 }

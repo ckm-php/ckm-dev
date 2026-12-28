@@ -32,6 +32,10 @@ CK_REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd -P)
 # shellcheck disable=SC2034 # used by the files that source this one
 readonly CK_REPO_ROOT
 
+# The release version patterns (ck_release_version_re, ck_release_upstream).
+# shellcheck source=version.sh
+. "$(dirname "${BASH_SOURCE[0]}")/version.sh"
+
 # ck_log <message...>: prints one line to stderr.
 ck_log() {
   printf 'ck-build: %s\n' "$*" >&2
@@ -108,6 +112,14 @@ ck_check_stack() {
 ck_check_line() {
   local re='^[0-9]+\.[0-9]+$'
   [[ ${1:-} =~ $re ]] || ck_die "not a PHP line such as 8.5: ${1:-}"
+}
+
+# ck_check_release_version <3|4> <version> <label>: exits 1 unless the
+# version is one of our release versions with that many dotted numbers.
+ck_check_release_version() {
+  local re
+  re=$(ck_release_version_re "${1:-}") || ck_die "ck_check_release_version: not 3 or 4: ${1:-}"
+  [[ ${2:-} =~ ^${re}$ ]] || ck_die "invalid ${3:-} version: ${2:-}"
 }
 
 # ck_build_root: prints the fixed build root.
