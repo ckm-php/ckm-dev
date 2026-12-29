@@ -3,7 +3,6 @@ import type { AppInfo, AppUpdate, Bridge, PathsInfo, StatusInfo } from '../bridg
 import { Button, Card, ListRow, PageHeader, useToast } from '../components';
 import { BookOpen, FileText, FolderOpen, Scale } from '../components/icons';
 import { catalogAgeText } from '../operation';
-import { displayVersion } from '../state/appUpdateView';
 import { mapError } from '../state/errorMap';
 import { runtimeSlots } from '../state/runtimeGroups';
 import type { CatalogState } from '../state/useCatalog';
@@ -58,10 +57,7 @@ export function AboutPage({
 
   return (
     <>
-      <PageHeader
-        title="About"
-        subtitle={info ? `${info.name} ${displayVersion(info.version)}` : 'Loading…'}
-      />
+      <PageHeader title="About" subtitle={info ? `${info.name} ${info.version}` : 'Loading…'} />
       <UpdateCard
         bridge={bridge}
         appUpdate={appUpdate}
@@ -72,11 +68,11 @@ export function AboutPage({
       <Card title="Details" aria-label="Details">
         <dl className="runtime-facts">
           <dt>Version</dt>
-          <dd>{info ? displayVersion(info.version) : '—'}</dd>
+          <dd>{info?.version ?? '—'}</dd>
           <dt>Build</dt>
           <dd>{paths?.build ?? '—'}</dd>
           <dt>Engine</dt>
-          <dd>{status?.supervisor ? displayVersion(status.supervisor.version) : 'Not running'}</dd>
+          <dd>{status?.supervisor?.version ?? 'Not running'}</dd>
           <dt>Catalog</dt>
           <dd>
             {listing ? `Sequence ${listing.sequence}, ${catalogAgeText(listing.age_seconds)}` : '—'}

@@ -16,10 +16,11 @@
 #   @loader_path/../lib (bin, ext) or @loader_path (lib), then an ad-hoc
 #   signature, since changing a load command breaks the old one.
 # - etc/php.ini-{development,production}, etc/ssl/cert.pem, licenses/
-#   (with PHP's README.REDIST.BINS and each out-of-tree extension's source
-#   licence), ck-runtime.json (with the runner image and the out-of-tree
-#   extensions' sources); mode 0755 for folders and object files, 0644 for
-#   the rest.
+#   (with PHP's README.REDIST.BINS, each out-of-tree extension's source
+#   licence and, for an end-of-life line, the notice of its security
+#   backports), ck-runtime.json (with the runner image, the out-of-tree
+#   extensions' sources, the patches and their source, and the generators
+#   they needed); mode 0755 for folders and object files, 0644 for the rest.
 #
 # Call the functions as plain commands, never in an `if`, `&&` or `||`.
 
@@ -43,6 +44,10 @@ ck_stack_library() {
 
 # The module API of the relocated build, from PHP's extension folder name.
 CK_PHP_MODULE_API=
+
+# The licences/ folder of an end-of-life line's security backports notice;
+# audit.sh requires it exactly when ck-runtime.json names backports.
+readonly CK_PHP_BACKPORTS_LICENSE_DIR=php-security-backports
 
 # ck_licence_files <folder>: prints the top-level licence and notice files
 # of an unpacked source tree, one per line.
@@ -241,6 +246,17 @@ ck_php_licenses() {
     ck_run cp "$dir/LICENSE" "$root/licenses/$name/LICENSE"
   done <<<"$CK_PECL_BUILT"
 
+  if [ "$CK_PHP_BACKPORTS_COMMIT" != none ]; then
+    ck_run mkdir -p "$root/licenses/$CK_PHP_BACKPORTS_LICENSE_DIR"
+    printf '%s\n' \
+      "The PHP source of this build is php.net's php-$CK_PHP_VERSION tarball plus the" \
+      "security backports of $CK_PHP_BACKPORTS_REPO," \
+      "branch $CK_PHP_BACKPORTS_BRANCH, commit $CK_PHP_BACKPORTS_COMMIT, applied as" \
+      "build/php/patches/$CK_PHP_LINE/$CK_PHP_SECURITY_PATCH (sha256 $CK_PHP_SECURITY_SHA256)." \
+      "The backports are PHP's own code, under the PHP License in licenses/php/LICENSE." \
+      >"$root/licenses/$CK_PHP_BACKPORTS_LICENSE_DIR/NOTICE"
+  fi
+
   ck_run mkdir -p "$root/licenses/cacert"
   printf '%s\n' \
     "etc/ssl/cert.pem is the CA certificate bundle that the curl project" \
@@ -275,6 +291,16 @@ ck_json_list() {
   printf ']'
 }
 
+# ck_php_json_or_null <text>: prints the text as a JSON string, or null when
+# it is empty.
+ck_php_json_or_null() {
+  if [ -z "$1" ]; then
+    echo null
+  else
+    ck_json_str "$1"
+  fi
+}
+
 # ck_php_runner: prints the GitHub runner image that runs the build, as
 # <ImageOS>/<ImageVersion> (the runner-images release tag), or unknown
 # outside a GitHub runner.
@@ -293,6 +319,9 @@ ck_php_runtime_json() {
   local s_release s_build s_php s_line s_os s_cpu s_api s_tool s_src l_builtin l_default l_optional l_patches
   local s_name s_version s_license s_sha libs='' s_ca_version s_ca_sha s_ca_license s_runner
   local ext commit s_ext s_commit sources='' sep_sources=''
+  local patch_files='' sep_patches='' backports=null regen s_patch s_until i
+  local b_source b_repo b_branch b_commit b_patch b_sha b_notice g_re2c g_bison g_conf
+  local -a patch_names patch_shas
   os=$(ck_os)
   cpu=$(ck_cpu)
   toolchain=$("$CC" --version) || ck_die "relocate: $CC --version failed"
@@ -317,6 +346,34 @@ ck_php_runtime_json() {
   l_default=$(ck_json_list "$CK_PHP_DEFAULT") || exit 1
   l_optional=$(ck_json_list "$CK_PHP_OPTIONAL") || exit 1
   l_patches=$(ck_json_list "$CK_PHP_PATCHES") || exit 1
+  read -r -a patch_names <<<"$CK_PHP_PATCHES"
+  read -r -a patch_shas <<<"$CK_PHP_PATCH_SHA256S"
+  [ "${#patch_names[@]}" -eq "${#patch_shas[@]}" ] || ck_die "relocate: the patches and their SHA256s do not pair up"
+  i=0
+  while [ "$i" -lt "${#patch_names[@]}" ]; do
+    s_patch=$(ck_json_str "${patch_names[$i]}") || exit 1
+    s_sha=$(ck_json_str "${patch_shas[$i]}") || exit 1
+    patch_files="$patch_files$sep_patches{\"name\": $s_patch, \"sha256\": $s_sha}"
+    sep_patches=', '
+    i=$((i + 1))
+  done
+  s_until=$(ck_json_str "$CK_PHP_SECURITY_UNTIL") || exit 1
+  # One line: audit.sh reads it from the archive with system tools only.
+  if [ "$CK_PHP_BACKPORTS_COMMIT" != none ]; then
+    [ -n "$CK_PHP_SECURITY_SHA256" ] || ck_die "relocate: the lock pins backports, but no $CK_PHP_SECURITY_PATCH was applied"
+    b_source=$(ck_json_str "$CK_PHP_PATCH_SOURCE") || exit 1
+    b_repo=$(ck_json_str "$CK_PHP_BACKPORTS_REPO") || exit 1
+    b_branch=$(ck_json_str "$CK_PHP_BACKPORTS_BRANCH") || exit 1
+    b_commit=$(ck_json_str "$CK_PHP_BACKPORTS_COMMIT") || exit 1
+    b_patch=$(ck_json_str "$CK_PHP_SECURITY_PATCH") || exit 1
+    b_sha=$(ck_json_str "$CK_PHP_SECURITY_SHA256") || exit 1
+    b_notice=$(ck_json_str "licenses/$CK_PHP_BACKPORTS_LICENSE_DIR/NOTICE") || exit 1
+    backports="{\"source\": $b_source, \"repository\": $b_repo, \"branch\": $b_branch, \"commit\": $b_commit, \"patch\": $b_patch, \"patch_sha256\": $b_sha, \"notice\": $b_notice}"
+  fi
+  g_re2c=$(ck_php_json_or_null "$CK_PHP_RE2C_VERSION") || exit 1
+  g_bison=$(ck_php_json_or_null "$CK_PHP_BISON_VERSION") || exit 1
+  g_conf=$(ck_php_json_or_null "$CK_PHP_AUTOCONF_VERSION") || exit 1
+  regen="{\"re2c\": $g_re2c, \"bison\": $g_bison, \"buildconf\": $g_conf}"
   s_ca_version=$(ck_json_str "$CK_PHP_CACERT_VERSION") || exit 1
   s_ca_sha=$(ck_json_str "$cacert_sha") || exit 1
   s_ca_license=$(ck_json_str "$CK_PHP_CACERT_LICENSE") || exit 1
@@ -355,7 +412,11 @@ ck_php_runtime_json() {
   "thread_safety": "nts",
   "module_api": $s_api,
   "php_source_sha256": $s_src,
+  "security_until": $s_until,
   "patches": $l_patches,
+  "patch_files": [$patch_files],
+  "security_backports": $backports,
+  "regenerated": $regen,
   "extensions": {
     "builtin": $l_builtin,
     "default": $l_default,

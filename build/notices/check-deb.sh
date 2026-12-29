@@ -9,8 +9,8 @@
 #               that carries that version,
 #   depends     exactly the pinned runtime set (the tray adds
 #               libayatana-appindicator3-1),
-#   binaries    exactly ck-desktop (the app) and ck (the CLI) in usr/bin, both
-#               executable,
+#   binaries    exactly ck-desktop (the app) in usr/bin, executable; the
+#               development CLI is never shipped (D48),
 #   contents    the desktop entry, the icons at 32, 128, 256 and 512, the
 #               AppStream metainfo and the third-party notices at
 #               /usr/share/doc/ck-dev/copyright, and nothing else,
@@ -95,20 +95,18 @@ raw_listing=$(dpkg-deb -c "$deb")
 listing=$(printf '%s\n' "$raw_listing" | extract_paths)
 files=$(printf '%s\n' "$raw_listing" | grep -v '^d' | extract_paths)
 
-# Exactly the two programs: the app and the CLI (D33). Nothing else may live
-# in usr/bin, and never the test service.
+# Exactly the one program, the app (D48). Nothing else may live in usr/bin:
+# not the development CLI, and never the test service.
 binaries=$(printf '%s\n' "$files" | grep '^usr/bin/' | LC_ALL=C sort) || true
-[ "$binaries" = "$(printf 'usr/bin/ck\nusr/bin/ck-desktop')" ] ||
-    fail "usr/bin must hold exactly ck and ck-desktop, found:
+[ "$binaries" = 'usr/bin/ck-desktop' ] ||
+    fail "usr/bin must hold exactly ck-desktop, found:
 $(printf '%s\n' "$binaries" | sed 's/^/  /')"
 
-# Both are regular files, mode 0755 (the deb's files keep the mode tauri
-# gives them; a lost executable bit would ship a CLI that cannot run).
-for program in ck ck-desktop; do
-    mode=$(printf '%s\n' "$raw_listing" |
-        awk -v want="usr/bin/$program" '{ perms = $1; $1=$2=$3=$4=$5=""; sub(/^[ \t]+/, ""); sub(/^\.\//, ""); if ($0 == want) print perms }')
-    [ "$mode" = "-rwxr-xr-x" ] || fail "usr/bin/$program has mode '$mode', expected -rwxr-xr-x"
-done
+# A regular file, mode 0755 (the deb's files keep the mode tauri gives
+# them; a lost executable bit would ship an app that cannot run).
+mode=$(printf '%s\n' "$raw_listing" |
+    awk -v want='usr/bin/ck-desktop' '{ perms = $1; $1=$2=$3=$4=$5=""; sub(/^[ \t]+/, ""); sub(/^\.\//, ""); if ($0 == want) print perms }')
+[ "$mode" = "-rwxr-xr-x" ] || fail "usr/bin/ck-desktop has mode '$mode', expected -rwxr-xr-x"
 
 printf '%s\n' "$listing" | grep -q 'ck-test-service' &&
     fail "ck-test-service must never ship"
@@ -130,7 +128,6 @@ done
 # The whole package: nothing may appear outside the expected paths, so an
 # accidental extra never rides along unnoticed.
 strays=$(printf '%s\n' "$files" |
-    grep -v '^usr/bin/ck$' |
     grep -v '^usr/bin/ck-desktop$' |
     grep -v '^usr/share/applications/[^/]*\.desktop$' |
     grep -Ev '^usr/share/icons/hicolor/(32x32|128x128|256x256|512x512)/apps/ck-desktop\.png$' |
@@ -207,7 +204,7 @@ copyright="$tmp_dir/root/usr/share/doc/ck-dev/copyright"
 grep -q 'MIT License' "$copyright" || fail "the copyright file has no project licence"
 grep -q '^ring 0\.' "$copyright" || fail "the notices do not name ring"
 grep -q '^ed25519-dalek' "$copyright" || fail "the notices do not name ed25519-dalek"
-grep -q '^clap ' "$copyright" || fail "the notices do not name clap (the CLI's crates)"
+grep -q '^tauri ' "$copyright" || fail "the notices do not name tauri (the app's crates)"
 grep -q '^@fontsource-variable/inter .* -- OFL-1\.1$' "$copyright" || fail "the notices do not name Inter"
 grep -qF 'SIL OPEN FONT LICENSE Version 1.1' "$copyright" || fail "the notices lack the OFL-1.1 text"
 grep -q '^lucide-react .* -- ISC$' "$copyright" || fail "the notices do not name lucide"

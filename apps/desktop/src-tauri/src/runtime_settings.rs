@@ -7,8 +7,8 @@
 //! only when their check passes; otherwise the previous ones come back and
 //! the error says why.
 //!
-//! PHP-FPM runs on Linux only this round (D26), so on another OS the PHP
-//! commands and the PHP configs answer "Linux only".
+//! PHP-FPM is Linux only so far (D26), so on another OS the PHP commands
+//! and the PHP configs answer "not supported on this OS yet".
 
 use ck_core::config_view::{self, ConfigId, ConfigText};
 use ck_core::php_settings::PhpCheckTarget;
@@ -56,19 +56,19 @@ pub async fn php_settings_save(
 #[cfg(not(target_os = "linux"))]
 fn linux_only(what: &str) -> ErrorBody {
     body(&Error::Internal(format!(
-        "{what} is Linux only this round (D26)"
+        "{what} is not supported on this OS yet (D26)"
     )))
 }
 
-/// PHP-FPM is Linux only this round.
+/// PHP-FPM is Linux only so far (D26).
 #[cfg(not(target_os = "linux"))]
 #[tauri::command]
 pub fn php_settings_get(line: String) -> Result<PhpSettingsInfo, ErrorBody> {
     let _ = line;
-    Err(linux_only("PHP's settings"))
+    Err(linux_only("editing PHP's settings"))
 }
 
-/// PHP-FPM is Linux only this round.
+/// PHP-FPM is Linux only so far (D26).
 #[cfg(not(target_os = "linux"))]
 #[tauri::command]
 pub fn php_settings_save(
@@ -76,7 +76,7 @@ pub fn php_settings_save(
     settings: PhpSettings,
 ) -> Result<PhpSettingsInfo, ErrorBody> {
     let _ = (line, settings);
-    Err(linux_only("PHP's settings"))
+    Err(linux_only("editing PHP's settings"))
 }
 
 /// The Nginx or MySQL basics: what the user set and the defaults.
@@ -123,7 +123,7 @@ pub async fn config_view(id: String) -> Result<ConfigText, ErrorBody> {
     let id: ConfigId = id.parse().map_err(|error| body(&error))?;
     #[cfg(not(target_os = "linux"))]
     if matches!(id, ConfigId::PhpIni(_) | ConfigId::PhpFpm(_)) {
-        return Err(linux_only("PHP's config"));
+        return Err(linux_only("showing PHP's config"));
     }
     let paths = current_paths()?;
     run_blocking(move || config_view::read(&paths, &id)).await

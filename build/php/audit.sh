@@ -27,6 +27,8 @@
 # - No build path in any object file: see ck_audit_strings.
 # - The defaults read at every start point into the null folder: see
 #   ck_audit_null_dir.
+# - An archive built with security backports names their source and commit
+#   in a notice under licenses/: see ck_audit_backports.
 #
 # Call the functions as plain commands, never in an `if`, `&&` or `||`.
 
@@ -316,6 +318,54 @@ ck_audit_null_dir() {
   fi
 }
 
+# The repository an end-of-life line's security backports may come from, and
+# the notice folder relocate.sh writes for them.
+readonly CK_AUDIT_BACKPORTS_REPO=https://github.com/remicollet/php-src-security
+readonly CK_AUDIT_BACKPORTS_NOTICE=licenses/php-security-backports/NOTICE
+
+# ck_audit_backports <root>: ck-runtime.json holds exactly one
+# `"security_backports":` line. When it is null, there is no backports
+# notice; otherwise it names the one allowed repository and a commit, and
+# licenses/ holds the notice naming both. The line is the one relocate.sh
+# writes, read with sed so the audit needs no JSON tool.
+ck_audit_backports() {
+  local root=$1 json="$1/ck-runtime.json" lines value repo commit notice
+  notice="$root/$CK_AUDIT_BACKPORTS_NOTICE"
+  if [ ! -f "$json" ]; then
+    ck_audit_fail "missing ck-runtime.json, so the security backports cannot be checked"
+    return 0
+  fi
+  lines=$(grep -c '^  "security_backports": ' "$json") || true
+  if [ "$lines" != 1 ]; then
+    ck_audit_fail "ck-runtime.json has $lines \"security_backports\" lines; expected one"
+    return 0
+  fi
+  value=$(sed -n 's/^  "security_backports": \(.*\),$/\1/p' "$json") || ck_die "sed failed on $json"
+  if [ "$value" = null ]; then
+    if [ -e "${notice%/*}" ]; then
+      ck_audit_fail "${notice%/*} is there, but ck-runtime.json names no security backports"
+    fi
+    return 0
+  fi
+  repo=$(printf '%s\n' "$value" | sed -n 's/.*"repository": "\([^"]*\)".*/\1/p')
+  commit=$(printf '%s\n' "$value" | sed -n 's/.*"commit": "\([0-9a-f]\{40\}\)".*/\1/p')
+  if [ "$repo" != "$CK_AUDIT_BACKPORTS_REPO" ]; then
+    ck_audit_fail "ck-runtime.json's security backports come from '${repo:-nowhere}', not $CK_AUDIT_BACKPORTS_REPO"
+  fi
+  if [ -z "$commit" ]; then
+    ck_audit_fail "ck-runtime.json's security backports name no 40-digit commit"
+    return 0
+  fi
+  if [ -L "$notice" ] || [ ! -f "$notice" ]; then
+    ck_audit_fail "the archive has security backports but no notice at $CK_AUDIT_BACKPORTS_NOTICE"
+    return 0
+  fi
+  grep -q -F -- "commit $commit" "$notice" ||
+    ck_audit_fail "$CK_AUDIT_BACKPORTS_NOTICE does not name commit $commit"
+  grep -q -F -- "$CK_AUDIT_BACKPORTS_REPO" "$notice" ||
+    ck_audit_fail "$CK_AUDIT_BACKPORTS_NOTICE does not name $CK_AUDIT_BACKPORTS_REPO"
+}
+
 # ck_audit_elf_hardening <file> <bin|ext|lib>: records a violation unless
 # the file has a GNU_RELRO segment and a GNU_STACK segment without the
 # execute flag, and, in bin/, is a position-independent executable (type
@@ -597,6 +647,7 @@ ck_audit() {
     ck_audit_strings "$file"
   done
   ck_audit_null_dir "$root"
+  ck_audit_backports "$root"
   for file in "$root"/lib/*; do
     [ -e "$file" ] || continue
     name=${file##*/}

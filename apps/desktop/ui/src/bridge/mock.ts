@@ -20,13 +20,13 @@ import type {
   ServiceInfo,
   ServiceSettingsInfo,
   Settings,
-  ShimsStatus,
-  ShimState,
   SiteDetect,
   SiteInfo,
   StatusInfo,
   TerminalChoice,
   TerminalChoices,
+  TerminalCommandsStatus,
+  TerminalToolState,
   TrustInfo,
   TrustStores,
   Upgrade,
@@ -36,7 +36,7 @@ import { compareVersions, parseVersion } from '../operation';
 /**
  * The mock bridge behind the "Mock data" label: a tiny in-memory app core
  * for tests and for browser development without Tauri. It mirrors the real
- * commands' shape and rules (round 25): no engine means no service rows
+ * commands' shape and rules: no engine means no service rows
  * until something starts it; Start all starts what the sites need and Stop
  * all leaves the engine running; runtime actions work while it runs; one
  * version per slot (Nginx, MySQL, Valkey, Mailpit, phpMyAdmin, each PHP line), so a second
@@ -61,8 +61,10 @@ import { compareVersions, parseVersion } from '../operation';
  * `&mock-folder-reason=links_outside`, `inside_data` or `dollar` names another folder rule),
  * `?mock-settings-rollback=1` (a valid settings save fails its check after the restart and the
  * previous settings come back, with the service's last log lines),
- * `?mock-shim-foreign=composer` (`~/.local/bin/composer` is the user's own file),
- * `?mock-shim-off-path=1` (`~/.local/bin` is not on PATH) and
+ * `?mock-command-foreign=composer` (`~/.local/bin/composer` is the user's own file),
+ * `?mock-command-first=php` (another `php` comes before CK Dev's on PATH),
+ * `?mock-command-off-path=1` (`~/.local/bin` is not on PATH),
+ * `?mock-command-linked=1` (`~/.local/bin` is a link, so no command is written there) and
  * `?mock-http-only=1` (the trust word follows the real rule: `not_needed` while no site uses
  * HTTPS and the CA is not trusted, and the site setup leaves the CA out).
  */
@@ -196,8 +198,23 @@ const MOCK_TERMINALS: TerminalChoice[] = [
   { id: 'ptyxis', label: 'Ptyxis' },
 ];
 let terminal = 'system';
-const MOCK_BIN = '/home/you/.local/bin';
-let shimsOn = false;
+/** Each terminal command and the runtime it runs, as the core lists them. */
+const MOCK_COMMANDS: readonly (readonly [tool: string, runtime: string])[] = [
+  ['php', 'php'],
+  ['composer', 'composer'],
+  ['mysql', 'mysql'],
+  ['mysqldump', 'mysql'],
+  ['mysqladmin', 'mysql'],
+  ['mysqlcheck', 'mysql'],
+  ['mysqlimport', 'mysql'],
+  ['mysqlshow', 'mysql'],
+  ['mysqlslap', 'mysql'],
+  ['mysqlbinlog', 'mysql'],
+  ['mysql_config_editor', 'mysql'],
+  ['valkey-cli', 'valkey'],
+  ['redis-cli', 'valkey'],
+];
+let commandsOn = true;
 let engineRestarted = false;
 let setupFailed = false;
 /** Requests "served" since the start, so Follow on a site's access log has lines to add. */
@@ -653,21 +670,25 @@ function terminalChoices(): TerminalChoices {
   return { selected: terminal, choices: MOCK_TERMINALS.map((choice) => ({ ...choice })) };
 }
 
-function shimsStatus(): ShimsStatus {
-  const state = (tool: string): ShimState => {
-    if (mockSwitch('mock-shim-foreign') === tool) return 'foreign';
-    return shimsOn ? 'ours' : 'missing';
-  };
-  const onPath = mockSwitch('mock-shim-off-path') !== '1';
-  const phpFirst = onPath && state('php') !== 'missing';
+function terminalCommandsStatus(): TerminalCommandsStatus {
+  const onPath = mockSwitch('mock-command-off-path') !== '1';
+  const tools = MOCK_COMMANDS.map(([tool, runtime]) => {
+    let state: TerminalToolState = 'not_installed';
+    if (installed.some((row) => row.name === runtime)) {
+      if (mockSwitch('mock-command-foreign') === tool) state = 'foreign';
+      else state = commandsOn ? 'ours' : 'missing';
+    }
+    return { tool, state };
+  });
+  const shadowed = mockSwitch('mock-command-first');
   return {
-    dir: MOCK_BIN,
+    enabled: commandsOn,
     dir_on_path: onPath,
-    first_php: phpFirst ? `${MOCK_BIN}/php` : '/usr/bin/php',
-    tools: [
-      { tool: 'php', state: state('php') },
-      { tool: 'composer', state: state('composer') },
-    ],
+    first_on_path: tools
+      .filter(({ tool, state }) => onPath && state === 'ours' && tool === shadowed)
+      .map(({ tool }) => ({ tool, path: `/usr/bin/${tool}` })),
+    tools,
+    problem: mockSwitch('mock-command-linked') === '1' ? 'bin_dir_linked' : null,
   };
 }
 
@@ -727,9 +748,7 @@ export const mockBridge: Bridge = {
     let version = requested;
     if (version === null) {
       if (!NEWEST_BY_DEFAULT.includes(name)) {
-        throw new Error(
-          `${name} needs a version; name one, as in \`ck install ${name} <version>\``,
-        );
+        throw new Error(`${name} needs a version; choose one of the catalog's ${name} versions`);
       }
       version = newestInCatalog(name);
       if (version === null) {
@@ -993,14 +1012,10 @@ export const mockBridge: Bridge = {
     terminal = id;
     return terminalChoices();
   },
-  shimsStatus: () => Promise.resolve(shimsStatus()),
-  shimsEnable: () => {
-    shimsOn = true;
-    return Promise.resolve(shimsStatus());
-  },
-  shimsDisable: () => {
-    shimsOn = false;
-    return Promise.resolve(shimsStatus());
+  terminalCommandsStatus: () => Promise.resolve(terminalCommandsStatus()),
+  terminalCommandsSet: (enabled) => {
+    commandsOn = enabled;
+    return Promise.resolve(terminalCommandsStatus());
   },
   checkPorts: () => Promise.resolve(portsView()),
   openMailInbox: () => Promise.resolve(),
@@ -1074,7 +1089,6 @@ export const mockBridge: Bridge = {
       entry.pid = null;
     }
     startAtLogin = false;
-    shimsOn = false;
     return Promise.resolve({
       engine_stopped: engineStopped,
       autostart_removed: autostartRemoved,

@@ -1,0 +1,5 @@
+# Ids a cross-check of refresh-pins.sh php-patches 8.0 lists that this line
+# does not need, one per line: <CVE or GHSA id> <reason>. Each waiver is the
+# owner's decision; see build/php/patches/README.md.
+CVE-2026-14355 the fix (GH-22186, ext/openssl) is already in Remi's 8.0 tree; its NEWS does not name the id (owner, 2026-12-29)
+CVE-2024-11235 affects 8.3 and later only: php.net's advisory GHSA-rwp7-7vc6-8477, and AlmaLinux's 8.0 bundle drops the entry as inapplicable (owner, 2026-12-29)

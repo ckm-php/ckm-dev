@@ -9,7 +9,7 @@ import {
   ExternalLink,
   RotateCw,
 } from '../../components/icons';
-import { appUpdateView, displayVersion } from '../../state/appUpdateView';
+import { appUpdateView } from '../../state/appUpdateView';
 import { mapError } from '../../state/errorMap';
 import type { CatalogState } from '../../state/useCatalog';
 
@@ -135,9 +135,7 @@ export function UpdateCard({ bridge, appUpdate, catalog, version, installing }: 
       )}
       {view.notes && appUpdate && (
         <section className="update-section" aria-label="Release notes">
-          <h3 className="runtime-section-title">
-            What&apos;s new in {displayVersion(appUpdate.version)}
-          </h3>
+          <h3 className="runtime-section-title">What&apos;s new in {appUpdate.version}</h3>
           <p className="runtime-notes-text">{view.notes}</p>
         </section>
       )}

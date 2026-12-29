@@ -16,7 +16,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Duration;
 
 use ck_core::app_update::AppUpdate;
-use ck_core::branding::{DISPLAY_NAME, display_version};
+use ck_core::branding::DISPLAY_NAME;
 use ck_core::service::ServiceState;
 use tauri::Manager;
 use tauri::async_runtime::Mutex;
@@ -111,8 +111,7 @@ fn show_update(
     let Some(update) = update else {
         return Ok(());
     };
-    let version = display_version(&update.version);
-    let text = format!("{DISPLAY_NAME} {version} is available");
+    let text = format!("{DISPLAY_NAME} {} is available", update.version);
     let item: MenuItem<tauri::Wry> = MenuItem::with_id(app, UPDATE_ID, text, true, None::<&str>)?;
     // Found by id, so the position follows the menu as it is built.
     let position = tray

@@ -1,20 +1,23 @@
-//! Open terminal: the user's terminal in a site's folder, running
-//! `ck site shell <slug>` so `php` and `composer` are the site's (D44).
+//! Open terminal: the user's terminal in a site's folder, with the
+//! terminal commands on the site's versions first on PATH (D47).
 //!
 //! - **Which terminal:** the stored choice (`terminal` in
 //!   `ck_core::settings`), else the system order of [`TERMINALS`]:
 //!   `xdg-terminal-exec` (the user's `xdg-terminals.list`), Debian's
 //!   `x-terminal-emulator`, then GNOME Terminal, Ptyxis, Konsole and Xfce
 //!   Terminal. A choice that is not installed falls back to that order.
-//! - **What it runs:** the packaged `ck` beside this program (`/usr/bin/ck`
-//!   in the deb). Without it, the terminal opens a plain shell in the folder.
-//! - **How:** found only in absolute `PATH` folders, spawned by that path
-//!   with an argument list, never a shell string. Nothing on the system
-//!   changes; the shims folder goes first on PATH inside `ck site shell`
-//!   only, never on the spawned terminal (GNOME Terminal and Ptyxis hand the
-//!   command to an instance that may already run, with its own environment).
+//! - **What it runs:** `/bin/sh <data>/launchers/enter <site folder>`
+//!   (`ck_core::launchers::enter_script`), which starts the user's shell in
+//!   the folder with the launcher folder first on PATH. No program of ours
+//!   runs in the terminal.
+//! - **How:** the terminal is found only in absolute `PATH` folders and
+//!   spawned by that path with an argument list, never a shell string.
+//!   Nothing on the system changes; the launcher folder goes first on PATH
+//!   inside that shell only, never on the spawned terminal (GNOME Terminal
+//!   and Ptyxis hand the command to an instance that may already run, with
+//!   its own environment).
 //!
-//! Linux only this round (D26): elsewhere Open terminal is refused and the
+//! Linux only so far (D26): elsewhere Open terminal is refused and the
 //! choice lists only the system default.
 
 #[cfg(any(target_os = "linux", test))]
@@ -24,6 +27,8 @@ use std::path::Path;
 #[cfg(target_os = "linux")]
 use std::path::PathBuf;
 
+#[cfg(target_os = "linux")]
+use ck_core::launchers;
 use ck_core::settings::{self, TERMINAL_SYSTEM};
 use ck_core::{Error, ErrorBody};
 use serde::Serialize;
@@ -75,9 +80,8 @@ pub fn set_terminal(id: String) -> Result<TerminalChoices, ErrorBody> {
         ))));
     }
     let paths = current_paths()?;
-    let mut stored = settings::load(&paths).map_err(|error| body(&error))?;
-    stored.terminal = id;
-    settings::save(&paths, &stored).map_err(|error| body(&error))?;
+    let stored =
+        settings::update(&paths, |stored| stored.terminal = id).map_err(|error| body(&error))?;
     Ok(choices(&stored.terminal, installed))
 }
 
@@ -118,19 +122,20 @@ fn candidates(stored: &str, exists: impl Fn(&str) -> bool) -> Vec<&'static str> 
     order
 }
 
-/// The command the terminal runs: `ck site shell <slug>` with the packaged
-/// `ck`, or nothing (a plain shell in the folder) when it is missing.
+/// The shell that runs the enter script: always this path, never a `PATH`
+/// lookup.
 #[cfg(any(target_os = "linux", test))]
-fn shell_command(ck: Option<&Path>, slug: &str) -> Vec<OsString> {
-    match ck {
-        Some(ck) => vec![
-            ck.as_os_str().to_owned(),
-            "site".into(),
-            "shell".into(),
-            slug.into(),
-        ],
-        None => Vec::new(),
-    }
+const SH: &str = "/bin/sh";
+
+/// The command the terminal runs: the enter script on `folder`, by an
+/// absolute `sh`, so the script needs no executable bit.
+#[cfg(any(target_os = "linux", test))]
+fn shell_command(enter: &Path, folder: &Path) -> Vec<OsString> {
+    vec![
+        SH.into(),
+        enter.as_os_str().to_owned(),
+        folder.as_os_str().to_owned(),
+    ]
 }
 
 /// The terminal whose argument form a Debian `x-terminal-emulator`
@@ -147,9 +152,8 @@ fn alternative_form(resolved: &str) -> &'static str {
         .unwrap_or("x-terminal-emulator")
 }
 
-/// The arguments that open terminal `id` in `dir` running `command` (a
-/// plain shell when it is empty). The caller also sets `dir` as every
-/// terminal's working folder.
+/// The arguments that open terminal `id` in `dir` running `command`. The
+/// caller also sets `dir` as every terminal's working folder.
 #[cfg(any(target_os = "linux", test))]
 fn terminal_args(id: &str, dir: &Path, command: &[OsString]) -> Vec<OsString> {
     let joined = |flag: &str| {
@@ -168,10 +172,8 @@ fn terminal_args(id: &str, dir: &Path, command: &[OsString]) -> Vec<OsString> {
         // Debian policy: `-e` and the command's words; no folder flag.
         _ => (Vec::new(), "-e"),
     };
-    if !command.is_empty() {
-        args.push(run.into());
-        args.extend(command.iter().cloned());
-    }
+    args.push(run.into());
+    args.extend(command.iter().cloned());
     args
 }
 
@@ -181,23 +183,24 @@ fn installed(id: &str) -> bool {
     find_program(id, std::env::var_os("PATH").as_deref()).is_some()
 }
 
-/// No terminal is offered outside Linux this round.
+/// No terminal is offered outside Linux yet (D26).
 #[cfg(not(target_os = "linux"))]
 fn installed(_id: &str) -> bool {
     false
 }
 
-/// Opens the chosen terminal in the site's folder running
-/// `ck site shell <slug>`. The child drops the `GDK_BACKEND=x11` this app
-/// pins for itself (D26), so the terminal starts on the session's own
-/// backend, and is reaped on a thread of its own.
+/// Opens the chosen terminal in the site's folder running the enter script,
+/// rewritten first so it names what is installed now. The child drops the
+/// `GDK_BACKEND=x11` this app pins for itself (D26), so the terminal starts
+/// on the session's own backend, and is reaped on a thread of its own.
 #[cfg(target_os = "linux")]
 #[tauri::command]
 pub fn site_open_terminal(slug: String) -> Result<(), ErrorBody> {
     let paths = current_paths()?;
     let folder = crate::site_folder(&paths, &slug)?;
     let stored = settings::load(&paths).map_err(|error| body(&error))?;
-    let command = shell_command(packaged_ck().as_deref(), &slug);
+    let enter = launchers::enter_script(&paths).map_err(|error| body(&error))?;
+    let command = shell_command(&enter, &folder);
     let search = std::env::var_os("PATH");
     let exists = |id: &str| find_program(id, search.as_deref()).is_some();
     for id in candidates(&stored.terminal, exists) {
@@ -235,24 +238,12 @@ pub fn site_open_terminal(slug: String) -> Result<(), ErrorBody> {
     )))
 }
 
-/// Opening a terminal in a site's folder is Linux only this round.
+/// Opening a terminal in a site's folder is Linux only so far (D26).
 #[cfg(not(target_os = "linux"))]
 #[tauri::command]
 pub fn site_open_terminal(slug: String) -> Result<(), ErrorBody> {
     let _ = slug;
     Err(crate::linux_only_this_round("Open terminal"))
-}
-
-/// The `ck` installed beside this program (both are in `/usr/bin` in the
-/// deb), when it is an executable file.
-#[cfg(target_os = "linux")]
-fn packaged_ck() -> Option<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
-
-    let ck = std::env::current_exe().ok()?.parent()?.join("ck");
-    std::fs::metadata(&ck)
-        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-        .then_some(ck)
 }
 
 /// The first absolute folder in `search` (a `PATH` value) that holds
@@ -279,16 +270,22 @@ mod tests {
         args.iter().map(|arg| arg.to_str().unwrap()).collect()
     }
 
-    /// Each terminal gets its own folder flag (if any) and command separator, a
-    /// plain shell gets no dangling separator, and the command's words
-    /// pass through untouched. A Debian alternative takes the form of the
-    /// known terminal it resolves to, else the policy's `-e`.
+    /// Each terminal gets its own folder flag (if any) and command
+    /// separator, then the enter script run by `/bin/sh` on the folder, each
+    /// word untouched (a space stays inside its word). A Debian alternative
+    /// takes the form of the known terminal it resolves to, else the
+    /// policy's `-e`.
     #[test]
     fn each_terminal_gets_its_own_arguments() {
         let dir = Path::new("/home/u/My Site");
-        let command = shell_command(Some(Path::new("/usr/bin/ck")), "my-site");
-        assert_eq!(words(&command), ["/usr/bin/ck", "site", "shell", "my-site"]);
-        assert!(shell_command(None, "my-site").is_empty());
+        let enter = Path::new("/home/u/.local/share/ck-dev/launchers/enter");
+        let command = shell_command(enter, dir);
+        let run = [
+            "/bin/sh",
+            "/home/u/.local/share/ck-dev/launchers/enter",
+            "/home/u/My Site",
+        ];
+        assert_eq!(words(&command), run);
 
         let cases: [(&str, &[&str]); 6] = [
             ("xdg-terminal-exec", &["--"]),
@@ -307,11 +304,8 @@ mod tests {
         for (id, head) in cases {
             let args = terminal_args(id, dir, &command);
             let mut expected = head.to_vec();
-            expected.extend(["/usr/bin/ck", "site", "shell", "my-site"]);
+            expected.extend(run);
             assert_eq!(words(&args), expected, "{id}");
-            // Without a command: the folder flags only.
-            let plain = terminal_args(id, dir, &[]);
-            assert_eq!(words(&plain), head[..head.len() - 1], "{id} plain");
         }
 
         assert_eq!(alternative_form("ptyxis"), "ptyxis");

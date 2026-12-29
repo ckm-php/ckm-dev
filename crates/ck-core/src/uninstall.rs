@@ -1,9 +1,10 @@
-//! Taking CK Dev off a computer (Linux this round).
+//! Taking CK Dev off a computer (Linux only so far, D26).
 //!
 //! - **User level** ([`user_cleanup`], "Remove CK Dev from this computer"
 //!   and `ck uninstall --all`): stops the engine, takes the CA out of the
-//!   user's own stores, removes the autostart entry and our `php` and
-//!   `composer` shims (`~/.local/bin` and the session folder) and, with `purge`,
+//!   user's own stores, removes the autostart entry and the terminal
+//!   commands (our stubs in `~/.local/bin` and the scripts in the data
+//!   folder) and, with `purge`,
 //!   deletes the data folder `Paths` names (only a real, private folder,
 //!   never a link, and only after the engine stopped; site folders are never
 //!   touched). No prompt.
@@ -14,7 +15,7 @@
 //!   step runs even when an earlier one failed, and it never fails the
 //!   removal.
 //!
-//! macOS and Windows answer "Linux only this round" (D26).
+//! macOS and Windows answer "not supported on this OS yet" (D26).
 
 use std::time::Duration;
 
@@ -22,13 +23,13 @@ use crate::client::SUPERVISOR_RUN_ARGS;
 use crate::error::Result;
 use crate::paths::Paths;
 
-/// The executables the deb installs; only a supervisor run by one of them
-/// is stopped at package removal.
-pub const PACKAGED_PROGRAMS: [&str; 2] = ["/usr/bin/ck-desktop", PACKAGED_CK];
+/// The executables the deb installs.
+pub const PACKAGED_PROGRAMS: [&str; 1] = ["/usr/bin/ck-desktop"];
 
-/// The packaged `ck`, which the `php` and `composer` shims call by this
-/// absolute path.
-pub const PACKAGED_CK: &str = "/usr/bin/ck";
+/// Executables older debs installed. A supervisor one of them still runs
+/// (started before an upgrade) is recognised and stopped at package
+/// removal like a current one.
+pub const LEGACY_PROGRAMS: [&str; 1] = ["/usr/bin/ck"];
 
 /// Whether this OS has the cleanup (D26).
 pub const SUPPORTED: bool = cfg!(target_os = "linux");
@@ -50,9 +51,9 @@ pub struct UserCleanup {
     /// An engine was running and stopped.
     pub engine_stopped: bool,
     pub autostart_removed: bool,
-    /// One of our `php` or `composer` shims, or the session folder, was
-    /// removed.
-    pub shims_removed: bool,
+    /// A terminal command stub of ours, or the data folder's launcher
+    /// scripts, was removed.
+    pub launchers_removed: bool,
     pub data_removed: bool,
     /// Each step that could not finish ("<store>: <reason>"); the others
     /// still ran.
@@ -82,10 +83,11 @@ pub async fn user_cleanup(paths: &Paths, purge: bool) -> Result<UserCleanup> {
 }
 
 #[cfg(not(target_os = "linux"))]
-const LINUX_ONLY: &str = "removing CK Dev from this computer is Linux only this round";
+const LINUX_ONLY: &str = "removing CK Dev from this computer is not supported on this OS yet (D26)";
 
 /// Whether a process is a packaged supervisor: `exe_link` is the kernel's
-/// executable link text (one of [`PACKAGED_PROGRAMS`], with or without
+/// executable link text (one of [`PACKAGED_PROGRAMS`] or
+/// [`LEGACY_PROGRAMS`], with or without
 /// ` (deleted)`) and `args` the arguments after the program, exactly
 /// `supervisor run` with or without `--detached`.
 pub fn is_packaged_supervisor(exe_link: &str, args: &[&str]) -> bool {
@@ -94,11 +96,11 @@ pub fn is_packaged_supervisor(exe_link: &str, args: &[&str]) -> bool {
     is_packaged_program(exe_link) && (args == run || args == SUPERVISOR_RUN_ARGS)
 }
 
-/// Whether `exe_link` names one of [`PACKAGED_PROGRAMS`], with or without
-/// ` (deleted)`.
+/// Whether `exe_link` names one of [`PACKAGED_PROGRAMS`] or
+/// [`LEGACY_PROGRAMS`], with or without ` (deleted)`.
 fn is_packaged_program(exe_link: &str) -> bool {
     let program = exe_link.strip_suffix(DELETED_SUFFIX).unwrap_or(exe_link);
-    PACKAGED_PROGRAMS.contains(&program)
+    PACKAGED_PROGRAMS.contains(&program) || LEGACY_PROGRAMS.contains(&program)
 }
 
 /// The root-level cleanup. Takes no input; the caller has checked it runs
@@ -133,7 +135,7 @@ mod imp {
     use crate::paths::Paths;
     use crate::service::identity::{self, IdentityCheck};
     use crate::service::record;
-    use crate::{autostart, client, hosts, layout, shims, site, trust};
+    use crate::{autostart, client, hosts, launchers, layout, site, trust};
 
     /// How often the wait looks again.
     const POLL: Duration = Duration::from_millis(250);
@@ -159,11 +161,9 @@ mod imp {
             Ok(removed) => done.autostart_removed = removed,
             Err(error) => done.problems.push(format!("start at login: {error}")),
         }
-        match shims::remove_all(paths) {
-            Ok(removed) => done.shims_removed = removed,
-            Err(error) => done
-                .problems
-                .push(format!("php and composer commands: {error}")),
+        match launchers::remove_all(paths) {
+            Ok(removed) => done.launchers_removed = removed,
+            Err(error) => done.problems.push(format!("terminal commands: {error}")),
         }
         if purge {
             if engine.is_err() {
@@ -487,6 +487,9 @@ mod imp {
             let dir = TempDir::new("uninstall-keep");
             let paths = profile(&dir);
             with_entry_and_data(&paths);
+            let launchers = paths.launchers_dir();
+            fs::create_dir_all(launchers.join("bin")).unwrap();
+            fs::write(launchers.join("bin").join("php"), "#!/bin/sh\n").unwrap();
             let called = std::cell::Cell::new(false);
 
             let done = user_cleanup(&paths, false, fake_stores(&called)).await;
@@ -495,6 +498,8 @@ mod imp {
             assert!(!done.engine_stopped, "no engine ran in this profile");
             assert!(done.autostart_removed);
             assert!(!paths.autostart_file().unwrap().exists());
+            assert!(done.launchers_removed);
+            assert!(!launchers.exists());
             assert!(!done.data_removed);
             assert!(paths.data.join("state").join("marker").exists());
             assert_eq!(
@@ -673,10 +678,14 @@ mod imp {
 
 #[cfg(test)]
 mod tests {
-    use super::is_packaged_supervisor;
+    use super::{LEGACY_PROGRAMS, PACKAGED_PROGRAMS, is_packaged_supervisor};
 
+    /// The deb holds the app alone; the old CLI's path only recognises a
+    /// supervisor an older deb started.
     #[test]
     fn only_a_packaged_supervisor_matches() {
+        assert_eq!(PACKAGED_PROGRAMS, ["/usr/bin/ck-desktop"]);
+        assert_eq!(LEGACY_PROGRAMS, ["/usr/bin/ck"]);
         for exe in [
             "/usr/bin/ck-desktop",
             "/usr/bin/ck",

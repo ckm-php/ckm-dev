@@ -156,25 +156,15 @@ const STATES: State[] = [
     },
   },
   {
-    // The picker's folder, with More options still collapsed.
+    // The picker's folder.
     name: 'add-site-form',
+    scrolled: true,
     setup: async (page) => {
       await page.goto('/#/sites?add');
       const form = page.getByRole('region', { name: 'Add a site' });
       await expect(form.getByRole('textbox', { name: /^Site directory/ })).toHaveValue(
         '/mock-home/code/myapp',
       );
-      await expect(form).toContainText('Running directory /public');
-    },
-  },
-  {
-    name: 'add-site-more-options',
-    scrolled: true,
-    setup: async (page) => {
-      await page.goto('/#/sites?add');
-      const form = page.getByRole('region', { name: 'Add a site' });
-      await expect(form).toContainText('Running directory /public');
-      await form.getByText('More options').click();
       await expect(form.getByLabel('Running directory')).toHaveValue('public');
     },
   },
@@ -411,14 +401,25 @@ const STATES: State[] = [
     },
   },
   {
-    // The commands switched on, with composer left alone and the folder not on PATH.
+    // The commands on by default, with composer left alone and another php first on PATH.
     name: 'settings-commands',
     setup: async (page) => {
-      await page.goto('/?mock-shim-foreign=composer&mock-shim-off-path=1#/settings');
+      await page.goto(
+        '/?mock-installed=all&mock-command-foreign=composer&mock-command-first=php#/settings',
+      );
       const card = page.getByRole('region', { name: 'Command line' });
-      await card.getByRole('switch', { name: 'php and composer commands' }).click();
+      await expect(card.getByRole('switch', { name: 'Terminal commands' })).toBeChecked();
       await expect(card).toContainText('composer: your own file is there, left alone');
-      await expect(card).toContainText('php runs /usr/bin/php first');
+      await expect(card).toContainText('Another php comes first in your terminal: /usr/bin/php');
+    },
+  },
+  {
+    // The commands' folder is not on PATH yet.
+    name: 'settings-commands-off-path',
+    setup: async (page) => {
+      await page.goto('/?mock-command-off-path=1#/settings');
+      const card = page.getByRole('region', { name: 'Command line' });
+      await expect(card).toContainText('Not found in a terminal yet?');
     },
   },
   {
@@ -441,7 +442,7 @@ const STATES: State[] = [
     setup: async (page) => {
       await page.goto('/?mock-app-update=available#/about');
       const update = page.getByRole('region', { name: 'App update', exact: true });
-      await expect(update).toContainText('CK Dev 0.02.000 is available');
+      await expect(update).toContainText('CK Dev 0.2.0 is available');
       await expect(update.getByRole('region', { name: 'Release notes' })).toBeVisible();
     },
   },
@@ -459,7 +460,7 @@ const STATES: State[] = [
     setup: async (page) => {
       await page.goto('/?mock-app-update=downloading#/about');
       await expect(page.getByRole('region', { name: 'App update', exact: true })).toContainText(
-        'Downloading CK Dev 0.02.000',
+        'Downloading CK Dev 0.2.0',
       );
     },
   },
@@ -468,7 +469,7 @@ const STATES: State[] = [
     setup: async (page) => {
       await page.goto('/?mock-app-update=failed#/about');
       const update = page.getByRole('region', { name: 'App update', exact: true });
-      await expect(update).toContainText('CK Dev 0.02.000 was not installed');
+      await expect(update).toContainText('CK Dev 0.2.0 was not installed');
       await expect(update.getByRole('button', { name: 'Try again' })).toBeVisible();
     },
   },

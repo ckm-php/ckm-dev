@@ -22,7 +22,8 @@
         against a SHA-256 pin.</li>
       <li>Services listen on this computer only and keep running in the
         background, with a tray icon and an optional start at login.</li>
-      <li>The ck command drives the same engine from a terminal.</li>
+      <li>php, composer, mysql and the other tools work by name in any
+        terminal, on each site's PHP version.</li>
     </ul>
   </description>
   <launchable type="desktop-id">CK Dev.desktop</launchable>

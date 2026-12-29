@@ -12,8 +12,8 @@ const REMOVE_PACKAGE_COMMAND = 'sudo apt remove ck-dev';
 
 /**
  * "Remove CK Dev from this computer": the user-level half of the uninstall (no system prompt).
- * It stops the engine, takes the local CA out of the browser stores and removes start at login,
- * and with the box ticked deletes the data folder. Then it shows the package command and quits.
+ * It stops the engine, takes the local CA out of the browser stores, removes start at login and
+ * the terminal commands, and with the box ticked deletes the data folder. Then it shows the package command and quits.
  */
 export function RemoveFromComputer({ bridge }: { bridge: Bridge }) {
   const confirm = useConfirm();
@@ -74,8 +74,11 @@ export function RemoveFromComputer({ bridge }: { bridge: Bridge }) {
       {error && <ErrorBanner error={error} onDismiss={() => setError(null)} />}
       {result === null ? (
         <p className="muted">
-          Stops the engine, removes the local CA from your browsers and turns off start at login.
-          Your site folders are never touched.
+          Stops the engine, removes the local CA from your browsers, turns off start at login and
+          takes the terminal commands (php, composer, mysql and the others) out of ~/.local/bin.
+          Your site folders are never touched. {REMOVE_PACKAGE_COMMAND} on its own leaves those
+          commands in place: they keep running CK Dev&apos;s runtimes until the data folder is
+          deleted, then hand over to your system&apos;s own tools.
         </p>
       ) : (
         <Banner
@@ -121,8 +124,8 @@ function RemoveChoice({ onChange }: { onChange: (purge: boolean) => void }) {
   return (
     <>
       <p>
-        The engine stops, the local CA leaves your browsers&apos; stores and start at login is
-        turned off. No system prompt is needed for this part.
+        The engine stops, the local CA leaves your browsers&apos; stores, start at login is turned
+        off and the terminal commands leave ~/.local/bin. No system prompt is needed for this part.
       </p>
       <label className="field field-check">
         <input

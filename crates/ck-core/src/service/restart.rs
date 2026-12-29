@@ -2744,6 +2744,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn settings_that_pass_their_check_are_kept() {
+        // The fake supervisor drops and retakes the engine lock.
+        let _spawns = crate::test_support::spawn_guard();
         block_on(async {
             let profile = Profile::new();
             crate::layout::ensure(&profile.paths).unwrap();
@@ -2947,6 +2949,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_rollback_leaves_a_store_changed_meanwhile() {
+        // The fake supervisor drops and retakes the engine lock.
+        let _spawns = crate::test_support::spawn_guard();
         block_on(async {
             let profile = Profile::new();
             let paths = &profile.paths;

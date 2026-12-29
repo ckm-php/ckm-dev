@@ -14,7 +14,7 @@
       "cwd": ".."
     },
     "beforeBundleCommand": {
-      "script": "bash ../../../build/notices/collect.sh && cargo build -p ck-cli --release --locked --bin ck",
+      "script": "bash ../../../build/notices/collect.sh",
       "cwd": "."
     }
   },
@@ -59,7 +59,6 @@
           "libayatana-appindicator3-1"
         ],
         "files": {
-          "/usr/bin/ck": "../../../target/release/ck",
           "/usr/share/doc/ck-dev/copyright": "../../../build/notices/THIRD-PARTY-NOTICES.txt",
           "/usr/share/metainfo/dev.ck.desktop.metainfo.xml": "../../../build/deb/dev.ck.desktop.metainfo.xml"
         },

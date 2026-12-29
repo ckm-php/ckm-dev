@@ -2,7 +2,8 @@
 //!
 //! - [`lock`]: the tracked build inputs, `catalog/sources.lock.json` (the
 //!   pins) and `catalog/php-lines.json` (the PHP lines we build). This crate
-//!   is their only reader and the only writer of the lock.
+//!   is their only reader and the only writer of the lock (`lock set`,
+//!   `lock remove`).
 //! - [`pack`]: packs a relocated runtime folder into the archive users unpack,
 //!   and writes its [`Descriptor`].
 //! - [`payload`]: measures the downloaded release files, and the app's own

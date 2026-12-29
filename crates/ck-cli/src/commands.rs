@@ -128,14 +128,14 @@ pub async fn apply(paths: &Paths, json: bool) -> Result<()> {
     report.problem().map_or(Ok(()), Err)
 }
 
-/// `ck php …` answers on Linux only this round, as the window's PHP
+/// `ck php …` answers on Linux only so far, as the window's PHP
 /// settings do: PHP-FPM is built and tested there (D26).
 fn php_supported() -> Result<()> {
     if cfg!(target_os = "linux") {
         Ok(())
     } else {
         Err(ck_core::Error::Internal(
-            "PHP's settings are Linux only this round (D26)".to_owned(),
+            "PHP's settings are not supported on this OS yet (D26)".to_owned(),
         ))
     }
 }
@@ -266,7 +266,7 @@ pub async fn supervisor_run(paths: Paths) -> Result<()> {
     supervisor::run(paths, &provider).await
 }
 
-/// The root-side half of `ck trust sync` (hidden, Linux this round, D26):
+/// The root-side half of `ck trust sync` (hidden, Linux only so far, D26):
 /// read the profile's CA once (`hosts::read_helper_input`), prove those
 /// bytes carry CK Dev's `.test`-only profile, then install exactly them
 /// into the system's local certificate folder. One read, one install:
@@ -280,7 +280,7 @@ pub fn trust_apply(ca: &std::path::Path) -> Result<()> {
     output::print_line("ck trust: the CA is installed")
 }
 
-/// The root-side half of `ck trust remove` (hidden, Linux this round):
+/// The root-side half of `ck trust remove` (hidden, Linux only so far):
 /// takes CK Dev's one file back out of the system store and refreshes the
 /// bundle. Nothing here elevates — the removal that launched this did.
 #[cfg(all(target_os = "linux", feature = "certs"))]
@@ -317,7 +317,7 @@ pub fn paths(paths: Paths, json: bool) -> Result<()> {
     output::print_line(&lines.join("\n"))
 }
 
-/// The root-side half of `ck hosts sync` (hidden, Linux this round, D26):
+/// The root-side half of `ck hosts sync` (hidden, Linux only so far, D26):
 /// validate the rendered block against the user's site store, then merge it
 /// into the hosts file. Nothing here elevates — the sync that launched
 /// this did — and the helper only reads the two files it is given
@@ -800,7 +800,7 @@ pub async fn uninstall_all(paths: &Paths, purge: bool, yes: bool, json: bool) ->
 
     if !uninstall::SUPPORTED {
         return Err(ck_core::Error::Internal(
-            "`ck uninstall --all` is Linux only this round".to_owned(),
+            "`ck uninstall --all` is not supported on this OS yet (D26)".to_owned(),
         ));
     }
     match confirmation(yes, std::io::stdin().is_terminal()) {
@@ -836,7 +836,7 @@ pub async fn uninstall_all(paths: &Paths, purge: bool, yes: bool, json: bool) ->
         return output::print_ok(UninstallAllBody {
             engine_stopped: done.engine_stopped,
             autostart_removed: done.autostart_removed,
-            shims_removed: done.shims_removed,
+            launchers_removed: done.launchers_removed,
             data_removed: done.data_removed,
             next: REMOVE_PACKAGE_COMMAND,
         });
@@ -860,8 +860,8 @@ pub async fn uninstall_all(paths: &Paths, purge: bool, yes: bool, json: bool) ->
             }
         ),
         format!(
-            "php and composer commands: {}",
-            if done.shims_removed {
+            "terminal commands: {}",
+            if done.launchers_removed {
                 "removed"
             } else {
                 "none of ours"
@@ -891,7 +891,7 @@ pub async fn uninstall_all(paths: &Paths, purge: bool, yes: bool, json: bool) ->
 struct UninstallAllBody {
     engine_stopped: bool,
     autostart_removed: bool,
-    shims_removed: bool,
+    launchers_removed: bool,
     data_removed: bool,
     /// The command that finishes the removal.
     next: &'static str,
@@ -905,7 +905,7 @@ fn ask_to_uninstall(paths: &Paths, purge: bool) -> Result<bool> {
 
     let mut question = String::from(
         "This stops CK Dev's engine, removes its local CA from your browsers' stores, \
-         start at login and its php and composer commands.\n",
+         start at login and its terminal commands.\n",
     );
     if purge {
         question.push_str(&format!(
@@ -1021,227 +1021,4 @@ pub fn installed(paths: &Paths, json: bool) -> Result<()> {
         return output::print_ok(body);
     }
     output::print_line(&output::installed_lines(&body))
-}
-
-/// `ck composer [args…]`: Composer on the current folder's PHP line
-/// (`ck_core::composer::command`). On Unix this process becomes PHP, so
-/// Composer owns the terminal, its signals and its exit code; returning at
-/// all means the program could not be started.
-pub fn composer(paths: &Paths, args: &[std::ffi::OsString]) -> Result<()> {
-    let cwd = current_dir()?;
-    let command = ck_core::composer::command(paths, &cwd, args)?;
-    exec_program(&command.program, &command.args, &[], None, "run Composer")
-}
-
-/// `ck exec php [args…]`: PHP on the current folder's line, as `ck
-/// composer` picks it (`ck_core::composer::php_command`); this process
-/// becomes PHP.
-pub fn exec_php(paths: &Paths, args: &[std::ffi::OsString]) -> Result<()> {
-    let cwd = current_dir()?;
-    let command = ck_core::composer::php_command(paths, &cwd, args)?;
-    exec_program(
-        &command.program,
-        &command.args,
-        &command.env,
-        None,
-        "run PHP",
-    )
-}
-
-fn current_dir() -> Result<std::path::PathBuf> {
-    std::env::current_dir().map_err(|e| ck_core::Error::os("read the current folder", e))
-}
-
-/// Replaces this process with `program`, in `dir` when given, with `env`
-/// added to the caller's environment. Returning at all is a failure.
-#[cfg(unix)]
-fn exec_program(
-    program: &std::path::Path,
-    args: &[std::ffi::OsString],
-    env: &[(std::ffi::OsString, std::ffi::OsString)],
-    dir: Option<&std::path::Path>,
-    what: &'static str,
-) -> Result<()> {
-    use std::os::unix::process::CommandExt as _;
-
-    let mut command = std::process::Command::new(program);
-    command.args(args).envs(env.iter().cloned());
-    if let Some(dir) = dir {
-        command.current_dir(dir);
-    }
-    Err(ck_core::Error::os(what, command.exec()))
-}
-
-/// The core refuses these commands off Unix; this only keeps a program
-/// from ever being started there.
-#[cfg(not(unix))]
-fn exec_program(
-    program: &std::path::Path,
-    args: &[std::ffi::OsString],
-    env: &[(std::ffi::OsString, std::ffi::OsString)],
-    dir: Option<&std::path::Path>,
-    what: &'static str,
-) -> Result<()> {
-    let _ = (program, args, env, dir);
-    Err(ck_core::Error::Internal(format!(
-        "{what}: not supported on this OS yet"
-    )))
-}
-
-/// `ck site shell <slug>` (Linux): this process becomes the user's shell
-/// (`$SHELL` when it is an absolute, executable path, else `/bin/sh`) in
-/// the site directory, with the session shims folder first on the PATH (see
-/// [`shell_path`]). Nothing outside the data folder changes.
-pub fn site_shell(paths: &Paths, slug: &str) -> Result<()> {
-    #[cfg(target_os = "linux")]
-    {
-        let site = ck_core::site::load(paths)?
-            .into_iter()
-            .find(|site| site.slug == slug)
-            .ok_or_else(|| ck_core::Error::InvalidSite {
-                slug: ck_core::error::escape_untrusted(slug),
-                reason: "is not in the site list".to_owned(),
-            })?;
-        if !site.root.is_dir() {
-            return Err(ck_core::Error::Internal(format!(
-                "the site folder {} does not exist",
-                site.root.display()
-            )));
-        }
-        let shims = ck_core::shims::session_dir(paths)?;
-        let path = shell_path(&shims, std::env::var_os("PATH").as_deref())?;
-        exec_program(
-            &user_shell(std::env::var_os("SHELL").as_deref()),
-            &[],
-            &[(std::ffi::OsString::from("PATH"), path)],
-            Some(&site.root),
-            "start your shell",
-        )
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (paths, slug);
-        Err(ck_core::Error::Internal(
-            "`ck site shell` is not supported on this OS yet".to_owned(),
-        ))
-    }
-}
-
-/// The folders a shell gets when the caller's PATH names none.
-#[cfg(target_os = "linux")]
-const DEFAULT_PATH: [&str; 3] = ["/usr/local/bin", "/usr/bin", "/bin"];
-
-/// `shims` first, then every absolute entry of `current` except `shims`
-/// itself, so a shell started inside another one does not list it twice.
-/// Relative and empty entries name the current folder, here the site's, and
-/// are dropped. With none left, [`DEFAULT_PATH`] follows.
-#[cfg(target_os = "linux")]
-fn shell_path(
-    shims: &std::path::Path,
-    current: Option<&std::ffi::OsStr>,
-) -> Result<std::ffi::OsString> {
-    let mut rest: Vec<std::path::PathBuf> = current
-        .into_iter()
-        .flat_map(std::env::split_paths)
-        .filter(|entry| entry.is_absolute() && entry != shims)
-        .collect();
-    if rest.is_empty() {
-        rest.extend(DEFAULT_PATH.iter().map(std::path::PathBuf::from));
-    }
-    let mut entries = vec![shims.to_path_buf()];
-    entries.append(&mut rest);
-    std::env::join_paths(entries).map_err(|e| {
-        ck_core::Error::Internal(format!("{} cannot go on PATH: {e}", shims.display()))
-    })
-}
-
-/// `$SHELL` when it names an absolute, executable file, else `/bin/sh`.
-#[cfg(target_os = "linux")]
-fn user_shell(shell: Option<&std::ffi::OsStr>) -> std::path::PathBuf {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    shell
-        .map(std::path::PathBuf::from)
-        .filter(|shell| {
-            shell.is_absolute()
-                && std::fs::metadata(shell)
-                    .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-        })
-        .unwrap_or_else(|| std::path::PathBuf::from("/bin/sh"))
-}
-
-/// What `ck shims` does.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ShimsAction {
-    Status,
-    On,
-    Off,
-}
-
-/// `ck shims status|on|off [--json]` (Linux): the `php` and `composer`
-/// commands in `~/.local/bin`. Never edits a shell profile or PATH.
-pub fn shims(paths: &Paths, action: ShimsAction, json: bool) -> Result<()> {
-    use ck_core::shims::{self, ShimState};
-
-    let status = match action {
-        ShimsAction::Status => shims::status(paths)?,
-        ShimsAction::On => shims::enable(paths)?,
-        ShimsAction::Off => shims::disable(paths)?,
-    };
-    if json {
-        return output::print_ok(status);
-    }
-    let dir = status.dir.display();
-    let mut lines = vec![if status.dir_on_path {
-        format!("folder: {dir} (on PATH)")
-    } else {
-        format!("folder: {dir} (not on PATH: log out and back in, or add it to PATH yourself)")
-    }];
-    lines.push(match &status.first_php {
-        Some(php) => format!("first php on PATH: {}", php.display()),
-        None => "first php on PATH: none".to_owned(),
-    });
-    for shim in &status.tools {
-        let state = match shim.state {
-            ShimState::Missing => "missing".to_owned(),
-            ShimState::Ours => "ours".to_owned(),
-            ShimState::Foreign => format!(
-                "left alone (not written by {})",
-                ck_core::branding::DISPLAY_NAME
-            ),
-        };
-        lines.push(format!("{}: {state}", shim.tool));
-    }
-    output::print_line(&lines.join("\n"))
-}
-
-#[cfg(all(test, target_os = "linux"))]
-mod tests {
-    use std::ffi::OsStr;
-    use std::path::Path;
-
-    use super::shell_path;
-
-    /// The shims go first and once; entries that would name the site folder
-    /// are dropped, and a PATH with nothing left gets the system's folders.
-    #[test]
-    fn the_shell_path_is_the_shims_then_absolute_folders() {
-        let path = |current: Option<&str>| {
-            shell_path(Path::new("/data/shims"), current.map(OsStr::new))
-                .unwrap()
-                .into_string()
-                .unwrap()
-        };
-        assert_eq!(
-            path(Some(":/usr/bin:.:/data/shims:vendor/bin:/opt/bin:")),
-            "/data/shims:/usr/bin:/opt/bin"
-        );
-        for current in [None, Some(""), Some(".:bin"), Some("/data/shims")] {
-            assert_eq!(
-                path(current),
-                "/data/shims:/usr/local/bin:/usr/bin:/bin",
-                "{current:?}"
-            );
-        }
-    }
 }

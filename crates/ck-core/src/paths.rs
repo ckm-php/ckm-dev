@@ -85,6 +85,13 @@ impl Paths {
         };
         Ok(config.join("autostart").join(format!("{APP_ID}.desktop")))
     }
+
+    /// `<data>/launchers`: the terminal commands' generated scripts
+    /// (`bin/`), the MySQL clients' option file and the enter script,
+    /// written only by the `launchers` module.
+    pub fn launchers_dir(&self) -> PathBuf {
+        self.data.join("launchers")
+    }
 }
 
 /// The `CK_DEV_*` values, as read from the environment.

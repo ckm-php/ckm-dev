@@ -17,23 +17,6 @@
 
 PHP_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 
-# t_version <line>: the version the release plan expects for <line>, from the
-# real lock pin and the line's build, so a new build needs no edit.
-t_version() {
-  local catalog="$PHP_DIR/../../catalog" pin build
-  pin=$(jq -r --arg l "$1." '[.entries[] | select(.name == "php" and (.version | startswith($l))) | .version] | .[0] // empty' "$catalog/sources.lock.json")
-  build=$(jq -r --arg l "$1" '.lines[] | select(.line == $l) | .build // empty' "$catalog/php-lines.json")
-  if [ -z "$pin" ] || [ -z "$build" ]; then
-    echo "release-check-selftest: no version for $1" >&2
-    exit 1
-  fi
-  printf '%s-%s\n' "$pin" "$build"
-}
-T_V74=$(t_version 7.4)
-T_V82=$(t_version 8.2)
-T_V83=$(t_version 8.3)
-T_V84=$(t_version 8.4)
-T_V85=$(t_version 8.5)
 # shellcheck source=../lib/common.sh
 . "$PHP_DIR/lib/common.sh"
 ck_require_cmd jq
@@ -42,6 +25,35 @@ FIXTURES="$PHP_DIR/tests/fixtures/release-check"
 T_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/ck-release-check-selftest.XXXXXX")
 T_ROOT=$(cd "$T_ROOT" && pwd -P)
 trap 'rm -rf -- "$T_ROOT"' EXIT
+
+# The real lock, plus a `<line>.0` pin for any line that has none yet (a new
+# line is in the manifest before its first pin). The trees below use it.
+T_LOCK=$T_ROOT/sources.lock.json
+jq --slurpfile manifest "$PHP_DIR/../../catalog/php-lines.json" '
+  [.entries[] | select(.name == "php") | .version | split(".")[:-1] | join(".")] as $pinned
+  | .entries += [$manifest[0].lines[].line | select(. as $line | $pinned | index($line) | not)
+      | {name: "php", version: "\(.).0"}]
+' "$PHP_DIR/../../catalog/sources.lock.json" >"$T_LOCK"
+
+# t_version <line>: the version the release plan expects for <line>, from the
+# lock pin and the line's build, so a new build needs no edit.
+t_version() {
+  local pin build
+  pin=$(jq -r --arg l "$1." '[.entries[] | select(.name == "php" and (.version | startswith($l))) | .version] | .[0] // empty' "$T_LOCK")
+  build=$(jq -r --arg l "$1" '.lines[] | select(.line == $l) | .build // empty' "$PHP_DIR/../../catalog/php-lines.json")
+  if [ -z "$pin" ] || [ -z "$build" ]; then
+    echo "release-check-selftest: no version for $1" >&2
+    exit 1
+  fi
+  printf '%s-%s\n' "$pin" "$build"
+}
+T_V74=$(t_version 7.4)
+T_V80=$(t_version 8.0)
+T_V81=$(t_version 8.1)
+T_V82=$(t_version 8.2)
+T_V83=$(t_version 8.3)
+T_V84=$(t_version 8.4)
+T_V85=$(t_version 8.5)
 
 T_PASSED=0
 T_SHA=0123456789abcdef0123456789abcdef01234567
@@ -134,7 +146,7 @@ t_tree() {
   cp "$PHP_DIR/release-set.sh" "$PHP_DIR/plan-matrix.sh" "$1/build/php/"
   cp -R "$PHP_DIR/lib" "$1/build/php/lib"
   cp "$PHP_DIR/../platforms.sh" "$1/build/"
-  cp "$PHP_DIR/../../catalog/php-lines.json" "$PHP_DIR/../../catalog/sources.lock.json" "$1/catalog/"
+  cp "$PHP_DIR/../../catalog/php-lines.json" "$T_LOCK" "$1/catalog/"
   printf '{"schema": 1, "active": %s}\n' "$2" >"$1/catalog/platforms.json"
 }
 t_tree "$T_ROOT/tree-linux" '["linux"]'
@@ -166,7 +178,7 @@ t_artifact() {
 t_release_artifacts() {
   local dir=$1 version os
   shift
-  for version in "$T_V82" "$T_V83" "$T_V84" "$T_V85"; do
+  for version in "$T_V80" "$T_V81" "$T_V82" "$T_V83" "$T_V84" "$T_V85"; do
     for os in "$@"; do
       t_artifact "$dir" "$os" "$version"
     done
@@ -207,7 +219,7 @@ t_expected=$(
       shasum -a 256 "php-$T_V85-linux-x86_64.tar.gz"; }
 )
 [ "$t_sums" = "$t_expected" ] || t_fail "SHA256SUMS is not what sha256sum writes"
-[ "$(find "$T_ROOT/set" -type f | wc -l)" -eq 12 ] || t_fail "the set does not hold 12 files"
+[ "$(find "$T_ROOT/set" -type f | wc -l)" -eq 18 ] || t_fail "the set does not hold 18 files"
 t_ok "SHA256SUMS is sha256sum's text form, and the set holds Linux archives only"
 t_set "the laid-out set passes --check" "" --check "$T_ROOT/set"
 
@@ -294,7 +306,7 @@ t_expected=$(
       shasum -a 256 "php-$T_V85-linux-x86_64.tar.gz" "php-$T_V85-macos-aarch64.tar.gz"; }
 )
 [ "$t_sums" = "$t_expected" ] || t_fail "the two-OS SHA256SUMS is not what sha256sum writes"
-[ "$(find "$T_ROOT/set-both" -type f | wc -l)" -eq 20 ] || t_fail "the two-OS set does not hold 20 files"
+[ "$(find "$T_ROOT/set-both" -type f | wc -l)" -eq 30 ] || t_fail "the two-OS set does not hold 30 files"
 t_ok "the two-OS SHA256SUMS lists both archives in name order"
 t_artifact "$T_ROOT/b-scope" linux "$T_V85"
 t_artifact "$T_ROOT/b-scope" macos "$T_V85"

@@ -174,28 +174,46 @@
     },
     {
       "name": "php",
-      "version": "8.2.36",
-      "url": "https://www.php.net/distributions/php-8.2.36.tar.xz",
-      "sha256": "df50a00d2b453096608bf2bd98a9fab9a3df8678a77b93011b65c3cfe9a018fa",
-      "size": 12229968,
+      "version": "8.0.30",
+      "url": "https://www.php.net/distributions/php-8.0.30.tar.xz",
+      "sha256": "216ab305737a5d392107112d618a755dc5df42058226f1670e9db90e77d777d9",
+      "size": 10821076,
       "license": "PHP-3.01",
       "signature": "gpg"
     },
     {
       "name": "php",
-      "version": "8.3.37",
-      "url": "https://www.php.net/distributions/php-8.3.37.tar.xz",
-      "sha256": "0237af84478b7a7649d3964153f1b8653d622550b846f56d63062de683fb86bb",
-      "size": 12682796,
+      "version": "8.1.34",
+      "url": "https://www.php.net/distributions/php-8.1.34.tar.xz",
+      "sha256": "ffa9e0982e82eeaea848f57687b425ed173aa278fe563001310ae2638db5c251",
+      "size": 11903896,
       "license": "PHP-3.01",
       "signature": "gpg"
     },
     {
       "name": "php",
-      "version": "8.4.28",
-      "url": "https://www.php.net/distributions/php-8.4.28.tar.xz",
-      "sha256": "0c8ec360e5dd8154f270b2fd50cd44ecc824e6ee39c85f911312b80d4daecd72",
-      "size": 13911008,
+      "version": "8.2.37",
+      "url": "https://www.php.net/distributions/php-8.2.37.tar.xz",
+      "sha256": "aa378de49f461ec66f17e9f6ed6df755452744680fad67275df60e70b40c4263",
+      "size": 12255200,
+      "license": "PHP-3.01",
+      "signature": "gpg"
+    },
+    {
+      "name": "php",
+      "version": "8.3.38",
+      "url": "https://www.php.net/distributions/php-8.3.38.tar.xz",
+      "sha256": "c66ae4a604629c44af9a702a60961053cbc989c3b1796c5d8f525a5a8f0ea415",
+      "size": 12701908,
+      "license": "PHP-3.01",
+      "signature": "gpg"
+    },
+    {
+      "name": "php",
+      "version": "8.4.29",
+      "url": "https://www.php.net/distributions/php-8.4.29.tar.xz",
+      "sha256": "f9b561a9990affaf48d0bec376a6b8c15c3324db0eac178b2a90a31bd285db47",
+      "size": 13983612,
       "license": "PHP-3.01",
       "signature": "gpg"
     },
@@ -207,6 +225,80 @@
       "size": 14600508,
       "license": "PHP-3.01",
       "signature": "gpg"
+    },
+    {
+      "name": "php-backport",
+      "version": "8.0.30+cve-2026-129474",
+      "url": "https://git.almalinux.org/rpms/php/raw/commit/1fc7afc4e43f00c43d2a96f1f940c6e499bb9826/SOURCES/php-cve-2026-129474.patch",
+      "sha256": "fee18a6b82f638f7658ef1b5a00ae232ef0ad42aaf0312b9323e716a06ef9936",
+      "size": 3213,
+      "license": "PHP-3.01",
+      "signature": "none"
+    },
+    {
+      "name": "php-backport",
+      "version": "8.1.34+cve-2026-129474",
+      "url": "https://git.almalinux.org/rpms/php/raw/commit/f8f81740e506ff7e6d7c7a394428d4a941084572/SOURCES/php-cve-2026-129474.patch",
+      "sha256": "4561bc602302ff85590196877de0e1c0b447f8af29d4135ca7e3f2137f9545a8",
+      "size": 5611,
+      "license": "PHP-3.01",
+      "signature": "none"
+    },
+    {
+      "name": "php-backport",
+      "version": "8.2.37+cve-2026-129474",
+      "url": "https://git.almalinux.org/rpms/php/raw/commit/d4e64fef0394f21df2f92af4aea9b4873acb24a0/SOURCES/php-cve-2026-129474.patch",
+      "sha256": "5895652cdd63efcc53dfd4c0db61249bc8b2d3abdcd040df26d12fc011609d7d",
+      "size": 2839,
+      "license": "PHP-3.01",
+      "signature": "none"
+    },
+    {
+      "name": "php-backport",
+      "version": "8.2.37+cve-2026-129481",
+      "url": "https://git.almalinux.org/rpms/php/raw/commit/d4e64fef0394f21df2f92af4aea9b4873acb24a0/SOURCES/php-cve-2026-129481.patch",
+      "sha256": "aeb3af4f495e58ed23f3b24f0e94a93fb6b3c177f7e50374652ff184fae62286",
+      "size": 1531,
+      "license": "PHP-3.01",
+      "signature": "none"
+    },
+    {
+      "name": "php-backport",
+      "version": "8.3.38+cve-2026-129474",
+      "url": "https://git.almalinux.org/rpms/php/raw/commit/1384e009d7ca81da31e70707903b506ace48f698/SOURCES/php-cve-2026-129474.patch",
+      "sha256": "aae6fc3984d9bb744c2348d5a7a4fd8c68ce580459d04c61ff5ec97bb99c3fc7",
+      "size": 5433,
+      "license": "PHP-3.01",
+      "signature": "none"
+    },
+    {
+      "name": "php-backport",
+      "version": "8.4.29+cve-2026-129474",
+      "url": "https://git.almalinux.org/rpms/php/raw/commit/ba744c7d3989a5b15589d4ec421d113d507d8ee8/SOURCES/php-cve-2026-129474.patch",
+      "sha256": "2883040610074947695efca637b73ec0bb0b7fa02307e8ca4e20c9810efccaf9",
+      "size": 5349,
+      "license": "PHP-3.01",
+      "signature": "none"
+    },
+    {
+      "name": "php-patches",
+      "version": "8.0.30+69b2bd4c6ce5f7844830919e32efc21a64e45a3f",
+      "url": "https://github.com/remicollet/php-src-security/archive/69b2bd4c6ce5f7844830919e32efc21a64e45a3f.tar.gz",
+      "sha256": "6b2737c53118e176a179abe5968b9e3f8d02a04f3616ed3ef3010dd52ddc5c9b",
+      "size": 15844136,
+      "license": "PHP-3.01",
+      "signature": "none",
+      "patch_sha256": "b1f3d379b8a1a103564d2ecbe04288d303fd5e0a9cbdada33fb016ad594017fa"
+    },
+    {
+      "name": "php-patches",
+      "version": "8.1.34+5b619c2412b32895b7c96345181627235c63e5e5",
+      "url": "https://github.com/remicollet/php-src-security/archive/5b619c2412b32895b7c96345181627235c63e5e5.tar.gz",
+      "sha256": "5d70ef8a22bd2dcc9101a30c653f89c67a8018f6c9e5e3c1b1228992ea9bcaaf",
+      "size": 18181239,
+      "license": "PHP-3.01",
+      "signature": "none",
+      "patch_sha256": "9a9de00e63d8dc75cf373967400436a2b9a3555c96014fe59b4d4dc350569a38"
     },
     {
       "name": "phpmyadmin",

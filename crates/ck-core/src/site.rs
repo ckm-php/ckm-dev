@@ -4,7 +4,7 @@
 //! A site is explicit state in `<data>/state/sites.json`, written atomically
 //! like every other state file. Nothing here starts services or touches the
 //! hosts file: [`config`](crate::config) renders what each site is served
-//! by, and the hosts block (round 23) renders from this same list.
+//! by, and the hosts block renders from this same list.
 //!
 //! Validation fails closed. A site that breaks any rule is refused with its
 //! slug in the message; a store that cannot be parsed, or whose entries
@@ -395,7 +395,8 @@ pub fn load(paths: &Paths) -> Result<Vec<Site>> {
 /// The folders are not checked here, so a site whose project was moved
 /// away, or that broke a folder rule, can still be changed or removed;
 /// [`add`], [`scaffold`] and [`set_dirs`] check the folders of the site
-/// they write with [`Site::validate`].
+/// they write with [`Site::validate`]. The terminal commands' scripts are
+/// rewritten after the list (`launchers::refresh`).
 pub fn save(paths: &Paths, sites: &[Site]) -> Result<()> {
     for site in sites {
         site.validate_shape()?;
@@ -405,7 +406,12 @@ pub fn save(paths: &Paths, sites: &[Site]) -> Result<()> {
     layout::ensure_private_dir(&paths.state_dir())?;
     let bytes = serde_json::to_vec_pretty(sites)
         .map_err(|e| Error::Internal(format!("the site list cannot be serialized: {e}")))?;
-    layout::write_atomic(&store_path(paths), &bytes)
+    layout::write_atomic(&store_path(paths), &bytes)?;
+    // The `php` and `composer` commands embed the sites' lines. A failed
+    // rewrite does not undo the saved list: the scripts are written again
+    // at the next start or launch.
+    let _ = crate::launchers::refresh(paths);
+    Ok(())
 }
 
 /// Adds a site to the store, refusing a slug that already exists.

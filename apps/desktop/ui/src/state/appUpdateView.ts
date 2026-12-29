@@ -26,16 +26,6 @@ export function sizeText(bytes: number): string {
   return `${(bytes / 1_000_000).toFixed(1)} MB`;
 }
 
-/**
- * The app version as shown: `1.0.1` reads `1.00.001`. Anything but a plain `X.Y.Z` is unchanged.
- */
-export function displayVersion(version: string): string {
-  const parts = version.split('.');
-  if (parts.length !== 3 || !parts.every((part) => /^\d+$/.test(part))) return version;
-  const [major = '', minor = '', patch = ''] = parts;
-  return `${major}.${minor.padStart(2, '0')}.${patch.padStart(3, '0')}`;
-}
-
 /** The catalog checks of this window run, for the card while there is no offer. */
 export interface AppCheck {
   /** The running version; null until the app info arrives. */
@@ -73,7 +63,7 @@ function noOfferView({ version, checkedAt, error }: AppCheck): AppUpdateView {
     };
   }
   if (checkedAt === null) return { ...UP_TO_DATE, title: 'Checking for updates…' };
-  const name = version === null ? 'CK Dev' : `CK Dev ${displayVersion(version)}`;
+  const name = version === null ? 'CK Dev' : `CK Dev ${version}`;
   return {
     ...UP_TO_DATE,
     title: `${name} is the latest version · checked ${clockText(checkedAt)}`,
@@ -83,7 +73,7 @@ function noOfferView({ version, checkedAt, error }: AppCheck): AppUpdateView {
 /** The card for `update`; null is no offer, described by `check` when the caller has it. */
 export function appUpdateView(update: AppUpdate | null, check?: AppCheck): AppUpdateView {
   if (update === null) return check ? noOfferView(check) : UP_TO_DATE;
-  const name = `CK Dev ${displayVersion(update.version)}`;
+  const name = `CK Dev ${update.version}`;
   const size = sizeText(update.size);
   switch (update.phase) {
     case 'available':

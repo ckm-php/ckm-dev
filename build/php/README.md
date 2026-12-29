@@ -21,11 +21,34 @@ Every library PHP links is built from pinned source, as a shared library, into o
 | `legacy`  | 7.4 and 8.0 | 1.1.1   |
 | `current` | 8.1 and up  | 3       |
 
-`catalog/php-lines.json` gives each line its stack. For a library whose two stacks need different versions, it names a version series per stack (`"openssl": "1.1.1"`), and the lock holds one pin in each series. Every other library has a single pin that both stacks share. `ck-release lock export --stack <stack>` prints the stack's pins, one per library: every pin except `php`, so it includes the build tools and the CA bundle, and on macOS also `patchelf`. Recipes pick the entries they need by name.
+`catalog/php-lines.json` gives each line its stack. For a library whose two stacks need different versions, it names a version series per stack (`"openssl": "1.1.1"`), and the lock holds one pin in each series. Every other library has a single pin that both stacks share. `ck-release lock export --stack <stack>` prints the stack's pins, one per library: every pin except `php`, `php-patches` and `php-backport`, so it includes the build tools and the CA bundle, and on macOS also `patchelf`. Recipes pick the entries they need by name.
 
-Current publishable lines are 8.2, 8.3, 8.4 and 8.5. PHP 7.4 is only in the smoke matrix (`ci_only: true`) until an EOL patch stream is proven; its existing immutable release is untouched. PHP 8.2's official security support ends 2026-12-31, so its eligibility must be rechecked immediately before any publication. EOL 8.0 and 8.1, and the 8.6 stretch line, remain blocked until their provenance and notices are separately approved.
+Publishable lines are 8.0 to 8.5 (D49). 8.3, 8.4 and 8.5 build from the php.net source alone. 8.0, 8.1 and 8.2 build from the php.net source plus security backports ([End-of-life lines](#end-of-life-lines)). PHP 7.4 is only in the smoke matrix (`ci_only: true`); its existing immutable release is untouched. The 8.6 line is not planned yet.
 
 The build tools `pkgconf` and `patchelf` (Linux) are built from pins into each stack's `bin/`. They are never shipped.
+
+## End-of-life lines
+
+Each line's `security_until` in `catalog/php-lines.json` is the last day of php.net's security support (php.net's supported-versions and end-of-life pages, read 2026-12-28): 7.4 2022-11-28, 8.0 2023-11-26, 8.1 2025-12-31, 8.2 2026-12-31, 8.3 2027-12-31, 8.4 2028-12-31, 8.5 2029-12-31. Once that day has passed, a line that is not CI-only needs a `patches` entry before it is released: `ck-release version next php <line>` and `version check php <version>` refuse it, and `lock check` prints a warning. `lock check --release <line>...` fails on it instead, and `php-publish.yml`'s `prepare` job runs that for the lines it publishes. Reading the manifest never looks at the clock, so `lock check`, `lock line` and the build give the same answer on any day.
+
+- **Source of the backports:** Remi Collet's `php-src-security` on `github.com` (`"patches": {"source": "remi-php-src-security", "branch": ...}`). Each branch is the official branch plus security backports only, and keeps the official version string (8.0.30, 8.1.34).
+- **One source of truth for the commit:** the line's `php-patches` pin in `catalog/sources.lock.json`. The manifest names only the branch, `PHP-<line>-security-backports`, or `null` while Remi has no branch for the line (8.2 today: 8.2.37 is php.net's newest, so it has no patch and no pin).
+- **The patch:** `refresh-pins.sh php-patches <line>` writes `patches/<line>/0000-security.patch` and the pin together, the patch first; when `lock set` fails, the previous patch is put back (`patches/README.md`). The pin records the patch's SHA256 (`patch_sha256`). The owner reviews the pinned commit, the patch's file list and the lock diff.
+- **The tag-commit check:** the refresh compares the branch with the php.net release through the `php-<version>` tag's archive, and first checks that the archive was made from the commit the tag names on the official php-src repository (`git ls-remote`, an annotated tag peeled to its commit). Any difference stops the refresh.
+- **A fix no upstream branch carries:** `refresh-pins.sh php-backport <line> --url <commit URL> --id <CVE or GHSA>` writes `patches/<line>/0001-<id>.patch` and its `php-backport <X.Y.Z>+<id>` pin together, from one file of AlmaLinux's `rpms/php` at a reviewed commit, after applying the line's whole stack to the pinned tarball; `--remove <id>` takes both out (`patches/README.md`). `php-patches` counts such an id as present and applies the backports again on its new patch.
+- **`refresh-pins.sh php-patches-head <line>`** is read-only: it prints the head of Remi's branch for the line, or an empty line when there is none. It needs `git` and writes nothing. `release.sh` reads it before a PHP job and refuses a stale pin unless the owner gives `--allow-stale-backports "<reason>"`.
+- **Build rules (`php.sh`):**
+  - `ck-release lock line` refuses a line whose manifest names a branch while the lock has no `php-patches` pin for it, so such a line never builds from the bare source.
+  - The security patch must be there exactly when the pin is, with the SHA256 the pin records (`security_patch_sha256` in `lock line`), and each `0001-<id>.patch` exactly when its `php-backport` pin is, with that pin's SHA256 (`backport` in `lock line`). Other bytes stop the build before `patch` runs (`lib/patches.sh`, shared with the refresh).
+  - Patches apply in name order with no fuzz, and `main/php_version.h` must still name the pinned version afterwards.
+  - The tarball's generated files are not in the patch, so the build regenerates what a patched source needs:
+    - a lexer (`.re`, or Zend's `.l` scanners, which re2c reads) needs `re2c` on the PATH;
+    - a parser (`.y`) needs `bison`;
+    - `configure.ac` or an `.m4` file reruns `./buildconf --force` with `autoconf`.
+  - After configure, the build stops if configure turned a needed generator off. PHP sets `RE2C` or `YACC` to `exit 0;` when the tool is missing or too old, and the build would otherwise compile the stale generated file.
+  - The Linux runner installs `re2c` and `bison` with `autoconf`. macOS has no re2c, so a patched line that touches a lexer stops there with that error. macOS is not released (D37).
+- **In the archive:** `ck-runtime.json` records `security_until`, each patch's name and SHA256 (`patch_files`), `security_backports` (source, repository, branch, commit, patch and its SHA256, and the notice's path, or `null`), and `regenerated` (the first `--version` line of re2c, bison and autoconf when the patches made the build run them, else `null`; the build log prints the same lines). `licenses/php-security-backports/NOTICE` names the repository, branch and commit; the backports are PHP's own code under `licenses/php/LICENSE`. The audit requires the notice exactly when `security_backports` is not `null`. The app ignores these keys.
+- **Not yet:** a patched OpenSSL 1.1.1 for 8.0's legacy stack, and macOS or Windows releases.
 
 ## Out-of-tree extensions
 
@@ -75,11 +98,14 @@ ext/<name>.so            shared extensions, in one flat folder
 lib/<soname>             bundled libraries, under their soname, no symlinks
 etc/php.ini-development  etc/php.ini-production  etc/ssl/cert.pem
 licenses/<component>/    the licence and notice of PHP and of each library;
-                         licenses/php/ also holds README.REDIST.BINS
+                         licenses/php/ also holds README.REDIST.BINS, and
+                         licenses/php-security-backports/NOTICE an
+                         end-of-life line's backport source
 ck-runtime.json          version, line, build, OS, CPU, thread safety,
-                         module API, extension classes, each library's version
-                         and SHA256, each out-of-tree extension's source,
-                         baseline, toolchain, runner image
+                         module API, security end date, patches and their
+                         source, regenerating tools, extension classes, each
+                         library's version and SHA256, each out-of-tree
+                         extension's source, baseline, toolchain, runner image
 ```
 
 - **Version:** `<php version>-<build>`, where `build` is the line's string in `catalog/php-lines.json`: `ck<N>` (`8.5.12-ck1`) or a date and a number, `YYYYMMDD-NN` (UTC; `8.5.13-20261228-01`). A rebuild of the same PHP takes a new dated build. A version folder is never overwritten.
@@ -120,7 +146,7 @@ Every other string under `/opt` fails, as do home, temporary, `/usr/local` and `
   - **`tool`, `deps`, `php` and `contract`** build `ck-release`, the library stacks, PHP, and the contract install.
   - **`payload`** merges the `php-*` artifacts into one flat folder, runs `release-set.sh` and `ck-release payload build` (sequence 1, 90 days). A publishable run replays its planned `lines` and `oses` with `--scope`; a test run uses the full `push` policy with `--allow-partial`. `release-set.sh` derives expected tags and platforms from `plan-matrix.sh` in both cases. It uploads the `release-set` and `catalog-payload-candidate` artifacts.
 - **Clean mode.** A dispatch with `clean=true` is the only run that can feed publishing (D25):
-  - It needs every active platform (`catalog/platforms.json`, D37; Linux today) for every selected line, uses no OS outside the switch, and all selected lines must share the requested OS scope. Any publishable line can be selected; the candidate is `lines='8.5'`, `oses='linux'` (the first signing candidate was built for `linux macos`). PHP 7.4 stays in smoke coverage only; unverified EOL builds cannot be clean candidates.
+  - It needs every active platform (`catalog/platforms.json`, D37; Linux today) for every selected line, uses no OS outside the switch, and all selected lines must share the requested OS scope. Any publishable line can be selected; the candidate is `lines='8.5'`, `oses='linux'` (the first signing candidate was built for `linux macos`). PHP 7.4 stays in smoke coverage only. An end-of-life line whose manifest names a security branch builds, clean or not, only with its `php-patches` pin and patch.
   - It restores and saves no `actions/cache` and no `rust-cache` in any job.
   - It records `clean: true`, the normalized `lines` and `oses`, and `publishable: true` in `build-info`.
   - It runs in a concurrency group of its own and is never cancelled.
@@ -139,33 +165,37 @@ The owner's steps around these workflows are in `catalog/README.md`.
 - **Release set and payload:** Done for mixed Unix lines and the Windows ZIP substrate: `release-set.sh` takes expected tags and platforms from `plan-matrix.sh`, either the all-publishable `release` plan or the clean dispatch's recorded `--scope`, and compares the entire set (missing and extra versions). It accepts `.tar.gz` on Unix and `.zip` on Windows. `ck-release payload build` and `assets verify` use each descriptor's format and keep the descriptor, size, hash and SHA256SUMS checks. A new OS still needs a planner platform entry and its own build path.
 - **Publish:** The publish workflow carries the checked set's tags and scope through preparation, approval and upload; the tags come from the scoped release set and are checked against that same scoped planner result. It still attests only `*.tar.gz`; generalize that line and add a Windows install/CLI/FastCGI contract before publishing Windows. Recompute expectations from the candidate commit and keep the clean-run, immutable-tag, owner-approval and post-upload gates. Do not change an existing release to add a platform; use a new build.
 - **Catalog smoke:** Check actual catalog entries against the release-specific expected platforms, not the latest build matrix applied retroactively to older immutable releases. Replace the Windows fetch-only fallback with an install and CLI/FastCGI smoke once a signed release actually includes Windows. Keep catalog signing offline.
-- **New PHP lines:** Recheck upstream security support immediately before publication. PHP 8.2's support ends 2026-12-31; EOL 7.4/8.0/8.1 stay blocked unless a pinned, redistributable patch stream is proven. The first signed catalog is the Unix-only 8.5 set from a clean `lines='8.5'`, `oses='linux macos'` dispatch; 8.2/8.3/8.4 remain publishable for later scoped catalogs.
+- **New PHP lines:** Before publication, recheck the line's `security_until` and, for an end-of-life line, refresh its backports (`refresh-pins.sh php-patches <line>`). 8.0 to 8.4 and 8.5's refresh are released together with the next app release (owner, 2026-12-28). 7.4 stays CI-only.
 
 ## Self-tests
 
 They run in the PHP build's `lint` job and in `/verify`, with no network:
 
-| Script                            | Tests                                                                                                                                                      |
-| --------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `tests/version-selftest.sh`       | The release-version helper (`lib/version.sh`) against the shared fixture, and no copy of its patterns elsewhere in `build/` or the workflows               |
-| `tests/fetch-selftest.sh`         | `lib/fetch.sh` and the pin refresh checks, with a stub `curl` and `ck-release`                                                                             |
-| `tests/audit-selftest.sh`         | The audit's string rules (`ck_audit_strings`, `ck_audit_null_dir`) on synthetic object files                                                               |
-| `tests/release-check-selftest.sh` | Run, scope and release-set checks, plus draft ID handling, asset verification and failure reporting through a fake GitHub API                              |
-| `tests/plan-matrix-selftest.sh`   | Matrix selection, normalized scope and publishable output, stacks, release versions, static platform allow-list and refusal of incomplete clean candidates |
+| Script                            | Tests                                                                                                                                                                                                                                                                                                  |
+| --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `tests/version-selftest.sh`       | The release-version helper (`lib/version.sh`) against the shared fixture, and no copy of its patterns elsewhere in `build/` or the workflows                                                                                                                                                           |
+| `tests/fetch-selftest.sh`         | `lib/fetch.sh`, the pin refresh checks, and `php.sh`'s patch steps (patch paths, the generators they need, the pin-patch pairing for `0000` and `0001-<id>`, the generator and version checks), the `php-backport` refresh and its effect on `php-patches`, with a stub `curl`, `git` and `ck-release` |
+| `tests/audit-selftest.sh`         | The audit's string rules (`ck_audit_strings`, `ck_audit_null_dir`) on synthetic object files, and the backports notice (`ck_audit_backports`)                                                                                                                                                          |
+| `tests/release-check-selftest.sh` | Run, scope and release-set checks, plus draft ID handling, asset verification and failure reporting through a fake GitHub API                                                                                                                                                                          |
+| `tests/plan-matrix-selftest.sh`   | Matrix selection, normalized scope and publishable output, stacks (8.0 on `legacy`), release versions, static platform allow-list and refusal of incomplete clean candidates; a line with no pin yet gets a synthetic one in its copies                                                                |
 
 ## Frozen interfaces
 
 ### Tracked files
 
-- **`catalog/sources.lock.json`:** `{"schema": 1, "entries": [...]}`. Each entry is `{name, version, url, sha256, size, license, signature}`, in that key order. Only `ck-release lock set` writes it, and `ck-release` refuses a file that is not byte for byte its canonical form (entries sorted by name, then version; two-space JSON; one trailing newline). Prettier ignores it.
+- **`catalog/sources.lock.json`:** `{"schema": 1, "entries": [...]}`. Each entry is `{name, version, url, sha256, size, license, signature}`, in that key order. Only `ck-release lock set` and `lock remove` write it, and `ck-release` refuses a file that is not byte for byte its canonical form (entries sorted by name, then version; two-space JSON; one trailing newline). Prettier ignores it.
   - `name`: `[a-z0-9][a-z0-9-]{0,31}`. The PHP source is `php`.
   - `version`: `ck-core`'s runtime version rule. A `php` version is `X.Y.Z`, and its line `X.Y` must be in `php-lines.json`, with at most one pin per line.
   - `url`: HTTPS, written in normal form, with no user, port, query or fragment. Its host is exactly one of `ck_release::lock::APPROVED_HOSTS`: `www.php.net`, `github.com`, `download.gnome.org`, `www.sqlite.org`, `curl.se`, `downloads.php.net`, `git.almalinux.org`, `repo.almalinux.org`, `security.ubuntu.com`, `archive.ubuntu.com`, `nginx.org`, `cdn.mysql.com`, `dev.mysql.com`, `repo.mysql.com`, `deb.debian.org` or `files.phpmyadmin.net`. Every host after `curl.se` is a build-only source for the build and the pin refresh; the app never downloads runtime assets from them. Its last segment is a safe file name: `[A-Za-z0-9][A-Za-z0-9._+-]*`, at most 128 bytes, no `..`.
   - `sha256`: 64 lower-case hex characters. `size`: 1 byte to 2 GiB.
   - `license`: SPDX, 1 to 128 bytes, no control characters.
   - `signature`: what the pin refresh checked upstream besides the hash: `gpg`, `minisig`, `sha256-file` or `none`.
+  - `patch_sha256`: on a `php-patches` pin, and only there, where it is required: 64 lower-case hex characters, the SHA256 of the line's `0000-security.patch`. `lock set --patch-sha256` writes it.
+  - A `php-backport` pin's version is `<X.Y.Z>+<id>`, the line's `php` version and a lower-case `cve-YYYY-NNNN` or `ghsa-xxxx-xxxx-xxxx`, at most one per line and id; its URL is `https://git.almalinux.org/rpms/php/raw/commit/<40 lower-case hex>/SOURCES/<file>.patch`; its `sha256` and `size` are the patch file's own. While a line has one, its `php` pin cannot move to another version. `lock remove <name> <version>` takes a pin out, and fails when it is not there.
   - No two entries share a name and version (versions compare ignoring case). Unknown fields are refused.
-- **`catalog/php-lines.json`:** hand-edited, holds no pins. `{"schema": 1, "stacks": {<stack>: {<library>: <series>}}, "lines": [...]}`. Each line is `{line, stack, platforms, ci_only, build, license, extensions: {builtin, default, optional}}`.
+- **`catalog/php-lines.json`:** hand-edited, holds no pins. `{"schema": 1, "stacks": {<stack>: {<library>: <series>}}, "lines": [...]}`. Each line is `{line, stack, platforms, ci_only, build, license, security_until, patches?, extensions: {builtin, default, optional}}`.
+  - `security_until` is the last day of php.net's security support, `YYYY-MM-DD`. Past it, a line that is not CI-only needs `patches` before a release; `lock check` only warns.
+  - `patches`, when present, is `{"source": "remi-php-src-security", "branch": "PHP-<line>-security-backports" | null}`: where the line's backports come from. A `php-patches` pin is allowed only for a line with a branch, and such a line needs one to build. The commit is only in the pin.
   - `platforms` is the nonempty list of unique `<os>-<arch>` IDs eligible for that line, chosen from the planner's allow-list. `ci_only: true` allows test builds but not clean candidates.
   - `build` is a string, `ck<N>` or `YYYYMMDD-NN` (such as `"20261228-01"`). For a new dated build, take the date part of what `ck-release version next php <line>` prints. `license` is the catalog licence, PHP's own (`PHP-3.01`); library licences ship inside the archive.
   - Extension names are lower case, as configure and the `.so` files spell them. `builtin` is compiled in, `default` is shared and on, `optional` is shared and off. A name is in one class only.
@@ -263,16 +293,25 @@ done <<<"$pins"
 `key<TAB>value` lines in this order. List values are separated by single spaces and may be empty. Read it the same way: capture it, then loop over `<<<"$info"` with `IFS=$'\t' read -r key value`.
 
 ```text
-line      8.5
-php       8.5.12
-version   8.5.12-ck1
-build     ck1
-stack     current
-license   PHP-3.01
-builtin   bcmath calendar core ...
-default   curl exif fileinfo ...
-optional  ftp shmop soap ...
+line              8.1
+php               8.1.34
+version           8.1.34-20261228-01
+build             20261228-01
+stack             current
+license           PHP-3.01
+builtin           bcmath calendar core ...
+default           curl exif fileinfo ...
+optional          ftp shmop soap ...
+security_until    2025-12-31
+patch_source      remi-php-src-security
+backports_repo    https://github.com/remicollet/php-src-security
+backports_branch  PHP-8.1-security-backports
+backports_commit  <the php-patches pin's 40-hex commit>
+security_patch_sha256  <the pin's 64-hex SHA256 of 0000-security.patch>
+backport          cve-2026-129474 <the php-backport pin's 64-hex SHA256>
 ```
+
+`patch_source`, `backports_repo`, `backports_branch`, `backports_commit` and `security_patch_sha256` read `none` for a line that has no patch source, branch or pin. `backport` repeats once per `php-backport` pin of the line, sorted by id, and is absent when there is none. `lock line <line> --without-patches-pin` (for `refresh-pins.sh php-backport` only) also prints a line that names a branch but has no `php-patches` pin yet, with `none` for its commit and patch SHA256; the build never passes it.
 
 ### Descriptor
 
@@ -340,6 +379,16 @@ Sourcing also defines the read-only `CK_BUILD_ROOT` and `CK_REPO_ROOT`. It creat
 | `ck_fetch <name> <version> <url> <sha256> <size> <file>` | Ensures `<cache>/<name>-<version>/<file>` exists and is verified (size, then SHA256), then prints its path. A mismatch deletes the file and fails, and it never downloads again silently. |
 | `ck_unpack <archive> <dest>`                             | Unpacks a tarball into a new `dest`. It refuses absolute paths, `..`, more than one top-level entry, special files, and links that leave the tree.                                        |
 | `ck_fetch_unpack <name> <parent>`                        | Runs `ck_pin`, then `ck_fetch`, then `ck_unpack` into `<parent>/<name>-<version>/`                                                                                                        |
+
+### `lib/patches.sh`
+
+The patch rules the build (`php.sh`) and the pin refresh share. Source it after `lib/fetch.sh`.
+
+| Function                                                          | Does                                                                                                                                        |
+| ----------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ck_php_patch_paths <patch>`                                      | Prints the paths a unified diff's headers name, sorted; dies on a hunk it cannot read                                                       |
+| `ck_php_security_patch_check <dir> <commit\|none> <sha256\|none>` | Dies unless `0000-security.patch` is there exactly when the `php-patches` pin is, with the pin's SHA256                                     |
+| `ck_php_backports_check <dir> <pins>`                             | Dies unless the `0001-*.patch` files are exactly the `php-backport` pins (`<id> <sha256>` lines), each a regular file with the pin's SHA256 |
 
 ### Platform and library recipes
 

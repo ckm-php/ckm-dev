@@ -10,7 +10,7 @@
 //!   or as the `autostart` folder is refused. A debug build in the
 //!   standard profile refuses to write or remove, so a development build
 //!   never registers itself or removes the installed app's entry.
-//! - **macOS and Windows** answer "Linux only this round" (D26).
+//! - **macOS and Windows** are not supported yet (D26) and answer so.
 
 use std::path::Path;
 
@@ -318,7 +318,7 @@ mod imp {
     }
 
     fn linux_only() -> Error {
-        Error::Internal("start at login is Linux only this round".to_owned())
+        Error::Internal("start at login is not supported on this OS yet (D26)".to_owned())
     }
 }
 

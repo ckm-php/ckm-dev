@@ -28,7 +28,7 @@ import { applyTheme } from '../state/theme';
 import { useLogFollow } from '../state/useLogFollow';
 import type { StatusState } from '../state/useStatus';
 import { RepairCard } from './RepairCard';
-import { ShimsSwitch } from './ShimsSwitch';
+import { TerminalCommandsSwitch } from './TerminalCommandsSwitch';
 
 export interface SettingsPageProps {
   bridge: Bridge;
@@ -67,7 +67,7 @@ function portLine(port: PortInfo): string {
 
 /**
  * General (start at login, bring services back at login, close to tray and the theme), the command
- * line (terminal, `php` and `composer`), the ports,
+ * line (terminal and the commands by their own names), the ports,
  * the data folder, the engine with its log, and the hosts file and local CA (System integration).
  */
 export function SettingsPage({ bridge, status, run, busy }: SettingsPageProps) {
@@ -100,7 +100,7 @@ export function SettingsPage({ bridge, status, run, busy }: SettingsPageProps) {
     };
   }, [bridge]);
 
-  // The command line settings exist where start at login does (Linux only this round).
+  // The command line settings exist where start at login does (Linux only so far, D26).
   const commandLine = info?.start_at_login_supported ?? false;
   useEffect(() => {
     if (!commandLine) return;
@@ -237,7 +237,7 @@ export function SettingsPage({ bridge, status, run, busy }: SettingsPageProps) {
                 ))}
               </select>
             </label>
-            <ShimsSwitch bridge={bridge} />
+            <TerminalCommandsSwitch bridge={bridge} />
           </div>
         </Card>
       )}

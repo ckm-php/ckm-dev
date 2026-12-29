@@ -74,11 +74,11 @@ jobs:
       - name: Install JS dependencies
         run: pnpm install --frozen-lockfile
 
-      # beforeBundleCommand collects the notices and builds /usr/bin/ck.
+      # beforeBundleCommand collects the notices of the one shipped program.
       - name: Build the deb
         run: pnpm tauri build --bundles deb
 
-      # The packaging contract: identity, pinned Depends, both programs, the
+      # The packaging contract: identity, pinned Depends, the one program, the
       # maintainer scripts, the notices, and the never-ship rule for
       # ck-test-service. Fails the workflow on any drift.
       - name: Check the deb
@@ -149,7 +149,7 @@ jobs:
       # supervisor the test starts, so "it exited" is not hidden by a zombie.
       # SYS_PTRACE gives root what it has on a real machine: reading another
       # user's /proc/<pid>/exe, which the removal's supervisor match needs.
-      - name: Container part (install, ck, supervisor, CA, remove, purge)
+      - name: Container part (install, supervisor, CA, remove, purge, upgrade)
         run: |
           docker run --rm --init --cap-add SYS_PTRACE -e GITHUB_ACTIONS \
             -v "$GITHUB_WORKSPACE:/mnt/src:ro" -v "$RUNNER_TEMP/deb:/mnt/deb:ro" \

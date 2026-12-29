@@ -1,14 +1,15 @@
 //! The CK Dev desktop app: a Tauri shell around the React UI, and the
-//! bridge from the UI to the same supervisor and runtimes the `ck` CLI
-//! drives (D19, D20). Every command here forwards to `ck-core`; the app
-//! adds no control path of its own.
+//! bridge from the UI to the supervisor and runtimes of `ck-core` (D19,
+//! D20), which the development CLI drives too. Every command here forwards
+//! to `ck-core`; the app adds no control path of its own. The package ships
+//! this program alone (D48).
 //!
 //! The app binary is also the supervisor's host: `client::ensure` spawns
 //! `current_exe()` with the CLI's hidden `supervisor run --detached`
 //! arguments, and [`run`] answers that launch by running the supervisor
 //! instead of the window. One binary, both halves (D19).
 //!
-//! The window never names the supervisor (round 25, D32): it is "the CK Dev
+//! The window never names the supervisor (D32): it is "the CK Dev
 //! engine". Opening the app starts it and brings back the services the user
 //! last left running ([`engine_boot`]); Start all / Stop all replace the
 //! supervisor's own start and stop, and quitting the app stops nothing.
@@ -24,7 +25,7 @@ mod update;
 
 use std::future::Future;
 use std::path::Path;
-// The hidden Linux helpers' argument types (round 23).
+// The hidden Linux helpers' argument types.
 #[cfg(target_os = "linux")]
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -49,7 +50,7 @@ use serde::Serialize;
 use tauri::Manager;
 use tauri_plugin_opener::OpenerExt;
 
-/// The engine's one gate (round 25): every command that starts, stops or
+/// The engine's one gate: every command that starts, stops or
 /// restarts the engine or changes what it runs holds it, so two of them
 /// never interleave — the boot, Start all and Stop all, a service's start
 /// and stop, Apply & restart, the runtime actions, the site setup and the
@@ -536,7 +537,7 @@ async fn runtime_install(
     let _gate = engine.gate.lock().await;
     let paths = current_paths()?;
     let task_name = name.clone();
-    let (version, outcome) = run_engine(move || async move {
+    let installed = run_engine(move || async move {
         let trust = Trust::release()?;
         let transport = HttpTransport::new(&TransportPolicy::current(paths.profile));
         let service = RuntimeService::new(&paths, &trust, &transport, catalog_url()?)?;
@@ -556,7 +557,9 @@ async fn runtime_install(
             format!("{task_name} {version} is installed")
         })
     })
-    .await?;
+    .await;
+    terminal_commands_follow("after the install").await;
+    let (version, outcome) = installed?;
     Ok(install_result(&name, &version, &outcome))
 }
 
@@ -638,7 +641,7 @@ async fn runtime_uninstall(
     let _gate = engine.gate.lock().await;
     let paths = current_paths()?;
     let (task_name, task_version) = (name.clone(), version.clone());
-    run_engine(move || async move {
+    let removed = run_engine(move || async move {
         let stop = runtime::has_version_slots(&task_name);
         let work = || runtime::uninstall(&paths, &task_name, &task_version);
         let outcome = maintain(&paths, stop, work).await?;
@@ -646,12 +649,32 @@ async fn runtime_uninstall(
             format!("{task_name} {task_version} is removed")
         })
     })
-    .await?;
+    .await;
+    terminal_commands_follow("after the uninstall").await;
+    removed?;
     Ok(RuntimeChange {
         name,
         version,
         outcome: "uninstalled",
     })
+}
+
+/// After a runtime install or uninstall, whatever its result (a failed step
+/// may still have changed what is installed): the terminal commands' stubs
+/// in `~/.local/bin` follow what is installed now (D47). Logged, never the
+/// change's failure.
+async fn terminal_commands_follow(when: &'static str) {
+    let followed = run_blocking(move || {
+        settings::reconcile_terminal_commands(&Paths::current()?, when);
+        Ok(())
+    })
+    .await;
+    if let Err(error) = followed {
+        eprintln!(
+            "ck-desktop: the terminal commands were not updated {when}: {}",
+            error.message
+        );
+    }
 }
 
 /// Runs a runtime change inside `restart::around` when it changes what the
@@ -1263,7 +1286,7 @@ struct SetupInfo {
     failed: Vec<ck_core::trust::StoreFailure>,
 }
 
-/// The site setup, the Add-site flow's one elevated step (round 25, D32):
+/// The site setup, the Add-site flow's one elevated step (D32):
 /// the hosts block and, while a site serves HTTPS, the CA, behind at most
 /// one prompt. `ck_core::setup::plan` decides which.
 ///
@@ -1439,7 +1462,7 @@ struct TrustSyncInfo {
 #[tauri::command]
 fn trust_status() -> Result<SyncInfo, ErrorBody> {
     Err(body(&Error::Internal(
-        "the trust stores are Linux only this round (D26)".to_owned(),
+        "the trust stores are not supported on this OS yet (D26)".to_owned(),
     )))
 }
 
@@ -1464,8 +1487,7 @@ async fn trust_remove(engine: tauri::State<'_, Engine>) -> Result<TrustSyncInfo,
 // The hosts and trust commands above are Linux only (D26), but they exist on
 // every platform: one unconditional `generate_handler` list names them,
 // and a window opened on another OS answers "Linux only" instead of
-// failing to compile. The deb — the only package this round ships — is
-// Linux.
+// failing to compile. The deb, the only package so far, is Linux.
 #[cfg(not(target_os = "linux"))]
 macro_rules! linux_only {
     ($name:ident, $doc:expr) => {
@@ -1473,7 +1495,7 @@ macro_rules! linux_only {
         #[tauri::command]
         fn $name() -> Result<SyncInfo, ErrorBody> {
             Err(body(&Error::Internal(
-                "the sync paths are Linux only this round (D26)".to_owned(),
+                "the sync paths are not supported on this OS yet (D26)".to_owned(),
             )))
         }
     };
@@ -1490,21 +1512,21 @@ linux_only!(
     "Takes the profile's CA back out of the system store."
 );
 
-/// The round-25 commands that are Linux only (D26): the same "Linux only"
+/// The commands that are Linux only (D26): the same "Linux only"
 /// answer on another OS, so the one `generate_handler` list compiles
 /// everywhere.
 #[cfg(not(target_os = "linux"))]
-fn linux_only_this_round(what: &str) -> ErrorBody {
+fn not_on_this_os(what: &str) -> ErrorBody {
     body(&Error::Internal(format!(
-        "{what} is Linux only this round (D26)"
+        "{what} is not supported on this OS yet (D26)"
     )))
 }
 
-/// The site setup (hosts block and CA) is Linux only this round.
+/// The site setup (hosts block and CA) is Linux only.
 #[cfg(not(target_os = "linux"))]
 #[tauri::command]
 fn system_setup() -> Result<(), ErrorBody> {
-    Err(linux_only_this_round("the site setup"))
+    Err(not_on_this_os("the site setup"))
 }
 
 /// Runs blocking `work` on the blocking executor, mapping both the join
@@ -1526,7 +1548,7 @@ async fn run_blocking<T: Send + 'static>(
 /// (downloads, file trees, the elevation prompt) — on the blocking
 /// executor, driven there by the app's runtime. A blocking-pool thread is
 /// not an async context, so `block_on` is allowed on it (tokio's
-/// `Handle::block_on` contract; checked with IPC and timers in round 25),
+/// `Handle::block_on` contract; checked with IPC and timers),
 /// and the async workers that serve `status` never block.
 async fn run_engine<T, F, Fut>(work: F) -> Result<T, ErrorBody>
 where
@@ -1612,7 +1634,7 @@ fn hosts_apply_args(
     }
 }
 
-/// The elevated half of a hosts sync, before any GTK code (round 23). The
+/// The elevated half of a hosts sync, before any GTK code. The
 /// helper validates the rendered block against the user's site store and
 /// merges it into `/etc/hosts`; nothing here elevates, the sync that
 /// launched this did.
@@ -1621,11 +1643,11 @@ fn run_hosts_apply(rendered: &Path, sites: &Path) -> Result<(), Error> {
     let hosts = Path::new(ck_core::hosts::HOSTS_FILE);
     match ck_core::hosts::apply(rendered, sites, hosts)? {
         ck_core::hosts::ApplySummary::Applied => {
-            eprintln!("ck hosts: the block is in place");
+            eprintln!("hosts-apply: the block is in place");
             Ok(())
         }
         ck_core::hosts::ApplySummary::AlreadyCurrent => {
-            eprintln!("ck hosts: the file already holds the block");
+            eprintln!("hosts-apply: the file already holds the block");
             Ok(())
         }
     }
@@ -1654,7 +1676,7 @@ fn run_trust_apply(ca: &Path) -> Result<(), Error> {
     let bytes = ck_core::hosts::read_helper_input(ca)?;
     ck_certs::validate_ca_bytes(&bytes, ca)?;
     ck_core::trust::install(&bytes)?;
-    eprintln!("ck trust: the CA is installed");
+    eprintln!("trust-apply: the CA is installed");
     Ok(())
 }
 
@@ -1663,11 +1685,11 @@ fn run_trust_apply(ca: &Path) -> Result<(), Error> {
 #[cfg(target_os = "linux")]
 fn run_trust_remove() -> Result<(), Error> {
     ck_core::trust::remove()?;
-    eprintln!("ck trust: the CA is removed");
+    eprintln!("trust-remove: the CA is removed");
     Ok(())
 }
 
-/// The elevated half of the site setup (round 25, D32), before any GTK
+/// The elevated half of the site setup (D32), before any GTK
 /// code: `ck_core::setup` reads the rendered block, the site store, the CA
 /// and the hosts file once each, validates all of them, and only then
 /// writes the hosts file and installs those same CA bytes. Nothing here
@@ -1678,10 +1700,10 @@ fn run_setup_apply(args: &ck_core::setup::SetupArgs) -> Result<(), Error> {
     let prepared = ck_core::setup::prepare(args, hosts, &ck_certs::validate_ca_bytes)?;
     match ck_core::setup::commit(prepared, hosts)? {
         ck_core::hosts::ApplySummary::Applied => {
-            eprintln!("ck setup: the hosts block is in place and the CA is installed");
+            eprintln!("setup-apply: the hosts block is in place and the CA is installed");
         }
         ck_core::hosts::ApplySummary::AlreadyCurrent => {
-            eprintln!("ck setup: the hosts file already holds the block; the CA is installed");
+            eprintln!("setup-apply: the hosts file already holds the block; the CA is installed");
         }
     }
     Ok(())
@@ -1697,20 +1719,20 @@ fn run_app_update_apply() -> i32 {
     let parsed = match ck_core::app_update::parse_apply_args(&args) {
         Ok(parsed) => parsed,
         Err(error) => {
-            eprintln!("ck app-update-apply: {error}");
+            eprintln!("app-update-apply: {error}");
             return 2;
         }
     };
     match ck_core::app_update::apply(&parsed) {
         Ok(installed) => {
             eprintln!(
-                "ck app-update-apply: CK Dev {} replaced {}",
+                "app-update-apply: CK Dev {} replaced {}",
                 installed.version, installed.from
             );
             0
         }
         Err(error) => {
-            eprintln!("ck app-update-apply: {error}");
+            eprintln!("app-update-apply: {error}");
             1
         }
     }
@@ -1798,7 +1820,7 @@ pub fn run() -> tauri::Result<()> {
     }
     if is_supervisor_launch() {
         if let Err(error) = run_supervisor() {
-            eprintln!("ck supervisor: {error}");
+            eprintln!("supervisor: {error}");
             std::process::exit(1);
         }
         return Ok(());
@@ -1813,13 +1835,13 @@ pub fn run() -> tauri::Result<()> {
         match hosts_apply_args(std::env::args_os().skip(2)) {
             Some((rendered, sites)) => {
                 if let Err(error) = run_hosts_apply(&rendered, &sites) {
-                    eprintln!("ck hosts-apply: {error}");
+                    eprintln!("hosts-apply: {error}");
                     std::process::exit(1);
                 }
             }
             None => {
                 eprintln!(
-                    "ck hosts-apply: the arguments must be --rendered <absolute path> --sites <absolute path>"
+                    "hosts-apply: the arguments must be --rendered <absolute path> --sites <absolute path>"
                 );
                 std::process::exit(2);
             }
@@ -1832,11 +1854,11 @@ pub fn run() -> tauri::Result<()> {
         .is_some_and(|arg| arg.to_str() == Some("trust-apply"))
     {
         let Some(ca) = trust_apply_arg(std::env::args_os().skip(2)) else {
-            eprintln!("ck trust-apply: the argument must be --ca <absolute path>");
+            eprintln!("trust-apply: the argument must be --ca <absolute path>");
             std::process::exit(2);
         };
         if let Err(error) = run_trust_apply(&ca) {
-            eprintln!("ck trust-apply: {error}");
+            eprintln!("trust-apply: {error}");
             std::process::exit(1);
         }
         return Ok(());
@@ -1847,7 +1869,7 @@ pub fn run() -> tauri::Result<()> {
         .is_some_and(|arg| arg.to_str() == Some("trust-remove"))
     {
         if let Err(error) = run_trust_remove() {
-            eprintln!("ck trust-remove: {error}");
+            eprintln!("trust-remove: {error}");
             std::process::exit(1);
         }
         return Ok(());
@@ -1863,12 +1885,12 @@ pub fn run() -> tauri::Result<()> {
         let parsed = match ck_core::setup::parse_args(&args) {
             Ok(parsed) => parsed,
             Err(error) => {
-                eprintln!("ck setup-apply: {error}");
+                eprintln!("setup-apply: {error}");
                 std::process::exit(2);
             }
         };
         if let Err(error) = run_setup_apply(&parsed) {
-            eprintln!("ck setup-apply: {error}");
+            eprintln!("setup-apply: {error}");
             std::process::exit(1);
         }
         return Ok(());
@@ -1935,9 +1957,8 @@ pub fn run() -> tauri::Result<()> {
             runtime_settings::config_view,
             settings::settings_get,
             settings::settings_set,
-            settings::shims_status,
-            settings::shims_enable,
-            settings::shims_disable,
+            settings::terminal_commands_status,
+            settings::terminal_commands_set,
             settings::autostart_set,
             settings::ports_check,
             settings::data_open_folder,
@@ -1993,6 +2014,17 @@ pub fn run() -> tauri::Result<()> {
             // catalog refresh, off the async workers: it waits on the network.
             let notice_handle = app.handle().clone();
             tauri::async_runtime::spawn_blocking(move || update::check_at_start(&notice_handle));
+            // The terminal commands follow what is installed and the switch
+            // (D47), off the main thread; a failure is logged and never
+            // holds up the window or the engine.
+            tauri::async_runtime::spawn_blocking(|| match Paths::current() {
+                Ok(paths) => settings::reconcile_terminal_commands(&paths, "at launch"),
+                Err(error) => {
+                    eprintln!(
+                        "ck-desktop: the terminal commands were not updated at launch: {error}"
+                    );
+                }
+            });
             // The boot takes the gate here, before the window can send a
             // command, and holds it until it is done; the window itself is
             // never blocked.

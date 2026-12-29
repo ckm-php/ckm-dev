@@ -1,17 +1,17 @@
 import { useCallback, useEffect, useState } from 'react';
-import type { Bridge, ShimsStatus } from '../bridge';
+import type { Bridge, TerminalCommandsStatus } from '../bridge';
 import { ErrorBanner, Switch, useToast } from '../components';
 import { mapError, type MappedError } from '../state/errorMap';
-import { shimsView } from '../state/shimsView';
+import { terminalCommandsView } from '../state/terminalCommandsView';
 
-/** The opt-in `php` and `composer` commands, with what was left alone or stands in their way. */
-export function ShimsSwitch({ bridge }: { bridge: Bridge }) {
+/** The tools by their own names, with what was left alone or stands in their way. */
+export function TerminalCommandsSwitch({ bridge }: { bridge: Bridge }) {
   const toast = useToast();
-  const [status, setStatus] = useState<ShimsStatus | null>(null);
+  const [status, setStatus] = useState<TerminalCommandsStatus | null>(null);
   const [error, setError] = useState<MappedError | null>(null);
   const [busy, setBusy] = useState(false);
 
-  const read = useCallback(() => bridge.shimsStatus().then(setStatus), [bridge]);
+  const read = useCallback(() => bridge.terminalCommandsStatus().then(setStatus), [bridge]);
 
   useEffect(() => {
     read().catch((reason: unknown) => setError(mapError(reason)));
@@ -19,24 +19,25 @@ export function ShimsSwitch({ bridge }: { bridge: Bridge }) {
 
   const change = (on: boolean) => {
     setBusy(true);
-    (on ? bridge.shimsEnable() : bridge.shimsDisable())
+    bridge
+      .terminalCommandsSet(on)
       .then(setStatus, (reason: unknown) => {
         toast.show({ kind: 'danger', text: mapError(reason).text });
-        // One command may be written before the other fails.
+        // The switch may be stored, and some commands written, before one fails.
         return read();
       })
       .catch((reason: unknown) => setError(mapError(reason)))
       .finally(() => setBusy(false));
   };
 
-  const view = status ? shimsView(status) : null;
+  const view = status ? terminalCommandsView(status) : null;
 
   return (
     <div>
       {error && <ErrorBanner error={error} onDismiss={() => setError(null)} />}
       <Switch
-        label="php and composer commands"
-        description="Adds php and composer to ~/.local/bin. They use the site's PHP version, or the newest installed."
+        label="Terminal commands"
+        description="php, composer, mysql and the other tools work by name in any terminal, on each site's PHP version."
         checked={view?.on ?? false}
         disabled={!view || busy}
         onChange={change}

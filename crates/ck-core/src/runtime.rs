@@ -7,7 +7,7 @@
 //! any catalog request, so installed runtimes keep working when the catalog is
 //! expired or no longer lists them.
 //!
-//! **One version per slot (round 25, D32 draft).** A slot is Nginx, MySQL,
+//! **One version per slot (D32).** A slot is Nginx, MySQL,
 //! Valkey, Mailpit, phpMyAdmin or one PHP line. On Linux and macOS a slot holds one version: a second
 //! install is refused ("update it instead"), and an update replaces the old
 //! version in two steps around a check the caller runs:
@@ -29,7 +29,7 @@
 //! to it, and [`prune_extras`] then removes only versions older than the
 //! selection, never a newer one. PHP
 //! patches already on disk are left for the user. Windows has no slots
-//! this round (D26): installs there are not refused and the launch rule
+//! yet (D26): installs there are not refused and the launch rule
 //! does nothing.
 //!
 //! **Tools (`TOOLS`: Composer)** have no slot and no service. Installing
@@ -49,6 +49,7 @@ use crate::catalog::{self, Catalog};
 use crate::config;
 use crate::download::transport::Transport;
 use crate::install::{self, InstallOutcome, InstalledRuntime};
+use crate::launchers;
 use crate::layout;
 use crate::paths::Paths;
 use crate::service::spec::ServiceId;
@@ -168,7 +169,10 @@ impl<'a> RuntimeService<'a> {
     {
         let name = RuntimeName::new(name)?;
         let version = RuntimeVersion::new(version)?;
-        self.install_checked(&name, &version, None, clock)
+        refreshed(
+            self.paths,
+            self.install_checked(&name, &version, None, clock),
+        )
     }
 
     /// Installs the newest version of a single slot (`SINGLE_SLOTS`) or a
@@ -186,14 +190,17 @@ impl<'a> RuntimeService<'a> {
         let name = RuntimeName::new(name)?;
         if !SINGLE_SLOTS.contains(&name.as_str()) && !is_tool(name.as_str()) {
             return Err(Error::Internal(format!(
-                "{name} needs a version; name one, as in `ck install {name} <version>`"
+                "{name} needs a version; choose one of the catalog's {name} versions"
             )));
         }
         let catalog = self.refresh(&clock)?;
         let version = catalog::listing::newest(&catalog, &name).ok_or_else(|| {
             Error::Internal(format!("the catalog offers no {name} for this computer"))
         })?;
-        let outcome = self.install_checked(&name, &version, Some(catalog), clock)?;
+        let outcome = refreshed(
+            self.paths,
+            self.install_checked(&name, &version, Some(catalog), clock),
+        )?;
         Ok((version, outcome))
     }
 
@@ -225,7 +232,7 @@ impl<'a> RuntimeService<'a> {
         self.install_version(name, version, catalog, clock)
     }
 
-    /// The round-24 update, now only for the install tests' fixtures: the
+    /// An update only for the install tests' fixtures: the
     /// window and the CLI update through `service::restart::update_in_place`.
     /// [`Self::begin_update`] without the check, so the old version stays on
     /// disk beside the new selection and no marker is left.
@@ -267,7 +274,7 @@ impl<'a> RuntimeService<'a> {
         let install = |name: &RuntimeName, version: &RuntimeVersion| {
             self.install_version(name, version, None, &clock).map(drop)
         };
-        begin(self.paths, name, version, Some(&install))
+        refreshed(self.paths, begin(self.paths, name, version, Some(&install)))
     }
 
     fn refresh<F>(&self, clock: &F) -> Result<Catalog>
@@ -333,16 +340,7 @@ impl<'a> RuntimeService<'a> {
         })?;
         self.install_version(&name, &newest, Some(catalog), clock)?;
         let kept = version_number(&name, &newest)?;
-        let mut removed = Vec::new();
-        for runtime in install::installed(self.paths)? {
-            let older = runtime.name == name
-                && PatchVersion::parse(runtime.version.as_str())
-                    .is_some_and(|version| version < kept);
-            if older {
-                remove_version(self.paths, &runtime.name, &runtime.version)?;
-                removed.push(runtime);
-            }
-        }
+        let removed = refreshed(self.paths, remove_older(self.paths, &name, &kept))?;
         Ok((newest, removed))
     }
 }
@@ -353,7 +351,35 @@ impl<'a> RuntimeService<'a> {
 /// when `version` is not installed. The update never installed `version`,
 /// so a [`rollback`] leaves it on disk.
 pub fn begin_switch(paths: &Paths, name: &str, version: &str) -> Result<Option<PendingUpdate>> {
-    begin(paths, name, version, None)
+    refreshed(paths, begin(paths, name, version, None))
+}
+
+/// Removes every installed version of `name` older than `kept`, and
+/// returns them.
+fn remove_older(
+    paths: &Paths,
+    name: &RuntimeName,
+    kept: &PatchVersion,
+) -> Result<Vec<InstalledRuntime>> {
+    let mut removed = Vec::new();
+    for runtime in install::installed(paths)? {
+        let older = runtime.name == *name
+            && PatchVersion::parse(runtime.version.as_str()).is_some_and(|version| version < *kept);
+        if older {
+            remove_version(paths, &runtime.name, &runtime.version)?;
+            removed.push(runtime);
+        }
+    }
+    Ok(removed)
+}
+
+/// `result`, after the terminal commands' scripts are rewritten for what is
+/// now installed and selected. Done whatever the result, because a failed
+/// step may have changed either. A failed rewrite is not the change's
+/// failure: the scripts are written again at the next start or launch.
+fn refreshed<T>(paths: &Paths, result: Result<T>) -> Result<T> {
+    let _ = launchers::refresh(paths);
+    result
 }
 
 /// The installer an update uses for a version not on disk; `None` for a
@@ -381,7 +407,7 @@ fn begin(
     let installed = install::installed(paths)?;
     let current = slot.selected(paths, &installed)?.ok_or_else(|| {
         Error::Internal(format!(
-            "{name} is not installed for this version; use `ck install {name} {version}` first"
+            "{name} is not installed for this version; install {name} {version} first"
         ))
     })?;
     if current == version {
@@ -448,7 +474,8 @@ fn begin(
 pub fn rollback(paths: &Paths, update: &PendingUpdate) -> Result<()> {
     let slot = update.slot()?;
     let _lock = maintenance_lock(paths, &slot)?;
-    undo(paths, &slot, update)?;
+    let undone = undo(paths, &slot, update);
+    refreshed(paths, undone)?;
     remove_marker(paths, &slot)
 }
 
@@ -467,7 +494,7 @@ pub fn finish(paths: &Paths, update: &PendingUpdate) -> Result<()> {
         )));
     }
     if update.previous != update.next {
-        remove_version(paths, &update.name, &update.previous)?;
+        refreshed(paths, remove_version(paths, &update.name, &update.previous))?;
     }
     remove_marker(paths, &slot)
 }
@@ -521,7 +548,7 @@ pub fn pending(paths: &Paths) -> Result<Vec<PendingUpdate>> {
 /// before, and its folder is not removed under it. The selection is read
 /// again just before each removal, so a version selected in the meantime
 /// stays. A slot without a selection file is left whole. Does nothing on
-/// Windows, which has no selection files this round (D26).
+/// Windows, which has no selection files yet (D26).
 pub fn prune_extras(paths: &Paths, active: &[ServiceId]) -> Result<Vec<InstalledRuntime>> {
     let mut removed = Vec::new();
     if !cfg!(unix) {
@@ -563,7 +590,7 @@ pub fn prune_extras(paths: &Paths, active: &[ServiceId]) -> Result<Vec<Installed
             if now.as_ref() != Some(&selected) || read_marker(paths, &slot)?.is_some() {
                 break;
             }
-            remove_version(paths, &extra.name, &extra.version)?;
+            refreshed(paths, remove_version(paths, &extra.name, &extra.version))?;
             removed.push(extra.clone());
         }
     }
@@ -668,7 +695,7 @@ pub fn select(paths: &Paths, name: &str, version: &str) -> Result<()> {
             version: version.to_string(),
         });
     }
-    write_selection(paths, &slot, &version)
+    refreshed(paths, write_selection(paths, &slot, &version))
 }
 
 /// Removes an installed version of a slot offline. Removing a selected version
@@ -679,7 +706,7 @@ pub fn uninstall(paths: &Paths, name: &str, version: &str) -> Result<()> {
     let name = RuntimeName::new(name)?;
     let version = RuntimeVersion::new(version)?;
     if is_tool(name.as_str()) {
-        return install::uninstall(paths, &name, &version);
+        return refreshed(paths, install::uninstall(paths, &name, &version));
     }
     let (slot, _) = VersionSlot::new(&name, &version)?;
     let _lock = maintenance_lock(paths, &slot)?;
@@ -705,7 +732,8 @@ pub fn uninstall(paths: &Paths, name: &str, version: &str) -> Result<()> {
     if slot.selected(paths, &installed)?.as_ref() == Some(&version) {
         if versions.nth(1).is_some() {
             return Err(Error::Internal(format!(
-                "{name} {version} is selected; use `ck use {name} <version>` to select another version first"
+                "{name} {version} is the selected version and others are installed; \
+                 uninstall the others first"
             )));
         }
         // Clear before removal: if removal fails, the only installed patch
@@ -717,7 +745,7 @@ pub fn uninstall(paths: &Paths, name: &str, version: &str) -> Result<()> {
             Err(e) => return Err(Error::io("remove", path, e)),
         }
     }
-    install::uninstall(paths, &name, &version)
+    refreshed(paths, install::uninstall(paths, &name, &version))
 }
 
 /// Lists installed versions, marking the selected PHP patches, the
@@ -957,7 +985,7 @@ fn refuse_occupied(paths: &Paths, name: &RuntimeName, slot: &VersionSlot) -> Res
 }
 
 /// Whether `name` has version slots here: PHP and the single slots, on
-/// Linux and macOS. Windows keeps round 24's behaviour (D26).
+/// Linux and macOS. Windows has none (D26).
 fn has_slots(name: &RuntimeName) -> bool {
     cfg!(unix) && (name.as_str() == "php" || SINGLE_SLOTS.contains(&name.as_str()))
 }
@@ -1174,7 +1202,7 @@ mod tests {
     /// and a slot that still has a newer version its update rule allows is
     /// left whole for the launch's switch. It pins the selection, skips a
     /// slot with an unfinished update or a service still up, and never
-    /// removes a PHP patch (owner decision, round 25).
+    /// removes a PHP patch (owner decision).
     #[cfg(unix)]
     #[test]
     fn prune_keeps_the_selected_versions_and_never_touches_php() {

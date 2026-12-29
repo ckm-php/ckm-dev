@@ -12,10 +12,12 @@
 #
 #   container  In a clean ubuntu:24.04 container (`docker run --init`): the
 #              deb installs with apt alone (Depends resolves on a minimal
-#              system); `ck --version` and `ck paths` run; a throwaway
-#              certificate is planted under the CA's reserved name with the
-#              links update-ca-certificates makes; a test user starts a
-#              supervisor through `ck`. After `apt-get remove`: the
+#              system) and holds /usr/bin/ck-desktop, never /usr/bin/ck; a
+#              throwaway certificate is planted under the CA's reserved name
+#              with the links update-ca-certificates makes; a test user starts
+#              a supervisor with `ck-desktop supervisor run --detached`, as
+#              the app does, with the test-profile variables set, which the
+#              packaged program must ignore. After `apt-get remove`: the
 #              supervisor has exited, the certificate and its links are gone,
 #              the package's files are gone and the user's data folder is
 #              still there. After `apt-get purge`: nothing of the package is
@@ -25,7 +27,8 @@
 #              supervisor started, and this deb installed over it exactly as
 #              the app's root helper does (a 0600 copy in a 0700 folder under
 #              /run, apt-get with the helper's flags and environment). The
-#              supervisor must still run; a removal then stops it.
+#              supervisor must still run and /usr/bin/ck (which older
+#              releases shipped) must be gone; a removal then stops it.
 #   runner     On the GitHub-hosted ubuntu-24.04 runner itself: foreign lines
 #              around a well-formed marked block in /etc/hosts; after the
 #              removal the block is gone and every foreign byte is identical.
@@ -141,19 +144,48 @@ assert_purged() {
 
 # ---- container part -------------------------------------------------------------
 
-# The test user's supervisor, started through `ck` as the app does. Prints
+# The pid of <user>'s running supervisor: the process whose program is
+# <program> (or that file replaced by an upgrade) with exactly the
+# supervisor's arguments. Prints nothing when there is none.
+find_supervisor() {
+    local user=$1 program=$2 uid proc exe
+    uid=$(id -u "$user")
+    for proc in /proc/[0-9]*; do
+        [ "$(stat -c %u "$proc" 2>/dev/null)" = "$uid" ] || continue
+        exe=$(readlink "$proc/exe" 2>/dev/null) || continue
+        [ "$exe" = "$program" ] || [ "$exe" = "$program (deleted)" ] || continue
+        [ "$(tr '\0' ' ' <"$proc/cmdline" 2>/dev/null | cut -d ' ' -f 2-)" = "supervisor run --detached " ] ||
+            continue
+        printf '%s\n' "${proc#/proc/}"
+        return 0
+    done
+    return 0
+}
+
+# Starts <user>'s supervisor the way the app's client does: <program> (the
+# packaged /usr/bin/ck-desktop, or an older release's /usr/bin/ck) with the
+# hidden `supervisor run --detached` arguments, as a background child of a
+# shell (so its setsid works), output to a log in the user's home.
+# GDK_BACKEND=x11 is what the window hands its supervisor, so the app does
+# not restart itself first. The test-profile variables point at a folder
+# that must stay absent: a packaged (release) program ignores them (D21).
+# Waits for the supervisor's socket in the standard data folder, then prints
 # its pid.
 start_supervisor() {
-    local user=$1 home=$2 pid=
-    as_user "$user" ck paths >/dev/null
-    as_user "$user" ck stop ck-install-test-no-such-service >/dev/null 2>&1 || true
+    local user=$1 home=$2 program=$3 pid='' ignored=$2/ignored-profile
+    local socket=$2/.local/share/ck-dev/run/ck.sock log=$2/supervisor-start.log
+    # shellcheck disable=SC2016 # $1 and $2 are the inner shell's arguments
+    as_user "$user" GDK_BACKEND=x11 CK_DEV_HOME="$ignored" CK_DEV_DATA="$ignored/data" \
+        sh -c '"$1" supervisor run --detached </dev/null >>"$2" 2>&1 &' sh "$program" "$log"
     for _ in $(seq 1 60); do
-        pid=$(as_user "$user" ck status --json 2>/dev/null | jq -r '.supervisor.pid // empty') || pid=
-        [ -n "$pid" ] && break
+        pid=$(find_supervisor "$user" "$program")
+        [ -n "$pid" ] && [ -S "$socket" ] && break
         sleep 0.5
     done
-    [ -n "$pid" ] || fail "no supervisor answered for $user; its log:
+    { [ -n "$pid" ] && [ -S "$socket" ]; } || fail "no supervisor came up for $user; its output:
+$(cat "$log" 2>/dev/null || true)
 $(cat "$home/.local/share/ck-dev/logs/supervisor.log" 2>/dev/null || true)"
+    [ ! -e "$ignored" ] || fail "the packaged supervisor used CK_DEV_HOME ($ignored exists)"
     printf '%s\n' "$pid"
 }
 
@@ -194,7 +226,7 @@ previous_release() {
 }
 
 upgrade_part() {
-    local user=ckupgrade home=/home/ckupgrade version previous url sha size old stage copy pid state status
+    local user=ckupgrade home=/home/ckupgrade version previous url sha size old stage copy pid state status program
     version=$(dpkg-deb -f "$local_deb" Version)
     previous=$(previous_release "$version")
     if [ -z "$previous" ]; then
@@ -219,9 +251,14 @@ upgrade_part() {
     dpkg-query -W -f='${Status}\n' "$package" | grep -qx 'install ok installed' ||
         fail "the previous release is not installed"
 
-    # A fresh user, so the data folder is the previous release's own.
+    # A fresh user, so the data folder is the previous release's own. When
+    # that release ships the CLI (/usr/bin/ck, as the published releases
+    # did), the supervisor runs it, so the removal after the upgrade must
+    # still recognise a /usr/bin/ck supervisor; otherwise it runs the app.
     useradd --create-home --shell /bin/bash "$user"
-    pid=$(start_supervisor "$user" "$home")
+    program=/usr/bin/ck-desktop
+    [ -x /usr/bin/ck ] && program=/usr/bin/ck
+    pid=$(start_supervisor "$user" "$home" "$program")
     say "upgrade: supervisor $pid runs as $user on the previous release"
 
     # The root helper's staging and command, flag for flag.
@@ -237,7 +274,10 @@ upgrade_part() {
     [ "$status" -eq 0 ] || fail "apt-get with the helper's flags failed (exit $status)"
     [ "$(dpkg-query --show --showformat='${Status}\t${Version}' "$package")" = "install ok installed"$'\t'"$version" ] ||
         fail "after the upgrade dpkg reports: $(dpkg-query --show --showformat='${Status}\t${Version}' "$package")"
-    say "upgrade: $package $version is installed"
+    if [ -e /usr/bin/ck ] || [ -L /usr/bin/ck ]; then
+        fail "/usr/bin/ck is still there after the upgrade"
+    fi
+    say "upgrade: $package $version is installed, without /usr/bin/ck"
 
     # An upgrade keeps the engine running; its program file was replaced, so
     # the kernel may report it as deleted.
@@ -264,18 +304,16 @@ container_part() {
     # The deb alone first: its Depends must resolve on a minimal system.
     install_deb
 
-    say "ck --version and ck paths"
-    ck --version
-    ck paths
-
     # Every file and link the package installed (directories are shared).
     dpkg-query -L "$package" | while IFS= read -r path; do
         if [ -L "$path" ] || { [ -e "$path" ] && [ ! -d "$path" ]; }; then
             printf '%s\n' "$path"
         fi
     done >"$work/package-files"
-    grep -qx /usr/bin/ck "$work/package-files" || fail "the package did not install /usr/bin/ck"
     grep -qx /usr/bin/ck-desktop "$work/package-files" || fail "the package did not install /usr/bin/ck-desktop"
+    if [ -e /usr/bin/ck ] || [ -L /usr/bin/ck ]; then
+        fail "the package installed /usr/bin/ck; it ships the app alone"
+    fi
 
     # Test tools, only after the Depends proof above.
     apt_get install --no-install-recommends openssl ca-certificates jq
@@ -296,18 +334,11 @@ container_part() {
     grep -qF -- "$cert_line" "$links_dir/ca-certificates.crt" ||
         fail "the throwaway certificate is not in the bundle"
 
-    # A test user starts a supervisor the way the app does: `ck` runs
-    # /usr/bin/ck supervisor run --detached through client::ensure. The stop of
-    # an unknown service fails after the supervisor is up; that is expected.
+    # A test user starts a supervisor the way the app does (start_supervisor
+    # finds it by its program and the arguments the removal's matcher reads).
     useradd --create-home --shell /bin/bash "$user"
     say "starting a supervisor as $user"
-    pid=$(start_supervisor "$user" "$home")
-    [ "$(readlink "/proc/$pid/exe")" = /usr/bin/ck ] ||
-        fail "supervisor $pid does not run /usr/bin/ck ($(readlink "/proc/$pid/exe"))"
-    # The arguments after the program, as the removal's matcher reads them.
-    [ "$(tr '\0' ' ' <"/proc/$pid/cmdline" | cut -d ' ' -f 2-)" = "supervisor run --detached " ] ||
-        fail "supervisor $pid has unexpected arguments: $(tr '\0' ' ' <"/proc/$pid/cmdline")"
-    [ "$(stat -c %u "/proc/$pid")" = "$(id -u "$user")" ] || fail "supervisor $pid is not $user's"
+    pid=$(start_supervisor "$user" "$home" /usr/bin/ck-desktop)
     say "supervisor $pid runs as $user"
     [ -d "$data" ] || fail "the data folder $data was not created"
 

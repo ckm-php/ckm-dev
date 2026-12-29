@@ -261,11 +261,6 @@ export function SitesPage({ bridge, addRequested, flowStore }: SitesPageProps) {
     webDirProblem(webDir) === null &&
     line !== '' &&
     !flowBusy;
-  const moreSummary = [
-    `Running directory /${webDir}`,
-    frontController ? 'all requests to index.php' : 'files as they are',
-    https ? 'HTTPS on' : 'HTTP only',
-  ].join(' · ');
   const showForm = flow === null && (formOpen ?? (sites !== null && sites.length === 0));
 
   return (
@@ -380,35 +375,28 @@ export function SitesPage({ bridge, addRequested, flowStore }: SitesPageProps) {
                     : 'You can change it later.'}
                 </span>
               </label>
-              <details className="field-wide site-more">
-                <summary>
-                  More options <span className="site-more-summary">{moreSummary}</span>
-                </summary>
-                <div className="form-grid site-more-body">
-                  <RunningDirField
-                    value={webDir}
-                    subfolders={detect?.subfolders ?? null}
-                    hint="The folder the site serves, such as public."
-                    onChange={setWebDir}
-                  />
-                  <label className="field field-check field-wide">
-                    <input
-                      type="checkbox"
-                      checked={frontController}
-                      onChange={(event) => setFrontController(event.target.checked)}
-                    />
-                    Route all requests to index.php (Laravel, Symfony)
-                  </label>
-                  <div className="field-wide">
-                    <Switch
-                      label="SSL"
-                      description="Also serve the site over HTTPS with a local certificate."
-                      checked={https}
-                      onChange={setHttps}
-                    />
-                  </div>
-                </div>
-              </details>
+              <RunningDirField
+                value={webDir}
+                subfolders={detect?.subfolders ?? null}
+                hint="The folder the site serves, such as public."
+                onChange={setWebDir}
+              />
+              <label className="field field-check field-wide">
+                <input
+                  type="checkbox"
+                  checked={frontController}
+                  onChange={(event) => setFrontController(event.target.checked)}
+                />
+                Route all requests to index.php (Laravel, Symfony)
+              </label>
+              <div className="field-wide">
+                <Switch
+                  label="SSL"
+                  description="Also serve the site over HTTPS with a local certificate."
+                  checked={https}
+                  onChange={setHttps}
+                />
+              </div>
             </div>
             <div className="form-actions">
               <Button type="submit" variant="primary" icon={Plus} disabled={!canAdd}>

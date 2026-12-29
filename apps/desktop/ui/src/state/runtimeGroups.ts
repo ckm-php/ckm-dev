@@ -45,7 +45,7 @@ const DESCRIPTIONS: Record<string, string> = {
 const NAME_ORDER = ['php', 'nginx', 'mysql', 'valkey', 'mailpit', 'phpmyadmin', 'composer'];
 
 /** What Composer's About tab offers to copy: run in a project folder, on that project's line. */
-export const COMPOSER_EXAMPLE = 'ck composer install';
+export const COMPOSER_EXAMPLE = 'composer install';
 
 /** Whether installing or updating `name` stops the services briefly; Composer runs none. */
 export function restartsServices(name: string): boolean {

@@ -11,6 +11,14 @@
 # --enable-option-checking=fatal stops on a flag the line's configure does
 # not know.
 #
+# The source is the pinned php.net tarball plus build/php/patches/<line>/
+# (patches/README.md, lib/patches.sh). An end-of-life line's security patch
+# is there exactly when the lock pins its php-patches commit, and each
+# backport exactly when the lock pins its php-backport, with the SHA256 the
+# pin records; the generated lexers, parsers and configure a patch's
+# sources need are rebuilt with re2c, bison and ./buildconf, never taken
+# stale from the tarball.
+#
 # Call the functions as plain commands, never in an `if`, `&&` or `||`.
 
 if [ -n "${CK_PHP_SH_LOADED:-}" ]; then
@@ -21,6 +29,8 @@ if [ -z "${CK_FETCH_SH_LOADED:-}" ] || [ -z "${CK_PLATFORM_SH_LOADED:-}" ]; then
   exit 1
 fi
 CK_PHP_SH_LOADED=1
+# shellcheck source=lib/patches.sh
+. "$CK_REPO_ROOT/build/php/lib/patches.sh"
 
 # What `lock line` says about the loaded line.
 CK_PHP_LINE=
@@ -32,6 +42,18 @@ CK_PHP_LICENSE=
 CK_PHP_BUILTIN=
 CK_PHP_DEFAULT=
 CK_PHP_OPTIONAL=
+# The line's security end date and, for an end-of-life line, where its
+# backports come from: `none` when the line has no patch source, branch or
+# pinned commit. CK_PHP_SECURITY_PATCH_PIN is the SHA256 the php-patches pin
+# records for the security patch, `none` without a pin.
+CK_PHP_SECURITY_UNTIL=
+CK_PHP_PATCH_SOURCE=
+CK_PHP_BACKPORTS_REPO=
+CK_PHP_BACKPORTS_BRANCH=
+CK_PHP_BACKPORTS_COMMIT=
+CK_PHP_SECURITY_PATCH_PIN=
+# The line's php-backport pins, one `<id> <sha256>` line each.
+CK_PHP_BACKPORT_PINS=
 # The stack's pins, kept because ck_pins_load replaces CK_PINS.
 CK_PHP_STACK_PINS=
 # The verified CA bundle in the download cache, and its pin.
@@ -40,8 +62,19 @@ CK_PHP_CACERT_VERSION=
 CK_PHP_CACERT_LICENSE=
 # The PHP source pin.
 CK_PHP_SOURCE_SHA256=
-# Patch file names applied to the source, space-separated.
+# Patch file names applied to the source, and their SHA256s in the same
+# order, space-separated.
 CK_PHP_PATCHES=
+CK_PHP_PATCH_SHA256S=
+# The security patch's SHA256, when the line has one.
+# shellcheck disable=SC2034 # read by relocate.sh
+CK_PHP_SECURITY_SHA256=
+# The first --version line of each generator the patches made the build
+# run, empty when it did not run.
+CK_PHP_RE2C_VERSION=
+CK_PHP_BISON_VERSION=
+# shellcheck disable=SC2034 # read by relocate.sh
+CK_PHP_AUTOCONF_VERSION=
 # macOS: the SDK's usr folder, where iconv.h is.
 CK_PHP_ICONV_DIR=
 # The configure arguments, built by ck_php_configure_args.
@@ -63,6 +96,10 @@ ck_php_line_load() {
   [ -n "$info" ] || ck_die "ck-release lock line $line printed nothing"
   CK_PHP_LINE='' CK_PHP_VERSION='' CK_PHP_RELEASE='' CK_PHP_BUILD='' CK_PHP_STACK=''
   CK_PHP_LICENSE='' CK_PHP_BUILTIN='' CK_PHP_DEFAULT='' CK_PHP_OPTIONAL=''
+  CK_PHP_SECURITY_UNTIL='' CK_PHP_PATCH_SOURCE='' CK_PHP_BACKPORTS_REPO=''
+  CK_PHP_BACKPORTS_BRANCH='' CK_PHP_BACKPORTS_COMMIT='' CK_PHP_SECURITY_PATCH_PIN=''
+  CK_PHP_BACKPORT_PINS=''
+  local backport_re='^(cve-[0-9]{4}-[0-9]{4,}|ghsa(-[23456789cfghjmpqrvwx]{4}){3}) [0-9a-f]{64}$'
   while IFS=$'\t' read -r key value; do
     case "$key" in
       line) CK_PHP_LINE=$value ;;
@@ -74,6 +111,16 @@ ck_php_line_load() {
       builtin) CK_PHP_BUILTIN=$value ;;
       default) CK_PHP_DEFAULT=$value ;;
       optional) CK_PHP_OPTIONAL=$value ;;
+      security_until) CK_PHP_SECURITY_UNTIL=$value ;;
+      patch_source) CK_PHP_PATCH_SOURCE=$value ;;
+      backports_repo) CK_PHP_BACKPORTS_REPO=$value ;;
+      backports_branch) CK_PHP_BACKPORTS_BRANCH=$value ;;
+      backports_commit) CK_PHP_BACKPORTS_COMMIT=$value ;;
+      security_patch_sha256) CK_PHP_SECURITY_PATCH_PIN=$value ;;
+      backport)
+        [[ $value =~ $backport_re ]] || ck_die "lock line $line: backport '$value'"
+        CK_PHP_BACKPORT_PINS="$CK_PHP_BACKPORT_PINS$value"$'\n'
+        ;;
       *) ck_die "lock line $line: unknown key: $key" ;;
     esac
   done <<<"$info"
@@ -88,6 +135,30 @@ ck_php_line_load() {
   ck_check_stack "$CK_PHP_STACK"
   [ -n "$CK_PHP_LICENSE" ] || ck_die "lock line $line: no licence"
   [ -n "$CK_PHP_BUILTIN" ] || ck_die "lock line $line: no built-in extensions"
+  [[ $CK_PHP_SECURITY_UNTIL =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] ||
+    ck_die "lock line $line: security_until is '$CK_PHP_SECURITY_UNTIL'"
+  case "$CK_PHP_PATCH_SOURCE:$CK_PHP_BACKPORTS_REPO" in
+    none:none | remi-php-src-security:https://github.com/*) ;;
+    *) ck_die "lock line $line: patch source '$CK_PHP_PATCH_SOURCE' from '$CK_PHP_BACKPORTS_REPO'" ;;
+  esac
+  # ck-release requires the pin whenever the line names its branch.
+  case "$CK_PHP_BACKPORTS_BRANCH:$CK_PHP_BACKPORTS_COMMIT" in
+    none:none) ;;
+    "PHP-$line-security-backports:"*)
+      [[ $CK_PHP_BACKPORTS_COMMIT =~ ^[0-9a-f]{40}$ ]] ||
+        ck_die "lock line $line: backports commit '$CK_PHP_BACKPORTS_COMMIT'"
+      [ "$CK_PHP_PATCH_SOURCE" != none ] || ck_die "lock line $line: a branch with no patch source"
+      ;;
+    *) ck_die "lock line $line: backports branch '$CK_PHP_BACKPORTS_BRANCH', commit '$CK_PHP_BACKPORTS_COMMIT'" ;;
+  esac
+  # The patch's SHA256 comes with the pin, and only with it.
+  if [ "$CK_PHP_BACKPORTS_COMMIT" = none ]; then
+    [ "$CK_PHP_SECURITY_PATCH_PIN" = none ] ||
+      ck_die "lock line $line: a security patch SHA256 with no backports commit"
+  else
+    [[ $CK_PHP_SECURITY_PATCH_PIN =~ ^[0-9a-f]{64}$ ]] ||
+      ck_die "lock line $line: security patch SHA256 '$CK_PHP_SECURITY_PATCH_PIN'"
+  fi
 }
 
 # ck_php_stack_load: loads the line's stack pins, checks the stack was built
@@ -242,19 +313,130 @@ ck_php_configure_args() {
   fi
 }
 
-# ck_php_apply_patches <src> <line>: applies build/php/patches/<line>/*.patch
-# in name order, with no fuzz, and records their names.
+# ck_php_patch_regen <paths>: from newline-separated source paths a patch
+# touches, prints what the build must regenerate, one word per line in this
+# order: re2c (a lexer source, .re or .l: Zend's scanners are .l files that
+# re2c reads), bison (a parser source, .y) and buildconf (configure.ac or
+# an .m4 file). The php.net tarball ships the generated files, which the
+# patches leave as they are.
+ck_php_patch_regen() {
+  local path re2c=0 bison=0 conf=0
+  while IFS= read -r path; do
+    case "$path" in
+      *.re | *.l) re2c=1 ;;
+      *.y) bison=1 ;;
+      configure.ac | */configure.ac | *.m4) conf=1 ;;
+    esac
+  done <<<"$1"
+  if [ "$re2c" -eq 1 ]; then echo re2c; fi
+  if [ "$bison" -eq 1 ]; then echo bison; fi
+  if [ "$conf" -eq 1 ]; then echo buildconf; fi
+}
+
+# ck_php_tool_version <tool>: prints the first line of `<tool> --version`.
+ck_php_tool_version() {
+  local out
+  out=$("$1" --version) || ck_die "php: $1 --version failed"
+  out=${out%%$'\n'*}
+  [ -n "$out" ] || ck_die "php: $1 --version printed nothing"
+  printf '%s\n' "$out"
+}
+
+# ck_php_apply_patches <src> <line>: checks the security patch and the
+# backports against their pins before anything is applied, then applies
+# build/php/patches/<line>/*.patch in name order (0000-security.patch, each
+# 0001-<id>.patch, then the build fixes), with no fuzz, and records their
+# names and SHA256s. Then it
+# prepares what the patches need regenerated: re2c and bison must be on the
+# PATH for a lexer or parser source, and configure.ac or an .m4 file reruns
+# ./buildconf --force.
 ck_php_apply_patches() {
-  local src=$1 line=$2 patch
+  local src=$1 line=$2 dir="$CK_REPO_ROOT/build/php/patches/$2" patch sha paths='' regen word
   CK_PHP_PATCHES=
-  for patch in "$CK_REPO_ROOT/build/php/patches/$line"/*.patch; do
+  CK_PHP_PATCH_SHA256S=
+  # shellcheck disable=SC2034 # read by relocate.sh
+  CK_PHP_SECURITY_SHA256=
+  CK_PHP_RE2C_VERSION=
+  CK_PHP_BISON_VERSION=
+  # shellcheck disable=SC2034 # read by relocate.sh
+  CK_PHP_AUTOCONF_VERSION=
+  ck_php_security_patch_check "$dir" "$CK_PHP_BACKPORTS_COMMIT" "$CK_PHP_SECURITY_PATCH_PIN"
+  ck_php_backports_check "$dir" "$CK_PHP_BACKPORT_PINS"
+  for patch in "$dir"/*.patch; do
     [ -e "$patch" ] || continue
+    ck_php_patch_name_check "$patch"
     if [ -L "$patch" ] || [ ! -f "$patch" ]; then
       ck_die "php: not a regular file: $patch"
     fi
+    sha=$(ck_sha256 "$patch") || exit 1
+    paths="$paths$(ck_php_patch_paths "$patch")"$'\n' || exit 1
     ck_php_run "$src" patch -p1 -N -t -F 0 -i "$patch"
     CK_PHP_PATCHES="${CK_PHP_PATCHES:+$CK_PHP_PATCHES }${patch##*/}"
+    CK_PHP_PATCH_SHA256S="${CK_PHP_PATCH_SHA256S:+$CK_PHP_PATCH_SHA256S }$sha"
+    if [ "${patch##*/}" = "$CK_PHP_SECURITY_PATCH" ]; then
+      # shellcheck disable=SC2034 # read by relocate.sh
+      CK_PHP_SECURITY_SHA256=$sha
+    fi
   done
+  regen=$(ck_php_patch_regen "$paths") || exit 1
+  while IFS= read -r word; do
+    case "$word" in
+      re2c)
+        command -v re2c >/dev/null 2>&1 ||
+          ck_die "php: the patches for $line change a lexer source (.re or .l), so re2c must be on the PATH to regenerate it"
+        CK_PHP_RE2C_VERSION=$(ck_php_tool_version re2c) || exit 1
+        ck_log "php: regenerating with $CK_PHP_RE2C_VERSION"
+        ;;
+      bison)
+        command -v bison >/dev/null 2>&1 ||
+          ck_die "php: the patches for $line change a parser source (.y), so bison must be on the PATH to regenerate it"
+        CK_PHP_BISON_VERSION=$(ck_php_tool_version bison) || exit 1
+        ck_log "php: regenerating with $CK_PHP_BISON_VERSION"
+        ;;
+      buildconf)
+        command -v autoconf >/dev/null 2>&1 ||
+          ck_die "php: the patches for $line change configure.ac or an .m4 file, so autoconf must be on the PATH for ./buildconf"
+        # shellcheck disable=SC2034 # read by relocate.sh
+        CK_PHP_AUTOCONF_VERSION=$(ck_php_tool_version autoconf) || exit 1
+        ck_log "php: regenerating with $CK_PHP_AUTOCONF_VERSION"
+        ck_php_run "$src" ./buildconf --force
+        ;;
+      '') ;;
+      *) ck_die "php: unknown regeneration step: $word" ;;
+    esac
+  done <<<"$regen"
+}
+
+# ck_php_generators_check <src>: after configure, dies when configure turned
+# off a generator the patches need. PHP's configure sets RE2C or YACC to
+# `exit 0;` when the tool is missing or too old and the tarball ships the
+# generated file, so make would build the old lexer or parser silently.
+ck_php_generators_check() {
+  local src=$1 var tool version
+  [ -f "$src/Makefile" ] || ck_die "php: configure wrote no Makefile in $src"
+  for var in RE2C YACC; do
+    case "$var" in
+      RE2C) tool=re2c version=$CK_PHP_RE2C_VERSION ;;
+      YACC) tool=bison version=$CK_PHP_BISON_VERSION ;;
+    esac
+    [ -n "$version" ] || continue
+    grep -q -E "^$var = " "$src/Makefile" ||
+      ck_die "php: the Makefile in $src sets no $var, which the patches need"
+    if grep -q -E "^$var = exit 0;" "$src/Makefile"; then
+      ck_die "php: configure refused $tool ($version: too old, or not found), so the patched sources would not be regenerated; see config.log"
+    fi
+  done
+}
+
+# ck_php_version_check <src>: dies unless main/php_version.h still names the
+# pinned version after the patches, which the smoke test and the release
+# version rely on.
+ck_php_version_check() {
+  local src=$1 found
+  found=$(sed -n 's/^#define PHP_VERSION "\(.*\)"$/\1/p' "$src/main/php_version.h") ||
+    ck_die "php: cannot read $src/main/php_version.h"
+  [ "$found" = "$CK_PHP_VERSION" ] ||
+    ck_die "php: after the patches, main/php_version.h names PHP_VERSION '$found', not $CK_PHP_VERSION"
 }
 
 # ck_php_build <line>: builds the line from a fresh source tree into a fresh
@@ -301,6 +483,7 @@ ck_php_build() {
   epoch=$(ck_platform_mtime "$src/main/php_version.h") || exit 1
   export SOURCE_DATE_EPOCH="$epoch"
   ck_php_apply_patches "$src" "$line"
+  ck_php_version_check "$src"
 
   ck_php_configure_args "$line"
   cflags=$(ck_php_line_cflags "$line")
@@ -323,6 +506,7 @@ ck_php_build() {
   # shellcheck disable=SC2153 # CFLAGS and LDFLAGS come from ck_platform_env
   ck_php_run "$src" env CFLAGS="$CFLAGS${cflags:+ $cflags}" LDFLAGS="$ldflags" LIBS="$libs" \
     ./configure "${CK_PHP_CONFIGURE[@]}"
+  ck_php_generators_check "$src"
   ck_php_run "$src" make -j"$jobs"
   ck_php_run "$src" make install
   for file in bin/php bin/php-cgi sbin/php-fpm; do

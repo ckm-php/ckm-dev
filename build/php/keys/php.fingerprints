@@ -4,20 +4,30 @@
 # catalog/php-lines.json. Keyring:
 # https://www.php.net/distributions/php-keyring.gpg. Cross-checked on
 # 2026-11-28 against https://www.php.net/gpg-keys.php (sections "PHP 7.4",
-# "PHP 8.2", "PHP 8.3", "PHP 8.4" and "PHP 8.5"). Other managers of each
+# "PHP 8.0" and "PHP 8.1" on 2026-12-29 (and the 8.2.37, 8.3.38
+# and 8.4.29 signers that day), "PHP 8.2", "PHP 8.3", "PHP 8.4" and "PHP 8.5"). Other managers of each
 # line are deliberately not in this smaller allow-list.
 
 # PHP 7.4
 5A52 8807 81F7 5560 8BF8  15FC 910D EB46 F53E A312  # Derick Rethans (signed 7.4.33)
 
+# PHP 8.0
+39B6 4134 3D8C 104B 2B14  6DC3 F9C3 9DC0 B969 8544  # Ben Ramsey (signed 8.0.30)
+
+# PHP 8.1
+39B6 4134 3D8C 104B 2B14  6DC3 F9C3 9DC0 B969 8544  # Ben Ramsey (signed 8.1.34)
+
 # PHP 8.2
 1198 C011 7593 497A 5EC5  C199 286A F1F9 8974 69DC  # Pierrick Charron (signed 8.2.36)
+E609 13E4 DF20 9907 D8E3  0D96 659A 97C9 CF2A 795A  # Sergey Panteleev (signed 8.2.37)
 
 # PHP 8.3
 C28D 9375 7560 3EB4 ABB7  2586 1C07 79DC 5C0A 9DE4  # Jakub Zelenka (signed 8.3.37)
+AFD8 691F DAED F03B DF6E  4605 63F1 5A9B 7153 76CA  # Eric A Mann (signed 8.3.38 with subkey BEC555E22A143553)
 
 # PHP 8.4
 0616 E93D 95AF 4712 43E2  6761 7704 26E1 7EBB B3DD  # Saki Takamachi (signed 8.4.28)
+9D7F 99A0 CB8F 05C8 A695  8D62 56A9 7AF7 600A 39A6  # Calvin Buckley (signed 8.4.29)
 
 # PHP 8.5
 1198 C011 7593 497A 5EC5  C199 286A F1F9 8974 69DC  # Pierrick Charron

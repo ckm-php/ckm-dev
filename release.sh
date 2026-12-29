@@ -7,6 +7,9 @@
 #                                            build, draft, your Publish click,
 #                                            then its signed catalog entry
 #   ./release.sh php <line> [--build-only]   one PHP line (such as 8.5)
+#   ./release.sh php <line> --allow-stale-backports "<reason>"
+#                                            release an end-of-life line whose
+#                                            pin no longer matches Remi's branch
 #   ./release.sh nginx | mysql | valkey | mailpit | composer | phpmyadmin
 #                                            [--build-only]
 #   ./release.sh <runtime job> <runtime job>...   several at once, such as
@@ -126,6 +129,9 @@ PUBLISH_WAIT="${CK_RELEASE_PUBLISH_WAIT:-}"
 # The job at hand, set by main and configure_job.
 JOB='' KIND='' LINE='' MODE='' BUILD_ONLY=false
 RELEASE=false LAST=false FULL=false CATALOG_ONLY=false TARGET_NAME='' TARGET_VERSION=''
+# The owner's reason to release a PHP line whose backports pin no longer
+# matches Remi's branch; empty refuses such a release.
+STALE_BACKPORTS_REASON=''
 STATE_FILE='' WORK='' LOCK_FILE=''
 TITLE='' BUILD_WORKFLOW='' PUBLISH_WORKFLOW='' BUILD_BUDGET=0 VERSION_RE=''
 # The `name` input of the shared repack workflows; empty for a runtime with
@@ -1012,6 +1018,53 @@ check_target() {
   [[ -f $NOTES_DIR/$tag.txt ]] || die "no release notes for $tag: write $NOTES_DIR/$tag.txt ($NOTES_DIR/README.md), commit it, then run: $(job_command)"
   "$CK" notes check "$NOTES_DIR" >&2 || die "the release notes in $NOTES_DIR do not pass ck-release notes check"
   set_fields tag "$tag" runtime_version "$version" summary "$KIND $version"
+  if [[ $KIND == php ]]; then
+    check_backports
+  fi
+}
+
+lock_line_field() { # <lock line output> <key> -> its value; dies when absent
+  local value
+  value=$(awk -F '\t' -v key="$2" '$1 == key { print $2; found = 1 } END { exit !found }' <<<"$1") ||
+    die "ck-release lock line $LINE gives no $2"
+  printf '%s\n' "$value"
+}
+
+# An end-of-life line's security branch as it is now, read from Remi's
+# repository (build/php/refresh-pins.sh php-patches-head, read-only): a
+# release from a pin the branch has moved past, or with no pin while the
+# branch exists, would ship without fixes Remi has since backported.
+# --allow-stale-backports releases anyway and records why in the job.
+check_backports() {
+  local info source branch commit head want problem=''
+  info=$("$CK" lock line "$LINE") || die "cannot read PHP $LINE from the lock"
+  source=$(lock_line_field "$info" patch_source)
+  [[ $source != none ]] || return 0
+  branch=$(lock_line_field "$info" backports_branch)
+  commit=$(lock_line_field "$info" backports_commit)
+  want="PHP-$LINE-security-backports"
+  head=$(bash "$ROOT/build/php/refresh-pins.sh" php-patches-head "$LINE") ||
+    die "cannot read Remi's $want branch (bash build/php/refresh-pins.sh php-patches-head $LINE)"
+  if [[ $branch == none ]]; then
+    if [[ -n $head ]]; then
+      problem="Remi's php-src-security now has $want (head $head), and PHP $LINE has no backports pin: set \"branch\": \"$want\" for $LINE in catalog/php-lines.json, then run build/php/refresh-pins.sh php-patches $LINE --commit <the reviewed head> --ids <file or URL>"
+    fi
+  elif [[ -z $head ]]; then
+    problem="Remi's php-src-security no longer has $branch, which PHP $LINE's backports are pinned from (commit $commit): find out why, then run build/php/refresh-pins.sh php-patches $LINE"
+  elif [[ $head != "$commit" ]]; then
+    problem="the head of Remi's $branch is $head, and PHP $LINE's backports are pinned at $commit: review the new head, then run build/php/refresh-pins.sh php-patches $LINE --commit $head --ids <file or URL>"
+  fi
+  if [[ -z $problem ]]; then
+    if [[ -n $STALE_BACKPORTS_REASON ]]; then
+      note "PHP $LINE's backports match Remi's branch; --allow-stale-backports is not needed"
+    fi
+    return 0
+  fi
+  [[ -n $STALE_BACKPORTS_REASON ]] ||
+    die "$problem. Commit the refreshed pin, then run: $(job_command) (or release anyway with --allow-stale-backports \"<reason>\")"
+  note "WARNING: $problem"
+  note "releasing anyway (--allow-stale-backports): $STALE_BACKPORTS_REASON"
+  set_fields stale_backports "$problem" stale_backports_reason "$STALE_BACKPORTS_REASON"
 }
 
 check_tag_unused() {
@@ -1230,11 +1283,9 @@ workspace_version() {
 }
 
 # The draft's title for a plain x.y.z version, as build/deb/release-draft.sh
-# writes it (1.0.1 -> CK Dev 1.00.001).
+# writes it (1.0.1 -> CK Dev 1.0.1).
 app_title() { # <version>
-  local major minor patch
-  IFS=. read -r major minor patch <<<"$1"
-  printf 'CK Dev %s.%02d.%03d\n' "$major" "$minor" "$patch"
+  printf 'CK Dev %s\n' "$1"
 }
 
 # As build/deb/release-draft.sh's preflight: no release v<version>, no draft
@@ -1756,7 +1807,6 @@ write_releases_md() {
   jq -rn --slurpfile releases "$releases" --slurpfile history "$history" \
     --slurpfile payload catalog/payload-v1.json --arg repo "$REPO" \
     --arg re3 "$(ck_release_version_re 3)" --arg re4 "$(ck_release_version_re 4)" '
-    def pad($n): if length >= $n then . else ("0" * ($n - length)) + . end;
     def parts: split(".") | map(tonumber);
     def cell: if . == "" then " " else " \(.) " end;
     def row: "|" + (map(cell) | join("|")) + "|";
@@ -1770,7 +1820,7 @@ write_releases_md() {
         | {tag: .tag_name, at: (.published_at // "")}] as $published
     | [ $published[] | select(.tag | test("\\Av(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\z"))
         | (.tag | ltrimstr("v")) as $v
-        | . + {section: "app", version: ($v | split(".") | "\(.[0]).\(.[1] | pad(2)).\(.[2] | pad(3))"),
+        | . + {section: "app", version: $v,
             status: (if $v == $app then "offered in the app"
                      elif ($offered | index($v)) != null and ($app == null or ($v | parts) > ($app | parts))
                      then "withdrawn" else "" end)} ] as $apps
@@ -3118,6 +3168,10 @@ options:
                   publish or desktop build runs, for ten minutes after a
                   publish request no run carries yet, once anything is
                   published, and once a catalog operation is signed)
+  --allow-stale-backports "<reason>"
+                  release an end-of-life PHP line although Remi's security
+                  branch no longer matches its backports pin (php jobs; the
+                  reason is kept in the job's state)
   --full          build the catalog by downloading and measuring every
                   release again, instead of carrying the served catalog's
                   entries as signed (runtime jobs, desktop --release,
@@ -3125,7 +3179,8 @@ options:
                   served catalog has expired; refused once the catalog is
                   prepared
 
---build-only, --retry, --restart and --full go with one job at a time.
+--build-only, --retry, --restart, --full and --allow-stale-backports go with one
+job at a time.
 
 A runtime version must be newer than the catalog's of its line, and a dated
 build (such as 8.5.13-20261227-01) goes in only once the catalog offers app
@@ -3349,7 +3404,7 @@ batch_main() { # <command words>...
         shift
         ;;
       nginx | mysql | valkey | mailpit | composer | phpmyadmin) ;;
-      --build-only | --retry | --restart | --full)
+      --build-only | --retry | --restart | --full | --allow-stale-backports)
         die "$word goes with one job at a time: ./release.sh <job> $word"
         ;;
       --*) die "not an option of a several-job command: $word" ;;
@@ -3381,7 +3436,7 @@ main() {
   case $command in
     php)
       if (($# == 0)) || [[ $1 == --* ]]; then
-        die 'usage: ./release.sh php <line> [--build-only] [--retry | --restart]'
+        die 'usage: ./release.sh php <line> [--build-only] [--retry | --restart] [--allow-stale-backports "<reason>"]'
       fi
       LINE=$1
       shift
@@ -3423,8 +3478,18 @@ main() {
       die "unknown job: ${command:-none}"
       ;;
   esac
-  for arg in "$@"; do
+  while (($# > 0)); do
+    arg=$1
+    shift
     case $arg in
+      --allow-stale-backports)
+        [[ $KIND == php ]] || die '--allow-stale-backports is for php jobs'
+        if (($# == 0)) || [[ -z $1 || $1 == --* ]]; then
+          die 'the reason goes right after it: ./release.sh php <line> --allow-stale-backports "<reason>"'
+        fi
+        STALE_BACKPORTS_REASON=$1
+        shift
+        ;;
       --build-only)
         [[ $KIND =~ $RUNTIME_KIND_RE ]] || die '--build-only is for runtime jobs'
         BUILD_ONLY=true

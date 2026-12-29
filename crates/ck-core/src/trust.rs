@@ -576,7 +576,7 @@ fn refresh_bundle() -> Result<()> {
     }
     Err(Error::Internal(
         "update-ca-certificates cannot be found (looked in /usr/sbin, /sbin and PATH); \
-         this round supports Debian and Ubuntu (D26)"
+         only Debian and Ubuntu are supported so far (D26)"
             .to_owned(),
     ))
 }

@@ -171,7 +171,7 @@ export interface ApplyFailure {
   reason: string;
 }
 
-/** What `ck apply` did. */
+/** What Apply changes & restart did. */
 export interface ApplyResult {
   supervisor_was_running: boolean;
   restarted: string[];
@@ -222,7 +222,7 @@ export interface SyncInfo {
   failed?: StoreFailure[];
 }
 
-/** `ck trust status`: the summary word plus every store on its own. */
+/** The trust check: the summary word plus every store on its own. */
 export interface TrustInfo extends SyncInfo {
   stores: TrustStores;
 }
@@ -264,7 +264,7 @@ export interface SettingsInfo {
   settings: Settings;
   /** The autostart entry exists, is CK Dev's and is not turned off. */
   start_at_login: boolean;
-  /** Start at login and the port check exist on this OS (Linux only this round). */
+  /** Start at login and the port check exist on this OS (Linux only so far). */
   start_at_login_supported: boolean;
   /** The tray was created this run, so close to tray applies. */
   tray: boolean;
@@ -282,18 +282,20 @@ export interface TerminalChoices {
   choices: TerminalChoice[];
 }
 
-export type ShimTool = 'php' | 'composer';
+/** A command's file in `~/.local/bin`; `not_installed` when its runtime is not on this computer. */
+export type TerminalToolState = 'missing' | 'ours' | 'foreign' | 'not_installed';
 
-/** CK Dev's file in the user's bin folder: not there, ours, or someone else's (left alone). */
-export type ShimState = 'missing' | 'ours' | 'foreign';
-
-/** The `php` and `composer` commands in `~/.local/bin`. */
-export interface ShimsStatus {
-  dir: string;
+/** The commands by their own names: `php`, `composer`, `mysql` and the other tools. */
+export interface TerminalCommandsStatus {
+  /** The stored switch, on by default. */
+  enabled: boolean;
+  /** This app's `PATH` lists `~/.local/bin`. */
   dir_on_path: boolean;
-  /** The `php` that PATH finds first; null when there is none. */
-  first_php: string | null;
-  tools: { tool: ShimTool; state: ShimState }[];
+  /** CK Dev's commands that another program on `PATH` comes before. */
+  first_on_path: { tool: string; path: string }[];
+  tools: { tool: string; state: TerminalToolState }[];
+  /** `bin_dir_linked`: `~/.local` or `~/.local/bin` is a link, so no command is written there. */
+  problem: 'bin_dir_linked' | null;
 }
 
 /** `free`, `ck` (held by CK Dev), `other` (another program) or `unknown`. */
@@ -508,7 +510,7 @@ export interface Bridge {
    */
   updateRuntime(name: string, version: string): Promise<RuntimeChange>;
   uninstallRuntime(name: string, version: string): Promise<RuntimeChange>;
-  /** Restarts the engine and puts back the running services (`ck apply`). */
+  /** Restarts the engine and puts back the running services. */
   applyRestart(): Promise<ApplyResult>;
   sites(): Promise<SiteInfo[]>;
   /** `webDir` defaults to `''` (the folder itself) and `https` to true. */
@@ -557,7 +559,7 @@ export interface Bridge {
   logTail(id: string, maxBytes: number | null): Promise<LogChunk>;
   /** The whole lines after `offset` (Follow's poll). */
   logRead(id: string, offset: number): Promise<LogChunk>;
-  /** One PHP line's settings form (Linux only this round). */
+  /** One PHP line's settings form (Linux only so far). */
   phpSettings(line: string): Promise<PhpSettingsInfo>;
   /** Saves one PHP line's settings and restarts the engine; kept only when the check passes, otherwise it rejects with the previous settings back. */
   savePhpSettings(line: string, settings: PhpSettings): Promise<PhpSettingsInfo>;
@@ -571,16 +573,14 @@ export interface Bridge {
   saveSettings(settings: Settings): Promise<Settings>;
   /** Writes or removes the login entry; returns the new state. */
   setStartAtLogin(enabled: boolean): Promise<boolean>;
-  /** The terminals to choose from (Linux only this round). */
+  /** The terminals to choose from (Linux only so far). */
   terminalChoices(): Promise<TerminalChoices>;
   /** Stores the terminal that Open terminal uses. */
   setTerminal(id: string): Promise<TerminalChoices>;
-  /** Whether the `php` and `composer` commands are in place (Linux only this round). */
-  shimsStatus(): Promise<ShimsStatus>;
-  /** Writes CK Dev's commands; a file that is not ours is left alone and reads `foreign`. */
-  shimsEnable(): Promise<ShimsStatus>;
-  /** Removes CK Dev's commands only. */
-  shimsDisable(): Promise<ShimsStatus>;
+  /** The terminal commands and what stands in their way (Linux only so far). */
+  terminalCommandsStatus(): Promise<TerminalCommandsStatus>;
+  /** Stores the switch and writes or removes CK Dev's commands; other files are left alone. */
+  terminalCommandsSet(enabled: boolean): Promise<TerminalCommandsStatus>;
   /** The ports the services need (HTTP, HTTPS, MySQL, Valkey, Mailpit) and who holds each. */
   checkPorts(): Promise<PortInfo[]>;
   /** Opens Mailpit's inbox (its fixed loopback address) in the default browser. */

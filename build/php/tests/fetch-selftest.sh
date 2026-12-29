@@ -2,9 +2,12 @@
 # Case snippets are single-quoted on purpose: the child bash expands them.
 # shellcheck disable=SC2016
 # T5: the pinned fetch and unpack rules of lib/fetch.sh, and the pure checks
-# of refresh-pins.sh, with no network. A stub `curl` serves local files and
-# a stub ck-release prints canned pins. Every case runs in a child bash, so
-# `set -e` behaves as it does in the build scripts.
+# of refresh-pins.sh and of php.sh's patch steps, with no network. A stub
+# `curl` serves local files, a stub ck-release prints canned pins and logs
+# `lock set` and `lock remove`, and a stub git answers `ls-remote` for the
+# branch check and `get-tar-commit-id` for an archive's commit. Every
+# case runs in a child bash, so `set -e` behaves as it does in the build
+# scripts.
 #
 # Usage: build/php/tests/fetch-selftest.sh
 
@@ -172,7 +175,23 @@ cat >"$T_BIN/ck-release" <<EOF
 #!/usr/bin/env bash
 case "\$1 \$2" in
   "lock check") exit 0 ;;
-  "lock set") printf '%s\n' "\$*" >>"$T_RELEASE_LOG"; exit 0 ;;
+  "lock set" | "lock remove")
+    printf '%s\n' "\$*" >>"$T_RELEASE_LOG"
+    if [ -n "\${T_LOCK_SET_SEE:-}" ]; then cp -- "\$T_LOCK_SET_SEE" "$T_ROOT/seen-at-lock-set"; fi
+    [ -z "\${T_LOCK_SET_FAIL:-}" ] || exit 1
+    exit 0
+    ;;
+  "lock line")
+    [ "\$4" = --without-patches-pin ] || { echo "stub ck-release: lock line without --without-patches-pin" >&2; exit 90; }
+    cat -- "\$T_LINE_INFO"
+    exit 0
+    ;;
+  "lock export")
+    if [ -n "\${T_EXPORT:-}" ]; then
+      if [ "\${3:-}" = --line ]; then awk -F '\t' '\$1 == "php"' "\$T_EXPORT"; else cat -- "\$T_EXPORT"; fi
+      exit 0
+    fi
+    ;;
 esac
 case "\$CK_TEST_RELEASE" in
   two) printf '%s\n%s\n' "$(pin_line demo 1.0 demo-1.0.txt "$GOOD_SHA" "$GOOD_SIZE")" "$(pin_line other 2.0 other-2.0.tar.gz "$GOOD_SHA" 1)" ;;
@@ -429,5 +448,543 @@ t_expect_fail "refresh with a wrong .sha256" ".sha256 gives $WRONG_SHA"
 [ ! -s "$T_RELEASE_LOG" ] || t_fail "refresh with a wrong .sha256: lock set was called"
 [ -z "$(find "$T_ROOT" -maxdepth 1 -name 'ck-refresh.*')" ] || t_fail "refresh: temporary folder left"
 t_ok "a refresh records a pin only after its second channel matches"
+
+# --- php-patches checks ---------------------------------------------------
+# Small trees stand in for the php-src tag, the php.net tarball (the tag
+# plus a generated file) and Remi's branch (a change, a new file in a new
+# folder, a deletion, a new test and a binary test fixture).
+PT="$T_ROOT/pt"
+mkdir -p "$PT/tag/main" "$PT/tag/ext/x/tests"
+printf 'int a;\nint b;\n' >"$PT/tag/main/a.c"
+printf 'old\n' >"$PT/tag/old.c"
+printf 'NEWS\n' >"$PT/tag/NEWS"
+ln -s a.c "$PT/tag/main/link.c"
+cp -pR "$PT/tag" "$PT/tarball"
+printf 'generated\n' >"$PT/tarball/configure"
+cp -pR "$PT/tag" "$PT/branch"
+printf 'int a;\nint b2;\n' >"$PT/branch/main/a.c"
+rm "$PT/branch/old.c"
+mkdir -p "$PT/branch/ext/y"
+printf 'new\n' >"$PT/branch/ext/y/new.c"
+printf -- '--TEST--\nx\n' >"$PT/branch/ext/x/tests/gh1.phpt"
+printf 'a\000b' >"$PT/branch/ext/x/tests/fixture.bin"
+printf 'NEWS\n- Fixed GHSA-6mvj-rw88-vq2q (x). (CVE-2026-151113)\n' >"$PT/branch/NEWS"
+
+derive() { # <tag> <tarball> <branch> <work>
+  t_sh "$REFRESH" 'mkdir "$4" && ck_patch_derive "$@"' "$@"
+}
+derive "$PT/tag" "$PT/tarball" "$PT/branch" "$PT/w1"
+t_expect_ok "derive a patch"
+grep -qx -- '+++ b/ext/y/new.c' "$PT/w1/patch" || t_fail "derive: no new file in the patch"
+grep -qx -- '+++ /dev/null' "$PT/w1/patch" || t_fail "derive: no deletion in the patch"
+if grep -q configure "$PT/w1/patch"; then t_fail "derive: the patch touches a generated file"; fi
+[ "$(cat "$PT/w1/excluded")" = ext/x/tests/fixture.bin ] ||
+  t_fail "derive: excluded '$(cat "$PT/w1/excluded")'"
+if [ -e "$PT/w1/applied/old.c" ] || [ ! -f "$PT/w1/applied/ext/y/new.c" ] || [ ! -f "$PT/w1/applied/configure" ]; then
+  t_fail "derive: the patched tarball is not the branch plus its generated file"
+fi
+derive "$PT/tag" "$PT/tarball" "$PT/branch" "$PT/w2"
+t_expect_ok "derive again"
+cmp -s "$PT/w1/patch" "$PT/w2/patch" || t_fail "derive: the same trees gave another patch"
+t_ok "the patch carries changes, new files and deletions, applies as the build applies it, and is the same bytes each time"
+
+cp -pR "$PT/tarball" "$PT/tarball-other"
+printf 'int c;\n' >>"$PT/tarball-other/main/a.c"
+derive "$PT/tag" "$PT/tarball-other" "$PT/branch" "$PT/w3"
+t_expect_fail "a tarball that is not the tag" "is not the tag's tree plus generated files"
+cp -pR "$PT/w1/applied" "$PT/applied-other"
+printf 'int c;\n' >>"$PT/applied-other/main/a.c"
+t_sh "$REFRESH" 'ck_tree_manifest "$1" "$2" && ck_patch_tree_check "$2" "$3" "$4" "$5"' \
+  "$PT/applied-other" "$PT/m-applied-other" "$PT/w1/m-branch" "$PT/w1/generated" "$PT/w1/excluded"
+t_expect_fail "a patched tree that is not the branch" "is not the branch tree"
+case "$T_ERR" in
+  *"differs from the branch: main/a.c"*) ;;
+  *) t_fail "tree mismatch: the error does not name main/a.c" ;;
+esac
+cp -pR "$PT/branch" "$PT/branch-blob"
+printf 'a\000b' >"$PT/branch-blob/main/blob.bin"
+derive "$PT/tag" "$PT/tarball" "$PT/branch-blob" "$PT/w4"
+t_expect_fail "a binary file outside tests" "cannot carry"
+t_ok "a tree mismatch, a tarball that is not the tag, and a binary file outside tests are refused"
+
+printf 'cve-2026-151113 ghsa-6MVJ-rw88-vq2q\nCVE-2026-129474 (GHSA-8mjj-2r7p-4hg2)\n' >"$PT/ids"
+ids_check() { # <waived.txt>
+  t_sh "$REFRESH" 'ck_ids_extract "$1" >"$4/news-ids" && ck_ids_extract "$2" >"$4/source-ids" &&
+    ck_waivers_load "$3" >"$4/waived-ids" &&
+    ck_ids_check "$4/news-ids" "$4/source-ids" "$4/waived-ids" "$3"' \
+    "$PT/w1/applied/NEWS" "$PT/ids" "$1" "$PT"
+}
+ids_check "$PT/no-waivers.txt"
+t_expect_fail "an id NEWS lacks" "CVE-2026-129474"
+case "$T_ERR" in
+  *GHSA-8mjj-2r7p-4hg2*) ;;
+  *) t_fail "missing id: the error does not name the GHSA id" ;;
+esac
+case "$T_ERR" in
+  *CVE-2026-151113*) t_fail "missing id: an id in NEWS (written in another case) is reported" ;;
+esac
+printf '# owner, with the reason\nCVE-2026-129474 only 8.5 has the affected code\nGHSA-8mjj-2r7p-4hg2 same fix\n' \
+  >"$PT/waived.txt"
+ids_check "$PT/waived.txt"
+t_expect_ok "waived ids"
+case "$T_OUT" in
+  *"waived ($PT/waived.txt): CVE-2026-129474 GHSA-8mjj-2r7p-4hg2"*) ;;
+  *) t_fail "waived ids: the report does not list them: $T_OUT" ;;
+esac
+printf 'CVE-2026-129474\n' >"$PT/waived-bare.txt"
+ids_check "$PT/waived-bare.txt"
+t_expect_fail "a waiver without a reason" "has no reason"
+t_ok "an id a cross-check lists must be in NEWS or waived with a reason"
+
+printf 'no ids here\n' >"$PT/ids-none"
+t_sh "$REFRESH" 'ck_ids_source_count "$1" "$2"' "$PT/ids" "$PT/ids"
+t_expect_ok "ids in a source"
+[ "$T_OUT" = 4 ] || t_fail "ids in a source: counted '$T_OUT'"
+t_sh "$REFRESH" 'ck_ids_source_count "$1" "$2"' "$PT/ids-none" https://github.com/x/ids
+t_expect_fail "a source with no id" "--ids https://github.com/x/ids mentions no CVE or GHSA id"
+t_ok "each --ids source must name an id, and its count is reported"
+
+# A stub git answers ls-remote with T_GIT_OUT as it is, else T_GIT_HEAD as
+# the branch's head, with nothing when both are unset, and fails with
+# T_GIT_FAIL. It refuses a call that reads the user's git config.
+T_GITBIN="$T_ROOT/gitbin"
+mkdir "$T_GITBIN"
+cat >"$T_GITBIN/git" <<'GIT'
+#!/usr/bin/env bash
+# A GitHub archive's commit: the head the case set.
+if [ "$1" = get-tar-commit-id ]; then
+  cat >/dev/null
+  printf '%s\n' "$T_GIT_HEAD"
+  exit 0
+fi
+[ "$1" = ls-remote ] || { echo "stub git: only ls-remote and get-tar-commit-id" >&2; exit 90; }
+if [ "${GIT_CONFIG_GLOBAL:-}" != /dev/null ] || [ -z "${GIT_CONFIG_NOSYSTEM:-}" ]; then
+  echo "stub git: the user's config is read" >&2
+  exit 91
+fi
+[ -z "${T_GIT_FAIL:-}" ] || { echo "stub git: unreachable" >&2; exit 128; }
+[ -z "${T_GIT_OUT:-}" ] || { printf '%s\n' "$T_GIT_OUT"; exit 0; }
+[ -z "${T_GIT_HEAD:-}" ] || printf '%s\t%s\n' "$T_GIT_HEAD" "${!#}"
+GIT
+chmod 755 "$T_GITBIN/git"
+HEAD_HEX=fedcba9876543210fedcba9876543210fedcba98
+OTHER_HEX=0000000000000000000000000000000000000001
+with_git() { # <snippet> [args...]
+  PATH="$T_GITBIN:$PATH" t_sh "$REFRESH" "$@"
+}
+T_GIT_HEAD=$HEAD_HEX with_git 'ck_security_branch_head "$1"' 8.2
+t_expect_ok "a branch head"
+[ "$T_OUT" = "$HEAD_HEX" ] || t_fail "a branch head: printed '$T_OUT'"
+with_git 'ck_security_branch_head "$1"' 8.2
+t_expect_ok "no branch"
+[ -z "$T_OUT" ] || t_fail "no branch: printed '$T_OUT'"
+T_GIT_FAIL=1 with_git 'ck_security_branch_head "$1"' 8.2
+t_expect_fail "git cannot read the heads" "cannot read the branch heads"
+calls=$(t_curl_calls)
+T_GIT_HEAD=$HEAD_HEX with_git 'ck_patches_main "$@"' 8.2 --none --ids "$PT/ids"
+t_expect_fail "--none while the branch exists" 'set "branch": "PHP-8.2-security-backports" for 8.2 in catalog/php-lines.json'
+T_GIT_FAIL=1 with_git 'ck_patches_main "$@"' 8.2 --none --ids "$PT/ids"
+t_expect_fail "--none when git fails" "cannot read the branch heads"
+with_git 'ck_patches_main "$@"' 8.2 --commit "$HEAD_HEX" --ids "$PT/ids"
+t_expect_fail "--commit with no branch" "a line without one takes --none"
+T_GIT_HEAD=$HEAD_HEX with_git 'ck_patches_main "$@"' 8.2 --commit "$OTHER_HEX" --ids "$PT/ids"
+t_expect_fail "--commit that is not the head" "is $HEAD_HEX, not $OTHER_HEX"
+[ "$(t_curl_calls)" = "$calls" ] || t_fail "the branch check: a download ran first"
+t_ok "--none needs the branch to be absent, --commit its head, before any download"
+
+# php-patches-head: the read release.sh makes, and nothing else.
+T_GIT_HEAD=$HEAD_HEX with_git 'ck_refresh_main "$@"' php-patches-head 8.2
+t_expect_ok "php-patches-head"
+[ "$T_OUT" = "$HEAD_HEX" ] || t_fail "php-patches-head: printed '$T_OUT'"
+with_git 'ck_refresh_main "$@"' php-patches-head 8.2
+t_expect_ok "php-patches-head with no branch"
+[ -z "$T_OUT" ] || t_fail "php-patches-head with no branch: printed '$T_OUT'"
+with_git 'ck_refresh_main "$@"' php-patches-head 8
+t_expect_fail "php-patches-head on a malformed line" "not a PHP line"
+T_GIT_FAIL=1 with_git 'ck_refresh_main "$@"' php-patches-head 8.2
+t_expect_fail "php-patches-head when git fails" "cannot read the branch heads"
+t_ok "php-patches-head prints the branch head or nothing, and fails when git does"
+
+# The tag the php-src archive is checked against: the peeled commit of an
+# annotated tag, else a plain tag's own.
+TAG_OBJ=1111111111111111111111111111111111111111
+T_GIT_OUT=$(printf '%s\trefs/tags/php-8.1.34\n%s\trefs/tags/php-8.1.34^{}' "$TAG_OBJ" "$HEAD_HEX") \
+  with_git 'ck_php_tag_commit "$1"' 8.1.34
+t_expect_ok "an annotated tag"
+[ "$T_OUT" = "$HEAD_HEX" ] || t_fail "an annotated tag: printed '$T_OUT', not the peeled commit"
+T_GIT_OUT=$(printf '%s\trefs/tags/php-8.1.34' "$HEAD_HEX") with_git 'ck_php_tag_commit "$1"' 8.1.34
+[ "$T_OUT" = "$HEAD_HEX" ] || t_fail "a plain tag: printed '$T_OUT'"
+T_GIT_OUT=$(printf '%s\trefs/tags/php-8.1.340' "$HEAD_HEX") with_git 'ck_php_tag_commit "$1"' 8.1.34
+t_expect_fail "another tag only" "has no tag php-8.1.34"
+with_git 'ck_php_tag_commit "$1"' 8.1.34
+t_expect_fail "no tag" "has no tag php-8.1.34"
+T_GIT_FAIL=1 with_git 'ck_php_tag_commit "$1"' 8.1.34
+t_expect_fail "git cannot read the tags" "cannot read the tags"
+if ! grep -q 'tag_commit=$(ck_php_tag_commit "$version")' "$REFRESH" ||
+  ! grep -q '\[ "$t_commit" = "$tag_commit" \] ||' "$REFRESH"; then
+  t_fail "ck_patches_main no longer compares the tag archive's commit with the tag"
+fi
+t_ok "the tag archive's commit is compared with the commit the tag names"
+
+# The patch is in place before its pin is set, and a failed pin puts the
+# previous patch (or none) back.
+PI="$T_ROOT/install"
+mkdir -p "$PI/line"
+printf 'new patch\n' >"$PI/new.patch"
+printf 'old patch\n' >"$PI/line/0000-security.patch"
+NEW_PATCH_SHA=$(ck_sha256 "$PI/new.patch")
+install_patch() {
+  t_sh "$REFRESH" 'ck_security_patch_install "$@"' "$PI/new.patch" "$PI/line" 8.1.34 "$HEAD_HEX" \
+    "https://github.com/remicollet/php-src-security/archive/$HEAD_HEX.tar.gz" "$GOOD_SHA" 1
+}
+: >"$T_RELEASE_LOG"
+T_LOCK_SET_FAIL=1 T_LOCK_SET_SEE="$PI/line/0000-security.patch" install_patch
+t_expect_fail "a pin that fails" "lock set failed"
+cmp -s "$T_ROOT/seen-at-lock-set" "$PI/new.patch" || t_fail "a failed pin: the new patch was not in place at lock set"
+[ "$(cat "$PI/line/0000-security.patch")" = 'old patch' ] || t_fail "a failed pin: the previous patch is not back"
+[ "$(ls -A "$PI/line")" = 0000-security.patch ] || t_fail "a failed pin left files: $(ls -A "$PI/line")"
+: >"$T_RELEASE_LOG"
+install_patch
+t_expect_ok "a pin that succeeds"
+cmp -s "$PI/line/0000-security.patch" "$PI/new.patch" || t_fail "a pin that succeeds: the patch is not the new one"
+grep -q -- "--patch-sha256 $NEW_PATCH_SHA\$" "$T_RELEASE_LOG" ||
+  t_fail "lock set was not given the patch's SHA256: $(cat "$T_RELEASE_LOG")"
+[ "$(ls -A "$PI/line")" = 0000-security.patch ] || t_fail "a pin that succeeds left files: $(ls -A "$PI/line")"
+rm "$PI/line/0000-security.patch"
+T_LOCK_SET_FAIL=1 install_patch
+t_expect_fail "a first pin that fails" "lock set failed"
+[ -z "$(ls -A "$PI/line")" ] || t_fail "a failed first pin left files: $(ls -A "$PI/line")"
+t_ok "the security patch goes in before its pin, with its SHA256, and a failed pin restores the previous patch"
+
+# --- php-backport, and php-patches with a backport -------------------------
+# A copy of refresh-pins.sh and its libraries, so its patches folder is a
+# temporary one. Line 8.1 (php 8.1.34) names Remi's branch and has no
+# php-patches pin yet; the trees stand in for the php-src tag, the php.net
+# tarball and the branch, which changes main/a.c and NEWS.
+BP="$T_ROOT/bp"
+mkdir -p "$BP/php/lib" "$BP/php/patches/8.1" "$BP/tag/php-src-php-8.1.34/main"
+cp "$PHP_DIR/refresh-pins.sh" "$BP/php/"
+cp "$PHP_DIR/lib/"*.sh "$BP/php/lib/"
+BP_REFRESH="$BP/php/refresh-pins.sh"
+BP_DIR="$BP/php/patches/8.1"
+BP_TAG="$BP/tag/php-src-php-8.1.34"
+printf 'int a;\nint b;\n' >"$BP_TAG/main/a.c"
+printf 'x\n' >"$BP_TAG/main/b.c"
+printf 'NEWS\n' >"$BP_TAG/NEWS"
+mkdir -p "$BP/tarball" "$BP/branch"
+cp -pR "$BP_TAG" "$BP/tarball/php-8.1.34"
+printf 'generated\n' >"$BP/tarball/php-8.1.34/configure"
+cp -pR "$BP_TAG" "$BP/branch/php-src-security-$HEAD_HEX"
+printf 'int a;\nint b2;\n' >"$BP/branch/php-src-security-$HEAD_HEX/main/a.c"
+printf 'NEWS\n- Fixed CVE-2026-151113\n' >"$BP/branch/php-src-security-$HEAD_HEX/NEWS"
+tar -czf "$T_SERVE/php-8.1.34.tar.gz" -C "$BP/tag" php-src-php-8.1.34
+tar -czf "$T_SERVE/php-8.1.34-dist.tar.gz" -C "$BP/tarball" php-8.1.34
+tar -czf "$T_SERVE/$HEAD_HEX.tar.gz" -C "$BP/branch" "php-src-security-$HEAD_HEX"
+BP_PIN=$(pin_line php 8.1.34 php-8.1.34-dist.tar.gz "$(ck_sha256 "$T_SERVE/php-8.1.34-dist.tar.gz")" \
+  "$(ck_size "$T_SERVE/php-8.1.34-dist.tar.gz")")
+printf '%s\n' "$BP_PIN" >"$BP/export"
+export T_EXPORT="$BP/export" T_LINE_INFO="$BP/line-info"
+line_info() { # [<backport id> <sha256>]
+  printf 'line\t8.1\nphp\t8.1.34\nbackports_branch\tPHP-8.1-security-backports\n'
+  printf 'backports_commit\tnone\nsecurity_patch_sha256\tnone\n'
+  if [ "$#" -eq 2 ]; then printf 'backport\t%s %s\n' "$1" "$2"; fi
+}
+line_info >"$T_LINE_INFO"
+
+ALMA=ba744c7d3989a5b15589d4ec421d113d507d8ee8
+ALMA_FILE=php-cve-2026-129474.patch
+ALMA_URL=https://git.almalinux.org/rpms/php/raw/commit/$ALMA/SOURCES/$ALMA_FILE
+BP_TARGET="$BP_DIR/0001-cve-2026-129474.patch"
+printf -- 'Subject: Fix GHSA-8mjj-2r7p-4hg2\n\n--- a/main/b.c\n+++ b/main/b.c\n@@ -1 +1 @@\n-x\n+y\n' >"$BP/good.patch"
+printf -- '--- a/main/b.c\n+++ b/main/b.c\n@@ -1 +1 @@\n-z\n+y\n' >"$BP/stale.patch"
+printf -- '--- a/main/a.c\n+++ b/main/a.c\n@@ -1,2 +1,2 @@\n int a;\n-int b;\n+int c;\n' >"$BP/a.patch"
+printf 'Patch501: %s\n%%changelog\n- fix GHSA-8mjj-2r7p-4hg2 (CVE-2026-129474)\n' "$ALMA_FILE" >"$BP/good.spec"
+printf 'Patch501: php-cve-2026-12947.patch\n- fix CVE-2026-129474\n' >"$BP/other.spec"
+backport() { # <args...>
+  TMPDIR="$T_ROOT" t_sh "$BP_REFRESH" 'ck_backport_main "$@"' 8.1 "$@"
+}
+# expect_untouched <case>: nothing written and no pin set.
+expect_untouched() {
+  [ -z "$(ls -A "$BP_DIR")" ] || t_fail "$1: files were written: $(ls -A "$BP_DIR")"
+  [ ! -s "$T_RELEASE_LOG" ] || t_fail "$1: the lock was called: $(cat "$T_RELEASE_LOG")"
+}
+: >"$T_RELEASE_LOG"
+
+calls=$(t_curl_calls)
+backport --url "https://github.com/almalinux/php/raw/$ALMA/SOURCES/$ALMA_FILE" --id CVE-2026-129474
+t_expect_fail "a backport from another host" "--url must be https://git.almalinux.org/rpms/php/raw/commit/"
+backport --url "https://git.almalinux.org/rpms/php/raw/branch/a9-stream-8.1/SOURCES/$ALMA_FILE" --id CVE-2026-129474
+t_expect_fail "a backport from a branch" "(a commit, never a branch)"
+backport --url "$ALMA_URL" --id CVE-2026-1
+t_expect_fail "a backport with a bad id" "not a CVE or GHSA id"
+[ "$(t_curl_calls)" = "$calls" ] || t_fail "a refused backport URL: a download ran"
+expect_untouched "refused backport arguments"
+t_ok "php-backport takes only a commit URL on git.almalinux.org and a CVE or GHSA id, before any download"
+
+cp "$BP/good.patch" "$T_SERVE/$ALMA_FILE"
+cp "$BP/other.spec" "$T_SERVE/php.spec"
+backport --url "$ALMA_URL" --id CVE-2026-129474
+t_expect_fail "a spec that does not list the patch" "has no Patch<N>: $ALMA_FILE line"
+expect_untouched "a spec that does not list the patch"
+cp "$BP/good.spec" "$T_SERVE/php.spec"
+cp "$BP/stale.patch" "$T_SERVE/$ALMA_FILE"
+backport --url "$ALMA_URL" --id CVE-2026-129474
+t_expect_fail "a backport that does not apply" "0001-cve-2026-129474.patch does not apply with no fuzz on the php.net tarball"
+expect_untouched "a backport that does not apply"
+t_ok "a backport is refused, with nothing written, when the spec does not list it or it does not apply"
+
+cp "$BP/good.patch" "$T_SERVE/$ALMA_FILE"
+GOOD_BP_SHA=$(ck_sha256 "$BP/good.patch")
+printf 'Patch501: %s\n- fix CVE-2026-129474\n' "$ALMA_FILE" >"$T_SERVE/php.spec"
+backport --url "$ALMA_URL" --id GHSA-8mjj-2r7p-4hg2
+t_expect_fail "a spec that names another id" "does not name GHSA-8mjj-2r7p-4hg2"
+expect_untouched "a spec that names another id"
+printf 'Patch501: %s\n- fix CVE-2026-129474\n- fix CVE-2026-11111\n' "$ALMA_FILE" >"$T_SERVE/php.spec"
+backport --url "$ALMA_URL" --id CVE-2026-11111
+t_expect_fail "an id the spec names but the patch does not" "does not name CVE-2026-11111 in its name or text"
+expect_untouched "an id the spec names but the patch does not"
+cp "$BP/good.spec" "$T_SERVE/php.spec"
+backport --url "$ALMA_URL" --id CVE-2026-129474
+t_expect_ok "a good backport"
+cmp -s "$BP_TARGET" "$BP/good.patch" || t_fail "a good backport: $BP_TARGET is not the patch"
+[ "$(ls -A "$BP_DIR")" = 0001-cve-2026-129474.patch ] || t_fail "a good backport left files: $(ls -A "$BP_DIR")"
+[ "$(cat "$T_RELEASE_LOG")" = "lock set php-backport 8.1.34+cve-2026-129474 --url $ALMA_URL --sha256 $GOOD_BP_SHA --size $(ck_size "$BP/good.patch") --license PHP-3.01 --signature none" ] ||
+  t_fail "a good backport: lock set was called as '$(cat "$T_RELEASE_LOG")'"
+for want in "    main/b.c" "no 0000-security.patch in the stack" "the lock has no php-patches pin for it yet"; do
+  case "$T_OUT" in
+    *"$want"*) ;;
+    *) t_fail "a good backport: the report lacks '$want': $T_OUT" ;;
+  esac
+done
+[ -z "$(find "$T_ROOT" -maxdepth 1 -name 'ck-refresh.*')" ] || t_fail "php-backport: temporary folder left"
+t_ok "a good backport is written as 0001-<id>.patch and pinned with its own SHA256, and the report names its files and the missing php-patches pin"
+line_info cve-2026-129474 "$GOOD_BP_SHA" >"$T_LINE_INFO"
+
+# php-patches 8.1 with that backport pinned: its id counts as present, and
+# it applies again on top of the new security patch.
+printf 'CVE-2026-151113 CVE-2026-129474 GHSA-8mjj-2r7p-4hg2\n' >"$BP/ids"
+patches_81() {
+  : >"$T_RELEASE_LOG"
+  PATH="$T_GITBIN:$PATH" T_GIT_HEAD=$HEAD_HEX TMPDIR="$T_ROOT" \
+    t_sh "$BP_REFRESH" 'ck_patches_main "$@"' 8.1 --commit "$HEAD_HEX" --ids "$BP/ids"
+}
+patches_81
+t_expect_ok "php-patches with a backport"
+case "$T_OUT" in
+  *"backported (php-backport pins): CVE-2026-129474 GHSA-8mjj-2r7p-4hg2"*) ;;
+  *) t_fail "php-patches with a backport: the report does not list the backported id: $T_OUT" ;;
+esac
+case "$T_OUT" in
+  *"waived"*) t_fail "php-patches with a backport: a backported id is reported as waived" ;;
+esac
+case "$T_OUT" in
+  *"then the line's other patches apply with no fuzz, as the build applies them: 0001-cve-2026-129474.patch"*) ;;
+  *) t_fail "php-patches with a backport: the report does not name the backport applied on top: $T_OUT" ;;
+esac
+grep -q '^lock set php-patches 8.1.34+' "$T_RELEASE_LOG" || t_fail "php-patches with a backport: no php-patches pin: $(cat "$T_RELEASE_LOG")"
+cmp -s "$BP_TARGET" "$BP/good.patch" || t_fail "php-patches with a backport: the backport changed"
+rm "$BP_DIR/0000-security.patch"
+t_ok "php-patches counts a pinned backport's id, and the ids its patch names, as present, apart from NEWS and waivers, and applies it on top of the new security patch"
+
+printf 'CVE-2026-151113 CVE-2026-129474\n' >"$BP/ids"
+cp "$BP/a.patch" "$BP_TARGET"
+line_info cve-2026-129474 "$(ck_sha256 "$BP/a.patch")" >"$T_LINE_INFO"
+patches_81
+t_expect_fail "a backport the new tree breaks" "0001-cve-2026-129474.patch does not apply with no fuzz on the php.net tarball plus the new 0000-security.patch"
+t_expect_fail "a backport the new tree breaks" "refresh-pins.sh php-backport 8.1 --remove cve-2026-129474"
+[ ! -e "$BP_DIR/0000-security.patch" ] || t_fail "a backport the new tree breaks: the security patch was written"
+[ ! -s "$T_RELEASE_LOG" ] || t_fail "a backport the new tree breaks: the lock was called: $(cat "$T_RELEASE_LOG")"
+cp "$BP/good.patch" "$BP_TARGET"
+patches_81
+t_expect_fail "a pinned backport with other bytes" "but the lock's php-backport pin records"
+[ ! -s "$T_RELEASE_LOG" ] || t_fail "a pinned backport with other bytes: the lock was called"
+t_ok "php-patches refuses, with nothing written, a backport that no longer applies on the new tree, and names --remove"
+
+line_info cve-2026-129474 "$GOOD_BP_SHA" >"$T_LINE_INFO"
+: >"$T_RELEASE_LOG"
+T_LOCK_SET_FAIL=1 backport --remove CVE-2026-129474
+t_expect_fail "a remove the lock refuses" "lock remove failed"
+cmp -s "$BP_TARGET" "$BP/good.patch" || t_fail "a remove the lock refuses: the patch is not back"
+[ "$(ls -A "$BP_DIR")" = 0001-cve-2026-129474.patch ] || t_fail "a refused remove left files: $(ls -A "$BP_DIR")"
+: >"$T_RELEASE_LOG"
+backport --remove ghsa-8mjj-2r7p-4hg2
+t_expect_fail "a remove of an id with no pin" "the lock has no php-backport pin for ghsa-8mjj-2r7p-4hg2"
+backport --remove CVE-2026-129474
+t_expect_ok "remove a backport"
+[ -z "$(ls -A "$BP_DIR")" ] || t_fail "remove a backport left files: $(ls -A "$BP_DIR")"
+[ "$(cat "$T_RELEASE_LOG")" = "lock remove php-backport 8.1.34+cve-2026-129474" ] ||
+  t_fail "remove a backport: the lock was called as '$(cat "$T_RELEASE_LOG")'"
+t_ok "--remove takes the file and the pin out together, and a refused remove puts the file back"
+
+printf '%s\nphp-backport\t8.1.34+cve-2026-129474\t%s\t%s\t1\tPHP-3.01\tnone\t%s\n' \
+  "$BP_PIN" "$ALMA_URL" "$GOOD_BP_SHA" "$ALMA_FILE" >"$BP/export"
+t_sh "$BP_REFRESH" 'ck_php_backports_stale "$1"' 8.1.35
+t_expect_fail "a php pin move under a backport" "run refresh-pins.sh php-backport 8.1 --remove <id> for each"
+t_sh "$BP_REFRESH" 'ck_php_backports_stale "$1"' 8.1.34
+t_expect_ok "the same php pin again"
+t_sh "$BP_REFRESH" 'ck_php_backports_stale "$1"' 8.10.1
+t_expect_ok "another line's php pin"
+printf '%s\n' "$BP_PIN" >"$BP/export"
+unset T_EXPORT T_LINE_INFO
+t_ok "a php refresh is refused while the line has backports for the old php release"
+
+# --- php.sh: the patches the build applies ---------------------------------
+# php_sh <snippet> [args...]: the snippet with the platform file and php.sh
+# loaded too.
+php_sh() {
+  local snippet=$1
+  shift
+  t_sh "$FETCH" '. "$1"; . "$2"; shift 2; '"$snippet" \
+    "$PHP_DIR/lib/platform-$(ck_os).sh" "$PHP_DIR/php.sh" "$@"
+}
+PP="$T_ROOT/php-patches"
+T_COMMIT_HEX=0123456789abcdef0123456789abcdef01234567
+mkdir -p "$PP"
+# A removed line that starts with `-- ` reads `--- ` in the hunk.
+cat >"$PP/lexer-parser.patch" <<'EOF'
+--- a/Zend/zend_language_scanner.l
++++ b/Zend/zend_language_scanner.l
+@@ -1,2 +1,2 @@
+ a
+--- removed comment.re
++b
+--- a/ext/json/json_parser.y
++++ b/ext/json/json_parser.y
+@@ -1 +1 @@
+-x
++y
+\ No newline at end of file
+EOF
+cat >"$PP/added-conf.patch" <<'EOF'
+--- /dev/null
++++ b/ext/standard/added.re
+@@ -0,0 +1 @@
++re
+--- a/configure.ac
++++ b/configure.ac
+@@ -1 +1 @@
+-1
++2
+--- a/ext/x/config.m4
++++ b/ext/x/config.m4
+@@ -1 +1 @@
+-1
++2
+EOF
+cat >"$PP/plain.patch" <<'EOF'
+--- a/main/main.c
++++ b/main/main.c
+@@ -1 +1 @@
+-1
++2
+EOF
+printf -- '--- a/main/main.c\n+++ b/main/main.c\n@@ -1,3 +1,3 @@\n-1\n+2\n' >"$PP/short.patch"
+
+php_sh 'ck_php_patch_paths "$1"' "$PP/lexer-parser.patch"
+t_expect_ok "patch paths"
+[ "$T_OUT" = $'Zend/zend_language_scanner.l\next/json/json_parser.y' ] ||
+  t_fail "patch paths: the headers only, never a removed line: $T_OUT"
+php_sh 'ck_php_patch_paths "$1"' "$PP/added-conf.patch"
+[ "$T_OUT" = $'configure.ac\next/standard/added.re\next/x/config.m4' ] ||
+  t_fail "patch paths: an added file, without /dev/null: $T_OUT"
+php_sh 'ck_php_patch_paths "$1"' "$PP/short.patch"
+t_expect_fail "a hunk shorter than its header" "is not a unified diff this build can read"
+printf 'diff --git a/Zend/old.l b/Zend/zend_language_scanner.l\nrename from Zend/old.l\nrename to Zend/zend_language_scanner.l\n' >"$PP/rename.patch"
+cat "$PP/plain.patch" >>"$PP/rename.patch"
+php_sh 'ck_php_patch_paths "$1"' "$PP/rename.patch"
+t_expect_fail "a git rename the path list would miss" "is not a unified diff this build can read"
+printf 'diff --git a/x b/x\nold mode 100644\nnew mode 100755\n' >"$PP/mode.patch"
+php_sh 'ck_php_patch_paths "$1"' "$PP/mode.patch"
+t_expect_fail "a git mode change" "is not a unified diff this build can read"
+t_ok "a patch's paths come from its headers, with hunks skipped by their counts"
+
+for name in 0000-security.patch 0001-cve-2026-129474.patch 0100-fix.patch 0999-fix.patch; do
+  php_sh 'ck_php_patch_name_check "$1"' "$PP/$name"
+  t_expect_ok "the patch name $name"
+done
+for name in 0000-a.patch 0001x.patch 00001-x.patch 0100-.patch fix.patch; do
+  php_sh 'ck_php_patch_name_check "$1"' "$PP/$name"
+  t_expect_fail "the patch name $name" "has a name the build does not apply"
+done
+t_ok "the build applies only the security patch, pinned backports and 0100- to 0999- build fixes"
+
+regen() { # <patch>
+  php_sh 'ck_php_patch_regen "$(ck_php_patch_paths "$1")"' "$1"
+  t_expect_ok "regeneration of ${1##*/}"
+}
+regen "$PP/lexer-parser.patch"
+[ "$T_OUT" = $'re2c\nbison' ] || t_fail "a .l lexer and a .y parser: $T_OUT"
+regen "$PP/added-conf.patch"
+[ "$T_OUT" = $'re2c\nbuildconf' ] || t_fail "an added .re, configure.ac and config.m4: $T_OUT"
+regen "$PP/plain.patch"
+[ -z "$T_OUT" ] || t_fail "a C change needs no generator: $T_OUT"
+t_ok "a .re or .l source needs re2c, .y bison, configure.ac or .m4 buildconf"
+
+mkdir -p "$PP/with" "$PP/without" "$PP/empty"
+cp "$PP/plain.patch" "$PP/with/0000-security.patch"
+: >"$PP/empty/0000-security.patch"
+PLAIN_SHA=$(ck_sha256 "$PP/plain.patch")
+security() { # <dir> <commit|none> <sha256|none>
+  php_sh 'ck_php_security_patch_check "$1" "$2" "$3"' "$@"
+}
+security "$PP/with" "$T_COMMIT_HEX" "$PLAIN_SHA"
+t_expect_ok "a pinned commit and its patch"
+security "$PP/without" none none
+t_expect_ok "no pin and no patch"
+security "$PP/with" none none
+t_expect_fail "a patch with no pin" "the lock has no php-patches pin"
+security "$PP/without" "$T_COMMIT_HEX" "$PLAIN_SHA"
+t_expect_fail "a pin with no patch" "is missing or empty"
+security "$PP/empty" "$T_COMMIT_HEX" "$PLAIN_SHA"
+t_expect_fail "a pin with an empty patch" "is missing or empty"
+security "$PP/with" "$T_COMMIT_HEX" "$WRONG_SHA"
+t_expect_fail "a patch with other bytes than the pin's" "but the lock's php-patches pin records $WRONG_SHA"
+security "$PP/with" "$T_COMMIT_HEX" none
+t_expect_fail "a pin with no patch SHA256" "with no patch SHA256"
+t_ok "the security patch is there exactly when the lock pins its commit, with the pinned SHA256"
+
+mkdir -p "$PP/bp"
+cp "$PP/plain.patch" "$PP/bp/0001-cve-2026-129474.patch"
+cp "$PP/plain.patch" "$PP/bp/0100-build-fix.patch"
+backports() { # <dir> <pins>
+  php_sh 'ck_php_backports_check "$1" "$2"' "$@"
+}
+backports "$PP/bp" "cve-2026-129474 $PLAIN_SHA"
+t_expect_ok "a pinned backport and a build fix"
+backports "$PP/bp" ''
+t_expect_fail "a backport file with no pin" "the lock has no php-backport pin for cve-2026-129474"
+backports "$PP/bp" "cve-2026-129474 $WRONG_SHA"
+t_expect_fail "a backport with other bytes than the pin's" "but the lock's php-backport pin records $WRONG_SHA"
+backports "$PP/bp" "cve-2026-129474 $PLAIN_SHA"$'\n'"ghsa-8mjj-2r7p-4hg2 $PLAIN_SHA"
+t_expect_fail "a pin with no backport file" "pins the php-backport ghsa-8mjj-2r7p-4hg2, but"
+rm "$PP/bp/0001-cve-2026-129474.patch"
+ln -s ../plain.patch "$PP/bp/0001-cve-2026-129474.patch"
+backports "$PP/bp" "cve-2026-129474 $PLAIN_SHA"
+t_expect_fail "a backport that is a link" "not a regular file"
+t_ok "each 0001-<id>.patch is there exactly when the lock pins its backport, a regular file with the pinned SHA256"
+
+generators() { # <Makefile text> <re2c version>
+  rm -rf "$PP/src"
+  mkdir "$PP/src"
+  printf '%s\n' "$1" >"$PP/src/Makefile"
+  php_sh 'CK_PHP_RE2C_VERSION=$2 CK_PHP_BISON_VERSION=; ck_php_generators_check "$1"' "$PP/src" "$2"
+}
+generators 'RE2C = re2c' 're2c 3.1'
+t_expect_ok "configure kept re2c"
+generators 'RE2C = exit 0;' 're2c 3.1'
+t_expect_fail "configure turned re2c off" "configure refused re2c"
+generators 'YACC = exit 0;' 're2c 3.1'
+t_expect_fail "no RE2C line" "sets no RE2C"
+generators 'RE2C = exit 0;' ''
+t_expect_ok "no lexer patched: re2c is not needed"
+t_ok "a generator the patches need must survive configure"
+
+mkdir -p "$PP/ver/main"
+printf '#define PHP_RELEASE_VERSION 34\n#define PHP_VERSION "8.1.34"\n' >"$PP/ver/main/php_version.h"
+php_sh 'CK_PHP_VERSION=$2; ck_php_version_check "$1"' "$PP/ver" 8.1.34
+t_expect_ok "the patched source keeps the pinned version"
+php_sh 'CK_PHP_VERSION=$2; ck_php_version_check "$1"' "$PP/ver" 8.1.33
+t_expect_fail "the patched source names another version" "names PHP_VERSION '8.1.34', not 8.1.33"
+t_ok "the patches never change PHP_VERSION"
 
 printf 'fetch-selftest: %d checks passed\n' "$T_PASSED"

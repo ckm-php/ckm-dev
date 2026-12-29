@@ -47,6 +47,7 @@ HEAD_B=2222222222222222222222222222222222222222
 OLD_COMMIT=0000000000000000000000000000000000000001
 PHP_TAG='php-8.5.14-ck1'
 PHP84_TAG='php-8.4.29-ck1'
+PHP82_TAG='php-8.2.30-ck1'
 NGINX_TAG='nginx-1.31.0-ck1'
 MYSQL_TAG='mysql-8.4.14.1-ck1'
 VALKEY_TAG='valkey-9.2.3-ck1'
@@ -56,8 +57,8 @@ PHPMYADMIN_TAG='phpmyadmin-5.2.4-ck1'
 HEAD_C=3333333333333333333333333333333333333333
 FAKE_APP_VERSION='0.3.0'
 APP_DEB="ck-dev_${FAKE_APP_VERSION}_amd64.deb"
-# The draft title of that version, spelled out: it pins the padded form.
-APP_TITLE='CK Dev 0.03.000'
+# The draft title of that version, spelled out: it pins the plain form.
+APP_TITLE='CK Dev 0.3.0'
 FAKE_REPO=$repo
 # Outside $FAKE, which every scenario wipes: any forbidden git call fails the
 # whole run at the end.
@@ -911,6 +912,20 @@ case "$#:$*" in
     [[ -z ${FAKE_GIT_DETACHED:-} ]] || exit 1
     printf '%s\n' "${FAKE_GIT_BRANCH:-main}"
     ;;
+  # Remi's security branch, read-only: FAKE_REMI_HEADS holds
+  # <line>=<head> pairs, and FAKE_REMI_FAIL makes the read fail.
+  '4:ls-remote --heads https://github.com/remicollet/php-src-security refs/heads/PHP-'*'-security-backports')
+    [[ ${GIT_CONFIG_GLOBAL:-} == /dev/null && -n ${GIT_CONFIG_NOSYSTEM:-} ]] || forbid "$@"
+    printf '%s\n' "$4" >>"$FAKE/ls-remote.log"
+    [[ -z ${FAKE_REMI_FAIL:-} ]] || exit 128
+    line=${4#refs/heads/PHP-}
+    line=${line%-security-backports}
+    for pair in ${FAKE_REMI_HEADS:-}; do
+      if [[ ${pair%%=*} == "$line" ]]; then
+        printf '%s\t%s\n' "${pair#*=}" "$4"
+      fi
+    done
+    ;;
   '3:remote get-url origin') printf '%s\n' "${FAKE_GIT_ORIGIN:-git@github.com:ckm-php/ckm-dev.git}" ;;
   '5:remote get-url --push --all origin')
     printf '%s\n' "${FAKE_GIT_PUSH_URLS:-${FAKE_GIT_ORIGIN:-git@github.com:ckm-php/ckm-dev.git}}"
@@ -1031,6 +1046,16 @@ case "$1 ${2:-}" in
       if [[ ${pair%%=*} == "$3" ]]; then
         version=${pair#*=}
         printf 'line\t%s\nphp\t%s\nversion\t%s\nbuild\t%s\n' "$3" "${version%%-*}" "$version" "${version#*-}"
+        # FAKE_PHP_PATCHES: <line>=<branch or none>@<commit or none> for an
+        # end-of-life line with security patches.
+        source=none patches=none@none
+        for pair in ${FAKE_PHP_PATCHES:-}; do
+          if [[ ${pair%%=*} == "$3" ]]; then
+            source=remi-php-src-security patches=${pair#*=}
+          fi
+        done
+        printf 'patch_source\t%s\nbackports_branch\t%s\nbackports_commit\t%s\n' \
+          "$source" "${patches%@*}" "${patches#*@}"
         exit 0
       fi
     done
@@ -1393,7 +1418,7 @@ reset() {
   cp "$REPO_ROOT/Cargo.lock" "$repo/Cargo.lock"
   cp "$REPO_ROOT/crates/ck-core/src/catalog/trust.rs" "$repo/crates/ck-core/src/catalog/trust.rs"
   app_at "$FAKE_APP_VERSION"
-  cp "$REPO_ROOT/build/php/plan-matrix.sh" "$repo/build/php/"
+  cp "$REPO_ROOT/build/php/plan-matrix.sh" "$REPO_ROOT/build/php/refresh-pins.sh" "$repo/build/php/"
   cp "$REPO_ROOT/build/platforms.sh" "$repo/build/"
   # Today's switch (D37): Linux only. The tags published before it keep
   # their two archives, so every scenario signs a mixed catalog.
@@ -1403,7 +1428,7 @@ reset() {
   cp -R "$REPO_ROOT/build/php/lib" "$repo/build/php/lib"
   cp "$REPO_ROOT/catalog/php-lines.json" "$REPO_ROOT/catalog/sources.lock.json" "$repo/catalog/"
   cp "$REPO_ROOT/catalog/notes/README.md" "$repo/catalog/notes/"
-  for tag in "$PHP_TAG" "$PHP84_TAG" "$NGINX_TAG" "$MYSQL_TAG" "$VALKEY_TAG" "$MAILPIT_TAG" "$COMPOSER_TAG" \
+  for tag in "$PHP_TAG" "$PHP84_TAG" "$PHP82_TAG" "$NGINX_TAG" "$MYSQL_TAG" "$VALKEY_TAG" "$MAILPIT_TAG" "$COMPOSER_TAG" \
     "$PHPMYADMIN_TAG"; do
     printf 'Test notes for %s.\n' "$tag" >"$repo/catalog/notes/$tag.txt"
   done
@@ -1512,7 +1537,7 @@ export CK_RELEASE_SIGN_WAIT=1
 # The deadline counts whole seconds from `date +%s`, so a 1 s wait can end
 # almost at once; the draft checks between two looks need more than that.
 export CK_RELEASE_PUBLISH_WAIT=5
-export FAKE_PHP_VERSIONS="8.5=${PHP_TAG#php-} 8.4=${PHP84_TAG#php-} 8.3=8.3.38-ck1"
+export FAKE_PHP_VERSIONS="8.5=${PHP_TAG#php-} 8.4=${PHP84_TAG#php-} 8.3=8.3.38-ck1 8.2=${PHP82_TAG#php-}"
 # Even a real git reached by mistake finds no repository: GIT_DIR names a
 # folder that does not exist, and no search goes above the sandbox.
 export GIT_DIR="$work/no-repository" GIT_CEILING_DIRECTORIES="$work"
@@ -2117,6 +2142,56 @@ assert_equals "two commits at sequences 3 and 4, each pushed" \
   "$(git_count 'commit --only -m chore(catalog): catalog sequence 3 ') $(git_count 'commit --only -m chore(catalog): catalog sequence 4 ') $(git_count push)" \
   '1 1 2'
 assert_equals "main's catalog holds both lines" "$(payload_runtimes)" "nginx-1.30.8-ck1,$PHP84_TAG,php-8.5.13-ck1,$PHP_TAG"
+
+# --- An end-of-life line's backports are checked against Remi's branch
+# before anything is dispatched (read-only); the owner may release anyway
+# with a reason, which the job keeps.
+reset
+REMI_PIN=4444444444444444444444444444444444444444
+REMI_NEW=5555555555555555555555555555555555555555
+export FAKE_PHP_PATCHES='8.2=none@none'
+export FAKE_REMI_HEADS="8.2=$REMI_NEW"
+must_refuse "a line without a pin is refused once Remi has its branch" \
+  "now has PHP-8.2-security-backports (head $REMI_NEW), and PHP 8.2 has no backports pin" php 8.2 --build-only
+assert_contains "it names the way out" "$OUT" 'run build/php/refresh-pins.sh php-patches 8.2 --commit'
+export FAKE_PHP_PATCHES="8.2=PHP-8.2-security-backports@$REMI_PIN"
+must_refuse "a pin the branch has moved past is refused" \
+  "the head of Remi's PHP-8.2-security-backports is $REMI_NEW, and PHP 8.2's backports are pinned at $REMI_PIN" \
+  php 8.2 --build-only
+unset FAKE_REMI_HEADS
+must_refuse "a pin whose branch is gone is refused" \
+  "no longer has PHP-8.2-security-backports" php 8.2 --build-only
+export FAKE_REMI_FAIL=1
+must_refuse "an unreadable branch is refused, never taken for none" \
+  "cannot read Remi's PHP-8.2-security-backports branch" php 8.2 --build-only
+unset FAKE_REMI_FAIL
+must_refuse "the override needs a reason" 'the reason goes right after it' php 8.2 --allow-stale-backports
+must_refuse "the override is for php jobs" '--allow-stale-backports is for php jobs' \
+  nginx --allow-stale-backports 'x'
+must_refuse "and for one job at a time" '--allow-stale-backports goes with one job at a time' \
+  php 8.2 nginx --allow-stale-backports 'x'
+assert_absent "none of them dispatched anything" "$(gh_log)" 'workflow run'
+assert_equals "each read Remi's branch for the line only" \
+  "$(sort -u "$FAKE/ls-remote.log")" 'refs/heads/PHP-8.2-security-backports'
+export FAKE_REMI_HEADS="8.2=$REMI_NEW"
+must_pass "the owner releases a stale pin anyway, with a reason" \
+  php 8.2 --build-only --allow-stale-backports 'reviewed: the new head only changes tests'
+assert_contains "it warns" "$OUT" 'WARNING: the head of'
+assert_equals "the job keeps the reason" "$(jstate php-8.2 .stale_backports_reason)" \
+  'reviewed: the new head only changes tests'
+assert_contains "and what was stale" "$(jstate php-8.2 .stale_backports)" "pinned at $REMI_PIN"
+reset
+export FAKE_PHP_PATCHES="8.2=PHP-8.2-security-backports@$REMI_PIN" FAKE_REMI_HEADS="8.2=$REMI_PIN"
+must_pass "a pin at the branch head is released" php 8.2 --build-only
+assert_equals "with nothing recorded" "$(jstate php-8.2 '.stale_backports_reason // "none"')" none
+reset
+export FAKE_PHP_PATCHES='8.2=none@none'
+unset FAKE_REMI_HEADS
+must_pass "a patched line with no branch while Remi has none is released" php 8.2 --build-only
+unset FAKE_PHP_PATCHES
+rm -f -- "$FAKE/ls-remote.log"
+must_pass "a supported line reads no branch" php 8.5 --build-only
+check "and makes no ls-remote" test ! -e "$FAKE/ls-remote.log"
 
 # --- A dirty checkout, a checkout behind main's head, and a candidate older
 # than seven days.
@@ -3295,8 +3370,8 @@ jq '. + [
   {id: 20, tag_name: "catalog-v1", name: "Catalog", draft: false, published_at: "2026-11-01T00:00:00Z"},
   {id: 21, tag_name: "php-8.5.99-ck1", name: "PHP 8.5.99-ck1", draft: true},
   {id: 22, tag_name: "nginx-1.31.1-ck1", name: "Nginx 1.31.1-ck1", draft: false, published_at: "2026-12-26T10:00:00Z"},
-  {id: 23, tag_name: "v0.2.0", name: "CK Dev 0.02.000", draft: false, published_at: "2026-12-10T10:00:00Z"},
-  {id: 24, tag_name: "v0.4.0", name: "CK Dev 0.04.000", draft: false, published_at: "2026-12-24T10:00:00Z"}]' \
+  {id: 23, tag_name: "v0.2.0", name: "CK Dev 0.2.0", draft: false, published_at: "2026-12-10T10:00:00Z"},
+  {id: 24, tag_name: "v0.4.0", name: "CK Dev 0.4.0", draft: false, published_at: "2026-12-24T10:00:00Z"}]' \
   "$FAKE/releases.json" >"$FAKE/r.json"
 mv "$FAKE/r.json" "$FAKE/releases.json"
 # An earlier catalog offered app 0.4.0; the served one offers the planted one.
@@ -3316,9 +3391,9 @@ Catalog sequence 3.
 
 | Version | Released | Status | Release |
 |---|---|---|---|
-| 0.04.000 | 2026-12-24 | withdrawn | $(link v0.4.0) |
-| 0.03.000 | 2026-12-20 | offered in the app | $(link v0.3.0) |
-| 0.02.000 | 2026-12-10 | | $(link v0.2.0) |
+| 0.4.0 | 2026-12-24 | withdrawn | $(link v0.4.0) |
+| 0.3.0 | 2026-12-20 | offered in the app | $(link v0.3.0) |
+| 0.2.0 | 2026-12-10 | | $(link v0.2.0) |
 
 ## PHP
 

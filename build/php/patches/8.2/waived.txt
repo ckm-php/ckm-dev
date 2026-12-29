@@ -1,0 +1,3 @@
+# Ids a cross-check of refresh-pins.sh php-patches 8.2 lists that this line
+# does not need, one per line: <CVE or GHSA id> <reason>. Each waiver is the
+# owner's decision; see build/php/patches/README.md.

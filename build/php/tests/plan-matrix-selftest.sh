@@ -9,8 +9,16 @@ TEST_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/ck-matrix-test.XXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
-lock=$CK_REPO_ROOT/catalog/sources.lock.json
 manifest=$CK_REPO_ROOT/catalog/php-lines.json
+# The real lock, plus a `<line>.0` pin for any line that has none yet (a new
+# line is in the manifest before its first pin), so the cases below hold
+# whether or not every line is pinned. The real tree is planned as it is.
+lock=$tmp/sources.lock.json
+jq --slurpfile manifest "$manifest" '
+  [.entries[] | select(.name == "php") | .version | split(".")[:-1] | join(".")] as $pinned
+  | .entries += [$manifest[0].lines[].line | select(. as $line | $pinned | index($line) | not)
+      | {name: "php", version: "\(.).0"}]
+' "$CK_REPO_ROOT/catalog/sources.lock.json" >"$lock"
 
 # tree <dir> <active OSes as a JSON array>: a copy of what the planner reads,
 # with its own switch.
@@ -147,21 +155,23 @@ for root in "$tmp/linux" "$tmp/both"; do
   plan=$root/build/php/plan-matrix.sh
   smoke=$(bash "$plan" push)
   [ "$smoke" = "$(bash "$plan" pull_request)" ]
-  [ "$smoke" = "$(bash "$plan" workflow_dispatch $'8.5\t7.4\n8.4 8.2\n8.3 8.5' 'macos linux linux' false)" ]
+  [ "$smoke" = "$(bash "$plan" workflow_dispatch $'8.5\t7.4\n8.4 8.2\n8.3 8.5 8.1\t8.0' 'macos linux linux' false)" ]
   jq -e '
     (.tool.include == [
       {os: "linux", arch: "x86_64", runner: "ubuntu-24.04"},
       {os: "macos", arch: "aarch64", runner: "macos-15"}
     ])
     and ([.php.include[] | [.os, .line, .stack]] == [
-      ["linux", "7.4", "legacy"], ["linux", "8.2", "current"],
+      ["linux", "7.4", "legacy"], ["linux", "8.0", "legacy"],
+      ["linux", "8.1", "current"], ["linux", "8.2", "current"],
       ["linux", "8.3", "current"], ["linux", "8.4", "current"],
       ["linux", "8.5", "current"], ["macos", "7.4", "legacy"],
+      ["macos", "8.0", "legacy"], ["macos", "8.1", "current"],
       ["macos", "8.2", "current"], ["macos", "8.3", "current"],
       ["macos", "8.4", "current"], ["macos", "8.5", "current"]
     ])
     and (.deps.include | length == 4)
-    and (.lines == ["7.4", "8.2", "8.3", "8.4", "8.5"])
+    and (.lines == ["7.4", "8.0", "8.1", "8.2", "8.3", "8.4", "8.5"])
     and (.oses == ["linux", "macos"])
     and (.publishable | not)
   ' <<<"$smoke" >/dev/null
@@ -188,11 +198,24 @@ bash "$plan" workflow_dispatch '8.5' macos false | jq -e '
   and ([.php.include[] | [.os, .line]] == [["macos", "8.5"]]) and (.oses == ["macos"])
 ' >/dev/null
 bash "$plan" release | jq -e '
-  .publishable and (.php.include | length == 4)
+  .publishable and (.php.include | length == 6)
   and all(.php.include[]; .os == "linux" and .arch == "x86_64")
-  and (.lines == ["8.2", "8.3", "8.4", "8.5"]) and (.oses == ["linux"])
+  and (.lines == ["8.0", "8.1", "8.2", "8.3", "8.4", "8.5"]) and (.oses == ["linux"])
 ' >/dev/null
-printf 'plan self-test: Linux only: a clean Linux build is publishable, a paused OS is refused for clean and planned for tests OK\n'
+# The end-of-life lines plan like the others: 8.0 on the legacy stack, 8.1
+# on the current one, each with its own dated release version.
+bash "$plan" workflow_dispatch '8.0 8.1' linux true | jq -e --slurpfile manifest "$manifest" \
+  --slurpfile lock "$lock" '
+  [$manifest[0].lines[] | select(.line == "8.0" or .line == "8.1") | .line as $line
+   | "\($lock[0].entries[] | select(.name == "php" and (.version | startswith($line + "."))) | .version)-\(.build)"]
+  as $versions
+  | .publishable
+  and ([.php.include[] | [.line, .stack, .version]] == [
+    ["8.0", "legacy", $versions[0]], ["8.1", "current", $versions[1]]
+  ])
+  and ([.deps.include[] | [.os, .stack]] == [["linux", "current"], ["linux", "legacy"]])
+' >/dev/null
+printf 'plan self-test: Linux only: a clean Linux build is publishable, a paused OS is refused for clean and planned for tests, the end-of-life lines plan on their stacks OK\n'
 
 # Linux and macOS: the two-OS path still works.
 plan=$tmp/both/build/php/plan-matrix.sh
@@ -220,12 +243,12 @@ jq -e --slurpfile manifest "$manifest" --slurpfile lock "$lock" '
                   and (($pin.version | split(".")[:-1] | join(".")) == $line.line))
          | "\($pin.version)-\($line.build)")
    | sort) as $versions
-  | (.php.include | length == 8)
+  | (.php.include | length == 12)
   and (([.php.include[].version] | unique | sort) == $versions)
-  and ([.php.include[].line] | unique == ["8.2", "8.3", "8.4", "8.5"])
-  and all(.php.include[]; .stack == "current")
+  and ([.php.include[].line] | unique == ["8.0", "8.1", "8.2", "8.3", "8.4", "8.5"])
+  and all(.php.include[]; .stack == (if .line == "8.0" then "legacy" else "current" end))
   and ([.php.include[] | "\(.os)-\(.arch)"] | unique == ["linux-x86_64", "macos-aarch64"])
-  and (.lines == ["8.2", "8.3", "8.4", "8.5"])
+  and (.lines == ["8.0", "8.1", "8.2", "8.3", "8.4", "8.5"])
   and (.oses == ["linux", "macos"]) and .publishable
 ' <<<"$release" >/dev/null
 printf 'plan self-test: release plan excludes CI-only lines and keeps every active platform OK\n'
@@ -233,7 +256,7 @@ printf 'plan self-test: release plan excludes CI-only lines and keeps every acti
 reject "$tmp/both" 'choose at least one' workflow_dispatch ' ' linux false
 reject "$tmp/both" 'choose at least one' workflow_dispatch 8.5 ' ' false
 reject "$tmp/both" 'unknown PHP line' workflow_dispatch '8.5 *' linux false
-reject "$tmp/both" 'unknown PHP line' workflow_dispatch '8.5 8.0' linux false
+reject "$tmp/both" 'unknown PHP line' workflow_dispatch '8.5 7.9' linux false
 reject "$tmp/both" 'unknown OS' workflow_dispatch 8.5 'linux windows' false
 reject "$tmp/both" 'clean must be true or false' workflow_dispatch 8.5 linux TRUE
 reject "$tmp/both" 'needs every active platform' workflow_dispatch 8.5 linux true

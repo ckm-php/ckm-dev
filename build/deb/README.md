@@ -11,7 +11,7 @@
 | `install-test.sh`             | The CI install test (GitHub Actions only; it refuses elsewhere).                                                                                                                                           |
 | `release-draft.sh`            | The release job's draft steps.                                                                                                                                                                             |
 
-The package holds exactly `/usr/bin/ck-desktop` (the window) and `/usr/bin/ck` (the CLI), the desktop entry, the icons at 32, 128, 256 and 512, the metainfo, and the notices at `/usr/share/doc/ck-dev/copyright` (every crate of both programs, plus Inter and lucide). `build/notices/check-deb.sh` checks that contract on every build.
+The package holds exactly `/usr/bin/ck-desktop` (the window, which is also the engine's host and the root helpers), the desktop entry, the icons at 32, 128, 256 and 512, the metainfo, and the notices at `/usr/share/doc/ck-dev/copyright` (every crate of the app, plus Inter and lucide). It ships no CLI: `crates/ck-cli` is a development tool only (D48), and the packages published before it shipped `/usr/bin/ck`, which an upgrade removes. `build/notices/check-deb.sh` checks that contract on every build.
 
 The icon artwork is `apps/desktop/src-tauri/icons/source.svg`. To regenerate the PNGs, run `pnpm -C apps/desktop tauri icon src-tauri/icons/source.svg -o <scratch>` and `... --png 256,512 -o <scratch>`, then copy only `32x32.png`, `128x128.png`, `256x256.png`, `512x512.png`, `icon.icns` and `icon.ico` into `icons/`.
 
@@ -19,10 +19,10 @@ The icon artwork is `apps/desktop/src-tauri/icons/source.svg`. To regenerate the
 
 The "Desktop build" workflow's `install-test` job installs the deb the `deb` job checked (the same hash) in two places:
 
-- **A clean `ubuntu:24.04` container.** apt must resolve `Depends`, then `ck --version` and `ck paths` run, a throwaway certificate is planted under the CA's reserved name, and a test user starts a supervisor. After `apt-get remove`: the supervisor has exited, the certificate and its links are gone, the package's files are gone and the user's data folder is kept. After `apt-get purge`: nothing of the package is left outside that home.
+- **A clean `ubuntu:24.04` container.** apt must resolve `Depends`, the package must hold `/usr/bin/ck-desktop` and no `/usr/bin/ck`, a throwaway certificate is planted under the CA's reserved name, and a test user starts a supervisor with `ck-desktop supervisor run --detached` (found by its program link) while `CK_DEV_HOME` is set, which the packaged program must ignore. After `apt-get remove`: the supervisor has exited, the certificate and its links are gone, the package's files are gone and the user's data folder is kept. After `apt-get purge`: nothing of the package is left outside that home.
 - **The runner itself.** A container's `/etc/hosts` is a bind mount, so the hosts part runs here. Foreign lines are written around a marked block; after the removal the block is gone and the foreign lines are byte-identical. A malformed block (BEGIN with no END) is left untouched.
 
-The container part then upgrades the previous published deb (the committed catalog's `app` entry, else the pinned v0.2.0): it installs it, starts the test user's supervisor, and installs the new deb over it with the root helper's copy, `apt-get` flags and environment. The supervisor must still run.
+The container part then upgrades the previous published deb (the committed catalog's `app` entry, else the pinned v0.2.0): it installs it, starts the test user's supervisor with that release's `/usr/bin/ck`, and installs the new deb over it with the root helper's copy, `apt-get` flags and environment. The supervisor must still run, `/usr/bin/ck` must be gone, and the removal must still stop that supervisor.
 
 The script finds which place it is in and refuses if that disagrees with the part it was asked for. Never run it on a computer you keep.
 
@@ -30,14 +30,14 @@ The script finds which place it is in and refuses if that disagrees with the par
 
 CK Dev for Linux x86_64 (Ubuntu 24.04 and other Debian-based systems).
 
-- **Install:** download the deb and `SHA256SUMS` into one folder (`cd ~/Downloads`, then `curl -fLO` each file from the release), run `sha256sum --check SHA256SUMS` (it prints `<deb>: OK`), then `sudo apt install ./ck-dev_<version>_amd64.deb`. apt may print a notice that the download is performed unsandboxed as root because `_apt` cannot read your home folder; it is harmless. You get the window (CK Dev in the app menu) and the `ck` command. PHP, Nginx and MySQL are downloaded on demand from the signed catalog.
+- **Install:** download the deb and `SHA256SUMS` into one folder (`cd ~/Downloads`, then `curl -fLO` each file from the release), run `sha256sum --check SHA256SUMS` (it prints `<deb>: OK`), then `sudo apt install ./ck-dev_<version>_amd64.deb`. apt may print a notice that the download is performed unsandboxed as root because `_apt` cannot read your home folder; it is harmless. You get the window (CK Dev in the app menu). PHP, Nginx and MySQL are downloaded on demand from the signed catalog; once installed, `php`, `composer`, `mysql` and the other tools work by name in any terminal (Settings → Terminal commands).
 - **Upgrade from 0.3.0 on:** **About → Update**. The app downloads the package, asks for your password once, installs it, reopens and restarts the engine; services pause for a few seconds. Without `pkexec` it links to the release page.
 - **Upgrade from 0.1.0 or 0.2.0 (once, by hand):** those cannot update themselves. Install the new package over the old one with the commands above (`sudo apt install ./ck-dev_<version>_amd64.deb`). Running services keep running. The window then offers **Restart the engine**, or **Reopen CK Dev** if it was open during the upgrade.
 - **Uninstall:** see below. The steps must run in that order.
 
 ## Uninstall
 
-1. In the window, open **About → Remove CK Dev from this computer** (0.1.0 and 0.2.0: under Settings) (or run `ck uninstall --all` in a terminal; add `--purge-data` to delete the data folder as well). This stops your engine, takes the CA out of your browsers' stores and removes the start-at-login entry and CK Dev's `php` and `composer` commands. It deletes the data folder only if you choose to; that folder holds your databases and installed runtimes. Your site folders are never touched.
+1. In the window, open **About → Remove CK Dev from this computer** (0.1.0 and 0.2.0: under Settings). This stops your engine, takes the CA out of your browsers' stores and removes the start-at-login entry and the terminal commands (`php`, `composer`, `mysql` and the others in `~/.local/bin`). It deletes the data folder only if you choose to; that folder holds your databases and installed runtimes. Your site folders are never touched.
 2. Run `sudo apt remove ck-dev`. This stops every user's engine, removes the CA from the system store, and removes the `.test` block from `/etc/hosts`.
 3. Optionally, run `sudo apt purge ck-dev`.
 

@@ -223,12 +223,12 @@ test('About installs the app update, opens the notices and removes CK Dev', asyn
   await expect(nav.getByRole('link', { name: /^About\W*update available$/ })).toBeVisible();
 
   const update = page.getByRole('region', { name: 'App update', exact: true });
-  await expect(update).toContainText('CK Dev 0.02.000 is available');
+  await expect(update).toContainText('CK Dev 0.2.0 is available');
   await expect(update.getByRole('region', { name: 'Release notes' })).toContainText(
     'Updates install from inside the app',
   );
   await update.getByRole('button', { name: 'Update', exact: true }).click();
-  await expect(update).toContainText('CK Dev 0.02.000 is installed');
+  await expect(update).toContainText('CK Dev 0.2.0 is installed');
   await expect(update.getByRole('button', { name: 'Update', exact: true })).toHaveCount(0);
 
   const licences = page.getByRole('region', { name: 'Licences', exact: true });
@@ -254,10 +254,8 @@ test('Add site opens the picker first and takes the folder to a running site', a
     '/mock-home/code/myapp',
   );
   await expect(form.getByLabel('Name')).toHaveValue('myapp');
-  // The folder looks like Laravel, so More options already routes every request to index.php.
+  // The folder looks like Laravel, so every request is already routed to index.php.
   const route = form.getByLabel('Route all requests to index.php (Laravel, Symfony)');
-  await expect(route).toBeHidden();
-  await form.getByText('More options').click();
   await expect(route).toBeChecked();
   await form.getByRole('button', { name: 'Add site', exact: true }).click();
 

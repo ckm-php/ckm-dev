@@ -138,6 +138,43 @@ t_object "$T_NOSSL/bin/php" "$T_NULL/php" "$T_NULL/php.d"
 mkdir -p "$T_NOSSL/lib"
 t_expect "null folder: no libcrypto" 1 'expected one libcrypto' ck_audit_null_dir "$T_NOSSL"
 
+# ck_audit_backports: the security_backports line of ck-runtime.json and
+# the notice under licenses/, as relocate.sh writes them.
+T_COMMIT=0123456789abcdef0123456789abcdef01234567
+T_REPO=https://github.com/remicollet/php-src-security
+# t_backports <name> <security_backports value> [notice text]: a root with
+# that line and, when given, the notice.
+t_backports() {
+  local root="$T_ROOT/backports/$1"
+  mkdir -p "$root"
+  printf '{\n  "patches": [],\n  "security_backports": %s,\n  "regenerated": {}\n}\n' "$2" \
+    >"$root/ck-runtime.json"
+  if [ "$#" -ge 3 ]; then
+    mkdir -p "$root/licenses/php-security-backports"
+    printf '%s\n' "$3" >"$root/licenses/php-security-backports/NOTICE"
+  fi
+  printf '%s\n' "$root"
+}
+T_VALUE="{\"source\": \"remi-php-src-security\", \"repository\": \"$T_REPO\", \"branch\": \"PHP-8.1-security-backports\", \"commit\": \"$T_COMMIT\", \"patch\": \"0000-security.patch\"}"
+T_NOTICE="security backports of $T_REPO, branch PHP-8.1-security-backports, commit $T_COMMIT"
+t_expect "backports: none, no notice" 0 '' ck_audit_backports "$(t_backports none null)"
+t_expect "backports: named, with their notice" 0 '' \
+  ck_audit_backports "$(t_backports named "$T_VALUE" "$T_NOTICE")"
+t_expect "backports: named, no notice" 1 'no notice at licenses/php-security-backports/NOTICE' \
+  ck_audit_backports "$(t_backports no-notice "$T_VALUE")"
+t_expect "backports: the notice names another commit" 1 "does not name commit $T_COMMIT" \
+  ck_audit_backports "$(t_backports other-commit "$T_VALUE" "security backports of $T_REPO, commit ${T_COMMIT%?}8")"
+t_expect "backports: another repository" 1 'come from' \
+  ck_audit_backports "$(t_backports other-repo "${T_VALUE/remicollet/someone}" "$T_NOTICE")"
+t_expect "backports: a short commit" 1 'no 40-digit commit' \
+  ck_audit_backports "$(t_backports short "${T_VALUE/$T_COMMIT/0123abc}" "$T_NOTICE")"
+t_expect "backports: none, but a notice" 1 'names no security backports' \
+  ck_audit_backports "$(t_backports stray null "$T_NOTICE")"
+T_NOLINE="$T_ROOT/backports/no-line"
+mkdir -p "$T_NOLINE"
+printf '{\n  "patches": []\n}\n' >"$T_NOLINE/ck-runtime.json"
+t_expect "backports: no security_backports line" 1 'expected one' ck_audit_backports "$T_NOLINE"
+
 if ck_in_list /usr/lib/libnetwork.dylib "$CK_AUDIT_MACOS_SYSTEM"; then
   t_ok "allowed: macOS system library libnetwork.dylib"
 else

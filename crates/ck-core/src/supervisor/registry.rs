@@ -113,7 +113,7 @@ pub fn load(paths: &Paths) -> Result<Vec<ServiceSpec>> {
 /// line's build manifest, the Nginx and MySQL settings, or a debug
 /// build's dev services — and writes nothing. Apply & restart calls it before it stops
 /// anything, so a store the new supervisor would refuse is refused while
-/// every service still runs (round 24 review, M2).
+/// every service still runs.
 ///
 /// It also rehearses the read-only half of the start's CA check
 /// ([`check_ca`]) with no profile validator; [`preflight_with_ca`] adds
@@ -180,7 +180,8 @@ fn check_ca(paths: &Paths, validate: Option<CaValidator>) -> Result<()> {
 ///    network, so an expired or missing catalog never stops an installed
 ///    runtime from running, and nothing is fetched here.
 /// 2. [`config::generate`] writes the configs those services run with,
-///    and its notes on skipped PHP extensions go to the log.
+///    and its notes on skipped PHP extensions go to the log; the terminal
+///    commands' scripts are rewritten beside them (`launchers::refresh`).
 /// 3. One adapter builds each spec: the selected or newest installed
 ///    `nginx` and `mysql` ([`selected`]), and on Unix the selected
 ///    `valkey` and `mailpit` and one `php-<line>` per installed PHP line —
@@ -198,6 +199,11 @@ fn real(paths: &Paths) -> Result<Vec<ServiceSpec>> {
     let sites = site::load(paths)?;
     for note in config::generate(paths, &installed, &sites)? {
         super::log::warn(note);
+    }
+    // The terminal commands run what this start runs. They never refuse
+    // the start: a failure is logged and the old scripts stay.
+    if let Err(error) = crate::launchers::refresh(paths) {
+        super::log::warn(format!("the terminal commands were not rewritten: {error}"));
     }
     let mysql = selected(paths, &installed, "mysql")?;
     if mysql.is_some() && config::mysql_init_pending(paths) {

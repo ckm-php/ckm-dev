@@ -16,7 +16,7 @@ use ck_core::paths::Profile;
 use ck_release::assets::{self, Files};
 use ck_release::key::{self, KeySource};
 use ck_release::lock::{
-    Inputs, LockEntry, SignatureKind, Stack, default_lock_path, default_manifest_path,
+    Inputs, LockEntry, Manifest, SignatureKind, Stack, default_lock_path, default_manifest_path,
 };
 use ck_release::pack::{self, PackSpec};
 use ck_release::payload::{self, AppChange, Change, PayloadSpec};
@@ -137,7 +137,12 @@ struct LockFiles {
 #[derive(Subcommand)]
 enum LockCommand {
     /// Check both files and the rules between them.
-    Check,
+    Check {
+        /// Lines about to be published, such as 8.5: fail, not warn, when
+        /// one is past php.net's security support without its patches (D49).
+        #[arg(long, num_args = 1.., value_name = "LINE")]
+        release: Vec<String>,
+    },
     /// Print entries, one tab-separated line each:
     /// name version url sha256 size license signature file.
     Export {
@@ -148,7 +153,7 @@ enum LockCommand {
         #[arg(long)]
         line: Option<String>,
     },
-    /// Add or replace one pin. The only writer of the lock.
+    /// Add or replace one pin. With `remove`, the only writer of the lock.
     Set {
         #[arg(value_parser = parse_name)]
         name: RuntimeName,
@@ -168,11 +173,27 @@ enum LockCommand {
         /// What was checked upstream besides the pin.
         #[arg(long, value_enum)]
         signature: SignatureKind,
+        /// The SHA256 of the line's 0000-security.patch: a php-patches pin
+        /// only, and required there.
+        #[arg(long, value_parser = parse_sha256)]
+        patch_sha256: Option<Sha256Digest>,
+    },
+    /// Remove one pin. Fails when it is not there.
+    Remove {
+        #[arg(value_parser = parse_name)]
+        name: RuntimeName,
+        #[arg(value_parser = parse_version)]
+        version: RuntimeVersion,
     },
     /// Print what the build needs about one PHP line, as key<TAB>value lines.
     Line {
         /// The minor line, such as 8.5.
         line: String,
+        /// Also when the line names a security branch but has no
+        /// php-patches pin yet: its commit and patch SHA256 read none. For
+        /// refresh-pins.sh php-backport only, never for a build.
+        #[arg(long)]
+        without_patches_pin: bool,
     },
 }
 
@@ -271,8 +292,9 @@ enum VersionCommand {
         manifest: Option<PathBuf>,
     },
     /// Check that a version may be released: one the app can order, newer
-    /// than the catalog's, dated no later than tomorrow (UTC), and dated
-    /// only once the catalog offers an app that reads it.
+    /// than the catalog's, dated no later than tomorrow (UTC), dated only
+    /// once the catalog offers an app that reads it, and for php of a line
+    /// that names its security patches once php.net's support ended.
     Check {
         #[arg(value_parser = parse_name)]
         name: RuntimeName,
@@ -281,6 +303,9 @@ enum VersionCommand {
         /// The payload to check against [default: catalog/payload-v1.json].
         #[arg(long)]
         catalog: Option<PathBuf>,
+        /// The PHP lines, for php [default: catalog/php-lines.json].
+        #[arg(long)]
+        manifest: Option<PathBuf>,
         /// A restore of a released version: only the orderable and
         /// dated-build checks.
         #[arg(long)]
@@ -360,11 +385,19 @@ fn run(command: Command) -> Result<()> {
             let manifest_path = files.manifest.unwrap_or_else(default_manifest_path);
             let mut inputs = Inputs::load(&lock_path, &manifest_path)?;
             match command {
-                LockCommand::Check => print(&format!(
-                    "ok: {} pins, {} PHP lines\n",
-                    inputs.lock.entries.len(),
-                    inputs.manifest.lines.len()
-                )),
+                LockCommand::Check { release } => {
+                    // A warning, not a failure: only a release is refused.
+                    let today = OffsetDateTime::now_utc().date();
+                    inputs.manifest.check_lines_on(&release, today)?;
+                    for warning in inputs.manifest.security_warnings(today) {
+                        eprintln!("ck-release: warning: {warning}");
+                    }
+                    print(&format!(
+                        "ok: {} pins, {} PHP lines\n",
+                        inputs.lock.entries.len(),
+                        inputs.manifest.lines.len()
+                    ))
+                }
                 LockCommand::Export { stack, line } => {
                     let entries = match (stack, line) {
                         (Some(stack), _) => inputs.stack_entries(stack)?,
@@ -382,6 +415,7 @@ fn run(command: Command) -> Result<()> {
                     size,
                     license,
                     signature,
+                    patch_sha256,
                 } => {
                     inputs.set(LockEntry {
                         name,
@@ -391,10 +425,25 @@ fn run(command: Command) -> Result<()> {
                         size,
                         license,
                         signature,
+                        patch_sha256,
                     })?;
                     inputs.lock.save(&lock_path)
                 }
-                LockCommand::Line { line } => print(&inputs.line_info(&line)?.export()),
+                LockCommand::Remove { name, version } => {
+                    inputs.remove(&name, &version)?;
+                    inputs.lock.save(&lock_path)
+                }
+                LockCommand::Line {
+                    line,
+                    without_patches_pin,
+                } => {
+                    let info = if without_patches_pin {
+                        inputs.line_info_without_patches_pin(&line)?
+                    } else {
+                        inputs.line_info(&line)?
+                    };
+                    print(&info.export())
+                }
             }
         }
         Command::Pack {
@@ -573,6 +622,7 @@ fn run(command: Command) -> Result<()> {
         } => {
             let (_, catalog) =
                 payload::read(&catalog.unwrap_or_else(version::default_catalog_path))?;
+            let today = OffsetDateTime::now_utc().date();
             let (upstream, current) = match (name.as_str() == "php", line) {
                 (true, Some(line)) => {
                     let inputs = Inputs::load(
@@ -580,6 +630,7 @@ fn run(command: Command) -> Result<()> {
                         &manifest.unwrap_or_else(default_manifest_path),
                     )?;
                     let info = inputs.line_info(&line)?;
+                    info.line.validate_on(today)?;
                     (info.php.version.as_str().to_owned(), info.version)
                 }
                 (false, None) => version::read_version_file(&version::version_file(&name))?,
@@ -590,7 +641,6 @@ fn run(command: Command) -> Result<()> {
                     ));
                 }
             };
-            let today = OffsetDateTime::now_utc().date();
             let next = version::next(&name, &upstream, Some(&current), &catalog, today)?;
             print(&format!("{next}\n"))
         }
@@ -600,6 +650,7 @@ fn run(command: Command) -> Result<()> {
                     name,
                     version,
                     catalog,
+                    manifest,
                     restore,
                 },
         } => {
@@ -610,6 +661,10 @@ fn run(command: Command) -> Result<()> {
                 version::check_newer(&name, &version, &catalog)?;
                 let today = OffsetDateTime::now_utc().date();
                 version::check_not_future(&name, &version, today)?;
+                if name.as_str() == "php" {
+                    Manifest::load(&manifest.unwrap_or_else(default_manifest_path))?
+                        .check_release_on(version.as_str(), today)?;
+                }
             }
             version::check_dated_ready(&name, &version, &catalog)?;
             print(&format!("ok: {name} {version} may be released\n"))
@@ -810,6 +865,62 @@ mod tests {
     }
 
     #[test]
+    fn lock_check_takes_the_lines_to_release() {
+        let check = |extra: &[&str]| {
+            parse(&[&["lock", "check"][..], extra].concat()).map(|cli| match cli.command {
+                Command::Lock {
+                    command: LockCommand::Check { release },
+                    ..
+                } => release,
+                _ => panic!("not lock check"),
+            })
+        };
+        assert_eq!(check(&[]).unwrap(), Vec::<String>::new());
+        assert_eq!(check(&["--release", "8.4", "8.5"]).unwrap(), ["8.4", "8.5"]);
+        assert!(check(&["--release"]).is_err());
+    }
+
+    #[test]
+    fn lock_set_takes_a_patch_sha256() {
+        let set = |extra: &[&str]| {
+            let commit = "1".repeat(40);
+            let version = format!("8.1.34+{commit}");
+            let url =
+                format!("https://github.com/remicollet/php-src-security/archive/{commit}.tar.gz");
+            let sha = "a".repeat(64);
+            let args = [
+                "lock",
+                "set",
+                "php-patches",
+                version.as_str(),
+                "--url",
+                url.as_str(),
+                "--sha256",
+                sha.as_str(),
+                "--size",
+                "1",
+                "--license",
+                "PHP-3.01",
+                "--signature",
+                "none",
+            ];
+            parse(&[&args[..], extra].concat()).map(|cli| match cli.command {
+                Command::Lock {
+                    command: LockCommand::Set { patch_sha256, .. },
+                    ..
+                } => patch_sha256.map(|digest| digest.to_string()),
+                _ => panic!("not lock set"),
+            })
+        };
+        let patch = "b".repeat(64);
+        assert_eq!(set(&["--patch-sha256", &patch]).unwrap(), Some(patch));
+        assert_eq!(set(&[]).unwrap(), None);
+        let upper = "B".repeat(64);
+        let error = set(&["--patch-sha256", &upper]).err().unwrap();
+        assert_eq!(error.kind(), ErrorKind::ValueValidation);
+    }
+
+    #[test]
     fn version_next_takes_a_line_for_php_only_and_version_check_a_restore_switch() {
         let next = |extra: &[&str]| {
             let cli = parse(&[&["version", "next"][..], extra].concat()).unwrap();
@@ -843,11 +954,12 @@ mod tests {
                         name,
                         version,
                         catalog,
+                        manifest,
                         restore,
                     },
             } => assert_eq!(
-                (name.as_str(), version.as_str(), catalog, restore),
-                ("php", "8.5.13-20261227-01", None, true)
+                (name.as_str(), version.as_str(), catalog, manifest, restore),
+                ("php", "8.5.13-20261227-01", None, None, true)
             ),
             _ => panic!("not version check"),
         }

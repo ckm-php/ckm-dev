@@ -10,7 +10,8 @@
 //! bind loopback): one on `127.0.0.1`, on the wildcard address, or on their
 //! IPv6 forms. A listener on another address leaves the port free for us.
 //!
-//! macOS and Windows answer "Linux only this round" (D26).
+//! Linux only so far (D26): macOS and Windows answer "not supported on this
+//! OS yet".
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -285,7 +286,7 @@ mod imp {
     pub(super) fn holder(port: u16) -> Result<Holder> {
         let _ = port;
         Err(Error::Internal(
-            "the port check is Linux only this round".to_owned(),
+            "the port check is not supported on this OS yet (D26)".to_owned(),
         ))
     }
 }

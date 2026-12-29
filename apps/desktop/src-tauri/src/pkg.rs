@@ -50,23 +50,23 @@ pub async fn uninstall_user(
 #[cfg(target_os = "linux")]
 pub fn run_prerm(mut args: impl Iterator<Item = OsString>) -> i32 {
     if args.next().is_some() {
-        eprintln!("ck pkg-prerm: takes no arguments");
+        eprintln!("pkg-prerm: takes no arguments");
         return 2;
     }
     if ck_sys::unix::effective_uid() != 0 {
-        eprintln!("ck pkg-prerm: must run as root, from the package's prerm");
+        eprintln!("pkg-prerm: must run as root, from the package's prerm");
         return 1;
     }
     let done = ck_core::uninstall::root_cleanup();
     let yes_no = |flag: bool| if flag { "yes" } else { "no" };
     eprintln!(
-        "ck pkg-prerm: supervisors stopped: {}; hosts block removed: {}; system CA removed: {}",
+        "pkg-prerm: supervisors stopped: {}; hosts block removed: {}; system CA removed: {}",
         done.supervisors_stopped,
         yes_no(done.hosts_block_removed),
         yes_no(done.ca_removed),
     );
     for problem in &done.problems {
-        eprintln!("ck pkg-prerm: {problem}");
+        eprintln!("pkg-prerm: {problem}");
     }
     0
 }

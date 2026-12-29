@@ -144,7 +144,10 @@ jobs:
           set_dir=$RUNNER_TEMP/release-set
           ck=target/release/ck-release
           bash build/php/release-set.sh --scope "$SCOPE_LINES" "$SCOPE_OSES" --check "$set_dir"
-          "$ck" lock check
+          # D49's date rule, as release.sh applies it: a line past php.net's
+          # security support is published only with its patches.
+          read -ra scope_lines <<<"$SCOPE_LINES"
+          "$ck" lock check --release "${scope_lines[@]}"
           expires=$(date -u -d '+90 days' +%Y-%m-%dT%H:%M:%SZ)
           "$ck" payload build --releases "$set_dir" --sequence 1 --expires "$expires" \
             --out "$RUNNER_TEMP/check-payload.json"

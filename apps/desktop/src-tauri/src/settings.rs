@@ -1,14 +1,18 @@
 //! The Settings and About pages' commands: the stored settings, start at
 //! login, the port check, Open data folder and the third-party notices.
 //! Theme, close to tray, "bring services back at login" and the terminal
-//! (`crate::terminal`) are `ck_core::settings`; the `php` and `composer`
-//! commands are `ck_core::shims`; start at login is the autostart entry itself
+//! (`crate::terminal`) are `ck_core::settings`; the terminal commands
+//! (`php`, `composer`, `mysql` and the others by name) are
+//! `ck_core::launchers`; start at login is the autostart entry itself
 //! (`ck_core::autostart`).
 
+use std::sync::PoisonError;
+
+use ck_core::launchers::{self, Status};
+use ck_core::paths::Paths;
 use ck_core::portcheck::{self, Holder};
 use ck_core::service::ServiceState;
 use ck_core::settings::{self, Settings};
-use ck_core::shims::{self, ShimState, ShimStatus};
 use ck_core::{Error, ErrorBody, autostart, hosts, layout, ports};
 use serde::Serialize;
 
@@ -20,8 +24,8 @@ pub struct SettingsInfo {
     settings: Settings,
     /// The autostart entry exists, is ours and is not turned off.
     start_at_login: bool,
-    /// Start at login and the port check exist on this OS (Linux only
-    /// this round, D26).
+    /// Start at login and the port check exist on this OS (Linux only so
+    /// far, D26).
     start_at_login_supported: bool,
     /// The tray was created this run, so close to tray can apply.
     tray: bool,
@@ -60,16 +64,13 @@ pub fn settings_get(shell: tauri::State<'_, Shell>) -> Result<SettingsInfo, Erro
 }
 
 /// Stores the page's settings and returns them as stored. The terminal
-/// choice is `set_terminal`'s alone: the stored one is kept, so a page
-/// that sends an older or missing `terminal` never resets it.
+/// choice (`set_terminal`) and the terminal commands switch
+/// ([`terminal_commands_set`]) keep their stored values, so a page that
+/// sends an older or missing one never resets them.
 #[tauri::command]
-pub fn settings_set(mut settings: Settings) -> Result<Settings, ErrorBody> {
+pub fn settings_set(settings: Settings) -> Result<Settings, ErrorBody> {
     let paths = current_paths()?;
-    settings.terminal = settings::load(&paths)
-        .map(|stored| stored.terminal)
-        .unwrap_or_else(|_| settings::TERMINAL_SYSTEM.to_owned());
-    settings::save(&paths, &settings).map_err(|error| body(&error))?;
-    Ok(settings)
+    settings::save_from_page(&paths, settings).map_err(|error| body(&error))
 }
 
 /// Turns start at login on or off; returns the new state. The entry runs
@@ -162,74 +163,54 @@ fn port_info(
     }
 }
 
-/// The `php` and `composer` commands in `~/.local/bin` (D44), as the
-/// Settings page shows them.
-#[derive(Debug, Serialize)]
-pub struct ShimsInfo {
-    dir: String,
-    /// The folder is on this app's `PATH` (a new login puts it there).
-    dir_on_path: bool,
-    /// The `php` found first on `PATH`.
-    first_php: Option<String>,
-    tools: Vec<ShimToolInfo>,
+/// One reconcile of the terminal commands at a time in this window, so the
+/// launch, a runtime change and the switch never write `~/.local/bin`
+/// together.
+static TERMINAL_COMMANDS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The terminal commands (D47) as the Settings page shows them, with what
+/// keeps them out of `~/.local/bin` (a linked folder), read on the
+/// blocking executor: it reads files and walks PATH.
+#[tauri::command]
+pub async fn terminal_commands_status() -> Result<Status, ErrorBody> {
+    let paths = current_paths()?;
+    run_blocking(move || launchers::status(&paths)).await
 }
 
-/// One command's file.
-#[derive(Debug, Serialize)]
-pub struct ShimToolInfo {
-    /// `php` or `composer`.
-    tool: &'static str,
-    /// `missing`, `ours` or `foreign` (a file or link that is not ours,
-    /// left as it is).
-    state: &'static str,
+/// Turns the terminal commands on or off, the only way the stored switch
+/// changes, and returns their state after the change. A file that is not
+/// ours is left alone and reported. Runs on the blocking executor, where
+/// waiting for another reconcile never holds up the window.
+#[tauri::command]
+pub async fn terminal_commands_set(enabled: bool) -> Result<Status, ErrorBody> {
+    let paths = current_paths()?;
+    run_blocking(move || {
+        let _one = TERMINAL_COMMANDS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        launchers::set_enabled(&paths, enabled)
+    })
+    .await
 }
 
-fn shims_info(status: ShimStatus) -> ShimsInfo {
-    ShimsInfo {
-        dir: status.dir.display().to_string(),
-        dir_on_path: status.dir_on_path,
-        first_php: status.first_php.map(|path| path.display().to_string()),
-        tools: status
-            .tools
-            .into_iter()
-            .map(|tool| ShimToolInfo {
-                tool: tool.tool,
-                state: match tool.state {
-                    ShimState::Missing => "missing",
-                    ShimState::Ours => "ours",
-                    ShimState::Foreign => "foreign",
-                },
-            })
-            .collect(),
+/// Brings the terminal commands in line with the installed runtimes and the
+/// switch, at launch and after a runtime install or uninstall (`when` says
+/// which). A failure, such as a linked `~/.local/bin`, never stops what
+/// called it: it is logged, and the Settings page reads the state as it is.
+#[cfg(target_os = "linux")]
+pub(crate) fn reconcile_terminal_commands(paths: &Paths, when: &str) {
+    let _one = TERMINAL_COMMANDS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if let Err(error) = launchers::reconcile(paths) {
+        eprintln!("ck-desktop: the terminal commands were not updated {when}: {error}");
     }
 }
 
-/// Whether our `php` and `composer` files are in `~/.local/bin`.
-#[tauri::command]
-pub fn shims_status() -> Result<ShimsInfo, ErrorBody> {
-    let paths = current_paths()?;
-    shims::status(&paths)
-        .map(shims_info)
-        .map_err(|error| body(&error))
-}
-
-/// Writes our `php` and `composer` files; a file that is not ours is left
-/// alone and reported.
-#[tauri::command]
-pub fn shims_enable() -> Result<ShimsInfo, ErrorBody> {
-    let paths = current_paths()?;
-    shims::enable(&paths)
-        .map(shims_info)
-        .map_err(|error| body(&error))
-}
-
-/// Removes our `php` and `composer` files only.
-#[tauri::command]
-pub fn shims_disable() -> Result<ShimsInfo, ErrorBody> {
-    let paths = current_paths()?;
-    shims::disable(&paths)
-        .map(shims_info)
-        .map_err(|error| body(&error))
+/// The terminal commands are Linux only so far (D26).
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn reconcile_terminal_commands(paths: &Paths, when: &str) {
+    let _ = (paths, when);
 }
 
 /// Opens the data folder in the file manager.

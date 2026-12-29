@@ -309,14 +309,21 @@ jobs:
           tar -C /opt/ck-dev-build/deps -xzf "$RUNNER_TEMP/deps/deps-$MATRIX_OS-$MATRIX_STACK.tar.gz"
 
       # phpize runs autoconf for the out-of-tree extensions (build/php/pecl.sh);
-      # the package pulls in m4.
-      - name: Install autoconf
+      # the package pulls in m4. re2c and bison regenerate the lexers and
+      # parsers an end-of-life line's security patch changes, and autoconf
+      # reruns ./buildconf when it changes configure.ac or an .m4 file
+      # (build/php/php.sh). macOS has no re2c and an old bison, so a patched
+      # line that needs them stops there with a clear error; macOS is not
+      # released (D37).
+      - name: Install autoconf, re2c and bison
         if: ${{ matrix.os == 'linux' }}
         run: |
           sudo apt-get update
-          sudo apt-get install -y autoconf
+          sudo apt-get install -y autoconf re2c bison
           /usr/bin/autoconf --version
           /usr/bin/autoheader --version
+          /usr/bin/re2c --version
+          /usr/bin/bison --version
 
       - name: Build PHP
         run: /bin/bash build/php/build.sh php "$MATRIX_LINE"

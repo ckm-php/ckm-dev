@@ -157,7 +157,7 @@ mod tests {
             observed(Some(OWN), replaced, current),
             Some(Upgrade::Engine)
         );
-        // The CLI's file counts the same as the app's.
+        // A supervisor an older deb's `/usr/bin/ck` started counts the same.
         assert_eq!(
             observed(Some(OWN), Some("/usr/bin/ck (deleted)"), None),
             Some(Upgrade::Engine)

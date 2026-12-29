@@ -47,7 +47,7 @@ pub const BEGIN_MARKER: &str = "# ck-dev sites BEGIN";
 /// The line our block ends with. Exact: anything else is a foreign line.
 pub const END_MARKER: &str = "# ck-dev sites END";
 
-/// The hosts file the elevated helper writes. Linux only this round (D26);
+/// The hosts file the elevated helper writes. Linux only so far (D26);
 /// the pure merge and the validation work on every OS.
 #[cfg(target_os = "linux")]
 pub const HOSTS_FILE: &str = "/etc/hosts";

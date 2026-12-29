@@ -12,7 +12,7 @@
 //! serves it. [`Guard`] is `Send`: it moves into the task that serves it.
 //! Dropping it removes the socket first, then releases the lock.
 //!
-//! Windows has no guard this round: [`claim`] always answers
+//! Windows has no guard so far (D26): [`claim`] always answers
 //! [`Claim::First`].
 
 use crate::error::Result;

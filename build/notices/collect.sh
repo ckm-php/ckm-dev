@@ -1,8 +1,8 @@
 #!/bin/sh
 # Collects the licence notices of everything the CK Dev deb ships into
 # build/notices/THIRD-PARTY-NOTICES.txt, one section per package: every crate
-# linked into the app (ck-desktop) or the CLI (ck), then the font and icon set
-# bundled into the window's UI (Inter, lucide).
+# linked into the app (ck-desktop, the package's one program), then the font
+# and icon set bundled into the window's UI (Inter, lucide).
 # `tauri build` runs this before bundling (build.beforeBundleCommand), and the
 # deb maps the result to /usr/share/doc/ck-dev/copyright. Workspace members are
 # skipped: they are this project's own MIT code, named in the header instead.
@@ -42,16 +42,15 @@ jq -r --arg root "$root" '
 ' "$tmp_dir/meta.json" >"$tmp_dir/table.tsv" || fail "jq could not read the metadata"
 
 # The shipped dependency set: what `cargo tree --edges normal` resolves for
-# both shipped binaries, the app and the CLI (with its default features, as
-# beforeBundleCommand builds it). Normal edges only: build and dev
-# dependencies never leave the build machine, so their notices do not travel
-# with the binaries.
-cargo tree -p ck-desktop -p ck-cli --edges normal --prefix none --locked --manifest-path "$root/Cargo.toml" |
+# the shipped binary, the app. The development CLI (ck-cli) is never
+# packaged. Normal edges only: build and dev dependencies never leave the
+# build machine, so their notices do not travel with the binary.
+cargo tree -p ck-desktop --edges normal --prefix none --locked --manifest-path "$root/Cargo.toml" |
     sed 's/ (.*//' |
     awk 'NF {print $1, substr($2, 2)}' |
     sort -u >"$tmp_dir/deps.txt" || fail "cargo tree failed"
 
-[ -s "$tmp_dir/deps.txt" ] || fail "no dependencies found for ck-desktop and ck-cli"
+[ -s "$tmp_dir/deps.txt" ] || fail "no dependencies found for ck-desktop"
 
 project_version=$(awk -F '\t' '$1 == "ck-desktop" {print $2; exit}' "$tmp_dir/table.tsv")
 [ -n "$project_version" ] || fail "ck-desktop is not in the metadata"

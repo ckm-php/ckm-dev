@@ -7,7 +7,6 @@ pub mod branding;
 pub mod catalog;
 pub mod certs;
 pub mod client;
-pub mod composer;
 pub mod config;
 pub mod config_view;
 pub mod download;
@@ -16,6 +15,7 @@ pub mod extract;
 pub mod hosts;
 pub mod install;
 pub mod ipc;
+pub mod launchers;
 pub mod layout;
 pub mod logs;
 pub mod paths;
@@ -30,10 +30,9 @@ pub mod settings;
 /// The combined hosts-and-trust helper: Linux only, like the two it joins.
 #[cfg(target_os = "linux")]
 pub mod setup;
-pub mod shims;
 pub mod site;
 pub mod supervisor;
-/// The system trust store: Linux only this round (D26). The profile check
+/// The system trust store: Linux only so far (D26). The profile check
 /// and the helpers that call it are Linux commands too.
 #[cfg(target_os = "linux")]
 pub mod trust;
