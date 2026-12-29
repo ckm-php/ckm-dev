@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "sequence": 20,
+  "sequence": 21,
   "expires": 1806278400,
   "runtimes": [
     {
@@ -289,15 +289,15 @@
     }
   ],
   "app": {
-    "version": "1.0.1",
-    "notes": "CK Dev 1.0.1: PHP 8.0 to 8.4 can be installed next to 8.5. php, composer, mysql, mysqldump, valkey-cli and redis-cli work by their own names in any terminal, with a switch in Settings to turn them off; each uses the PHP line of the site folder you are in. Add site shows the running directory, the index.php routing and HTTPS directly. The ck command is no longer installed.",
+    "version": "1.0.2",
+    "notes": "CK Dev 1.0.2: each site has a URL rewrite tab: Clean URLs (the default), Front controller (Laravel, Symfony, WordPress), None, or your own Nginx rules. A save is checked by Nginx first, then only Nginx restarts. The PHP page lists every version in one list, and a slow download is tried once more.\nNote: once you save a site in 1.0.2, going back to 1.0.1 needs your sites added again.",
     "artifacts": [
       {
         "os": "linux",
         "arch": "x86_64",
-        "url": "https://github.com/ckm-php/ckm-dev/releases/download/v1.0.1/ck-dev_1.0.1_amd64.deb",
-        "sha256": "401b4c82cc1bc4fb187cc0ddc3e4eeec7f541c79bfb492facfa6f2cd2e2c6ea4",
-        "size": 8389754,
+        "url": "https://github.com/ckm-php/ckm-dev/releases/download/v1.0.2/ck-dev_1.0.2_amd64.deb",
+        "sha256": "0f3b42d22f9438c589af7a6cf37d3af6d6357654b7234802b310b4c1d99b3557",
+        "size": 8486668,
         "kind": "deb"
       }
     ]
