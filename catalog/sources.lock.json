@@ -219,10 +219,10 @@
     },
     {
       "name": "php",
-      "version": "8.5.13",
-      "url": "https://www.php.net/distributions/php-8.5.13.tar.xz",
-      "sha256": "607602acaf0c3061818e9916ec44a058e8b3d43959a83862b9cd3ec7bf5b785f",
-      "size": 14600508,
+      "version": "8.5.14",
+      "url": "https://www.php.net/distributions/php-8.5.14.tar.xz",
+      "sha256": "1aa2b57cb65747377cb76c54c21780b6fb5b1906af431f8e2812e5ab3435e17e",
+      "size": 14680344,
       "license": "PHP-3.01",
       "signature": "gpg"
     },

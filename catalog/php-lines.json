@@ -371,7 +371,7 @@
       "stack": "current",
       "platforms": ["linux-x86_64", "macos-aarch64"],
       "ci_only": false,
-      "build": "20261228-01",
+      "build": "20261229-01",
       "license": "PHP-3.01",
       "security_until": "2029-12-31",
       "extensions": {
