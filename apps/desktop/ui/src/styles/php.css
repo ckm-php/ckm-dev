@@ -1,25 +1,24 @@
 /* The PHP page. */
 
-/* A dot on each line's tab for its service's state. */
-.php-tab-state {
+/* A dot after each installed line's name for its service's state. */
+.list-row-title .php-line-state {
   display: inline-flex;
+  vertical-align: middle;
+  margin-left: var(--space-2);
+  background: transparent;
   color: var(--text-muted);
 }
 
-.php-tab-state.status-running {
+.list-row-title .php-line-state.status-running {
   color: var(--success);
 }
 
-.php-tab-state.status-starting {
+.list-row-title .php-line-state.status-starting {
   color: var(--warning);
 }
 
-.php-tab-state.status-failed {
+.list-row-title .php-line-state.status-failed {
   color: var(--danger);
-}
-
-.tabbar .php-tab-state {
-  background: transparent;
 }
 
 /* The chosen line: its controls, then its tabs. */
@@ -27,14 +26,4 @@
   display: flex;
   flex-direction: column;
   gap: var(--space-3);
-}
-
-.php-more summary {
-  cursor: pointer;
-  font-size: var(--text-sm);
-  font-weight: var(--weight-medium);
-}
-
-.php-more .card {
-  margin-top: var(--space-3);
 }

@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { CatalogRow, CatalogUpdate } from '../bridge';
 import {
-  chosenPhpLine,
   connectionLines,
   groupSlots,
   navGroupOf,
@@ -201,23 +200,12 @@ describe('phpLines', () => {
     [{ php_line: '8.5' }, { php_line: '8.5' }, { php_line: '8.3' }, { php_line: '7.4' }],
   );
 
-  it('lists installed lines first, each group newest first, with each line’s site count', () => {
+  it('lists every line newest first, installed or not, with each line’s site count', () => {
     expect(lines.map((item) => [item.line, item.slot.current !== null, item.sites])).toEqual([
-      ['8.5', true, 2],
-      ['8.3', true, 1],
       ['8.6', false, 0],
+      ['8.5', true, 2],
       ['8.4', false, 0],
+      ['8.3', true, 1],
     ]);
-  });
-
-  it('shows the requested line when it is installed, else the newest installed one', () => {
-    expect(chosenPhpLine(lines, '8.3')).toBe('8.3');
-    expect(chosenPhpLine(lines, null)).toBe('8.5');
-    // A line the catalog offers but that is not installed has nothing to show yet.
-    expect(chosenPhpLine(lines, '8.4')).toBe('8.5');
-    expect(chosenPhpLine(lines, '7.4')).toBe('8.5');
-    expect(chosenPhpLine(phpLines(runtimeSlots([row('php', '8.4.20-ck1')], []), []), null)).toBe(
-      null,
-    );
   });
 });

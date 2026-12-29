@@ -6,9 +6,10 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Held by a test while it spawns a child, and by a test that needs a closed
-/// file lock to be free at once. Between fork and exec a Unix child holds
-/// copies of every descriptor of this test process, so a lock another test
-/// thread closes in that window stays held until the child execs.
+/// file lock to be free, or a closed file to be open nowhere, at once. Between
+/// fork and exec a Unix child holds copies of every descriptor of this test
+/// process, so what another test thread closes in that window stays open, and
+/// locked, until the child execs.
 static SPAWN_LOCK: Mutex<()> = Mutex::new(());
 
 /// Takes [`SPAWN_LOCK`]; a test that panicked while holding it does not

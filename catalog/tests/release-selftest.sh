@@ -653,6 +653,12 @@ case $1 in
     ;;
   run)
     case $2 in
+      rerun)
+        [[ $3 == 9000 && " $* " == *' --failed '* ]] || fail "unexpected re-run: $*"
+        [[ -z ${FAKE_CI_RERUN_REFUSED:-} ]] || fail 'HTTP 403: cannot re-run'
+        log "run rerun $3 --failed"
+        printf '0\n' >"$FAKE/ci-rerun"
+        ;;
       list)
         wf=$(opt --workflow "$@")
         if [[ $wf == ci.yml ]]; then
@@ -677,7 +683,22 @@ case $1 in
       view)
         id=$3
         if [[ $id == 9000 ]]; then
-          printf '{"status":"completed","conclusion":"%s","headSha":"%s"}\n' "${FAKE_CI_CONCLUSION:-success}" "$(ci_sha)"
+          # A re-run is listed as attempt 1 for FAKE_CI_RERUN_LAG looks, then
+          # as attempt 2, in progress once and then FAKE_CI_RERUN_CONCLUSION.
+          attempt=1 status=completed conclusion=${FAKE_CI_CONCLUSION:-success}
+          if [[ -f $FAKE/ci-rerun ]]; then
+            looks=$(($(cat "$FAKE/ci-rerun") + 1))
+            printf '%s\n' "$looks" >"$FAKE/ci-rerun"
+            lag=${FAKE_CI_RERUN_LAG:-0}
+            if ((looks > lag)); then
+              attempt=2 conclusion=${FAKE_CI_RERUN_CONCLUSION:-$conclusion}
+              if ((looks <= lag + 2)); then
+                status=in_progress conclusion=''
+              fi
+            fi
+          fi
+          printf '{"status":"%s","conclusion":"%s","headSha":"%s","attempt":%s}\n' \
+            "$status" "$conclusion" "$(ci_sha)" "$attempt"
           exit 0
         fi
         run=$(run_record "$id")
@@ -1463,7 +1484,8 @@ reset() {
     FAKE_DRAFT_OTHER_DEB FAKE_DRAFT_BAD_SUMS FAKE_DRAFT_EXTRA_ASSET FAKE_DRAFT_DECOY \
     FAKE_DRAFT_NOT_DRAFT FAKE_ARTIFACT_EXTRA FAKE_NEW_PLATFORMS FAKE_GIT_LOG_FAIL FAKE_SWITCH_ON_PUBLISH \
     FAKE_PUBLISH_AFTER_VIEWS FAKE_DRAFT_SWAP_ON_VIEW FAKE_PUBLISHED_OTHER_DEB FAKE_PUBLISH_TAG_AT FAKE_NOT_LATEST \
-    FAKE_APP_MUTABLE FAKE_CI_AT FAKE_CI_CONCLUSION FAKE_VERSION_STALE FAKE_DATED_EARLY
+    FAKE_APP_MUTABLE FAKE_CI_AT FAKE_CI_CONCLUSION \
+    FAKE_CI_RERUN_CONCLUSION FAKE_CI_RERUN_LAG FAKE_CI_RERUN_REFUSED FAKE_VERSION_STALE FAKE_DATED_EARLY
 }
 
 # The owner's passphrase-free default key A (D28): a throwaway key, so the
@@ -3175,6 +3197,22 @@ export FAKE_CI_NONE=1 CK_RELEASE_MAX_POLLS=2
 must_refuse "a CI run that never shows up stops the job" "no CI run on main for $HEAD_A after 10 minutes" php 8.5
 assert_equals "it stays at its up-front checks" "$(jstate php-8.5 .phase)" new
 assert_absent "and dispatches nothing" "$(gh_log)" 'workflow run'
+
+# --- A failed first CI attempt is re-run once, by the command itself.
+reset
+export FAKE_CI_CONCLUSION=failure FAKE_CI_RERUN_CONCLUSION=success FAKE_CI_RERUN_LAG=1
+must_pass "a failed CI run is re-run once and the release goes on" php 8.5 --build-only
+assert_contains "the re-run is noted" "$OUT" 'CI run 9000 failed; re-running its failed jobs once'
+assert_equals "its failed jobs are re-run once" "$(log_count 'run rerun 9000 --failed')" 1
+assert_equals "and the build is at the head" "$(jstate php-8.5 .build_commit)" "$HEAD_A"
+reset
+export FAKE_CI_CONCLUSION=failure
+must_refuse "a failed re-run stops the job" "CI run 9000 at $HEAD_A ended with failure" php 8.5
+assert_equals "after one re-run, with nothing dispatched" \
+  "$(log_count 'run rerun') $(log_count 'workflow run')" '1 0'
+reset
+export FAKE_CI_CONCLUSION=failure FAKE_CI_RERUN_REFUSED=1
+must_refuse "a refused re-run stops the job" 'cannot re-run the failed jobs of CI run 9000' php 8.5
 
 # --- ci.yml's push trigger ignores exactly the paths release.sh counts as
 # catalog-only, and release.sh carries no version pattern of its own.

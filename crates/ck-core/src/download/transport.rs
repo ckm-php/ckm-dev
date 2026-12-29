@@ -13,8 +13,9 @@ use url::Url;
 
 use crate::error::Result;
 
-/// Resolving a host name.
-pub const RESOLVE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Resolving a host name. Generous, because a slow home router's first
+/// lookup took longer than 10 s.
+pub const RESOLVE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Connecting, TLS handshake included.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -72,7 +73,8 @@ mod fake {
     use std::time::Duration;
 
     use super::{Request, Response, Transport};
-    use crate::error::Result;
+    use crate::download::policy::redact;
+    use crate::error::{Error, Result};
 
     /// Replies scripted by URL. A URL with no reply gets a 404. Every request
     /// is recorded, so a test can tell what was never requested.
@@ -80,6 +82,7 @@ mod fake {
     pub(crate) struct FakeTransport {
         replies: Mutex<HashMap<String, FakeReply>>,
         requests: Mutex<Vec<FakeRequest>>,
+        failures: Mutex<HashMap<String, usize>>,
     }
 
     /// What [`FakeTransport`] answers for one URL.
@@ -135,6 +138,14 @@ mod fake {
                 .insert(url.to_owned(), reply);
         }
 
+        /// The next `times` requests for `url` get no response at all.
+        pub(crate) fn fail(&self, url: &str, times: usize) {
+            self.failures
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(url.to_owned(), times);
+        }
+
         /// The requests so far, oldest first.
         pub(crate) fn requests(&self) -> Vec<FakeRequest> {
             self.requests
@@ -153,6 +164,19 @@ mod fake {
                     url: request.url.as_str().to_owned(),
                     total_timeout: request.total_timeout,
                 });
+            if let Some(left) = self
+                .failures
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get_mut(request.url.as_str())
+                && *left > 0
+            {
+                *left -= 1;
+                return Err(Error::DownloadFailed {
+                    url: redact(request.url),
+                    reason: "it timed out (resolve)".to_owned(),
+                });
+            }
             let reply = self
                 .replies
                 .lock()

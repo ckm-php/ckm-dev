@@ -6,6 +6,11 @@
 //! the policy before it is requested. 301, 302, 303, 307 and 308 are
 //! redirects; only 200 succeeds, and any other status fails.
 //!
+//! A runtime or app download whose redirect chain fails, before any file is
+//! written (a network error or timeout, or a status other than 200 or a
+//! redirect), is tried once more, from the first URL. The catalog fetch is
+//! not.
+//!
 //! Errors name URLs only through [`policy::redact`](super::policy::redact):
 //!
 //! - a URL or redirect the policy refuses: [`Error::UrlRefused`];
@@ -25,6 +30,7 @@ use std::cell::Cell;
 use std::fs::File;
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
@@ -40,6 +46,13 @@ use crate::paths::Paths;
 
 /// Bytes read from a body at a time.
 const CHUNK_BYTES: usize = 64 * 1024;
+
+/// The wait before a download's one retry.
+const RETRY_PAUSE: Duration = if cfg!(test) {
+    Duration::ZERO
+} else {
+    Duration::from_secs(2)
+};
 
 /// Downloads `artifact` of `name` `version` into a new
 /// [`Paths::new_part_file`] (created 0600), hashing as it streams, and
@@ -122,7 +135,9 @@ struct Pin<'a> {
 /// The download both fetches share: checks `downloads/`, follows the
 /// redirects, creates the file at `path` with `create_new` (0600, read and
 /// write) and streams the body into it while hashing. The file is removed
-/// on any failure.
+/// on any failure. A [`Error::DownloadFailed`] from the redirect chain
+/// (a transport error or a bad status) is retried once; nothing after the
+/// 200 response is.
 fn fetch_to(
     transport: &dyn Transport,
     policy: &TransportPolicy,
@@ -139,7 +154,13 @@ fn fetch_to(
 
     let first = parse_strict_url(pin.url)?;
     let shown = redact(&first);
-    let (_, response) = follow(transport, policy, &first, None)?;
+    let (_, response) = match follow(transport, policy, &first, None) {
+        Err(Error::DownloadFailed { .. }) => {
+            thread::sleep(RETRY_PAUSE);
+            follow(transport, policy, &first, None)
+        }
+        outcome => outcome,
+    }?;
     if let Some(announced) = response.content_length
         && announced != pin.size
     {
@@ -742,7 +763,8 @@ mod tests {
             ),
         ];
         for (case, reply, artifact, kind) in cases {
-            let error = download(&github(reply), &paths, &artifact).unwrap_err();
+            let transport = github(reply);
+            let error = download(&transport, &paths, &artifact).unwrap_err();
             let actual = match error {
                 Error::SizeMismatch { .. } => "size",
                 Error::ChecksumMismatch { .. } => "checksum",
@@ -751,8 +773,38 @@ mod tests {
             };
             assert_eq!(actual, kind, "{case}: {error:?}");
             assert_hides_secrets(&error);
+            // The 200 response arrived, so nothing after it is retried.
+            assert_eq!(requested(&transport), [ASSET, SIGNED], "{case}");
             assert_eq!(leftovers(&paths), Vec::<PathBuf>::new(), "{case}");
         }
+    }
+
+    #[test]
+    fn a_request_that_fails_is_tried_once_more_from_the_first_url() {
+        let root = TempDir::new("fetch");
+        let paths = data_folder(&root);
+        let body = archive_bytes();
+
+        let transport = github(FakeReply::ok(body.clone()));
+        transport.fail(SIGNED, 1);
+        let mut verified = download(&transport, &paths, &pinned(&body)).unwrap();
+        let mut read = Vec::new();
+        verified.reader().unwrap().read_to_end(&mut read).unwrap();
+        assert_eq!(read, body);
+        assert_eq!(requested(&transport), [ASSET, SIGNED, ASSET, SIGNED]);
+        drop(verified);
+
+        // The second failure is the one reported.
+        let transport = FakeTransport::new();
+        transport.fail(ASSET, 1);
+        let error = download(&transport, &paths, &pinned(&body)).unwrap_err();
+        assert!(
+            matches!(&error, Error::DownloadFailed { reason, .. } if reason.contains("404")),
+            "{error:?}"
+        );
+        assert_hides_secrets(&error);
+        assert_eq!(requested(&transport), [ASSET, ASSET]);
+        assert_eq!(leftovers(&paths), Vec::<PathBuf>::new());
     }
 
     #[test]

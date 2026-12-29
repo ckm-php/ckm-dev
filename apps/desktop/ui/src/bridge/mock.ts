@@ -154,6 +154,9 @@ const catalogVersions: CatalogVersion[] = [
       'PHP 8.5.14: a security release.\n\n- Fixes a heap overflow in the multipart parser.\n- Fixes a crash in mb_convert_encoding with an invalid charset.',
   },
   { name: 'php', version: '8.5.13-ck1', license: 'PHP-3.01', notes: null },
+  // Older lines that are not installed, so the PHP page lists them with Install.
+  { name: 'php', version: '8.4.29-20261228-01', license: 'PHP-3.01', notes: null },
+  { name: 'php', version: '8.0.30-20261228-01', license: 'PHP-3.01', notes: null },
   { name: 'mysql', version: '8.4.13.1-ck1', license: 'GPL-2.0-only', notes: null },
   { name: 'valkey', version: '9.2.2-ck1', license: 'BSD-3-Clause', notes: null },
   { name: 'mailpit', version: '1.35.1-ck1', license: 'MIT', notes: null },

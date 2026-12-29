@@ -2530,6 +2530,7 @@ CK Dev Local CA                                              ,,
 
     #[test]
     fn a_sandbox_store_behind_a_symlink_is_refused_as_unknown() {
+        let _spawns = crate::test_support::spawn_guard();
         let root = TempDir::new("trust-symlink");
         let (paths, ca) = profile(&root);
         // The snap's `nssdb` is a link to a store outside its sandbox,
@@ -2583,6 +2584,7 @@ CK Dev Local CA                                              ,,
 
     #[test]
     fn a_planted_pkcs11_txt_never_reaches_certutil() {
+        let _spawns = crate::test_support::spawn_guard();
         let root = TempDir::new("trust-pkcs11");
         let (paths, ca) = profile(&root);
         let db = paths.home.join("snap/brave/current/.pki/nssdb");
@@ -3057,6 +3059,7 @@ CK Dev Local CA                                              ,,
 
     #[test]
     fn one_unreadable_firefox_root_costs_only_itself() {
+        let _spawns = crate::test_support::spawn_guard();
         let root = TempDir::new("trust-firefox-roots");
         let (paths, ca) = profile(&root);
         let own = paths.home.join(".mozilla/firefox/aaaa.default");
@@ -3196,6 +3199,7 @@ CK Dev Local CA                                              ,,
 
     #[test]
     fn a_store_changed_meanwhile_or_mid_write_is_not_written_back() {
+        let _spawns = crate::test_support::spawn_guard();
         let root = TempDir::new("trust-changed");
         let (paths, ca) = profile(&root);
         let db = paths.home.join("snap/brave/current/.pki/nssdb");
@@ -3356,6 +3360,7 @@ CK Dev Local CA                                              ,,
 
     #[test]
     fn a_lock_link_firefox_left_behind_does_not_block_the_sync() {
+        let _spawns = crate::test_support::spawn_guard();
         let root = TempDir::new("trust-firefox-stale");
         let (paths, ca) = profile(&root);
         // Snap Firefox leaves its `lock` link even after a normal quit,
@@ -3375,6 +3380,7 @@ CK Dev Local CA                                              ,,
 
     #[test]
     fn a_firefox_parentlock_that_cannot_be_checked_refuses_the_profile() {
+        let _spawns = crate::test_support::spawn_guard();
         use std::os::unix::fs::PermissionsExt as _;
 
         let root = TempDir::new("trust-firefox-parentlock");
@@ -3440,6 +3446,7 @@ CK Dev Local CA                                              ,,
 
     #[test]
     fn each_existing_nss_folder_is_used_and_the_legacy_one_is_never_added() {
+        let _spawns = crate::test_support::spawn_guard();
         let root = TempDir::new("trust-xdg");
         let (paths, ca) = profile(&root);
         let home = paths.home.clone();
@@ -3493,6 +3500,7 @@ CK Dev Local CA                                              ,,
 
     #[test]
     fn the_sandbox_stores_share_one_time_budget() {
+        let _spawns = crate::test_support::spawn_guard();
         let root = TempDir::new("trust-budget");
         let (paths, ca) = profile(&root);
         let own = paths.home.join(".pki/nssdb");
@@ -3550,6 +3558,7 @@ CK Dev Local CA                                              ,,
 
     #[test]
     fn a_store_that_never_finishes_is_stopped_at_the_budget() {
+        let _spawns = crate::test_support::spawn_guard();
         let root = TempDir::new("trust-stuck");
         let (paths, ca) = profile(&root);
         let db = paths.home.join("snap/brave/current/.pki/nssdb");
@@ -3583,6 +3592,7 @@ CK Dev Local CA                                              ,,
 
     #[test]
     fn a_firefox_folder_stops_at_its_first_timeout() {
+        let _spawns = crate::test_support::spawn_guard();
         let root = TempDir::new("trust-firefox-timeout");
         let (paths, ca) = profile(&root);
         let firefox = paths.home.join("snap/firefox/common/.mozilla/firefox");

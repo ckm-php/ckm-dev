@@ -4,8 +4,6 @@ import { cx } from './cx';
 export interface TabBarTab<T extends string> {
   value: T;
   label: string;
-  /** Rendered after the label; its text is part of the tab's accessible name. */
-  adornment?: ReactNode;
 }
 
 export interface TabBarProps<T extends string> {
@@ -69,7 +67,6 @@ export function TabBar<T extends string>({
             onClick={() => onChange(tab.value)}
           >
             {tab.label}
-            {tab.adornment}
           </button>
         );
       })}

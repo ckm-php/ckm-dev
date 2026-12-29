@@ -213,6 +213,14 @@ const STATES: State[] = [
     }),
   },
   {
+    name: 'php-versions',
+    main: true,
+    setup: async (page) => {
+      await page.goto('/#/php');
+      await expect(page.getByRole('region', { name: 'Versions' })).toBeVisible();
+    },
+  },
+  {
     name: 'php-settings',
     main: true,
     setup: phpTab('settings', async (page) => {

@@ -702,11 +702,43 @@ ci_chain() { # <commit>
   done
 }
 
+run_attempt() { # <run> -> the number of its latest attempt
+  local json attempt
+  json=$(gh run view "$1" -R "$REPO" --json attempt) || die "cannot read CI run $1"
+  attempt=$(jq -r '.attempt // "" | tostring' <<<"$json") || die "cannot read CI run $1"
+  [[ $attempt =~ ^[1-9][0-9]*$ ]] || die "CI run $1 reports no run attempt"
+  printf '%s\n' "$attempt"
+}
+
+# GitHub can still report the failed first attempt for a moment after a
+# re-run is asked for, so its result is not read until the second one shows.
+rerun_failed_ci() { # <run>
+  local deadline attempt polls=0
+  note "CI run $1 failed; re-running its failed jobs once"
+  gh run rerun "$1" -R "$REPO" --failed >&2 ||
+    die "cannot re-run the failed jobs of CI run $1; run the same command again: $(job_command)"
+  deadline=$(($(date +%s) + WAIT_CI_START * 60))
+  while :; do
+    attempt=$(run_attempt "$1")
+    if ((attempt > 1)); then
+      return 0
+    fi
+    polls=$((polls + 1))
+    if [[ -n $MAX_POLLS ]] && ((polls >= MAX_POLLS)); then
+      deadline=0
+    fi
+    if (($(date +%s) >= deadline)); then
+      die "the re-run of CI run $1 has not started; run the same command again: $(job_command)"
+    fi
+    sleep "$POLL_SECONDS"
+  done
+}
+
 # The newest push run on the first commit of <commit>'s chain that has one
-# must succeed. A push's CI run can take a while to be listed, so its absence
+# must succeed; a failed first attempt is re-run once. A push's CI run can take a while to be listed, so its absence
 # is polled for a bounded time before the command stops.
 wait_ci_green() { # <commit>
-  local commit=$1 chain json found id at conclusion deadline polls=0
+  local commit=$1 chain json found id at conclusion attempt deadline polls=0
   chain=$(ci_chain "$commit")
   deadline=$(($(date +%s) + WAIT_CI_START * 60))
   while :; do
@@ -737,6 +769,13 @@ wait_ci_green() { # <commit>
     note "main's head $commit changed only the catalog files since $at; CI run $id there speaks for it"
   fi
   conclusion=$(wait_run "$id" CI "$at" "$WAIT_CI")
+  if [[ $conclusion == failure ]]; then
+    attempt=$(run_attempt "$id")
+    if ((attempt == 1)); then
+      rerun_failed_ci "$id"
+      conclusion=$(wait_run "$id" CI "$at" "$WAIT_CI")
+    fi
+  fi
   [[ $conclusion == success ]] || die "CI run $id at $at ended with $conclusion; fix main first"
 }
 

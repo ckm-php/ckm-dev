@@ -230,36 +230,13 @@ export interface PhpLineRow {
   sites: number;
 }
 
-/** The PHP lines, installed first, each group newest line first, with each line's site count. */
+/** The PHP lines, newest first whether installed or not, with each line's site count. */
 export function phpLines(
   slots: readonly RuntimeSlot[],
   sites: readonly Pick<SiteInfo, 'php_line'>[],
 ): PhpLineRow[] {
-  const rows = groupSlots(slots, 'php').map((slot): PhpLineRow => {
+  return groupSlots(slots, 'php').map((slot): PhpLineRow => {
     const line = phpLine(slot.newest.version);
     return { line, slot, sites: sites.filter((site) => site.php_line === line).length };
   });
-  return rows.sort(
-    (a, b) =>
-      Number(b.slot.current !== null) - Number(a.slot.current !== null) ||
-      compareVersions(b.line, a.line),
-  );
-}
-
-/**
- * The line the PHP page shows: the requested one when it is installed, else the newest installed
- * line; null when no line is installed.
- */
-export function chosenPhpLine(
-  rows: readonly PhpLineRow[],
-  requested: string | null,
-): string | null {
-  const installed = rows.filter((row) => row.slot.current !== null);
-  const wanted = installed.find((row) => row.line === requested);
-  if (wanted) return wanted.line;
-  const newest = installed.reduce<PhpLineRow | null>(
-    (best, row) => (best === null || compareVersions(row.line, best.line) > 0 ? row : best),
-    null,
-  );
-  return newest?.line ?? null;
 }

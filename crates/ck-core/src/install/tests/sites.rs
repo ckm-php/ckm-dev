@@ -61,6 +61,10 @@ async fn nginx_routes_each_site_to_its_own_line_by_host() {
     fs::create_dir_all(&legacy_root).unwrap();
     fs::write(alpha_root.join("index.php"), b"<?php echo 'alpha';").unwrap();
     fs::write(zulu_root.join("index.php"), b"<?php echo 'zulu';").unwrap();
+    // zulu has no front controller: `/api/config` runs `api/config.php`,
+    // and `/api` (a folder) still redirects to `/api/`.
+    fs::create_dir_all(zulu_root.join("api")).unwrap();
+    fs::write(zulu_root.join("api/config.php"), b"<?php echo 'config';").unwrap();
 
     // Two sites on two installed lines, one on a missing line, plus the
     // phpMyAdmin files the default server serves.
@@ -105,8 +109,8 @@ async fn nginx_routes_each_site_to_its_own_line_by_host() {
     let alpha_port = first.local_addr().unwrap().port();
     let second = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let zulu_port = second.local_addr().unwrap().port();
-    let alpha_peer = tokio::spawn(fastcgi_says(first, "line 8.5"));
-    let zulu_peer = tokio::spawn(fastcgi_says(second, "line 8.4"));
+    let alpha_peer = tokio::spawn(fastcgi_says(first, "line 8.5", 1));
+    let zulu_peer = tokio::spawn(fastcgi_says(second, "line 8.4", 2));
 
     // The web port moves to a free port too, away from both peers, and
     // the two upstream ports the config pins move to the peers.
@@ -147,6 +151,9 @@ async fn nginx_routes_each_site_to_its_own_line_by_host() {
     let responses = timeout(Duration::from_secs(5), async {
         let alpha_page = request_site(web_port, "alpha.test", "/").await?;
         let zulu_page = request_site(web_port, "zulu.test", "/").await?;
+        let zulu_clean = request_site(web_port, "zulu.test", "/api/config").await?;
+        let zulu_folder = request_site(web_port, "zulu.test", "/api").await?;
+        let zulu_missing = request_site(web_port, "zulu.test", "/api/missing").await?;
         let legacy_page = request_site(web_port, "legacy.test", "/").await?;
         let admin_page = request_site(web_port, "localhost", "/").await?;
         // The default server answers 444: the connection closes with no
@@ -154,7 +161,13 @@ async fn nginx_routes_each_site_to_its_own_line_by_host() {
         let unknown_page = request_site(web_port, "other.test", "/")
             .await
             .unwrap_or_default();
-        Ok::<_, std::io::Error>((alpha_page, zulu_page, legacy_page, admin_page, unknown_page))
+        Ok::<_, std::io::Error>((
+            alpha_page,
+            (zulu_page, zulu_clean, zulu_folder, zulu_missing),
+            legacy_page,
+            admin_page,
+            unknown_page,
+        ))
     })
     .await;
 
@@ -167,8 +180,25 @@ async fn nginx_routes_each_site_to_its_own_line_by_host() {
     );
     assert_eq!(master.unwrap().trim().parse::<u32>().ok(), status.pid);
 
-    let (alpha_page, zulu_page, legacy_page, admin_page, unknown_page) =
-        responses.unwrap().expect("every request answered");
+    let (
+        alpha_page,
+        (zulu_page, zulu_clean, zulu_folder, zulu_missing),
+        legacy_page,
+        admin_page,
+        unknown_page,
+    ) = responses.unwrap().expect("every request answered");
+    assert!(
+        zulu_clean.starts_with("HTTP/1.1 200 ") && zulu_clean.contains("line 8.4"),
+        "an extensionless path runs its .php file: {zulu_clean}"
+    );
+    assert!(
+        zulu_folder.starts_with("HTTP/1.1 301 ") && zulu_folder.contains("/api/"),
+        "a folder without its slash still redirects: {zulu_folder}"
+    );
+    assert!(
+        zulu_missing.starts_with("HTTP/1.1 404 "),
+        "a path with no file and no .php file is 404: {zulu_missing}"
+    );
     assert!(
         alpha_page.contains("line 8.5"),
         "alpha must reach its own line: {alpha_page}"
@@ -195,7 +225,8 @@ async fn nginx_routes_each_site_to_its_own_line_by_host() {
     for (slug, status) in [("alpha", " 200 "), ("zulu", " 200 "), ("legacy", " 503 ")] {
         let id = format!("site:{slug}:access");
         let chunk = logs::tail(paths, &id, logs::MAX_READ_BYTES).unwrap();
-        assert_eq!(chunk.lines.len(), 1, "{slug}: {:?}", chunk.lines);
+        let requests = if slug == "zulu" { 4 } else { 1 };
+        assert_eq!(chunk.lines.len(), requests, "{slug}: {:?}", chunk.lines);
         let line = &chunk.lines[0].text;
         assert!(line.contains("\"GET / HTTP/1.1\""), "{slug}: {line}");
         assert!(line.contains(status), "{slug}: {line}");
@@ -231,9 +262,21 @@ async fn request_site(port: u16, host: &str, path: &str) -> std::io::Result<Stri
     Ok(response)
 }
 
-/// The FastCGI peer's half: reads one request's records, then answers with
-/// `marker` as the page body, so each site's line can be told apart.
-async fn fastcgi_says(listener: TcpListener, marker: &'static str) -> std::io::Result<()> {
+/// The FastCGI peer's half: for each of `requests` connections, reads one
+/// request's records, then answers with `marker` as the page body, so each
+/// site's line can be told apart.
+async fn fastcgi_says(
+    listener: TcpListener,
+    marker: &'static str,
+    requests: usize,
+) -> std::io::Result<()> {
+    for _ in 0..requests {
+        fastcgi_answer(&listener, marker).await?;
+    }
+    Ok(())
+}
+
+async fn fastcgi_answer(listener: &TcpListener, marker: &'static str) -> std::io::Result<()> {
     let (mut stream, _) = listener.accept().await?;
     loop {
         let mut header = [0; 8];

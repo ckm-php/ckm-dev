@@ -138,7 +138,9 @@ test('an update shows its notes first, then updates and clears its badge', async
   await expect(nav.getByRole('link', { name: /^Runtimes\W*1 update available$/ })).toBeVisible();
 
   await page
-    .getByRole('region', { name: 'PHP 8.5', exact: true })
+    .getByRole('region', { name: 'Versions', exact: true })
+    .getByRole('listitem')
+    .filter({ hasText: 'PHP 8.5' })
     .getByRole('button', { name: 'Update to 8.5.14' })
     .click();
   const php = page.getByRole('dialog', { name: 'Update to 8.5.14?' });
@@ -162,19 +164,15 @@ test('an update shows its notes first, then updates and clears its badge', async
 });
 
 test('a php.ini value saves on the PHP page in two clicks', async ({ page }) => {
-  await page.goto('/#/php/8.5');
+  await page.goto('/#/php');
+  await page.getByRole('button', { name: 'Settings for PHP 8.5', exact: true }).click();
+  await expect(page).toHaveURL(/#\/php\/8\.5$/);
+  await expect(page.getByRole('link', { name: 'All PHP versions' })).toBeVisible();
   const line = page.getByRole('region', { name: 'PHP 8.5', exact: true });
   await expect(line.getByRole('tab', { name: 'Settings' })).toHaveAttribute(
     'aria-selected',
     'true',
   );
-  // The chosen line's tab is selected above its card.
-  await expect(
-    page
-      .getByRole('tablist', { name: 'PHP versions', exact: true })
-      .getByRole('tab', { name: 'PHP 8.5' }),
-  ).toHaveAttribute('aria-selected', 'true');
-
   const form = line.getByRole('form', { name: 'PHP 8.5 settings' });
   await form.getByRole('textbox', { name: /^Memory limit/ }).fill('512');
   await form.getByRole('button', { name: 'Save' }).click();

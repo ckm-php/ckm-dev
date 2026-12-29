@@ -116,7 +116,7 @@ export interface Route {
   runtimeTab: RuntimeTab | null;
   /**
    * The line of `#/php/<line>` (`8.5`); null on `#/php` and on other pages. The page shows the
-   * newest installed line when this is null or not installed.
+   * list of lines when this is null or not installed.
    */
   phpLine: string | null;
   /** The PHP page's tab; null off that page, or when the hash names no known tab. */
@@ -152,7 +152,7 @@ export function runtimeHref(slot: string, tab?: RuntimeTab): string {
   return tab ? `${base}?tab=${tab}` : base;
 }
 
-/** The PHP page, on `line` (else the newest installed) and on its first tab or on `tab`. */
+/** The PHP page: the list of lines, or `line` on its first tab or on `tab`. */
 export function phpHref(line?: string | null, tab?: PhpTab): string {
   const base = line ? `#/php/${encodeURIComponent(line)}` : pageHref('php');
   return tab ? `${base}?tab=${tab}` : base;

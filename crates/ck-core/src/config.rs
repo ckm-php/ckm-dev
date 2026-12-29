@@ -1418,6 +1418,23 @@ fn render_site_server(
         }
 "#,
         );
+    } else {
+        block.push_str(
+            r#"
+        # Extensionless URLs (Apache MultiViews or an .htaccess rewrite):
+        # a path that would answer 404 is the same path plus .php, which
+        # the PHP location runs only when that file exists. Files, folder
+        # indexes and the redirect of a folder without its slash stay as
+        # Nginx serves them.
+        location / {
+            error_page 404 = @php_extensionless;
+        }
+        location @php_extensionless {
+            rewrite ^(.*[^/])$ $1.php last;
+            return 404;
+        }
+"#,
+        );
     }
     block.push_str("        ");
     block.push_str(&php_fastcgi_location(&upstream_name(&site.php_line), ""));
@@ -2601,6 +2618,15 @@ $cfg['PmaNoRelation_DisableWarning'] = true;
                 .count(),
             1
         );
+        // The other served site (zulu) maps an extensionless path to its
+        // .php file instead, through the PHP location's own file check.
+        assert_eq!(
+            nginx
+                .matches("error_page 404 = @php_extensionless;")
+                .count(),
+            1
+        );
+        assert_eq!(nginx.matches("rewrite ^(.*[^/])$ $1.php last;").count(), 1);
 
         // The dotfile rule (`.env`, `.htaccess`) guards the default server
         // and both served sites; the 503 stub needs no rules.
