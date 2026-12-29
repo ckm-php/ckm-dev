@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "sequence": 18,
+  "sequence": 19,
   "expires": 1806278400,
   "runtimes": [
     {
@@ -235,6 +235,22 @@
           "url": "https://github.com/ckm-php/ckm-dev/releases/download/php-8.5.13-ck3/php-8.5.13-ck3-linux-x86_64.tar.gz",
           "sha256": "f26f5245508ed1fa4577d4256bf7c95b6229086c8e688bc12a711cb918303573",
           "size": 37893113,
+          "format": "tar.gz"
+        }
+      ]
+    },
+    {
+      "name": "php",
+      "version": "8.5.14-20261229-01",
+      "license": "PHP-3.01",
+      "notes": "PHP 8.5.14 from php.net, the newest 8.5 security release.",
+      "artifacts": [
+        {
+          "os": "linux",
+          "arch": "x86_64",
+          "url": "https://github.com/ckm-php/ckm-dev/releases/download/php-8.5.14-20261229-01/php-8.5.14-20261229-01-linux-x86_64.tar.gz",
+          "sha256": "f61742466b6d132a8d13fc752ba64903783928f06571f2f8a21b7e7d7c2b139a",
+          "size": 37902334,
           "format": "tar.gz"
         }
       ]
