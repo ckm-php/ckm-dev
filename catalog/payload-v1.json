@@ -1,7 +1,7 @@
 {
   "schema": 1,
-  "sequence": 13,
-  "expires": 1806192000,
+  "sequence": 14,
+  "expires": 1806278400,
   "runtimes": [
     {
       "name": "composer",
@@ -92,6 +92,22 @@
           "url": "https://github.com/ckm-php/ckm-dev/releases/download/nginx-1.30.8-ck2/nginx-1.30.8-ck2-macos-aarch64.tar.gz",
           "sha256": "0e01a156b565ae718e1e94ce72cff0a92c78e4da08a4a24c6059f474ec182d32",
           "size": 445408,
+          "format": "tar.gz"
+        }
+      ]
+    },
+    {
+      "name": "php",
+      "version": "8.0.30-20261228-01",
+      "license": "PHP-3.01",
+      "notes": "PHP 8.0.30, end of life since 2023: built from php.net's source plus the security fixes Remi Collet backports to 8.0 (php-src-security) and AlmaLinux's fix for CVE-2026-129474. For old projects only; move to a supported line when you can.",
+      "artifacts": [
+        {
+          "os": "linux",
+          "arch": "x86_64",
+          "url": "https://github.com/ckm-php/ckm-dev/releases/download/php-8.0.30-20261228-01/php-8.0.30-20261228-01-linux-x86_64.tar.gz",
+          "sha256": "a3d53455ae94e1b3c0748667cadb161d8aab0732159b0314460303817af65232",
+          "size": 29986743,
           "format": "tar.gz"
         }
       ]
