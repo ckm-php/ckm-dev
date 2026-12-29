@@ -28,7 +28,9 @@
 # - The defaults read at every start point into the null folder: see
 #   ck_audit_null_dir.
 # - An archive built with security backports names their source and commit
-#   in a notice under licenses/: see ck_audit_backports.
+#   in a notice under licenses/: see ck_audit_backports. Single CVE fixes
+#   from AlmaLinux's package are named in their own notice: see
+#   ck_audit_cve_backports.
 #
 # Call the functions as plain commands, never in an `if`, `&&` or `||`.
 
@@ -366,6 +368,41 @@ ck_audit_backports() {
     ck_audit_fail "$CK_AUDIT_BACKPORTS_NOTICE does not name $CK_AUDIT_BACKPORTS_REPO"
 }
 
+readonly CK_AUDIT_CVE_BACKPORTS_NOTICE=licenses/php-cve-backports/NOTICE
+
+# ck_audit_cve_backports <root>: ck-runtime.json holds exactly one
+# `"cve_backports":` line. When its list is empty there is no notice for
+# them; otherwise the notice names every listed id.
+ck_audit_cve_backports() {
+  local root=$1 json="$1/ck-runtime.json" lines value notice id
+  notice="$root/$CK_AUDIT_CVE_BACKPORTS_NOTICE"
+  if [ ! -f "$json" ]; then
+    ck_audit_fail "missing ck-runtime.json, so the CVE backports cannot be checked"
+    return 0
+  fi
+  lines=$(grep -c '^  "cve_backports": ' "$json") || true
+  if [ "$lines" != 1 ]; then
+    ck_audit_fail "ck-runtime.json has $lines \"cve_backports\" lines; expected one"
+    return 0
+  fi
+  value=$(sed -n 's/^  "cve_backports": \(.*\),$/\1/p' "$json") || ck_die "sed failed on $json"
+  if [ "$value" = '[]' ]; then
+    if [ -e "${notice%/*}" ]; then
+      ck_audit_fail "${notice%/*} is there, but ck-runtime.json lists no CVE backports"
+    fi
+    return 0
+  fi
+  if [ -L "$notice" ] || [ ! -f "$notice" ]; then
+    ck_audit_fail "the archive has CVE backports but no notice at $CK_AUDIT_CVE_BACKPORTS_NOTICE"
+    return 0
+  fi
+  while IFS= read -r id; do
+    grep -q -F -- "$id" "$notice" || ck_audit_fail "$CK_AUDIT_CVE_BACKPORTS_NOTICE does not name $id"
+  done < <(printf '%s\n' "$value" | grep -oE '"id": "[^"]*"' | sed 's/"id": "\(.*\)"/\1/')
+  printf '%s\n' "$value" | grep -qE '"id": "[^"]+"' ||
+    ck_audit_fail "ck-runtime.json's cve_backports list names no id"
+}
+
 # ck_audit_elf_hardening <file> <bin|ext|lib>: records a violation unless
 # the file has a GNU_RELRO segment and a GNU_STACK segment without the
 # execute flag, and, in bin/, is a position-independent executable (type
@@ -648,6 +685,7 @@ ck_audit() {
   done
   ck_audit_null_dir "$root"
   ck_audit_backports "$root"
+  ck_audit_cve_backports "$root"
   for file in "$root"/lib/*; do
     [ -e "$file" ] || continue
     name=${file##*/}

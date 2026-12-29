@@ -1,0 +1,1 @@
+PHP 8.2.37 from php.net, plus AlmaLinux's fixes for CVE-2026-129474 and CVE-2026-129481, which php.net has not released for 8.2.

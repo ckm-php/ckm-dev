@@ -175,6 +175,32 @@ mkdir -p "$T_NOLINE"
 printf '{\n  "patches": []\n}\n' >"$T_NOLINE/ck-runtime.json"
 t_expect "backports: no security_backports line" 1 'expected one' ck_audit_backports "$T_NOLINE"
 
+# ck_audit_cve_backports: the cve_backports line and its own notice.
+# t_cve <name> <cve_backports value> [notice text]
+t_cve() {
+  local root="$T_ROOT/cve/$1"
+  mkdir -p "$root"
+  printf '{\n  "security_backports": null,\n  "cve_backports": %s,\n  "regenerated": {}\n}\n' "$2" \
+    >"$root/ck-runtime.json"
+  if [ "$#" -ge 3 ]; then
+    mkdir -p "$root/licenses/php-cve-backports"
+    printf '%s\n' "$3" >"$root/licenses/php-cve-backports/NOTICE"
+  fi
+  printf '%s\n' "$root"
+}
+T_CVE='[{"id": "cve-2026-129474", "patch": "0001-cve-2026-129474.patch", "sha256": "ab"}, {"id": "cve-2026-129481", "patch": "0001-cve-2026-129481.patch", "sha256": "cd"}]'
+T_CVE_NOTICE=$'  cve-2026-129474: build/php/patches/8.2/0001-cve-2026-129474.patch\n  cve-2026-129481: build/php/patches/8.2/0001-cve-2026-129481.patch'
+t_expect "cve backports: none, no notice" 0 '' ck_audit_cve_backports "$(t_cve none '[]')"
+t_expect "cve backports: listed, every id in the notice" 0 '' \
+  ck_audit_cve_backports "$(t_cve named "$T_CVE" "$T_CVE_NOTICE")"
+t_expect "cve backports: listed, no notice" 1 'no notice at licenses/php-cve-backports/NOTICE' \
+  ck_audit_cve_backports "$(t_cve no-notice "$T_CVE")"
+t_expect "cve backports: the notice misses an id" 1 'does not name cve-2026-129481' \
+  ck_audit_cve_backports "$(t_cve partial "$T_CVE" "${T_CVE_NOTICE%%$'\n'*}")"
+t_expect "cve backports: none, but a notice" 1 'lists no CVE backports' \
+  ck_audit_cve_backports "$(t_cve stray '[]' "$T_CVE_NOTICE")"
+t_expect "cve backports: no cve_backports line" 1 'expected one' ck_audit_cve_backports "$T_NOLINE"
+
 if ck_in_list /usr/lib/libnetwork.dylib "$CK_AUDIT_MACOS_SYSTEM"; then
   t_ok "allowed: macOS system library libnetwork.dylib"
 else

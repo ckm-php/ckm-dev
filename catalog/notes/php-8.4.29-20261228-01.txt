@@ -1,0 +1,1 @@
+PHP 8.4.29 from php.net, plus AlmaLinux's fix for CVE-2026-129474, which php.net has not released for 8.4.

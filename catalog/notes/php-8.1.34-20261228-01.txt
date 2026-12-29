@@ -1,0 +1,1 @@
+PHP 8.1.34, end of life since 2025: built from php.net's source plus the security fixes Remi Collet backports to 8.1 (php-src-security) and AlmaLinux's fix for CVE-2026-129474. For old projects only; move to a supported line when you can.

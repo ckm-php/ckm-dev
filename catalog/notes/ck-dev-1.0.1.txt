@@ -1,0 +1,1 @@
+CK Dev 1.0.1: PHP 8.0 to 8.4 can be installed next to 8.5. php, composer, mysql, mysqldump, valkey-cli and redis-cli work by their own names in any terminal, with a switch in Settings to turn them off; each uses the PHP line of the site folder you are in. Add site shows the running directory, the index.php routing and HTTPS directly. The ck command is no longer installed.
