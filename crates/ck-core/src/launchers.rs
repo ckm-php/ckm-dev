@@ -1543,7 +1543,7 @@ mod tests {
             slug: slug.to_owned(),
             root: root.to_path_buf(),
             php_line: line.to_owned(),
-            front_controller: false,
+            rewrite: crate::site::Rewrite::CleanUrls,
             web_dir: String::new(),
             https: false,
         }

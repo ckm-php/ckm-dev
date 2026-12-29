@@ -548,7 +548,7 @@ mod imp {
                 slug: "myapp".to_owned(),
                 root: site.clone(),
                 php_line: "8.5".to_owned(),
-                front_controller: false,
+                rewrite: crate::site::Rewrite::CleanUrls,
                 web_dir: "public".to_owned(),
                 https: false,
             };

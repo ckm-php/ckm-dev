@@ -80,7 +80,7 @@ mod tests {
             slug: slug.to_owned(),
             root: PathBuf::from("/srv").join(slug),
             php_line: line.to_owned(),
-            front_controller: false,
+            rewrite: crate::site::Rewrite::CleanUrls,
             web_dir: String::new(),
             https: true,
         }

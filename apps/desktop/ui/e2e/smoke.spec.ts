@@ -252,9 +252,8 @@ test('Add site opens the picker first and takes the folder to a running site', a
     '/mock-home/code/myapp',
   );
   await expect(form.getByLabel('Name')).toHaveValue('myapp');
-  // The folder looks like Laravel, so every request is already routed to index.php.
-  const route = form.getByLabel('Route all requests to index.php (Laravel, Symfony)');
-  await expect(route).toBeChecked();
+  // The folder looks like Laravel, so the front controller preset is already chosen.
+  await expect(form.getByLabel('URL rewrite')).toHaveValue('front_controller');
   await form.getByRole('button', { name: 'Add site', exact: true }).click();
 
   const progress = page.getByRole('region', { name: 'Add site progress' });
@@ -271,7 +270,7 @@ test('Add site opens the picker first and takes the folder to a running site', a
   await page.goto('/#/sites');
   await sites.getByRole('link', { name: 'Settings for myapp.test' }).click();
   await expect(page.getByRole('heading', { level: 1, name: 'myapp.test' })).toBeVisible();
-  await expect(page.getByText('All requests go to index.php.')).toBeVisible();
+  await expect(page.getByText('URL rewrite: Front controller')).toBeVisible();
 });
 
 test('a site shows its requests and errors on its Logs tab', async ({ page }) => {

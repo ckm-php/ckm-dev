@@ -1,4 +1,4 @@
-import type { Bridge, CatalogListing, SiteInfo } from '../bridge';
+import type { Bridge, CatalogListing, RewritePresetId, SiteInfo } from '../bridge';
 import { compareVersions } from '../operation';
 import { mapError, type MappedError } from './errorMap';
 import { TRUST_NOT_NEEDED } from './repairText';
@@ -31,7 +31,7 @@ export interface AddSiteRequest {
   slug: string;
   root: string;
   phpLine: string;
-  frontController: boolean;
+  rewrite: RewritePresetId;
   /** The running directory inside `root`, `/`-separated; `''` serves `root` itself. */
   webDir: string;
   /** The site gets a certificate and answers over HTTPS too. */
@@ -153,10 +153,10 @@ async function save(request: AddSiteRequest, bridge: FlowBridge): Promise<StepRe
     }
     return { note: 'Already in your sites.', site: existing };
   }
-  const { slug, root, phpLine, frontController, webDir, https } = request;
+  const { slug, root, phpLine, rewrite, webDir, https } = request;
   const site = request.starter
-    ? await bridge.siteScaffold(slug, root, phpLine, frontController, webDir, https)
-    : await bridge.siteAdd(slug, root, phpLine, frontController, webDir, https);
+    ? await bridge.siteScaffold(slug, root, phpLine, rewrite, webDir, https)
+    : await bridge.siteAdd(slug, root, phpLine, rewrite, webDir, https);
   return {
     note: request.starter ? 'Saved, with a starter page.' : 'Saved to your sites.',
     site,

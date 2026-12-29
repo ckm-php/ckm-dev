@@ -7,7 +7,7 @@ const request = {
   slug: 'myapp',
   root: '/code/myapp',
   phpLine: '8.4',
-  frontController: true,
+  rewrite: 'front_controller' as const,
   webDir: 'public',
   https: true,
   starter: false,
@@ -24,7 +24,7 @@ function site(slug: string, root: string): SiteInfo {
     folder_missing: false,
     php_line: '8.4',
     php_installed: true,
-    front_controller: true,
+    rewrite: { preset: 'front_controller', rules: '' },
     https: true,
     certificate_expires: null,
   };
@@ -130,7 +130,7 @@ describe('the Add site flow', () => {
       return site(args[0], args[1]);
     };
     await runFlow(createFlow({ ...request, webDir: 'web', https: false }), bridge);
-    expect(seen).toEqual([['myapp', '/code/myapp', '8.4', true, 'web', false]]);
+    expect(seen).toEqual([['myapp', '/code/myapp', '8.4', 'front_controller', 'web', false]]);
   });
 
   test('installs nothing when Nginx and the line are already on disk', async () => {

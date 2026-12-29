@@ -17,11 +17,15 @@ import type {
   PhpSettings,
   PhpSettingsInfo,
   PortInfo,
+  RewritePreset,
+  RewritePresetId,
+  RewriteId,
   ServiceInfo,
   ServiceSettingsInfo,
   Settings,
   SiteDetect,
   SiteInfo,
+  SiteRewrite,
   StatusInfo,
   TerminalChoice,
   TerminalChoices,
@@ -43,7 +47,8 @@ import { compareVersions, parseVersion } from '../operation';
  * install is refused and an update replaces the old version; and the site setup
  * simulates success. Runtime settings saves are kept in memory after a
  * light check (post ≥ upload); the real saves also restart the engine and
- * roll back when the check fails. It never touches a supervisor, a data folder or the
+ * roll back when the check fails. A URL rewrite save checks custom rules'
+ * braces only and counts as applied while Nginx runs. It never touches a supervisor, a data folder or the
  * network, and it is kept out of production builds by the bridge selection.
  *
  * States that only an upgrade or the network can bring are off by default
@@ -189,6 +194,48 @@ const sites: SiteInfo[] = [];
 let hostsCurrent = true;
 let trustInstalled = false;
 let supervisorRunning = false;
+
+/** Stand-ins for the core's rewrite presets. */
+const REWRITE_PRESETS: RewritePreset[] = [
+  {
+    id: 'clean_urls',
+    label: 'Clean URLs (.php)',
+    rules: [
+      'location / {',
+      '    error_page 404 = @php_extensionless;',
+      '}',
+      'location @php_extensionless {',
+      '    rewrite ^(.*[^/])$ $1.php last;',
+      '    return 404;',
+      '}',
+    ].join('\n'),
+  },
+  {
+    id: 'front_controller',
+    label: 'Front controller (index.php; Laravel, Symfony, WordPress)',
+    rules: ['location / {', '    try_files $uri $uri/ /index.php?$query_string;', '}'].join('\n'),
+  },
+  { id: 'none', label: 'None', rules: '' },
+];
+
+/** The rewrite a save keeps, refused like the core: rules for `custom` only, braces balanced. */
+function mockRewrite(slug: string, preset: RewriteId, rules: string | null): SiteRewrite {
+  if (preset === 'custom') {
+    if (rules === null) throw new Error(`site ${slug}: custom rules are missing`);
+    let depth = 0;
+    for (const char of rules) {
+      depth += char === '{' ? 1 : char === '}' ? -1 : 0;
+      if (depth < 0) break;
+    }
+    if (depth !== 0) throw new Error(`site ${slug}: the braces in the rules do not match`);
+    return { preset, rules };
+  }
+  const found = REWRITE_PRESETS.find((entry) => entry.id === preset);
+  if (!found || rules !== null) {
+    throw new Error(`site ${slug}: that URL rewrite preset takes no rules of its own`);
+  }
+  return { preset, rules: found.rules };
+}
 
 /** A fixed expiry, so the mock's certificate badge never drifts. */
 const MOCK_CERTIFICATE_EXPIRES = 1_924_905_600;
@@ -634,7 +681,7 @@ function addSite(
   slug: string,
   root: string,
   php: string | null,
-  frontController: boolean,
+  rewrite: RewritePresetId,
   webDir = '',
   https = true,
 ): SiteInfo {
@@ -660,7 +707,7 @@ function addSite(
     php_installed: installed.some(
       (row) => row.name === 'php' && row.version.startsWith(`${line}.`),
     ),
-    front_controller: frontController,
+    rewrite: mockRewrite(slug, rewrite, null),
     https,
     certificate_expires: https ? MOCK_CERTIFICATE_EXPIRES : null,
   };
@@ -824,10 +871,10 @@ export const mockBridge: Bridge = {
     });
   },
   sites: () => Promise.resolve(sites.map((site) => ({ ...site }))),
-  siteAdd: async (slug, root, php, frontController, webDir, https) =>
-    addSite(slug, root, php, frontController, webDir, https),
-  siteScaffold: async (slug, root, php, frontController, webDir, https) =>
-    addSite(slug, root, php, frontController, webDir, https),
+  siteAdd: async (slug, root, php, rewrite, webDir, https) =>
+    addSite(slug, root, php, rewrite, webDir, https),
+  siteScaffold: async (slug, root, php, rewrite, webDir, https) =>
+    addSite(slug, root, php, rewrite, webDir, https),
   siteOpen: async (slug) => {
     const found = sites.find((row) => row.slug === slug);
     if (!found) {
@@ -874,14 +921,28 @@ export const mockBridge: Bridge = {
     found.certificate_expires = https ? MOCK_CERTIFICATE_EXPIRES : null;
     return { ...found };
   },
+  siteRewritePresets: () => Promise.resolve(REWRITE_PRESETS.map((preset) => ({ ...preset }))),
+  siteSetRewrite: async (slug, preset, rules) => {
+    const found = findSite(slug);
+    try {
+      found.rewrite = mockRewrite(slug, preset, rules);
+    } catch (error) {
+      // As the core marks a refusal that wrote nothing.
+      throw Object.assign(error as Error, { code: 'internal', unchanged: true });
+    }
+    const applied =
+      supervisorRunning &&
+      services.some((entry) => entry.id === 'nginx' && entry.state === 'running');
+    return { site: { ...found }, applied };
+  },
   siteDetect: async (root): Promise<SiteDetect> =>
     // A folder named `empty` has nothing to suggest; any other looks like a Laravel project.
     root.replace(/\/+$/, '').endsWith('/empty')
-      ? { subfolders: [], web_dir: null, front_controller: false }
+      ? { subfolders: [], web_dir: null, rewrite: 'clean_urls' }
       : {
           subfolders: ['app', 'bootstrap', 'config', 'public', 'resources', 'routes', 'vendor'],
           web_dir: 'public',
-          front_controller: true,
+          rewrite: 'front_controller',
         },
   siteRemove: async (slug) => {
     const index = sites.findIndex((row) => row.slug === slug);

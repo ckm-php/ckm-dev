@@ -208,7 +208,8 @@ pub struct SiteBody {
     pub web_dir: String,
     pub php_line: String,
     pub php_installed: bool,
-    pub front_controller: bool,
+    /// The URL rewrite preset's id, `custom` for the user's own rules.
+    pub rewrite: &'static str,
     /// Whether the site answers over HTTPS too.
     pub https: bool,
     /// Why the site answers 503 instead of being served, naming the folder

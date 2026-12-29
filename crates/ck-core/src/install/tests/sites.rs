@@ -9,6 +9,7 @@ use super::*;
 use crate::catalog::schema::Sha256Digest;
 use crate::config;
 use crate::ports;
+use crate::service::restart::NginxCheck;
 use crate::service::{Manager, ServiceId, ServiceState};
 use crate::{layout, logs, site};
 
@@ -19,7 +20,9 @@ use crate::{layout, logs, site};
 /// A site whose line is not installed answers 503, phpMyAdmin answers on
 /// `localhost`, and a host nothing serves gets its connection closed by
 /// the default server. Each request is written to its own site's access
-/// log, which the log reader returns by the site's id.
+/// log, which the log reader returns by the site's id. A custom URL
+/// rewrite serves, and `nginx -t` passes a good candidate while this Nginx
+/// holds its port and refuses a bad one by line.
 #[tokio::test]
 #[ignore = "requires a locally built or CI-built Nginx candidate and its descriptor"]
 async fn nginx_routes_each_site_to_its_own_line_by_host() {
@@ -59,6 +62,8 @@ async fn nginx_routes_each_site_to_its_own_line_by_host() {
     fs::create_dir_all(&alpha_root).unwrap();
     fs::create_dir_all(&zulu_root).unwrap();
     fs::create_dir_all(&legacy_root).unwrap();
+    let custom_root = paths.home.join("custom");
+    fs::create_dir_all(&custom_root).unwrap();
     fs::write(alpha_root.join("index.php"), b"<?php echo 'alpha';").unwrap();
     fs::write(zulu_root.join("index.php"), b"<?php echo 'zulu';").unwrap();
     // zulu has no front controller: `/api/config` runs `api/config.php`,
@@ -66,14 +71,14 @@ async fn nginx_routes_each_site_to_its_own_line_by_host() {
     fs::create_dir_all(zulu_root.join("api")).unwrap();
     fs::write(zulu_root.join("api/config.php"), b"<?php echo 'config';").unwrap();
 
-    // Two sites on two installed lines, one on a missing line, plus the
-    // phpMyAdmin files the default server serves.
+    // Sites on two installed lines, one with its own rewrite rules, one on
+    // a missing line, plus the phpMyAdmin files the default server serves.
     let sites = vec![
         site::Site {
             slug: "alpha".to_owned(),
             root: alpha_root,
             php_line: "8.5".to_owned(),
-            front_controller: true,
+            rewrite: site::Rewrite::FrontController,
             web_dir: String::new(),
             https: true,
         },
@@ -81,7 +86,7 @@ async fn nginx_routes_each_site_to_its_own_line_by_host() {
             slug: "zulu".to_owned(),
             root: zulu_root,
             php_line: "8.4".to_owned(),
-            front_controller: false,
+            rewrite: site::Rewrite::CleanUrls,
             web_dir: String::new(),
             https: true,
         },
@@ -89,7 +94,17 @@ async fn nginx_routes_each_site_to_its_own_line_by_host() {
             slug: "legacy".to_owned(),
             root: legacy_root,
             php_line: "8.2".to_owned(),
-            front_controller: false,
+            rewrite: site::Rewrite::CleanUrls,
+            web_dir: String::new(),
+            https: true,
+        },
+        site::Site {
+            slug: "custom".to_owned(),
+            root: custom_root,
+            php_line: "8.5".to_owned(),
+            rewrite: site::Rewrite::Custom {
+                rules: "location = /ping {\n    return 200 \"pong\";\n}\n".to_owned(),
+            },
             web_dir: String::new(),
             https: true,
         },
@@ -122,23 +137,27 @@ async fn nginx_routes_each_site_to_its_own_line_by_host() {
         }
     };
     let contents = fs::read_to_string(&conf).unwrap();
-    // The prefix covers the default server's line too.
-    let mut rendered = contents.replace(
-        &format!("listen 127.0.0.1:{}", ports::WEB),
-        &format!("listen 127.0.0.1:{web_port}"),
-    );
-    for (line, peer) in [("8.5", alpha_port), ("8.4", zulu_port)] {
-        let pinned = format!(
-            "server 127.0.0.1:{};",
-            ports::php_fpm(line).expect("the line has a fixed port")
+    let moved = |contents: &str| {
+        // The prefix covers the default server's line too.
+        let mut rendered = contents.replace(
+            &format!("listen 127.0.0.1:{}", ports::WEB),
+            &format!("listen 127.0.0.1:{web_port}"),
         );
-        assert!(rendered.contains(&pinned), "no upstream for line {line}");
-        rendered = rendered.replace(&pinned, &format!("server 127.0.0.1:{peer};"));
-    }
-    layout::write_atomic(&conf, rendered.as_bytes()).unwrap();
+        for (line, peer) in [("8.5", alpha_port), ("8.4", zulu_port)] {
+            let pinned = format!(
+                "server 127.0.0.1:{};",
+                ports::php_fpm(line).expect("the line has a fixed port")
+            );
+            assert!(rendered.contains(&pinned), "no upstream for line {line}");
+            rendered = rendered.replace(&pinned, &format!("server 127.0.0.1:{peer};"));
+        }
+        rendered
+    };
+    layout::write_atomic(&conf, moved(&contents).as_bytes()).unwrap();
 
     let mut spec = crate::service::adapters::nginx(paths, &root).unwrap();
     spec.port = web_port;
+    let program = spec.program.clone();
     let pid_file = paths.run_dir().join("nginx.pid");
     let log = paths.service_log(&ServiceId::new("nginx").unwrap());
     let manager = Manager::new(paths.clone(), vec![spec]).unwrap();
@@ -155,6 +174,7 @@ async fn nginx_routes_each_site_to_its_own_line_by_host() {
         let zulu_folder = request_site(web_port, "zulu.test", "/api").await?;
         let zulu_missing = request_site(web_port, "zulu.test", "/api/missing").await?;
         let legacy_page = request_site(web_port, "legacy.test", "/").await?;
+        let custom_page = request_site(web_port, "custom.test", "/ping").await?;
         let admin_page = request_site(web_port, "localhost", "/").await?;
         // The default server answers 444: the connection closes with no
         // response, which a reset reads as too.
@@ -165,11 +185,42 @@ async fn nginx_routes_each_site_to_its_own_line_by_host() {
             alpha_page,
             (zulu_page, zulu_clean, zulu_folder, zulu_missing),
             legacy_page,
+            custom_page,
             admin_page,
             unknown_page,
         ))
     })
     .await;
+
+    // A candidate is checked beside the running Nginx, on its own port.
+    let candidate = paths.run_dir().join("candidate.conf");
+    let check = NginxCheck {
+        program,
+        prefix: paths.data.clone(),
+        conf: candidate.clone(),
+    };
+    let write_candidate = |sites: &[site::Site]| {
+        let text = moved(&config::render_nginx_conf(paths, &installed, sites).unwrap());
+        layout::write_atomic(&candidate, text.as_bytes()).unwrap();
+        text
+    };
+    write_candidate(&sites);
+    check.run().unwrap();
+    let mut broken = sites.clone();
+    broken[3].rewrite = site::Rewrite::Custom {
+        rules: "rewite ^ /index.php last;\n".to_owned(),
+    };
+    let text = write_candidate(&broken);
+    let bad_line = 1 + text
+        .lines()
+        .position(|line| line.contains("rewite"))
+        .unwrap();
+    let refused = check.run().unwrap_err().to_string();
+    assert!(refused.contains("unknown directive"), "{refused}");
+    assert!(
+        refused.ends_with(&format!("{}:{bad_line}", candidate.display())),
+        "{refused}"
+    );
 
     let master = fs::read_to_string(&pid_file);
     let stopped = manager.stop("nginx").await.unwrap();
@@ -184,9 +235,14 @@ async fn nginx_routes_each_site_to_its_own_line_by_host() {
         alpha_page,
         (zulu_page, zulu_clean, zulu_folder, zulu_missing),
         legacy_page,
+        custom_page,
         admin_page,
         unknown_page,
     ) = responses.unwrap().expect("every request answered");
+    assert!(
+        custom_page.starts_with("HTTP/1.1 200 ") && custom_page.contains("pong"),
+        "a custom rule serves: {custom_page}"
+    );
     assert!(
         zulu_clean.starts_with("HTTP/1.1 200 ") && zulu_clean.contains("line 8.4"),
         "an extensionless path runs its .php file: {zulu_clean}"

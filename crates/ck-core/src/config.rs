@@ -143,17 +143,8 @@ pub fn generate(
     }
     let services = service_stores(paths)?;
     let secret = phpmyadmin_secret(paths)?;
-    // The site folders are checked here, at the start, rather than in
-    // `render`, which only builds strings from what it is given; a site
-    // that fails the check now, for any reason, answers 503 rather than
-    // being served.
-    let missing: Vec<&str> = sites
-        .iter()
-        .filter(|site| !site.folders_ready(paths))
-        .map(|site| site.slug.as_str())
-        .collect();
-    let phpmyadmin = registry::selected(paths, installed, "phpmyadmin")?
-        .map(|selected| paths.runtime_dir(&selected.name, &selected.version));
+    let missing = unready_sites(paths, sites);
+    let phpmyadmin = phpmyadmin_root(paths, installed)?;
     let mut files = render(
         paths,
         &php,
@@ -192,6 +183,54 @@ pub fn generate(
         layout::write_atomic(path, contents.as_bytes())?;
     }
     Ok(notes)
+}
+
+/// The `nginx.conf` [`generate`] writes for these inputs, written nowhere:
+/// what a new URL rewrite is checked on and applied with while the engine
+/// runs. Reads only.
+pub fn render_nginx_conf(
+    paths: &Paths,
+    installed: &[InstalledRuntime],
+    sites: &[Site],
+) -> Result<String> {
+    render_nginx(
+        paths,
+        &php_lines_configured(paths, installed)?,
+        &service_settings::load_nginx(paths)?,
+        phpmyadmin_root(paths, installed)?.as_deref(),
+        sites,
+        &unready_sites(paths, sites),
+    )
+}
+
+/// Writes [`render_nginx_conf`] over `nginx.conf`, atomically, and no other
+/// file.
+pub fn write_nginx_conf(
+    paths: &Paths,
+    installed: &[InstalledRuntime],
+    sites: &[Site],
+) -> Result<()> {
+    let contents = render_nginx_conf(paths, installed, sites)?;
+    layout::ensure_private_dir(&paths.config_dir())?;
+    layout::write_atomic(&nginx_conf_path(paths), contents.as_bytes())
+}
+
+/// The slugs of the sites that answer 503. Their folders are checked when
+/// the config is built rather than in [`render_nginx`], which only builds
+/// strings from what it is given; a site that fails the check, for any
+/// reason, is not served.
+fn unready_sites<'a>(paths: &Paths, sites: &'a [Site]) -> Vec<&'a str> {
+    sites
+        .iter()
+        .filter(|site| !site.folders_ready(paths))
+        .map(|site| site.slug.as_str())
+        .collect()
+}
+
+/// The selected phpMyAdmin's folder, when one is installed.
+fn phpmyadmin_root(paths: &Paths, installed: &[InstalledRuntime]) -> Result<Option<PathBuf>> {
+    Ok(registry::selected(paths, installed, "phpmyadmin")?
+        .map(|selected| paths.runtime_dir(&selected.name, &selected.version)))
 }
 
 /// One installed PHP line to serve: its selected installed patch and the
@@ -1408,34 +1447,9 @@ fn render_site_server(
         head = head,
         limits = site_php_limits(&served.line, &served.settings.ini),
     );
-    if site.front_controller {
-        block.push_str(
-            r#"
-        # The front-controller convention (Laravel/Symfony style): unknown
-        # paths are the app's index.php with the query string.
-        location / {
-            try_files $uri $uri/ /index.php?$query_string;
-        }
-"#,
-        );
-    } else {
-        block.push_str(
-            r#"
-        # Extensionless URLs (Apache MultiViews or an .htaccess rewrite):
-        # a path that would answer 404 is the same path plus .php, which
-        # the PHP location runs only when that file exists. Files, folder
-        # indexes and the redirect of a folder without its slash stay as
-        # Nginx serves them.
-        location / {
-            error_page 404 = @php_extensionless;
-        }
-        location @php_extensionless {
-            rewrite ^(.*[^/])$ $1.php last;
-            return 404;
-        }
-"#,
-        );
-    }
+    // The PHP location and the source deny come before the site's rules:
+    // Nginx takes the first matching regex location, so a rule's cannot
+    // shadow them.
     block.push_str("        ");
     block.push_str(&php_fastcgi_location(&upstream_name(&site.php_line), ""));
     block.push_str(
@@ -1444,9 +1458,20 @@ fn render_site_server(
         location ~* \.(?:php[0-9]*[st]?|phtml|phtm?|phar|inc)(?:[.~]|$) {
             return 404;
         }
-    }
 "#,
     );
+    block.push_str(&format!(
+        "\n        # URL rewrite ({}), set in CK Dev\n",
+        site.rewrite.preset_id()
+    ));
+    for line in site.rewrite.rules().lines() {
+        if !line.is_empty() {
+            block.push_str("        ");
+            block.push_str(line);
+        }
+        block.push('\n');
+    }
+    block.push_str("    }\n");
     Ok(block)
 }
 
@@ -1889,6 +1914,7 @@ mod tests {
     use super::*;
     use crate::catalog::schema::{RuntimeName, RuntimeVersion};
     use crate::paths::Profile;
+    use crate::site::Rewrite;
     use crate::test_support::TempDir;
 
     /// A child that prints more than a pipe holds on both streams (64 KiB
@@ -2628,6 +2654,20 @@ $cfg['PmaNoRelation_DisableWarning'] = true;
         );
         assert_eq!(nginx.matches("rewrite ^(.*[^/])$ $1.php last;").count(), 1);
 
+        // Each served site's rules follow its PHP location and its source
+        // deny, under the preset's name.
+        for (slug, preset) in [("alpha", "front_controller"), ("zulu", "clean_urls")] {
+            let start = nginx.find(&format!("    # Site {slug}:")).unwrap();
+            let block = &nginx[start..start + nginx[start..].find("\n    }\n").unwrap()];
+            let php = block.find("fastcgi_pass").unwrap();
+            let deny = block.find("location ~* \\.(?:php[0-9]*[st]?").unwrap();
+            let rules = block
+                .find(&format!("# URL rewrite ({preset}), set in CK Dev\n"))
+                .unwrap();
+            let location = block.find("        location / {\n").unwrap();
+            assert!(php < deny && deny < rules && rules < location, "{block}");
+        }
+
         // The dotfile rule (`.env`, `.htaccess`) guards the default server
         // and both served sites; the 503 stub needs no rules.
         assert_eq!(nginx.matches("location ~ /\\.").count(), 3);
@@ -2663,6 +2703,50 @@ $cfg['PmaNoRelation_DisableWarning'] = true;
         }
         assert!(stub.contains("legacy.access.log"), "{stub}");
         assert_eq!(nginx.matches("access_log off;").count(), 1);
+    }
+
+    /// Custom rules are indented into the site's block, and no rewrite is
+    /// only the comment. The candidate a rewrite is checked on is the file
+    /// the start writes.
+    #[test]
+    fn custom_rules_and_no_rewrite_render_in_the_site_block() {
+        let (_root, paths) = profile("config-rewrite");
+        let installed = installed("php", &["8.5.13-ck1"]);
+        let sites = vec![
+            Site {
+                rewrite: Rewrite::Custom {
+                    rules: "location = /ping {\n    return 204;\n}\n\nindex main.php;".to_owned(),
+                },
+                ..site("alpha", "/ck-fixture/projects/alpha", "8.5", false)
+            },
+            Site {
+                rewrite: Rewrite::None,
+                ..site("zulu", "/ck-fixture/projects/zulu", "8.5", false)
+            },
+        ];
+        // The folders do not exist, so both would be stubs on disk; `render`
+        // is told they are there.
+        let php = php_lines(&paths, &installed).unwrap();
+        let nginx =
+            render_nginx(&paths, &php, &NginxSettings::default(), None, &sites, &[]).unwrap();
+
+        assert!(
+            nginx.contains(
+                "        # URL rewrite (custom), set in CK Dev\n        location = /ping {\n            return 204;\n        }\n\n        index main.php;\n    }\n"
+            ),
+            "{nginx}"
+        );
+        assert!(
+            nginx.contains("        # URL rewrite (none), set in CK Dev\n    }\n"),
+            "{nginx}"
+        );
+        assert!(!nginx.contains("@php_extensionless"), "{nginx}");
+
+        generate(&paths, &installed, &sites).unwrap();
+        assert_eq!(
+            fs::read_to_string(nginx_conf_path(&paths)).unwrap(),
+            render_nginx_conf(&paths, &installed, &sites).unwrap()
+        );
     }
 
     /// The folder every site's log lines name exists once the configs are
@@ -2885,12 +2969,17 @@ $cfg['PmaNoRelation_DisableWarning'] = true;
         );
     }
 
+    /// A site with the front controller, or with clean URLs.
     fn site(slug: &str, root: &str, line: &str, front_controller: bool) -> Site {
         Site {
             slug: slug.to_owned(),
             root: PathBuf::from(root),
             php_line: line.to_owned(),
-            front_controller,
+            rewrite: if front_controller {
+                Rewrite::FrontController
+            } else {
+                Rewrite::CleanUrls
+            },
             web_dir: String::new(),
             https: true,
         }

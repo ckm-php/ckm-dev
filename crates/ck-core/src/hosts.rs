@@ -604,7 +604,7 @@ mod tests {
             slug: "myapp".to_owned(),
             root: paths.home.join("projects").join("myapp"),
             php_line: "8.5".to_owned(),
-            front_controller: true,
+            rewrite: crate::site::Rewrite::FrontController,
             web_dir: String::new(),
             https: true,
         }

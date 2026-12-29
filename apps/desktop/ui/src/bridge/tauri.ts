@@ -14,6 +14,8 @@ import type {
   PathsInfo,
   PhpSettingsInfo,
   PortInfo,
+  RewritePreset,
+  RewriteSaved,
   RuntimeChange,
   ServiceInfo,
   ServiceSettingsInfo,
@@ -49,16 +51,19 @@ export const tauriBridge: Bridge = {
     invoke<RuntimeChange>('runtime_uninstall', { name, version }),
   applyRestart: () => invoke<ApplyResult>('apply_restart'),
   sites: () => invoke<SiteInfo[]>('sites_list'),
-  siteAdd: (slug, root, php, frontController, webDir = '', https = true) =>
-    invoke<SiteInfo>('site_add', { slug, root, php, frontController, webDir, https }),
-  siteScaffold: (slug, root, php, frontController, webDir = '', https = true) =>
-    invoke<SiteInfo>('site_scaffold', { slug, root, php, frontController, webDir, https }),
+  siteAdd: (slug, root, php, rewrite, webDir = '', https = true) =>
+    invoke<SiteInfo>('site_add', { slug, root, php, rewrite, webDir, https }),
+  siteScaffold: (slug, root, php, rewrite, webDir = '', https = true) =>
+    invoke<SiteInfo>('site_scaffold', { slug, root, php, rewrite, webDir, https }),
   siteOpen: (slug) => invoke<string>('site_open', { slug }),
   siteOpenFolder: (slug) => invoke<void>('site_open_folder', { slug }),
   siteOpenTerminal: (slug) => invoke<void>('site_open_terminal', { slug }),
   siteLine: (slug, line) => invoke<SiteInfo>('site_line', { slug, line }),
   siteSetDirs: (slug, root, webDir) => invoke<SiteInfo>('site_set_dirs', { slug, root, webDir }),
   siteSetHttps: (slug, https) => invoke<SiteInfo>('site_set_https', { slug, https }),
+  siteRewritePresets: () => invoke<RewritePreset[]>('site_rewrite_presets'),
+  siteSetRewrite: (slug, preset, rules) =>
+    invoke<RewriteSaved>('site_set_rewrite', { slug, preset, rules }),
   siteDetect: (root) => invoke<SiteDetect>('site_detect', { root }),
   siteRemove: (slug) => invoke<SyncInfo>('site_remove', { slug }),
   pickFolder: async () => {

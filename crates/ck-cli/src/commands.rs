@@ -345,7 +345,7 @@ fn site_body(paths: &Paths, site: &ck_core::site::Site) -> output::SiteBody {
         web_dir: site.web_dir.clone(),
         php_line: site.php_line.clone(),
         php_installed: ck_core::site::line_installed(paths, &site.php_line),
-        front_controller: site.front_controller,
+        rewrite: site.rewrite.preset_id(),
         https: site.https,
         folder_problem: site.folder_problem(paths).map(str::to_owned),
     }
@@ -378,10 +378,10 @@ pub fn site_list(paths: Paths, json: bool) -> Result<()> {
             } else {
                 format!("  serves {}", site.web_dir)
             };
-            let fallback = if site.front_controller {
-                "  front-controller"
-            } else {
-                ""
+            // The default goes unsaid.
+            let rewrite = match site.rewrite {
+                "clean_urls" => String::new(),
+                preset => format!("  rewrite {}", preset.replace('_', "-")),
             };
             let https = if site.https { "" } else { "  http only" };
             let problem = site
@@ -391,7 +391,7 @@ pub fn site_list(paths: Paths, json: bool) -> Result<()> {
                 .unwrap_or_default();
             format!(
                 "{}  {}  {}{}{}{}{}",
-                site.domain, line, site.root, web_dir, fallback, https, problem
+                site.domain, line, site.root, web_dir, rewrite, https, problem
             )
         })
         .collect();
@@ -404,7 +404,8 @@ pub struct NewSite<'a> {
     pub root: &'a std::path::Path,
     /// `None` defaults to the newest installed line.
     pub php_line: Option<&'a str>,
-    pub front_controller: bool,
+    /// A preset's id.
+    pub rewrite: &'a str,
     pub web_dir: String,
     pub https: bool,
 }
@@ -427,7 +428,7 @@ pub fn site_add(paths: Paths, new: NewSite<'_>, json: bool) -> Result<()> {
             slug: new.slug.to_owned(),
             root: new.root.to_path_buf(),
             php_line: line,
-            front_controller: new.front_controller,
+            rewrite: ck_core::site::Rewrite::from_preset(new.rewrite, None)?,
             web_dir: new.web_dir,
             https: new.https,
         },
@@ -479,6 +480,29 @@ pub fn site_https(paths: Paths, slug: &str, https: bool, json: bool) -> Result<(
     };
     output::print_line(&format!(
         "{} {now} from the next supervisor start (ck apply)",
+        site.domain()
+    ))
+}
+
+/// `ck site rewrite`: a preset, or custom rules read from `file`, served at
+/// the next supervisor start.
+pub fn site_rewrite(
+    paths: Paths,
+    slug: &str,
+    preset: Option<&str>,
+    file: Option<&std::path::Path>,
+    json: bool,
+) -> Result<()> {
+    let rules = file
+        .map(|file| std::fs::read_to_string(file).map_err(|e| ck_core::Error::io("read", file, e)))
+        .transpose()?;
+    let rewrite = ck_core::site::Rewrite::from_preset(preset.unwrap_or("custom"), rules)?;
+    let site = ck_core::site::set_rewrite(&paths, slug, rewrite)?;
+    if json {
+        return output::print_ok(site_body(&paths, &site));
+    }
+    output::print_line(&format!(
+        "{} has its new URL rewrite from the next supervisor start (ck apply)",
         site.domain()
     ))
 }

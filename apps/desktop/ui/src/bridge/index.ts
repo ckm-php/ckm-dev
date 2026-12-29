@@ -85,11 +85,34 @@ export interface SiteInfo {
   folder_reason?: FolderReason | null;
   php_line: string;
   php_installed: boolean;
-  front_controller: boolean;
+  rewrite: SiteRewrite;
   /** The site gets a certificate and answers over HTTPS too. */
   https: boolean;
   /** Unix seconds; null with HTTPS off, or before the first engine start issues it. */
   certificate_expires: number | null;
+}
+
+/** The URL rewrite presets (the core's `Rewrite` ids). */
+export type RewritePresetId = 'clean_urls' | 'front_controller' | 'none';
+
+export type RewriteId = RewritePresetId | 'custom';
+
+/** A site's URL rewrite; `rules` is the text its Nginx server block gets. */
+export interface SiteRewrite {
+  preset: RewriteId;
+  rules: string;
+}
+
+export interface RewritePreset {
+  id: RewritePresetId;
+  label: string;
+  rules: string;
+}
+
+/** What saving a rewrite did; `applied` is false when it waits for Nginx's next start. */
+export interface RewriteSaved {
+  site: SiteInfo;
+  applied: boolean;
 }
 
 /**
@@ -105,8 +128,8 @@ export interface SiteDetect {
   subfolders: string[];
   /** The suggested running directory; null for the folder itself. */
   web_dir: string | null;
-  /** The project looks like it needs the front-controller fallback. */
-  front_controller: boolean;
+  /** The suggested URL rewrite preset. */
+  rewrite: RewritePresetId;
 }
 
 /** One version the signed catalog offers this computer. */
@@ -518,7 +541,7 @@ export interface Bridge {
     slug: string,
     root: string,
     php: string | null,
-    frontController: boolean,
+    rewrite: RewritePresetId,
     webDir?: string,
     https?: boolean,
   ): Promise<SiteInfo>;
@@ -527,7 +550,7 @@ export interface Bridge {
     slug: string,
     root: string,
     php: string | null,
-    frontController: boolean,
+    rewrite: RewritePresetId,
     webDir?: string,
     https?: boolean,
   ): Promise<SiteInfo>;
@@ -542,6 +565,13 @@ export interface Bridge {
   siteSetDirs(slug: string, root: string, webDir: string): Promise<SiteInfo>;
   /** Turns HTTPS on or off; served at the next engine start. Off never removes the CA. */
   siteSetHttps(slug: string, https: boolean): Promise<SiteInfo>;
+  /** The URL rewrite presets and their rules. */
+  siteRewritePresets(): Promise<RewritePreset[]>;
+  /**
+   * Saves a site's URL rewrite; `rules` is sent for `custom` only. The new config is checked
+   * first and only Nginx restarts; a refusal changes nothing.
+   */
+  siteSetRewrite(slug: string, preset: RewriteId, rules: string | null): Promise<RewriteSaved>;
   /** Reads a picked folder: its subfolders and the suggested running directory. Read-only. */
   siteDetect(root: string): Promise<SiteDetect>;
   siteRemove(slug: string): Promise<SyncInfo>;

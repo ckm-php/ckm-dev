@@ -216,10 +216,9 @@ enum SiteCommand {
         /// The PHP minor line the site is served on ("8.5").
         #[arg(long)]
         php: Option<String>,
-        /// Unknown paths fall back to `index.php?$query_string`
-        /// (Laravel/Symfony style).
-        #[arg(long)]
-        front_controller: bool,
+        /// What the site does with a request's URL.
+        #[arg(long, value_enum, default_value_t = RewritePreset::CleanUrls)]
+        rewrite: RewritePreset,
         /// The running directory: the folder inside the site directory
         /// that is served ("public"). Default: the site directory itself.
         #[arg(long)]
@@ -247,6 +246,18 @@ enum SiteCommand {
     Https {
         slug: String,
         state: Switch,
+        #[command(flatten)]
+        flag: JsonFlag,
+    },
+    /// Change a site's URL rewrite: a preset, or custom Nginx rules from a
+    /// file. Served at the next supervisor start.
+    Rewrite {
+        slug: String,
+        #[arg(required_unless_present = "file", conflicts_with = "file")]
+        preset: Option<RewritePreset>,
+        /// Custom rules for the site's server block.
+        #[arg(long)]
+        file: Option<PathBuf>,
         #[command(flatten)]
         flag: JsonFlag,
     },
@@ -314,6 +325,25 @@ enum ExtCommand {
     },
 }
 
+/// The URL rewrite presets, for `ck site add` and `ck site rewrite`.
+#[derive(Clone, Copy, ValueEnum)]
+enum RewritePreset {
+    CleanUrls,
+    FrontController,
+    None,
+}
+
+impl RewritePreset {
+    /// The id the store names the preset by.
+    fn id(self) -> &'static str {
+        match self {
+            Self::CleanUrls => "clean_urls",
+            Self::FrontController => "front_controller",
+            Self::None => "none",
+        }
+    }
+}
+
 /// `on` or `off`, for `ck site https`.
 #[derive(Clone, Copy, ValueEnum)]
 enum Switch {
@@ -356,6 +386,7 @@ impl Command {
                 | SiteCommand::Add { flag, .. }
                 | SiteCommand::Dir { flag, .. }
                 | SiteCommand::Https { flag, .. }
+                | SiteCommand::Rewrite { flag, .. }
                 | SiteCommand::Line { flag, .. }
                 | SiteCommand::Remove { flag, .. } => flag.json,
             },
@@ -458,7 +489,7 @@ async fn dispatch(command: Command, paths: Paths) -> Result<()> {
                 slug,
                 root,
                 php,
-                front_controller,
+                rewrite,
                 web_dir,
                 no_https,
                 flag,
@@ -468,7 +499,7 @@ async fn dispatch(command: Command, paths: Paths) -> Result<()> {
                     slug: &slug,
                     root: &root,
                     php_line: php.as_deref(),
-                    front_controller,
+                    rewrite: rewrite.id(),
                     web_dir: web_dir.unwrap_or_default(),
                     https: !no_https,
                 },
@@ -483,6 +514,18 @@ async fn dispatch(command: Command, paths: Paths) -> Result<()> {
             SiteCommand::Https { slug, state, flag } => {
                 commands::site_https(paths, &slug, matches!(state, Switch::On), flag.json)
             }
+            SiteCommand::Rewrite {
+                slug,
+                preset,
+                file,
+                flag,
+            } => commands::site_rewrite(
+                paths,
+                &slug,
+                preset.map(RewritePreset::id),
+                file.as_deref(),
+                flag.json,
+            ),
             SiteCommand::Line { slug, line, flag } => {
                 commands::site_line(paths, &slug, &line, flag.json)
             }
@@ -681,6 +724,14 @@ mod tests {
             }
         ));
         assert!(Cli::try_parse_from(["ck", "site", "https", "myapp", "maybe"]).is_err());
+
+        let rewrite = |args: &[&str]| {
+            Cli::try_parse_from(["ck", "site", "rewrite", "myapp"].iter().chain(args))
+        };
+        assert!(rewrite(&["front-controller"]).is_ok());
+        assert!(rewrite(&["--file", "rules.conf"]).is_ok());
+        assert!(rewrite(&[]).is_err());
+        assert!(rewrite(&["none", "--file", "rules.conf"]).is_err());
 
         let cli = Cli::try_parse_from(["ck", "site", "dir", "myapp", "/srv/myapp"])
             .expect("parse site dir");

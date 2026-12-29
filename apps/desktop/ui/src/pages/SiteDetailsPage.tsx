@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { Bridge, SiteInfo, TrustInfo } from '../bridge';
+import type { Bridge, RewriteId, RewritePreset, SiteInfo, TrustInfo } from '../bridge';
+import { nothingChanged } from '../bridge/errors';
 import {
   Banner,
   Button,
@@ -36,7 +37,19 @@ import { pageHref, phpSlot, siteHref, slotHref, useRoute, type SiteTab } from '.
 import { mapError, type MappedError } from '../state/errorMap';
 import { siteLogId } from '../state/logView';
 import { certificateText, trustDetails, trustLine } from '../state/repairText';
-import { folderProblemText, parentSuggestion, phpLineOf, webDirProblem } from '../state/siteForm';
+import {
+  chooseRewrite,
+  editRewrite,
+  folderProblemText,
+  parentSuggestion,
+  phpLineOf,
+  resetRewrite,
+  rewriteDiffers,
+  rewriteDraft,
+  rewriteLabel,
+  rewriteRequest,
+  webDirProblem,
+} from '../state/siteForm';
 import { useLogFollow } from '../state/useLogFollow';
 import { RunningDirField } from './RunningDirField';
 
@@ -49,6 +62,7 @@ interface SiteDetailsPageProps {
 
 const TABS: { value: SiteTab; label: string }[] = [
   { value: 'overview', label: 'Overview' },
+  { value: 'rewrite', label: 'URL rewrite' },
   { value: 'logs', label: 'Logs' },
 ];
 
@@ -56,8 +70,8 @@ const TABS: { value: SiteTab; label: string }[] = [
 type SaveAndRestart = (save: () => Promise<unknown>, done: string) => void;
 
 /**
- * One site: the header's Open, Copy URL, Open folder and Open terminal, then two tabs: Overview
- * (PHP, directories, SSL and Remove in one scroll) and Logs.
+ * One site: the header's Open, Copy URL, Open folder and Open terminal, then three tabs: Overview
+ * (PHP, directories, SSL and Remove in one scroll), URL rewrite and Logs.
  */
 export function SiteDetailsPage({ bridge, slug, onServicesChanged }: SiteDetailsPageProps) {
   const toast = useToast();
@@ -66,6 +80,7 @@ export function SiteDetailsPage({ bridge, slug, onServicesChanged }: SiteDetails
   const tab = route.siteTab ?? 'overview';
   const [site, setSite] = useState<SiteInfo | null | undefined>(undefined);
   const [lines, setLines] = useState<string[]>([]);
+  const [presets, setPresets] = useState<RewritePreset[]>([]);
   const [error, setError] = useState<MappedError | null>(null);
   // Set only when a restart failed after the change was saved.
   const [retry, setRetry] = useState<(() => void) | null>(null);
@@ -98,6 +113,21 @@ export function SiteDetailsPage({ bridge, slug, onServicesChanged }: SiteDetails
   useEffect(() => {
     void refresh();
   }, [refresh]);
+
+  useEffect(() => {
+    let live = true;
+    bridge.siteRewritePresets().then(
+      (found) => {
+        if (live) setPresets(found);
+      },
+      (reason: unknown) => {
+        if (live) setError(mapError(reason));
+      },
+    );
+    return () => {
+      live = false;
+    };
+  }, [bridge]);
 
   /** `retryFor` names the Retry for the failure, when it can offer one. */
   const run = async (
@@ -286,9 +316,7 @@ export function SiteDetailsPage({ bridge, slug, onServicesChanged }: SiteDetails
                   title="PHP version"
                   subtitle={
                     site.php_installed
-                      ? site.front_controller
-                        ? 'All requests go to index.php.'
-                        : 'Files are served as they are; .php files run in PHP.'
+                      ? `URL rewrite: ${rewriteLabel(site.rewrite.preset, presets)}`
                       : `PHP ${site.php_line} is not installed, so the site answers 503.`
                   }
                   trailing={
@@ -347,6 +375,17 @@ export function SiteDetailsPage({ bridge, slug, onServicesChanged }: SiteDetails
               </ul>
             </Card>
           </>
+        )}
+        {tab === 'rewrite' && (
+          <RewriteTab
+            key={site.slug}
+            bridge={bridge}
+            site={site}
+            presets={presets}
+            busy={busy}
+            onRun={run}
+            onServicesChanged={onServicesChanged}
+          />
         )}
         {tab === 'logs' && <LogsTab bridge={bridge} site={site} />}
       </TabPanel>
@@ -584,6 +623,118 @@ function SslSection({ bridge, site, busy, onSave }: SslSectionProps) {
         )}
       </ul>
     </Card>
+  );
+}
+
+interface RewriteTabProps {
+  bridge: Bridge;
+  site: SiteInfo;
+  presets: RewritePreset[];
+  busy: boolean;
+  /** Runs one action with the whole page busy; the text it returns is toasted. */
+  onRun: (action: () => Promise<string | null>) => Promise<void>;
+  onServicesChanged: () => void;
+}
+
+/**
+ * The site's URL rewrite rules. A save restarts Nginx only, unlike the other sections, and one
+ * refused before anything was written keeps the draft beside Nginx's own error. Any other
+ * failure is the page's to show.
+ */
+function RewriteTab({ bridge, site, presets, busy, onRun, onServicesChanged }: RewriteTabProps) {
+  const [draft, setDraft] = useState(() => rewriteDraft(site.rewrite));
+  const [saving, setSaving] = useState(false);
+  const [failure, setFailure] = useState<string | null>(null);
+  const changed = rewriteDiffers(draft, site.rewrite);
+
+  const save = () =>
+    void onRun(async () => {
+      setSaving(true);
+      setFailure(null);
+      try {
+        const { preset, rules } = rewriteRequest(draft);
+        const saved = await bridge.siteSetRewrite(site.slug, preset, rules);
+        setDraft(rewriteDraft(saved.site.rewrite));
+        return saved.applied ? 'Saved' : 'Saved; applies at the next start';
+      } catch (reason: unknown) {
+        if (!nothingChanged(reason)) throw reason;
+        setFailure(mapError(reason).details);
+        return null;
+      } finally {
+        setSaving(false);
+        onServicesChanged();
+      }
+    });
+
+  return (
+    <>
+      {failure !== null && (
+        <Banner kind="danger" title="Nothing was changed" onDismiss={() => setFailure(null)}>
+          <div className="error-details">
+            <p className="mono">{failure}</p>
+          </div>
+        </Banner>
+      )}
+      <Card title="URL rewrite" aria-label="URL rewrite">
+        <form
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (changed && !busy) save();
+          }}
+        >
+          <div className="form-grid">
+            <label className="field field-wide">
+              Preset
+              <select
+                className="input"
+                value={draft.preset}
+                disabled={busy}
+                onChange={(event) =>
+                  setDraft(
+                    chooseRewrite(draft, event.target.value as RewriteId, presets, site.rewrite),
+                  )
+                }
+              >
+                {presets.map((preset) => (
+                  <option key={preset.id} value={preset.id}>
+                    {preset.label}
+                  </option>
+                ))}
+                <option value="custom">{rewriteLabel('custom', presets)}</option>
+              </select>
+            </label>
+            <label className="field field-wide">
+              Rules
+              <textarea
+                className="input settings-directives"
+                rows={10}
+                value={draft.rules}
+                disabled={busy}
+                onChange={(event) => setDraft(editRewrite(draft, event.target.value))}
+                autoComplete="off"
+                spellCheck={false}
+              />
+            </label>
+          </div>
+          <div className="form-actions">
+            <Button type="submit" variant="primary" loading={saving} disabled={!changed || busy}>
+              Save
+            </Button>
+            <Button
+              disabled={busy || !rewriteDiffers(draft, draft.base)}
+              onClick={() => setDraft(resetRewrite(draft))}
+            >
+              Reset
+            </Button>
+          </div>
+          <p className="form-note">
+            {
+              "These rules go inside this site's Nginx server block. Custom rules are your own Nginx config: they can serve any file in the site folder, including .env."
+            }
+          </p>
+        </form>
+      </Card>
+    </>
   );
 }
 

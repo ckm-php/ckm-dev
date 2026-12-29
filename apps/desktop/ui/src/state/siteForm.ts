@@ -1,8 +1,16 @@
-import type { FolderReason, SiteDetect } from '../bridge';
+import type {
+  FolderReason,
+  RewriteId,
+  RewritePreset,
+  RewritePresetId,
+  SiteDetect,
+  SiteRewrite,
+} from '../bridge';
 
 /**
  * The site forms' helpers: a site name from the chosen folder, the name
- * check, the running-directory choices and path rule, and the PHP choices. The name and
+ * check, the running-directory choices and path rule, the PHP choices and
+ * the URL rewrite draft. The name and
  * running-directory rules mirror `ck_core::site`, which stays the authority: the window only
  * checks early so the user sees the problem before saving.
  */
@@ -139,11 +147,63 @@ export function webDirProblem(webDir: string): string | null {
 /** What the Add site form preselects from a detect: the suggested running directory and routing. */
 export function detectedChoice(detect: SiteDetect | null): {
   webDir: string;
-  frontController: boolean;
+  rewrite: RewritePresetId;
 } {
   return detect === null
-    ? { webDir: '', frontController: false }
-    : { webDir: detect.web_dir ?? '', frontController: detect.front_controller };
+    ? { webDir: '', rewrite: 'clean_urls' }
+    : { webDir: detect.web_dir ?? '', rewrite: detect.rewrite };
+}
+
+/** The URL rewrite tab's draft: the select, the rules box, and what Reset brings back. */
+export interface RewriteDraft extends SiteRewrite {
+  /** The preset last chosen, or the stored rewrite while none was. */
+  base: SiteRewrite;
+}
+
+export function rewriteDraft(stored: SiteRewrite): RewriteDraft {
+  return { ...stored, base: stored };
+}
+
+/**
+ * A preset fills the box with its text. Custom brings back the stored custom rules, or keeps
+ * the text there to edit from when none are stored.
+ */
+export function chooseRewrite(
+  draft: RewriteDraft,
+  id: RewriteId,
+  presets: readonly RewritePreset[],
+  stored: SiteRewrite,
+): RewriteDraft {
+  const found = presets.find((preset) => preset.id === id);
+  if (!found) {
+    return stored.preset === 'custom' ? rewriteDraft(stored) : { ...draft, preset: 'custom' };
+  }
+  const chosen: SiteRewrite = { preset: found.id, rules: found.rules };
+  return { ...chosen, base: chosen };
+}
+
+export function editRewrite(draft: RewriteDraft, rules: string): RewriteDraft {
+  return { ...draft, preset: 'custom', rules };
+}
+
+export function resetRewrite(draft: RewriteDraft): RewriteDraft {
+  return rewriteDraft(draft.base);
+}
+
+/** Whether the draft says something else than `from`; only Custom's text counts. */
+export function rewriteDiffers(draft: SiteRewrite, from: SiteRewrite): boolean {
+  return draft.preset !== from.preset || (draft.preset === 'custom' && draft.rules !== from.rules);
+}
+
+/** What Save sends: the core takes rules for Custom only. */
+export function rewriteRequest(draft: SiteRewrite): { preset: RewriteId; rules: string | null } {
+  return { preset: draft.preset, rules: draft.preset === 'custom' ? draft.rules : null };
+}
+
+/** The preset's name as the select and the Overview show it; empty until the presets arrive. */
+export function rewriteLabel(id: RewriteId, presets: readonly RewritePreset[]): string {
+  if (id === 'custom') return 'Custom';
+  return presets.find((preset) => preset.id === id)?.label ?? '';
 }
 
 /**

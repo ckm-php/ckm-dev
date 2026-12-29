@@ -29,12 +29,16 @@ use crate::layout;
 use crate::paths::Paths;
 use crate::ports;
 
+pub mod rewrite;
+
+pub use rewrite::Rewrite;
+
 /// One site: a slug, a site directory anywhere on disk, the running
 /// directory inside it that is served, the PHP minor line it is served on,
-/// whether unknown paths fall back to `index.php` (the Laravel/Symfony
-/// front-controller convention), and whether it answers over HTTPS too.
+/// what it does with a request's URL, and whether it answers over HTTPS
+/// too.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "StoredSite")]
 pub struct Site {
     /// The domain label: the site answers at `<slug>.test`.
     pub slug: String,
@@ -49,17 +53,51 @@ pub struct Site {
     /// line that is not installed yet answers 503 until it is, because a
     /// line with a fixed FPM port (D15) is always a valid choice.
     pub php_line: String,
-    /// Whether unknown paths fall back to `index.php?$query_string`.
-    #[serde(default)]
-    pub front_controller: bool,
+    /// The URL rewrite rules of the site's server block (D51).
+    pub rewrite: Rewrite,
     /// The running directory: the folder inside `root` that is served,
     /// relative and `/`-separated (`"public"`). Empty serves `root` itself,
     /// which is what a store written before the field existed means.
-    #[serde(default)]
     pub web_dir: String,
     /// Whether the site gets a certificate and answers over HTTPS too.
-    #[serde(default = "https_default")]
     pub https: bool,
+}
+
+/// A site as a store holds it, older forms included: `front_controller` is
+/// what `rewrite` replaced, and a site never has both.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredSite {
+    slug: String,
+    root: PathBuf,
+    php_line: String,
+    rewrite: Option<Rewrite>,
+    front_controller: Option<bool>,
+    #[serde(default)]
+    web_dir: String,
+    #[serde(default = "https_default")]
+    https: bool,
+}
+
+impl TryFrom<StoredSite> for Site {
+    type Error = &'static str;
+
+    fn try_from(stored: StoredSite) -> std::result::Result<Self, Self::Error> {
+        let rewrite = match (stored.rewrite, stored.front_controller) {
+            (Some(_), Some(_)) => return Err("a site has both rewrite and front_controller"),
+            (Some(rewrite), None) => rewrite,
+            (None, Some(true)) => Rewrite::FrontController,
+            (None, _) => Rewrite::CleanUrls,
+        };
+        Ok(Self {
+            slug: stored.slug,
+            root: stored.root,
+            php_line: stored.php_line,
+            rewrite,
+            web_dir: stored.web_dir,
+            https: stored.https,
+        })
+    }
 }
 
 /// A store written before the `https` field existed served every site
@@ -70,16 +108,15 @@ const fn https_default() -> bool {
 
 /// What [`detect`] finds in a project folder, to prefill the Add-site
 /// form.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Detect {
     /// The folder's first-level subfolders, sorted by name: the choices
     /// for the running directory.
     pub subfolders: Vec<String>,
     /// The suggested running directory, `None` for the folder itself.
     pub web_dir: Option<String>,
-    /// Whether the project looks like it needs the front-controller
-    /// fallback.
-    pub front_controller: bool,
+    /// The suggested URL rewrite preset's id.
+    pub rewrite: &'static str,
 }
 
 impl Site {
@@ -127,6 +164,10 @@ impl Site {
             ));
         }
         validate_web_dir(&self.slug, &self.web_dir)?;
+        if let Rewrite::Custom { rules } = &self.rewrite {
+            rewrite::check(rules)
+                .map_err(|e| invalid(&self.slug, format!("the URL rewrite rules: {e}")))?;
+        }
         if ports::php_fpm(&self.php_line).is_none() {
             return Err(invalid(
                 &self.slug,
@@ -660,6 +701,31 @@ pub fn set_https(paths: &Paths, slug: &str, https: bool) -> Result<Site> {
     Ok(changed)
 }
 
+/// Changes what a site does with a request's URL. The change is served at
+/// the next engine start; [`apply_site_rewrite`] also puts it into Nginx's
+/// config while the engine runs.
+///
+/// [`apply_site_rewrite`]: crate::service::restart::apply_site_rewrite
+pub fn set_rewrite(paths: &Paths, slug: &str, rewrite: Rewrite) -> Result<Site> {
+    let (sites, changed) = rewritten(paths, slug, rewrite)?;
+    save(paths, &sites)?;
+    Ok(changed)
+}
+
+/// The site list with `slug`'s rewrite replaced, checked and not yet saved,
+/// and the changed site.
+pub(crate) fn rewritten(paths: &Paths, slug: &str, rewrite: Rewrite) -> Result<(Vec<Site>, Site)> {
+    let mut sites = load(paths)?;
+    let site = sites
+        .iter_mut()
+        .find(|site| site.slug == slug)
+        .ok_or_else(|| invalid(slug, "is not in the site list"))?;
+    site.rewrite = rewrite;
+    site.validate_shape()?;
+    let changed = site.clone();
+    Ok((sites, changed))
+}
+
 /// The running directories [`detect`] suggests, in order: the first that
 /// holds an `index.php` wins. The same names the Directories tab suggests
 /// (D35).
@@ -671,7 +737,7 @@ const DETECT_SCAN_LIMIT: usize = 4096;
 const DETECT_LIST_LIMIT: usize = 200;
 
 /// Reads a project folder the user picked, to suggest its running
-/// directory and front-controller setting. Read-only and bounded: one
+/// directory and URL rewrite. Read-only and bounded: one
 /// listing of the folder itself (links never followed, hidden folders,
 /// names the running-directory rule would refuse and names with a `$`
 /// left out) and a few `symlink_metadata` calls.
@@ -679,11 +745,11 @@ const DETECT_LIST_LIMIT: usize = 200;
 /// - The running directory is the first of `public`, `web`, `www`,
 ///   `htdocs`, `public_html` and `webroot` that is a real folder holding a
 ///   regular `index.php`; `None` serves the folder itself.
-/// - The front-controller fallback is suggested when the served folder
+/// - The front-controller rewrite is suggested when the served folder
 ///   has an `index.php` and the project is a Composer, Laravel (`artisan`)
 ///   or Symfony (`symfony.lock`, `bin/console`) project: those route
-///   unknown paths through `index.php`. A plain `index.php` site without
-///   them is left alone, because the fallback would hide its 404s.
+///   unknown paths through `index.php`. Any other folder gets clean URLs,
+///   because the fallback would hide a plain site's 404s.
 pub fn detect(root: &Path) -> Result<Detect> {
     if !root.is_absolute() {
         return Err(Error::Internal(format!(
@@ -734,11 +800,15 @@ pub fn detect(root: &Path) -> Result<Detect> {
         .iter()
         .any(|marker| is_file(&root.join(marker)))
         || is_file(&root.join("bin").join("console"));
-    let front_controller = framework && is_file(&served.join("index.php"));
+    let rewrite = if framework && is_file(&served.join("index.php")) {
+        Rewrite::FrontController
+    } else {
+        Rewrite::CleanUrls
+    };
     Ok(Detect {
         subfolders,
         web_dir,
-        front_controller,
+        rewrite: rewrite.preset_id(),
     })
 }
 
@@ -869,7 +939,7 @@ mod tests {
             slug: slug.to_owned(),
             root: paths.home.join("projects").join("myapp"),
             php_line: line.to_owned(),
-            front_controller: true,
+            rewrite: Rewrite::FrontController,
             web_dir: String::new(),
             https: true,
         }
@@ -943,19 +1013,74 @@ mod tests {
         );
     }
 
+    /// The `front_controller` switch reads as the preset it became, and
+    /// the next write holds `rewrite` alone.
     #[test]
-    fn a_missing_front_controller_field_defaults_to_false() {
+    fn an_old_front_controller_switch_reads_as_its_rewrite() {
         let (_dir, paths) = profile();
+        let entry = |front_controller: Option<bool>| {
+            let mut entry = serde_json::to_value(site(&paths, "myapp", "8.5")).unwrap();
+            let fields = entry.as_object_mut().unwrap();
+            fields.remove("rewrite").unwrap();
+            if let Some(on) = front_controller {
+                fields.insert("front_controller".to_owned(), on.into());
+            }
+            entry
+        };
+        for (stored, rewrite) in [
+            (Some(true), Rewrite::FrontController),
+            (Some(false), Rewrite::CleanUrls),
+            (None, Rewrite::CleanUrls),
+        ] {
+            let bytes = serde_json::to_vec(&[entry(stored)]).unwrap();
+            write_raw(&paths, &bytes);
+            assert_eq!(load(&paths).unwrap()[0].rewrite, rewrite, "{stored:?}");
+        }
+
+        save(&paths, &load(&paths).unwrap()).unwrap();
+        let text = fs::read_to_string(store_path(&paths)).unwrap();
+        assert!(!text.contains("front_controller"), "{text}");
+        assert!(text.contains(r#""preset": "clean_urls""#), "{text}");
+
+        let mut both = entry(Some(true));
+        both["rewrite"] = serde_json::json!({"preset": "none"});
+        write_raw(&paths, &serde_json::to_vec(&[both]).unwrap());
+        let err = load(&paths).unwrap_err();
+        assert!(matches!(err, Error::SiteStoreInvalid { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn a_rewrite_round_trips_and_custom_rules_are_checked_on_load() {
+        let (_dir, paths) = profile();
+        save(&paths, &[site(&paths, "myapp", "8.5")]).unwrap();
+        for rewrite in [
+            Rewrite::None,
+            Rewrite::Custom {
+                rules: "location = /ping {\n\treturn 204;\n}\n".to_owned(),
+            },
+        ] {
+            set_rewrite(&paths, "myapp", rewrite.clone()).unwrap();
+            assert_eq!(load(&paths).unwrap()[0].rewrite, rewrite);
+        }
+
+        // A preset holds no rules of its own.
         let mut entry = serde_json::to_value(site(&paths, "myapp", "8.5")).unwrap();
-        // A store written before the field existed must still load.
-        entry
-            .as_object_mut()
-            .unwrap()
-            .remove("front_controller")
-            .unwrap();
-        write_raw(&paths, serde_json::to_string(&[entry]).unwrap().as_bytes());
-        let sites = load(&paths).unwrap();
-        assert!(!sites[0].front_controller);
+        for preset in ["clean_urls", "front_controller", "none"] {
+            entry["rewrite"] = serde_json::json!({"preset": preset, "rules": "return 404;"});
+            write_raw(&paths, &serde_json::to_vec(&[entry.clone()]).unwrap());
+            let err = load(&paths).unwrap_err();
+            assert!(
+                matches!(err, Error::SiteStoreInvalid { .. }),
+                "{preset}: {err:?}"
+            );
+        }
+        entry["rewrite"] = serde_json::json!({"preset": "custom", "rules": "root /etc;"});
+        write_raw(&paths, &serde_json::to_vec(&[entry]).unwrap());
+        let err = load(&paths).unwrap_err();
+        assert!(
+            matches!(&err, Error::SiteStoreInvalid { reason, .. } if reason.contains("'root'")),
+            "{err:?}"
+        );
     }
 
     /// A store written before `web_dir` and `https` existed loads, serves
@@ -972,6 +1097,7 @@ mod tests {
 
         let sites = load(&paths).unwrap();
 
+        assert_eq!(sites[0].rewrite, Rewrite::FrontController);
         assert_eq!(sites[0].web_dir, "");
         assert!(sites[0].https);
         assert_eq!(sites[0].web_root().to_str(), root.to_str());
@@ -1483,14 +1609,21 @@ mod tests {
 
         assert_eq!(found.subfolders, ["app", "public", "vendor", "web"]);
         assert_eq!(found.web_dir.as_deref(), Some("public"));
-        assert!(found.front_controller);
+        assert_eq!(found.rewrite, "front_controller");
     }
 
     #[test]
     fn detect_suggests_nothing_for_an_empty_folder() {
         let (_dir, paths) = profile();
         let found = detect(&paths.home.join("projects").join("myapp")).unwrap();
-        assert_eq!(found, Detect::default());
+        assert_eq!(
+            found,
+            Detect {
+                subfolders: Vec::new(),
+                web_dir: None,
+                rewrite: "clean_urls",
+            }
+        );
     }
 
     /// The starter page lands in the running directory, which the scaffold

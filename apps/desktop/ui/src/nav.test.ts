@@ -69,7 +69,8 @@ describe('routeFromHash', () => {
     expect(routeFromHash('#/nowhere').page).toBe('dashboard');
   });
 
-  test('a site has Overview and Logs; an old Directories or SSL link opens Overview', () => {
+  test('a site has Overview, URL rewrite and Logs; an old SSL link opens Overview', () => {
+    expect(routeFromHash('#/sites/myapp?tab=rewrite').siteTab).toBe('rewrite');
     expect(routeFromHash(siteHref('my-app', 'logs'))).toMatchObject({
       page: 'sites',
       site: 'my-app',

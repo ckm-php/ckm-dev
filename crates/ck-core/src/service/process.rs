@@ -54,9 +54,9 @@ const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// cleared. `PATH` is deliberately absent: programs are absolute, and an
 /// adapter that needs a search path sets it in its own spec.
 #[cfg(unix)]
-const INHERITED_VARS: [&str; 1] = ["TMPDIR"];
+pub(super) const INHERITED_VARS: [&str; 1] = ["TMPDIR"];
 #[cfg(windows)]
-const INHERITED_VARS: [&str; 3] = ["TEMP", "TMP", "SystemRoot"];
+pub(super) const INHERITED_VARS: [&str; 3] = ["TEMP", "TMP", "SystemRoot"];
 
 /// Set to the profile's home folder, so the services of a test profile stay
 /// inside it.

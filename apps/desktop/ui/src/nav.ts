@@ -28,7 +28,7 @@ export function pageHref(page: Page): string {
 }
 
 /** The site details tabs, in the order they show; the first is the default. */
-export const SITE_TABS = ['overview', 'logs'] as const;
+export const SITE_TABS = ['overview', 'rewrite', 'logs'] as const;
 export type SiteTab = (typeof SITE_TABS)[number];
 
 /** Every tab a runtime's view can show, wherever it sits. */

@@ -109,14 +109,14 @@ describe('the mock bridge', () => {
 
 describe('the mock bridge sites and syncs', () => {
   test('adds a site with the newest installed line, then refuses the duplicate', async () => {
-    await mockBridge.siteAdd('alpha', '/mock/alpha', null, false);
+    await mockBridge.siteAdd('alpha', '/mock/alpha', null, 'clean_urls');
     const sites = await mockBridge.sites();
     expect(sites).toHaveLength(1);
     expect(sites[0].domain).toBe('alpha.test');
     // The mock has php 8.5.13-ck1 installed, so that is the default line.
     expect(sites[0].php_line).toBe('8.5');
     expect(sites[0].php_installed).toBe(true);
-    await expect(mockBridge.siteAdd('alpha', '/mock/alpha', null, false)).rejects.toThrow(
+    await expect(mockBridge.siteAdd('alpha', '/mock/alpha', null, 'clean_urls')).rejects.toThrow(
       'already exists',
     );
   });
@@ -127,7 +127,7 @@ describe('the mock bridge sites and syncs', () => {
     await mockBridge.siteLine('alpha', '8.5');
     expect((await mockBridge.hostsStatus()).status).toBe('current');
     // A new domain is a new hosts line: the block is out of date.
-    await mockBridge.siteAdd('beta', '/mock/beta', '8.5', false);
+    await mockBridge.siteAdd('beta', '/mock/beta', '8.5', 'clean_urls');
     expect((await mockBridge.hostsStatus()).status).toBe('needs_sync');
     expect((await mockBridge.systemSetup()).hosts).toBe('synced');
     await mockBridge.siteRemove('beta');
@@ -142,7 +142,7 @@ describe('the mock bridge sites and syncs', () => {
   });
 
   test('the site setup puts hosts and trust in place, then has nothing to prompt for', async () => {
-    await mockBridge.siteAdd('gamma', '/mock/gamma', '8.5', false);
+    await mockBridge.siteAdd('gamma', '/mock/gamma', '8.5', 'clean_urls');
     expect(await mockBridge.systemSetup()).toEqual({
       hosts: 'synced',
       trust: 'synced',
@@ -226,7 +226,7 @@ describe('the mock catalog and one-click actions', () => {
   });
 
   test('a scaffolded site carries a certificate date and opens over HTTPS', async () => {
-    const site = await mockBridge.siteScaffold('starter', '/mock/starter', null, false);
+    const site = await mockBridge.siteScaffold('starter', '/mock/starter', null, 'clean_urls');
     expect(site.certificate_expires).toBe(1_924_905_600);
     expect(site.url).toBe('https://starter.test:8443/');
     expect(await mockBridge.siteOpen('starter')).toBe('https://starter.test:8443/');

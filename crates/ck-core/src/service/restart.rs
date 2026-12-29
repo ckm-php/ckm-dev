@@ -14,6 +14,9 @@
 //!   version through the same check, and older versions are removed.
 //! - [`apply_settings`] saves a runtime's settings and keeps them only
 //!   when its check passes; otherwise the previous store comes back.
+//! - [`apply_site_rewrite`] puts a site's URL rewrite into Nginx's config:
+//!   `nginx -t` first, then a running Nginx alone restarts, and the previous
+//!   rules come back when it does not.
 //!
 //! Each is written against [`Session`], so tests drive it with an in-memory
 //! supervisor instead of processes. [`Live`] is the real session over the
@@ -37,22 +40,28 @@
 //! ([`Error::RestartInterrupted`]), and services still down after that are
 //! named in its source, so the caller can say exactly what to retry.
 
+use std::fs;
 use std::future::Future;
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime};
 
 use crate::error::{Error, ErrorCode, Result};
+use crate::install::InstalledRuntime;
 use crate::ipc::protocol::ServiceStatus;
 use crate::paths::Paths;
 use crate::php_settings::{self, PhpCheckTarget, PhpSettings};
 use crate::runtime::{self, PendingUpdate, RuntimeService};
+use crate::service::adapters;
 use crate::service::desired;
+use crate::service::process::INHERITED_VARS;
 use crate::service::spec::ServiceId;
 use crate::service::state::ServiceState;
 use crate::service_settings::{self, ServiceSettings};
+use crate::site::{self, Rewrite, Site};
 use crate::supervisor::lock::InstanceLock;
 use crate::supervisor::registry::{self, CaValidator};
-use crate::{branding, client, client::Client, config, layout, logs};
+use crate::{branding, client, client::Client, config, install, layout, logs};
 
 /// What a restart did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1313,6 +1322,299 @@ const RESTORE_WAIT: Duration = Duration::from_secs(60);
 /// How often that wait looks at the instance lock.
 const RESTORE_POLL: Duration = Duration::from_millis(100);
 
+/// How long `nginx -t` may take.
+const NGINX_CHECK_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// One `nginx -t` of a config that is not the live one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NginxCheck {
+    /// The installed Nginx.
+    pub program: PathBuf,
+    /// Its `-p` prefix, as the service starts it.
+    pub prefix: PathBuf,
+    /// The config to check.
+    pub conf: PathBuf,
+}
+
+impl NginxCheck {
+    /// Runs the check as the user, with a service's cleared environment.
+    /// `-t` tolerates ports the running Nginx holds and writes no pid. The
+    /// error carries Nginx's own error line.
+    pub fn run(&self) -> Result<()> {
+        let mut command = Command::new(&self.program);
+        command
+            .arg("-t")
+            .arg("-p")
+            .arg(&self.prefix)
+            .arg("-c")
+            .arg(&self.conf)
+            .env_clear()
+            .envs(
+                INHERITED_VARS
+                    .iter()
+                    .filter_map(|name| std::env::var_os(name).map(|value| (name, value))),
+            )
+            .current_dir(&self.prefix)
+            .stdin(Stdio::null());
+        let output =
+            config::run_bounded_within(command, "run", &self.program, NGINX_CHECK_TIMEOUT)?;
+        if output.status.success() {
+            return Ok(());
+        }
+        // The last line only says that the test failed.
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let line = stderr
+            .lines()
+            .find(|line| line.contains("[emerg]"))
+            .or_else(|| stderr.lines().rfind(|line| !line.trim().is_empty()))
+            .map_or_else(
+                || output.status.to_string(),
+                |line| {
+                    line.strip_prefix("nginx: ")
+                        .unwrap_or(line)
+                        .replace(char::is_control, " ")
+                },
+            );
+        Err(Error::Internal(format!("Nginx refused the config: {line}")))
+    }
+}
+
+/// What [`apply_site_rewrite`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RewriteApplied {
+    /// The site as saved.
+    pub site: Site,
+    /// Whether the running Nginx serves the rules now; otherwise they apply
+    /// at the next start.
+    pub applied: bool,
+}
+
+/// Why [`apply_site_rewrite`] failed.
+#[derive(Debug, thiserror::Error)]
+#[error("{error}")]
+pub struct RewriteError {
+    pub error: Error,
+    /// It was refused before any write, so the site list and Nginx are as
+    /// they were. Otherwise the error says what is left.
+    pub unchanged: bool,
+}
+
+/// Saves a site's URL rewrite and puts it into Nginx's config.
+///
+/// 1. Checks that the site exists and that custom rules pass
+///    [`site::rewrite::check`].
+/// 2. With no supervisor running or no Nginx installed, saves and stops
+///    there: the next engine start renders the config.
+/// 3. Renders the whole `nginx.conf` with the new rules into a private
+///    folder under `run/` and runs `nginx_check` on it; a refusal changes
+///    nothing.
+/// 4. Saves and rewrites `nginx.conf` alone. A stopped Nginx is left
+///    stopped and reads it at its next start.
+/// 5. A running Nginx is restarted alone ([`restart_service`]).
+/// 6. When it is not `Running` after that, puts the site list's previous
+///    bytes back, rewrites `nginx.conf` and restarts Nginx again, also when
+///    the put-back failed. The error says what happened.
+///
+/// `nginx_check` is [`NginxCheck::run`] outside tests.
+pub async fn apply_site_rewrite<S, C>(
+    session: &mut S,
+    paths: &Paths,
+    slug: &str,
+    rewrite: Rewrite,
+    nginx_check: C,
+) -> Result<RewriteApplied, RewriteError>
+where
+    S: Session + ?Sized,
+    C: Fn(&NginxCheck) -> Result<()>,
+{
+    let nginx = check_rewrite(session, paths, slug, &rewrite, nginx_check)
+        .await
+        .map_err(|error| RewriteError {
+            error,
+            unchanged: true,
+        })?;
+    save_rewrite(session, paths, slug, rewrite, nginx)
+        .await
+        .map_err(|error| RewriteError {
+            error,
+            unchanged: false,
+        })
+}
+
+/// The Nginx a checked rewrite goes into, under a running supervisor.
+struct CheckedNginx {
+    installed: Vec<InstalledRuntime>,
+    running: bool,
+}
+
+/// Everything [`apply_site_rewrite`] does before it writes: `None` when
+/// there is no config to render now.
+async fn check_rewrite<S, C>(
+    session: &mut S,
+    paths: &Paths,
+    slug: &str,
+    rewrite: &Rewrite,
+    nginx_check: C,
+) -> Result<Option<CheckedNginx>>
+where
+    S: Session + ?Sized,
+    C: Fn(&NginxCheck) -> Result<()>,
+{
+    // The site exists and the rules pass, before anything is run.
+    let (proposed, _) = site::rewritten(paths, slug, rewrite.clone())?;
+    let Some(services) = session.status().await? else {
+        return Ok(None);
+    };
+    let installed = install::installed(paths)?;
+    let Some(nginx) = registry::selected(paths, &installed, "nginx")? else {
+        return Ok(None);
+    };
+    let root = paths.runtime_dir(&nginx.name, &nginx.version);
+    let contents = config::render_nginx_conf(paths, &installed, &proposed)?;
+    let candidate = NginxCandidate::write(paths, &contents)?;
+    nginx_check(&NginxCheck {
+        program: adapters::nginx(paths, &root)?.program,
+        prefix: paths.data.clone(),
+        conf: candidate.conf(),
+    })?;
+    let running = services
+        .iter()
+        .any(|status| status.id.as_str() == "nginx" && status.state == ServiceState::Running);
+    Ok(Some(CheckedNginx { installed, running }))
+}
+
+/// [`apply_site_rewrite`] from the save on.
+async fn save_rewrite<S: Session + ?Sized>(
+    session: &mut S,
+    paths: &Paths,
+    slug: &str,
+    rewrite: Rewrite,
+    nginx: Option<CheckedNginx>,
+) -> Result<RewriteApplied> {
+    let Some(CheckedNginx { installed, running }) = nginx else {
+        let site = site::set_rewrite(paths, slug, rewrite)?;
+        return Ok(RewriteApplied {
+            site,
+            applied: false,
+        });
+    };
+    let store = site::store_path(paths);
+    let read = || fs::read(&store).map_err(|e| Error::io("read", &store, e));
+    let before = read()?;
+    // Read again by the save, so a site changed during the check stays.
+    let site = site::set_rewrite(paths, slug, rewrite)?;
+    let written = read()?;
+    if let Err(error) =
+        site::load(paths).and_then(|sites| config::write_nginx_conf(paths, &installed, &sites))
+    {
+        // Nginx was not touched: it still serves the previous rules.
+        layout::write_atomic(&store, &before)?;
+        return Err(error);
+    }
+    if !running {
+        return Ok(RewriteApplied {
+            site,
+            applied: false,
+        });
+    }
+    let failure = match restart_nginx(session, paths).await {
+        Ok(()) => {
+            return Ok(RewriteApplied {
+                site,
+                applied: true,
+            });
+        }
+        Err(failure) => failure,
+    };
+
+    // Read before the rollback's restart adds to it.
+    let log = log_tail(paths, &ServiceId::new("nginx")?);
+    // As with the settings, a list changed meanwhile is another save's.
+    let put_back = read().and_then(|now| {
+        if now != written {
+            return Err(Error::Internal(
+                "the site list was changed meanwhile and was left as it is".to_owned(),
+            ));
+        }
+        layout::write_atomic(&store, &before)?;
+        config::write_nginx_conf(paths, &installed, &site::load(paths)?)
+    });
+    // Also after a failed put-back, so Nginx is not left down.
+    let restarted = restart_nginx(session, paths).await;
+    let undone = match (put_back, restarted) {
+        (Ok(()), Ok(())) => "the previous ones are back".to_owned(),
+        (Ok(()), Err(error)) => {
+            format!("the previous ones are back, but Nginx did not start on them: {error}")
+        }
+        (Err(problem), Ok(())) => {
+            format!("the previous ones could not be put back: {problem}; Nginx was started again")
+        }
+        (Err(problem), Err(error)) => format!(
+            "the previous ones could not be put back: {problem}; Nginx did not start again: {error}"
+        ),
+    };
+    let mut message =
+        format!("Nginx did not come back with the new rewrite rules, so {undone} ({failure})");
+    if let Some(log) = log {
+        message.push('\n');
+        message.push_str(&log);
+    }
+    Err(Error::Internal(message))
+}
+
+/// Restarts Nginx alone and checks that it stayed up.
+async fn restart_nginx<S: Session + ?Sized>(session: &mut S, paths: &Paths) -> Result<()> {
+    restart_service(session, paths, "nginx").await?;
+    let status = session
+        .status()
+        .await?
+        .unwrap_or_default()
+        .into_iter()
+        .find(|status| status.id.as_str() == "nginx");
+    let reason = match status {
+        Some(status) if status.state == ServiceState::Running => match status.restarts {
+            0 => return Ok(()),
+            restarts => restarted_reason(restarts),
+        },
+        Some(status) => format!("it is {:?} instead of running", status.state).to_lowercase(),
+        None => "it is no longer registered".to_owned(),
+    };
+    Err(Error::StartFailed {
+        service: "nginx".to_owned(),
+        reason,
+    })
+}
+
+/// A candidate `nginx.conf` in a private folder under `run/`, removed with
+/// its folder when dropped.
+struct NginxCandidate(PathBuf);
+
+impl NginxCandidate {
+    fn write(paths: &Paths, contents: &str) -> Result<Self> {
+        layout::ensure_private_dir(&paths.run_dir())?;
+        let candidate = Self(
+            paths
+                .run_dir()
+                .join(format!("nginx-check-{}", std::process::id())),
+        );
+        layout::ensure_private_dir(&candidate.0)?;
+        layout::write_atomic(&candidate.conf(), contents.as_bytes())?;
+        Ok(candidate)
+    }
+
+    fn conf(&self) -> PathBuf {
+        self.0.join("nginx.conf")
+    }
+}
+
+impl Drop for NginxCandidate {
+    fn drop(&mut self) {
+        // Best effort: a leftover holds no secret and the next check
+        // replaces it.
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 /// The real session: one IPC connection at a time to the profile's
 /// supervisor.
 pub struct Live<'a> {
@@ -1481,6 +1783,9 @@ mod tests {
         restart_once: Option<String>,
         /// The services restart on crash restarted under this supervisor.
         restarted: HashSet<String>,
+        /// Bytes another save writes to this file when the refused start
+        /// fires.
+        saved_meanwhile: Option<(PathBuf, Vec<u8>)>,
         calls: Vec<String>,
     }
 
@@ -1504,6 +1809,7 @@ mod tests {
                 meanwhile: None,
                 restart_once: None,
                 restarted: HashSet::new(),
+                saved_meanwhile: None,
                 calls: Vec::new(),
             }
         }
@@ -1672,6 +1978,9 @@ mod tests {
                 .is_some_and(|(refused, _)| refused == service)
                 && let Some((_, error)) = self.refuse_once.take()
             {
+                if let Some((path, bytes)) = self.saved_meanwhile.take() {
+                    std::fs::write(path, bytes).unwrap();
+                }
                 return Err(error);
             }
             self.running.insert(service.to_owned());
@@ -2044,6 +2353,13 @@ mod tests {
             &paths,
             &change,
             PhpCheckTarget::run,
+        ));
+        send(apply_site_rewrite(
+            &mut Live::new(&paths),
+            &paths,
+            "myapp",
+            Rewrite::None,
+            NginxCheck::run,
         ));
     }
 
@@ -3019,6 +3335,190 @@ mod tests {
 
             // Nginx ran but was not listed: its start is not the user's.
             assert_eq!(desired::load(paths).unwrap().unwrap(), [id("php-8-5")]);
+        });
+    }
+
+    /// An installed Nginx and PHP 8.5 and one site with the front
+    /// controller, its store hand-written in the old form. Returns the
+    /// store's bytes.
+    #[cfg(unix)]
+    fn rewrite_site(profile: &Profile) -> Vec<u8> {
+        let paths = &profile.paths;
+        php_build(paths);
+        profile.plant(NEW);
+        let root = paths.home.join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        let bytes = format!(
+            "[ {{\"slug\":\"myapp\",\"root\":{},\"php_line\":\"8.5\",\"front_controller\":true}} ]\n",
+            serde_json::to_string(&root).unwrap()
+        )
+        .into_bytes();
+        crate::layout::ensure_private_dir(&paths.state_dir()).unwrap();
+        std::fs::write(site::store_path(paths), &bytes).unwrap();
+        bytes
+    }
+
+    #[cfg(unix)]
+    fn ping() -> Rewrite {
+        Rewrite::Custom {
+            rules: "location = /ping {\n    return 204;\n}\n".to_owned(),
+        }
+    }
+
+    /// A refused candidate leaves the store and every service as they were,
+    /// whether Nginx runs or not. A stopped Nginx gets the checked rules in
+    /// its config and is not started; with no engine they are only saved.
+    #[cfg(unix)]
+    #[test]
+    fn a_rewrite_is_checked_first_and_never_starts_a_stopped_nginx() {
+        block_on(async {
+            let profile = Profile::new();
+            let paths = &profile.paths;
+            let old = rewrite_site(&profile);
+            let store = site::store_path(paths);
+            let conf = config::nginx_conf_path(paths);
+            let candidate = std::cell::RefCell::new(PathBuf::new());
+
+            for running in [&["mysql", "nginx"][..], &["mysql"]] {
+                let mut fake = Fake::new(&["mysql", "nginx"]).running(running);
+                let error = apply_site_rewrite(&mut fake, paths, "myapp", ping(), |check| {
+                    assert!(check.conf.starts_with(paths.run_dir()));
+                    let contents = std::fs::read_to_string(&check.conf).unwrap();
+                    assert!(contents.contains("return 204;"), "{contents}");
+                    candidate.replace(check.conf.clone());
+                    Err(Error::Internal("Nginx refused the config".to_owned()))
+                })
+                .await
+                .unwrap_err();
+
+                assert!(error.unchanged);
+                assert_eq!(error.to_string(), "Nginx refused the config");
+                assert_eq!(std::fs::read(&store).unwrap(), old);
+                assert!(!conf.exists());
+                assert_eq!(fake.calls, ["status"]);
+                assert!(!candidate.borrow().parent().unwrap().exists());
+            }
+
+            let mut fake = Fake::new(&["mysql", "nginx"]).running(&["mysql"]);
+            let done = apply_site_rewrite(&mut fake, paths, "myapp", ping(), |_| Ok(()))
+                .await
+                .unwrap();
+
+            assert!(!done.applied);
+            assert_eq!(site::load(paths).unwrap()[0].rewrite, ping());
+            assert!(
+                std::fs::read_to_string(&conf)
+                    .unwrap()
+                    .contains("return 204;")
+            );
+            assert_eq!(fake.calls, ["status"]);
+
+            std::fs::remove_file(&conf).unwrap();
+            rewrite_site(&profile);
+            let mut fake = Fake::new(&["mysql", "nginx"]);
+            fake.supervisor = false;
+            let done = apply_site_rewrite(&mut fake, paths, "myapp", ping(), |_| {
+                panic!("nothing is checked while the engine is stopped")
+            })
+            .await
+            .unwrap();
+
+            assert!(!done.applied);
+            assert_eq!(site::load(paths).unwrap()[0].rewrite, ping());
+            assert!(!conf.exists());
+            assert_eq!(fake.calls, ["status"]);
+        });
+    }
+
+    /// Only Nginx restarts; when it does not come back, the store's exact
+    /// previous bytes and their rules do.
+    #[cfg(unix)]
+    #[test]
+    fn a_rewrite_restarts_only_nginx_and_comes_back_when_that_fails() {
+        block_on(async {
+            let profile = Profile::new();
+            let paths = &profile.paths;
+            rewrite_site(&profile);
+            let conf = config::nginx_conf_path(paths);
+            let mut fake = Fake::new(&["mysql", "nginx"]).running(&["mysql", "nginx"]);
+
+            let done = apply_site_rewrite(&mut fake, paths, "myapp", ping(), |_| Ok(()))
+                .await
+                .unwrap();
+
+            assert!(done.applied);
+            assert_eq!(done.site.rewrite, ping());
+            assert!(
+                std::fs::read_to_string(&conf)
+                    .unwrap()
+                    .contains("return 204;")
+            );
+            assert_eq!(
+                fake.calls,
+                ["status", "stop nginx", "start nginx", "status"]
+            );
+
+            let old = rewrite_site(&profile);
+            let mut fake = Fake::new(&["mysql", "nginx"]).running(&["mysql", "nginx"]);
+            fake.refuse_once = Some((
+                "nginx".to_owned(),
+                Error::StartFailed {
+                    service: "nginx".to_owned(),
+                    reason: "it exited while starting".to_owned(),
+                },
+            ));
+
+            let failed = apply_site_rewrite(&mut fake, paths, "myapp", ping(), |_| Ok(()))
+                .await
+                .unwrap_err();
+
+            assert!(!failed.unchanged);
+            let error = failed.to_string();
+            assert!(error.contains("the previous ones are back"), "{error}");
+            assert!(error.contains("it exited while starting"), "{error}");
+            assert_eq!(std::fs::read(site::store_path(paths)).unwrap(), old);
+            let restored = std::fs::read_to_string(&conf).unwrap();
+            assert!(
+                restored.contains("try_files $uri $uri/ /index.php?$query_string;"),
+                "{restored}"
+            );
+            assert!(!restored.contains("return 204;"), "{restored}");
+            assert_eq!(fake.running, set(&["mysql", "nginx"]));
+            assert_eq!(
+                fake.calls,
+                [
+                    "status",
+                    "stop nginx",
+                    "start nginx",
+                    "stop nginx",
+                    "start nginx",
+                    "status"
+                ]
+            );
+
+            // Another save lands while Nginx fails: it stays, and Nginx is
+            // still started again.
+            rewrite_site(&profile);
+            let mut fake = Fake::new(&["mysql", "nginx"]).running(&["mysql", "nginx"]);
+            fake.refuse_once = Some((
+                "nginx".to_owned(),
+                Error::StartFailed {
+                    service: "nginx".to_owned(),
+                    reason: "it exited while starting".to_owned(),
+                },
+            ));
+            fake.saved_meanwhile = Some((site::store_path(paths), b"[]".to_vec()));
+
+            let error = apply_site_rewrite(&mut fake, paths, "myapp", ping(), |_| Ok(()))
+                .await
+                .unwrap_err()
+                .to_string();
+
+            assert!(error.contains("changed meanwhile"), "{error}");
+            assert!(!error.contains("the previous ones are back"), "{error}");
+            assert!(error.contains("it exited while starting"), "{error}");
+            assert_eq!(std::fs::read(site::store_path(paths)).unwrap(), b"[]");
+            assert_eq!(fake.running, set(&["mysql", "nginx"]));
         });
     }
 

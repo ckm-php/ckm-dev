@@ -1,5 +1,12 @@
 import { useCallback, useEffect, useEffectEvent, useRef, useState } from 'react';
-import type { Bridge, InstalledInfo, SiteDetect, SiteInfo } from '../bridge';
+import type {
+  Bridge,
+  InstalledInfo,
+  RewritePreset,
+  RewritePresetId,
+  SiteDetect,
+  SiteInfo,
+} from '../bridge';
 import {
   Banner,
   Button,
@@ -56,7 +63,7 @@ function installedLines(installed: InstalledInfo[]): string[] {
 
 /**
  * The sites this profile serves, each row opening its details, and the one-click Add site: the
- * folder picker opens first (its running directory and routing are suggested, under More
+ * folder picker opens first (its running directory and URL rewrite are suggested, under More
  * options), press Add, and the flow saves the site, installs what it lacks, sets up hosts and
  * HTTPS and starts the services, ending on an Open button. A small banner points to Settings when
  * the hosts file or the local CA needs repair.
@@ -71,7 +78,8 @@ export function SitesPage({ bridge, addRequested, flowStore }: SitesPageProps) {
   const [slug, setSlug] = useState('');
   const [slugEdited, setSlugEdited] = useState(false);
   const [line, setLine] = useState('');
-  const [frontController, setFrontController] = useState(false);
+  const [rewrite, setRewrite] = useState<RewritePresetId>('clean_urls');
+  const [presets, setPresets] = useState<RewritePreset[]>([]);
   const [webDir, setWebDir] = useState('');
   const [https, setHttps] = useState(true);
   // The detect of the folder in the field; null until one answers for it.
@@ -134,6 +142,21 @@ export function SitesPage({ bridge, addRequested, flowStore }: SitesPageProps) {
     };
   }, [bridge, runs]);
 
+  useEffect(() => {
+    let live = true;
+    bridge.siteRewritePresets().then(
+      (found) => {
+        if (live) setPresets(found);
+      },
+      (reason: unknown) => {
+        if (live) setError(mapError(reason));
+      },
+    );
+    return () => {
+      live = false;
+    };
+  }, [bridge]);
+
   // `#/sites?add` opens the form (adjusted while rendering, not in an effect), then focus moves
   // to Browse.
   const [addSeen, setAddSeen] = useState(false);
@@ -143,7 +166,7 @@ export function SitesPage({ bridge, addRequested, flowStore }: SitesPageProps) {
   }
 
   // A new folder drops the last detect; its own answer, when it comes, preselects the running
-  // directory and the routing.
+  // directory and the URL rewrite.
   const changeRoot = (value: string) => {
     detectRef.current += 1;
     setRoot(value);
@@ -163,7 +186,7 @@ export function SitesPage({ bridge, addRequested, flowStore }: SitesPageProps) {
         const choice = detectedChoice(found);
         setDetect(found);
         setWebDir(choice.webDir);
-        setFrontController(choice.frontController);
+        setRewrite(choice.rewrite);
       },
       () => {},
     );
@@ -209,7 +232,7 @@ export function SitesPage({ bridge, addRequested, flowStore }: SitesPageProps) {
     setRoot('');
     setSlug('');
     setSlugEdited(false);
-    setFrontController(false);
+    setRewrite('clean_urls');
     setWebDir('');
     setHttps(true);
     setDetect(null);
@@ -230,7 +253,7 @@ export function SitesPage({ bridge, addRequested, flowStore }: SitesPageProps) {
         slug: slug.trim(),
         root: root.trim(),
         phpLine: line,
-        frontController,
+        rewrite,
         webDir,
         https,
         starter,
@@ -381,13 +404,19 @@ export function SitesPage({ bridge, addRequested, flowStore }: SitesPageProps) {
                 hint="The folder the site serves, such as public."
                 onChange={setWebDir}
               />
-              <label className="field field-check field-wide">
-                <input
-                  type="checkbox"
-                  checked={frontController}
-                  onChange={(event) => setFrontController(event.target.checked)}
-                />
-                Route all requests to index.php (Laravel, Symfony)
+              <label className="field field-wide">
+                URL rewrite
+                <select
+                  className="input"
+                  value={rewrite}
+                  onChange={(event) => setRewrite(event.target.value as RewritePresetId)}
+                >
+                  {presets.map((preset) => (
+                    <option key={preset.id} value={preset.id}>
+                      {preset.label}
+                    </option>
+                  ))}
+                </select>
               </label>
               <div className="field-wide">
                 <Switch

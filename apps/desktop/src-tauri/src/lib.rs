@@ -41,8 +41,9 @@ use ck_core::ipc::endpoint::Endpoint;
 use ck_core::ipc::protocol::{ServiceStatus, StatusReply};
 use ck_core::paths::{BuildKind, Paths, Profile};
 use ck_core::runtime::{self, RuntimeService};
-use ck_core::service::restart::{self, Around, Live};
+use ck_core::service::restart::{self, Around, Live, NginxCheck};
 use ck_core::service::{ServiceId, ServiceState, desired, fleet};
+use ck_core::site::Rewrite;
 use ck_core::upgrade::Upgrade;
 use ck_core::{Error, ErrorBody, ErrorCode, client, install::InstallOutcome, layout, supervisor};
 use ck_net::HttpTransport;
@@ -926,11 +927,18 @@ struct SiteInfo {
     folder_reason: Option<ck_core::site::FolderProblem>,
     php_line: String,
     php_installed: bool,
-    front_controller: bool,
+    rewrite: RewriteInfo,
     https: bool,
     /// The site certificate's expiry as Unix seconds; `None` with HTTPS
     /// off, and before the first engine start issues one.
     certificate_expires: Option<u64>,
+}
+
+/// A site's URL rewrite: the preset's id and the rules its server block gets.
+#[derive(Serialize)]
+struct RewriteInfo {
+    preset: &'static str,
+    rules: String,
 }
 
 fn site_info(paths: &Paths, site: &ck_core::site::Site) -> SiteInfo {
@@ -947,7 +955,10 @@ fn site_info(paths: &Paths, site: &ck_core::site::Site) -> SiteInfo {
         folder_reason,
         php_line: site.php_line.clone(),
         php_installed: ck_core::site::line_installed(paths, &site.php_line),
-        front_controller: site.front_controller,
+        rewrite: RewriteInfo {
+            preset: site.rewrite.preset_id(),
+            rules: site.rewrite.rules().to_owned(),
+        },
         https: site.https,
         certificate_expires,
     }
@@ -1026,7 +1037,7 @@ fn site_add(
     slug: String,
     root: String,
     php: Option<String>,
-    front_controller: bool,
+    rewrite: String,
     web_dir: Option<String>,
     https: Option<bool>,
 ) -> Result<SiteInfo, ErrorBody> {
@@ -1037,7 +1048,7 @@ fn site_add(
             slug,
             root: root.into(),
             php_line: site_php_line(&paths, php)?,
-            front_controller,
+            rewrite: new_site_rewrite(&rewrite)?,
             web_dir: web_dir.unwrap_or_default(),
             https: https.unwrap_or(true),
         },
@@ -1059,6 +1070,12 @@ fn site_php_line(paths: &Paths, php: Option<String>) -> Result<String, ErrorBody
     }
 }
 
+/// The rewrite a new site is added with: one of the presets. Custom needs
+/// rules, so it is refused here and set on the site's page afterwards.
+fn new_site_rewrite(preset: &str) -> Result<Rewrite, ErrorBody> {
+    Rewrite::from_preset(preset, None).map_err(|error| body(&error))
+}
+
 /// Creates a folder with a starter `index.php` and adds the site in one
 /// click (the window's "Create starter site"; no CLI command yet). Never
 /// overwrites a page the folder already holds; the core writes nothing in
@@ -1068,7 +1085,7 @@ fn site_scaffold(
     slug: String,
     root: String,
     php: Option<String>,
-    front_controller: bool,
+    rewrite: String,
     web_dir: Option<String>,
     https: Option<bool>,
 ) -> Result<SiteInfo, ErrorBody> {
@@ -1079,7 +1096,7 @@ fn site_scaffold(
             slug,
             root: root.into(),
             php_line: site_php_line(&paths, php)?,
-            front_controller,
+            rewrite: new_site_rewrite(&rewrite)?,
             web_dir: web_dir.unwrap_or_default(),
             https: https.unwrap_or(true),
         },
@@ -1258,8 +1275,71 @@ fn site_set_https(slug: String, https: bool) -> Result<SiteInfo, ErrorBody> {
     Ok(site_info(&paths, &site))
 }
 
-/// Suggests a picked folder's running directory and front-controller
-/// setting, and lists its subfolders. Read-only.
+/// The URL rewrite presets and their rules, which only the core holds.
+#[tauri::command]
+fn site_rewrite_presets() -> &'static [ck_core::site::rewrite::Preset] {
+    &ck_core::site::rewrite::PRESETS
+}
+
+/// What saving a rewrite did; `applied` is false when Nginx was not running,
+/// so the rules apply at its next start.
+#[derive(Serialize)]
+struct RewriteSaved {
+    site: SiteInfo,
+    applied: bool,
+}
+
+/// A rewrite save's error: [`ErrorBody`]'s fields, and whether it was refused
+/// before anything was written.
+#[derive(Debug, Serialize)]
+struct RewriteFailure {
+    code: ErrorCode,
+    message: String,
+    unchanged: bool,
+}
+
+impl RewriteFailure {
+    fn new(body: ErrorBody, unchanged: bool) -> Self {
+        Self {
+            code: body.code,
+            message: body.message,
+            unchanged,
+        }
+    }
+}
+
+/// Changes a site's URL rewrite (`ck site rewrite`): the new config is
+/// checked before anything is written, then only a running Nginx restarts,
+/// and a refusal or an Nginx that does not come back keeps the previous
+/// rules.
+#[tauri::command]
+async fn site_set_rewrite(
+    engine: tauri::State<'_, Engine>,
+    slug: String,
+    preset: String,
+    rules: Option<String>,
+) -> Result<RewriteSaved, RewriteFailure> {
+    let _gate = engine.gate.lock().await;
+    let refused = |body| RewriteFailure::new(body, true);
+    let paths = current_paths().map_err(refused)?;
+    let rewrite = Rewrite::from_preset(&preset, rules).map_err(|error| refused(body(&error)))?;
+    run_engine(move || async move {
+        let saved =
+            restart::apply_site_rewrite(&mut live(&paths), &paths, &slug, rewrite, NginxCheck::run)
+                .await;
+        Ok(saved
+            .map(|saved| RewriteSaved {
+                site: site_info(&paths, &saved.site),
+                applied: saved.applied,
+            })
+            .map_err(|failed| RewriteFailure::new(body(&failed.error), failed.unchanged)))
+    })
+    .await
+    .map_err(|body| RewriteFailure::new(body, false))?
+}
+
+/// Suggests a picked folder's running directory and URL rewrite preset, and
+/// lists its subfolders. Read-only.
 #[tauri::command]
 async fn site_detect(root: String) -> Result<ck_core::site::Detect, ErrorBody> {
     run_blocking(move || ck_core::site::detect(Path::new(&root))).await
@@ -1941,6 +2021,8 @@ pub fn run() -> tauri::Result<()> {
             site_line,
             site_set_dirs,
             site_set_https,
+            site_rewrite_presets,
+            site_set_rewrite,
             site_detect,
             site_remove,
             hosts_status,

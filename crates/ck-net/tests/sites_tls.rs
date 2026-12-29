@@ -80,7 +80,7 @@ fn nginx_serves_a_sites_https_block_under_its_own_ca() {
         slug: "alpha".to_owned(),
         root: site_root,
         php_line: "8.5".to_owned(),
-        front_controller: true,
+        rewrite: site::Rewrite::FrontController,
         web_dir: String::new(),
         https: true,
     }];

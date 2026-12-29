@@ -205,6 +205,13 @@ const STATES: State[] = [
     }),
   },
   {
+    name: 'site-rewrite',
+    scrolled: true,
+    setup: siteTab('rewrite', async (page) => {
+      await expect(page.getByRole('textbox', { name: 'Rules' })).toHaveValue(/location/);
+    }),
+  },
+  {
     name: 'site-logs',
     setup: siteTab('logs', async (page) => {
       await expect(page.getByRole('log', { name: `${LONG_SITE}.test requests` })).toContainText(

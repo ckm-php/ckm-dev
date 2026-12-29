@@ -1,10 +1,18 @@
 import { describe, expect, test } from 'vitest';
+import type { RewritePreset } from '../bridge';
 import {
+  chooseRewrite,
   defaultPhpLine,
   detectedChoice,
+  editRewrite,
   folderProblemText,
   parentSuggestion,
   phpChoices,
+  resetRewrite,
+  rewriteDiffers,
+  rewriteDraft,
+  rewriteLabel,
+  rewriteRequest,
   runningDirChoices,
   slugFromFolder,
   slugProblem,
@@ -71,12 +79,13 @@ describe('phpChoices', () => {
 describe('the running directory', () => {
   test('preselects what detect suggests, and nothing without a detect', () => {
     expect(
-      detectedChoice({ subfolders: ['app', 'public'], web_dir: 'public', front_controller: true }),
-    ).toEqual({ webDir: 'public', frontController: true });
-    expect(detectedChoice({ subfolders: ['src'], web_dir: null, front_controller: false })).toEqual(
-      { webDir: '', frontController: false },
-    );
-    expect(detectedChoice(null)).toEqual({ webDir: '', frontController: false });
+      detectedChoice({
+        subfolders: ['app', 'public'],
+        web_dir: 'public',
+        rewrite: 'front_controller',
+      }),
+    ).toEqual({ webDir: 'public', rewrite: 'front_controller' });
+    expect(detectedChoice(null)).toEqual({ webDir: '', rewrite: 'clean_urls' });
   });
 
   test('offers the folder itself, its subfolders and always the current choice', () => {
@@ -126,6 +135,55 @@ describe('the running directory', () => {
     expect(parentSuggestion('/code/shop/public', 'dist')).toBeNull();
     expect(parentSuggestion('/code/shop', '')).toBeNull();
     expect(parentSuggestion('/public', '')).toBeNull();
+  });
+});
+
+describe('the URL rewrite draft', () => {
+  const presets: RewritePreset[] = [
+    { id: 'clean_urls', label: 'Clean URLs', rules: 'clean' },
+    { id: 'front_controller', label: 'Front controller', rules: 'front' },
+    { id: 'none', label: 'None', rules: '' },
+  ];
+  const stored = { preset: 'clean_urls', rules: 'clean' } as const;
+
+  test('a preset fills the text, and Save sends it without rules', () => {
+    const draft = chooseRewrite(rewriteDraft(stored), 'front_controller', presets, stored);
+    expect(draft).toMatchObject({ preset: 'front_controller', rules: 'front' });
+    expect(rewriteDiffers(draft, stored)).toBe(true);
+    expect(rewriteRequest(draft)).toEqual({ preset: 'front_controller', rules: null });
+  });
+
+  test('an edit switches to Custom, which Save sends and Reset undoes', () => {
+    const chosen = chooseRewrite(rewriteDraft(stored), 'front_controller', presets, stored);
+    const edited = editRewrite(chosen, 'mine');
+    expect(edited).toMatchObject({ preset: 'custom', rules: 'mine' });
+    expect(rewriteRequest(edited)).toEqual({ preset: 'custom', rules: 'mine' });
+    expect(resetRewrite(edited)).toMatchObject({ preset: 'front_controller', rules: 'front' });
+    expect(chooseRewrite(chosen, 'custom', presets, stored)).toMatchObject({
+      preset: 'custom',
+      rules: 'front',
+    });
+  });
+
+  test('Reset on stored custom rules brings them back', () => {
+    const custom = { preset: 'custom', rules: 'kept' } as const;
+    const edited = editRewrite(rewriteDraft(custom), 'changed');
+    expect(rewriteDiffers(edited, custom)).toBe(true);
+    expect(rewriteDiffers(resetRewrite(edited), custom)).toBe(false);
+  });
+
+  test('Custom brings the stored rules back after a preset, and Reset keeps them', () => {
+    const custom = { preset: 'custom', rules: 'kept' } as const;
+    const preset = chooseRewrite(rewriteDraft(custom), 'none', presets, custom);
+    const back = chooseRewrite(preset, 'custom', presets, custom);
+    expect(back).toMatchObject(custom);
+    expect(resetRewrite(editRewrite(back, 'changed'))).toMatchObject(custom);
+  });
+
+  test('names each preset, and Custom', () => {
+    expect(rewriteLabel('none', presets)).toBe('None');
+    expect(rewriteLabel('custom', presets)).toBe('Custom');
+    expect(rewriteLabel('none', [])).toBe('');
   });
 });
 
