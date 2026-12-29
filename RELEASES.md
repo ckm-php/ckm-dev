@@ -2,7 +2,7 @@
 
 Every published release of CK Dev and its runtimes. `release.sh` rewrites this file in each catalog commit; do not edit it.
 
-Catalog sequence 15.
+Catalog sequence 16.
 
 ## CK Dev
 
@@ -20,7 +20,7 @@ Catalog sequence 15.
 |---|---|---|---|
 | 8.4.29-20261228-01 | 2026-12-29 | not in the catalog | [php-8.4.29-20261228-01](https://github.com/ckm-php/ckm-dev/releases/tag/php-8.4.29-20261228-01) |
 | 8.3.38-20261228-01 | 2026-12-29 | not in the catalog | [php-8.3.38-20261228-01](https://github.com/ckm-php/ckm-dev/releases/tag/php-8.3.38-20261228-01) |
-| 8.2.37-20261228-01 | 2026-12-29 | not in the catalog | [php-8.2.37-20261228-01](https://github.com/ckm-php/ckm-dev/releases/tag/php-8.2.37-20261228-01) |
+| 8.2.37-20261228-01 | 2026-12-29 | in the catalog | [php-8.2.37-20261228-01](https://github.com/ckm-php/ckm-dev/releases/tag/php-8.2.37-20261228-01) |
 | 8.1.34-20261228-01 | 2026-12-29 | in the catalog | [php-8.1.34-20261228-01](https://github.com/ckm-php/ckm-dev/releases/tag/php-8.1.34-20261228-01) |
 | 8.0.30-20261228-01 | 2026-12-29 | in the catalog | [php-8.0.30-20261228-01](https://github.com/ckm-php/ckm-dev/releases/tag/php-8.0.30-20261228-01) |
 | 8.5.13-ck3 | 2026-12-26 | in the catalog | [php-8.5.13-ck3](https://github.com/ckm-php/ckm-dev/releases/tag/php-8.5.13-ck3) |
