@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "sequence": 19,
+  "sequence": 20,
   "expires": 1806278400,
   "runtimes": [
     {
@@ -289,15 +289,15 @@
     }
   ],
   "app": {
-    "version": "1.0.0",
-    "notes": "CK Dev 1.00.000: a Check for updates button in About, Open terminal in your default terminal (with a choice in Settings), php and composer without typing ck (in the site terminal, and an optional switch for ~/.local/bin), and support for the new dated runtime versions.",
+    "version": "1.0.1",
+    "notes": "CK Dev 1.0.1: PHP 8.0 to 8.4 can be installed next to 8.5. php, composer, mysql, mysqldump, valkey-cli and redis-cli work by their own names in any terminal, with a switch in Settings to turn them off; each uses the PHP line of the site folder you are in. Add site shows the running directory, the index.php routing and HTTPS directly. The ck command is no longer installed.",
     "artifacts": [
       {
         "os": "linux",
         "arch": "x86_64",
-        "url": "https://github.com/ckm-php/ckm-dev/releases/download/v1.0.0/ck-dev_1.0.0_amd64.deb",
-        "sha256": "ab8795a04538212b03942edc8024d4b0bbdc5c8797748586baa84b3a8dad408d",
-        "size": 11794924,
+        "url": "https://github.com/ckm-php/ckm-dev/releases/download/v1.0.1/ck-dev_1.0.1_amd64.deb",
+        "sha256": "401b4c82cc1bc4fb187cc0ddc3e4eeec7f541c79bfb492facfa6f2cd2e2c6ea4",
+        "size": 8389754,
         "kind": "deb"
       }
     ]
