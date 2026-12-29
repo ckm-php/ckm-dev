@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "sequence": 17,
+  "sequence": 18,
   "expires": 1806278400,
   "runtimes": [
     {
@@ -156,6 +156,22 @@
           "url": "https://github.com/ckm-php/ckm-dev/releases/download/php-8.3.38-20261228-01/php-8.3.38-20261228-01-linux-x86_64.tar.gz",
           "sha256": "c3f6b6c92edfcad8d548d94420f2cf28df095c8945ea26e4ed73a694110d3ff1",
           "size": 33201643,
+          "format": "tar.gz"
+        }
+      ]
+    },
+    {
+      "name": "php",
+      "version": "8.4.29-20261228-01",
+      "license": "PHP-3.01",
+      "notes": "PHP 8.4.29 from php.net, plus AlmaLinux's fix for CVE-2026-129474, which php.net has not released for 8.4.",
+      "artifacts": [
+        {
+          "os": "linux",
+          "arch": "x86_64",
+          "url": "https://github.com/ckm-php/ckm-dev/releases/download/php-8.4.29-20261228-01/php-8.4.29-20261228-01-linux-x86_64.tar.gz",
+          "sha256": "8bbd5265ef348d3c7a59d12c73d52dba7dd026e3a41dde95158b6c4e04676825",
+          "size": 35910226,
           "format": "tar.gz"
         }
       ]
