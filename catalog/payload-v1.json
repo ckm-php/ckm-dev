@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "sequence": 14,
+  "sequence": 15,
   "expires": 1806278400,
   "runtimes": [
     {
@@ -108,6 +108,22 @@
           "url": "https://github.com/ckm-php/ckm-dev/releases/download/php-8.0.30-20261228-01/php-8.0.30-20261228-01-linux-x86_64.tar.gz",
           "sha256": "a3d53455ae94e1b3c0748667cadb161d8aab0732159b0314460303817af65232",
           "size": 29986743,
+          "format": "tar.gz"
+        }
+      ]
+    },
+    {
+      "name": "php",
+      "version": "8.1.34-20261228-01",
+      "license": "PHP-3.01",
+      "notes": "PHP 8.1.34, end of life since 2025: built from php.net's source plus the security fixes Remi Collet backports to 8.1 (php-src-security) and AlmaLinux's fix for CVE-2026-129474. For old projects only; move to a supported line when you can.",
+      "artifacts": [
+        {
+          "os": "linux",
+          "arch": "x86_64",
+          "url": "https://github.com/ckm-php/ckm-dev/releases/download/php-8.1.34-20261228-01/php-8.1.34-20261228-01-linux-x86_64.tar.gz",
+          "sha256": "7c9dc74d9bf999bdf58ec79f27b8bedc9ed0125ee5c0ec8d65219655fcd62ad9",
+          "size": 32572434,
           "format": "tar.gz"
         }
       ]
