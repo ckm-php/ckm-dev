@@ -2,13 +2,14 @@
 
 Every published release of CK Dev and its runtimes. `release.sh` rewrites this file in each catalog commit; do not edit it.
 
-Catalog sequence 21.
+Catalog sequence 23.
 
 ## CK Dev
 
 | Version | Released | Status | Release |
 |---|---|---|---|
-| 1.0.2 | 2026-12-29 | offered in the app | [v1.0.2](https://github.com/ckm-php/ckm-dev/releases/tag/v1.0.2) |
+| 1.0.3 | 2026-12-30 | offered in the app | [v1.0.3](https://github.com/ckm-php/ckm-dev/releases/tag/v1.0.3) |
+| 1.0.2 | 2026-12-29 | | [v1.0.2](https://github.com/ckm-php/ckm-dev/releases/tag/v1.0.2) |
 | 1.0.1 | 2026-12-29 | | [v1.0.1](https://github.com/ckm-php/ckm-dev/releases/tag/v1.0.1) |
 | 1.0.0 | 2026-12-28 | | [v1.0.0](https://github.com/ckm-php/ckm-dev/releases/tag/v1.0.0) |
 | 0.3.1 | 2026-12-27 | | [v0.3.1](https://github.com/ckm-php/ckm-dev/releases/tag/v0.3.1) |
@@ -68,3 +69,20 @@ Catalog sequence 21.
 | Version | Released | Status | Release |
 |---|---|---|---|
 | 5.2.3-ck1 | 2026-12-26 | in the catalog | [phpmyadmin-5.2.3-ck1](https://github.com/ckm-php/ckm-dev/releases/tag/phpmyadmin-5.2.3-ck1) |
+
+## Node
+
+| Version | Released | Status | Release |
+|---|---|---|---|
+| 26.15.1-20261230-01 | 2026-12-30 | not in the catalog | [node-26.15.1-20261230-01](https://github.com/ckm-php/ckm-dev/releases/tag/node-26.15.1-20261230-01) |
+| 24.24.0-20261230-01 | 2026-12-30 | not in the catalog | [node-24.24.0-20261230-01](https://github.com/ckm-php/ckm-dev/releases/tag/node-24.24.0-20261230-01) |
+| 22.24.0-20261230-01 | 2026-12-30 | not in the catalog | [node-22.24.0-20261230-01](https://github.com/ckm-php/ckm-dev/releases/tag/node-22.24.0-20261230-01) |
+| 20.20.2-20261230-01 | 2026-12-30 | not in the catalog | [node-20.20.2-20261230-01](https://github.com/ckm-php/ckm-dev/releases/tag/node-20.20.2-20261230-01) |
+| 18.20.8-20261230-01 | 2026-12-30 | not in the catalog | [node-18.20.8-20261230-01](https://github.com/ckm-php/ckm-dev/releases/tag/node-18.20.8-20261230-01) |
+| 16.20.2-20261230-01 | 2026-12-30 | in the catalog | [node-16.20.2-20261230-01](https://github.com/ckm-php/ckm-dev/releases/tag/node-16.20.2-20261230-01) |
+
+## PostgreSQL
+
+| Version | Released | Status | Release |
+|---|---|---|---|
+| 18.7-20261230-01 | 2026-12-30 | not in the catalog | [postgresql-18.7-20261230-01](https://github.com/ckm-php/ckm-dev/releases/tag/postgresql-18.7-20261230-01) |

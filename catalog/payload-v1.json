@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "sequence": 22,
+  "sequence": 23,
   "expires": 1806364800,
   "runtimes": [
     {
@@ -92,6 +92,22 @@
           "url": "https://github.com/ckm-php/ckm-dev/releases/download/nginx-1.30.8-ck2/nginx-1.30.8-ck2-macos-aarch64.tar.gz",
           "sha256": "0e01a156b565ae718e1e94ce72cff0a92c78e4da08a4a24c6059f474ec182d32",
           "size": 445408,
+          "format": "tar.gz"
+        }
+      ]
+    },
+    {
+      "name": "node",
+      "version": "16.20.2-20261230-01",
+      "license": "MIT",
+      "notes": "Node.js 16.20.2, the official Linux x64 build from nodejs.org, unchanged. Node.js 16 reached its end of life on 2023-09-11 and gets no security fixes from the Node.js project: for old projects only; move to a supported major when you can. A project picks it with .nvmrc or .node-version (16), or with its site's Node version. Updates stay within 16.x.",
+      "artifacts": [
+        {
+          "os": "linux",
+          "arch": "x86_64",
+          "url": "https://github.com/ckm-php/ckm-dev/releases/download/node-16.20.2-20261230-01/node-16.20.2-20261230-01-linux-x86_64.tar.gz",
+          "sha256": "f9c0b31c92752eafcbfea2a6ab3798fb9395b671be4344597734ff9ccb1d3eff",
+          "size": 33789898,
           "format": "tar.gz"
         }
       ]
