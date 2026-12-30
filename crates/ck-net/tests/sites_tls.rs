@@ -83,6 +83,7 @@ fn nginx_serves_a_sites_https_block_under_its_own_ca() {
         rewrite: site::Rewrite::FrontController,
         web_dir: String::new(),
         https: true,
+        node: None,
     }];
     site::save(&paths, &sites).unwrap();
 

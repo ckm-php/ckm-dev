@@ -5,6 +5,7 @@ import {
   Code,
   Database,
   Globe,
+  Hexagon,
   Info,
   LayoutDashboard,
   Mail,
@@ -17,6 +18,7 @@ import { AboutPage } from './pages/AboutPage';
 import { DashboardPage } from './pages/DashboardPage';
 import { DatabasePage } from './pages/DatabasePage';
 import { MailPage } from './pages/MailPage';
+import { NodePage } from './pages/NodePage';
 import { PhpPage } from './pages/PhpPage';
 import { RuntimesPage } from './pages/RuntimesPage';
 import { SettingsPage } from './pages/SettingsPage';
@@ -53,7 +55,6 @@ function countBadge(count: number) {
 /**
  * The sidebar in three groups: the everyday pages, the topic pages (each counting its runtimes'
  * update notices), then the app's own pages, with a dot on About while an app update exists.
- * Node stays out until it is built.
  */
 function navItems(counts: Record<NavGroup, number>, appUpdate: boolean): NavItem[] {
   const dot = appUpdate ? (
@@ -77,6 +78,14 @@ function navItems(counts: Record<NavGroup, number>, appUpdate: boolean): NavItem
       icon: Code,
       href: pageHref('php'),
       badge: countBadge(counts.php),
+      section: 'topics',
+    },
+    {
+      id: 'node',
+      label: 'Node',
+      icon: Hexagon,
+      href: pageHref('node'),
+      badge: countBadge(counts.node),
       section: 'topics',
     },
     {
@@ -303,6 +312,8 @@ function renderPage(route: Route, context: PageContext) {
       );
     case 'php':
       return <PhpPage {...runtimeProps} line={route.phpLine} tab={route.phpTab} />;
+    case 'node':
+      return <NodePage {...runtimeProps} />;
     case 'database':
       return <DatabasePage {...runtimeProps} tab={route.databaseTab} />;
     case 'mail':

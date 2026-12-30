@@ -1,0 +1,1 @@
+Node.js 18.20.8, the official Linux x64 build from nodejs.org, unchanged. Node.js 18 reached its end of life on 2025-04-30 and gets no security fixes from the Node.js project: for old projects only; move to a supported major when you can. A project picks it with .nvmrc or .node-version (18), or with its site's Node version. Updates stay within 18.x.

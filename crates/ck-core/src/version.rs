@@ -1,8 +1,13 @@
 //! Runtime versions in the shapes our builds and official archives ship:
 //! dotted numbers with an optional build part, `-ck<N>` or a dated
-//! `-YYYYMMDD-NN`, such as `8.5.13-ck3`, `8.5.13-20261227-01` or MySQL's
-//! four-part `8.4.13.1-ck1`. This one ordering decides which version is
-//! newer, so it decides updates and which version folders are pruned.
+//! `-YYYYMMDD-NN`, such as `8.5.13-ck3`, `8.5.13-20261227-01`, MySQL's
+//! four-part `8.4.13.1-ck1` or PostgreSQL's two-part `18.7-20261230-01`.
+//! This one ordering decides which version is newer, so it decides updates
+//! and which version folders are pruned. How many numbers a version has and
+//! which of them name its line depend on the runtime's name
+//! ([`PatchVersion::parse_runtime`], [`line_of`]).
+
+use std::ops::RangeInclusive;
 
 /// Our build of an upstream version. The variant order is the ordering:
 /// for the same upstream version, any dated build is newer than any
@@ -59,8 +64,8 @@ impl Build {
     }
 }
 
-/// One runtime version: 3 or 4 dotted numbers and a [`Build`]. Upstream
-/// numbers compare first, then the build.
+/// One runtime version: dotted numbers (3 or 4; 2 for PostgreSQL) and a
+/// [`Build`]. Upstream numbers compare first, then the build.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct PatchVersion {
     /// Compared lexicographically, so a four-part refresh outranks its
@@ -70,29 +75,42 @@ pub struct PatchVersion {
 }
 
 impl PatchVersion {
-    /// `None` when the version is not 3 to 4 dotted numbers with an
-    /// optional build part: a line id such as `8.5`, or any other folder
+    /// [`Self::parse_runtime`] for every runtime but PostgreSQL: 3 or 4
+    /// dotted numbers. For code that handles PHP alone; code that handles
+    /// any runtime names it with [`Self::parse_runtime`].
+    pub fn parse(text: &str) -> Option<Self> {
+        Self::parse_numbers(text, 3..=4)
+    }
+
+    /// A version of the runtime `name`: `None` unless it is that runtime's
+    /// count of dotted numbers ([`numbers_of`]) with an optional build part.
+    /// A line id such as `8.5` (or `18` for PostgreSQL), or any other folder
     /// name, is not a runtime version. Each number is plain ASCII digits
     /// with no sign and no leading zero, so one version has one spelling.
-    pub fn parse(text: &str) -> Option<Self> {
+    pub fn parse_runtime(name: &str, text: &str) -> Option<Self> {
+        Self::parse_numbers(text, numbers_of(name))
+    }
+
+    fn parse_numbers(text: &str, count: RangeInclusive<usize>) -> Option<Self> {
         let (dotted, build) = match text.split_once('-') {
             Some((dotted, suffix)) => (dotted, Build::parse_suffix(suffix)?),
             None => (text, Build::None),
         };
         let numbers: Vec<u32> = dotted.split('.').map(number).collect::<Option<_>>()?;
-        if !(3..=4).contains(&numbers.len()) {
+        if !count.contains(&numbers.len()) {
             return None;
         }
         Some(Self { numbers, build })
     }
 
-    /// The line the version belongs to: its first two numbers ("8.5").
+    /// Its first two numbers ("8.5"): a PHP line. Code that handles any
+    /// runtime uses [`line_of`].
     pub fn line(&self) -> String {
         let (major, minor) = self.major_minor();
         format!("{major}.{minor}")
     }
 
-    /// The line as numbers, for sorting lines numerically.
+    /// Its first two numbers, for sorting PHP lines numerically.
     pub fn major_minor(&self) -> (u32, u32) {
         (self.numbers[0], self.numbers[1])
     }
@@ -114,6 +132,31 @@ impl PatchVersion {
 
     pub fn build(&self) -> Build {
         self.build
+    }
+}
+
+/// Whether a line of `name` is its major version alone ("22", "18"), not
+/// major.minor ("8.5"): Node and PostgreSQL ship a new major where PHP or
+/// MySQL ship a new minor, so their updates stay within the major.
+pub fn major_lined(name: &str) -> bool {
+    matches!(name, "node" | "postgresql")
+}
+
+/// How many dotted numbers a version of `name` has: exactly 2 for
+/// PostgreSQL ("18.7"), 3 or 4 for every other runtime (MySQL's refresh
+/// adds a fourth).
+pub fn numbers_of(name: &str) -> RangeInclusive<usize> {
+    if name == "postgresql" { 2..=2 } else { 3..=4 }
+}
+
+/// The line `version` of runtime `name` belongs to, which its updates stay
+/// within: the major for [`major_lined`] names ("22"), else the first two
+/// numbers ("8.5").
+pub fn line_of(name: &str, version: &PatchVersion) -> String {
+    if major_lined(name) {
+        version.numbers[0].to_string()
+    } else {
+        version.line()
     }
 }
 
@@ -248,6 +291,47 @@ mod tests {
         assert_eq!(
             label("8.5.13-20261227-02").as_deref(),
             Some("2026-12-27 #2")
+        );
+    }
+
+    /// PostgreSQL's versions have two numbers and every other runtime's
+    /// three or four; Node and PostgreSQL lines are the major alone.
+    #[test]
+    fn the_runtime_name_decides_the_numbers_and_the_line() {
+        let runtime = |name: &str, text: &str| PatchVersion::parse_runtime(name, text);
+        for text in ["18.7-20261230-01", "18.7", "19.0-ck1"] {
+            assert!(runtime("postgresql", text).is_some(), "postgresql {text}");
+            for other in ["php", "node", "mysql", "nginx"] {
+                assert_eq!(runtime(other, text), None, "{other} {text}");
+            }
+        }
+        for text in [
+            "18.7.1-20261230-01",
+            "18-20261230-01",
+            "18.07-20261230-01",
+            "18.7-2026123-01",
+            "8.4.13.1-ck1",
+        ] {
+            assert_eq!(runtime("postgresql", text), None, "postgresql {text}");
+        }
+        for (name, text) in [
+            ("php", "8.5.13-20261227-01"),
+            ("mysql", "8.4.13.1-ck1"),
+            ("node", "22.24.0-20261230-01"),
+        ] {
+            assert_eq!(runtime(name, text), PatchVersion::parse(text), "{name}");
+        }
+
+        let line = |name: &str, text: &str| {
+            let version = runtime(name, text).unwrap_or_else(|| panic!("{name} {text}"));
+            line_of(name, &version)
+        };
+        assert_eq!(line("node", "22.24.0-20261230-01"), "22");
+        assert_eq!(line("postgresql", "18.7-20261230-01"), "18");
+        assert_eq!(line("php", "8.5.13-20261227-01"), "8.5");
+        assert_eq!(line("mysql", "8.4.13.1-ck1"), "8.4");
+        assert!(
+            runtime("postgresql", "18.7-20261230-01") < runtime("postgresql", "18.10-20261101-01")
         );
     }
 }

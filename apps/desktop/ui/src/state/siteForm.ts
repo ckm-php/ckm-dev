@@ -105,6 +105,28 @@ export function defaultPhpLine(choices: PhpChoice[]): string {
   return (choices.find((choice) => choice.installed) ?? choices[0])?.line ?? '';
 }
 
+/**
+ * The Node version select's options: None, then each installed major, newest first. The site's
+ * own major is offered even when it is not installed, so the select shows what is stored.
+ */
+export function nodeChoices(
+  installedMajors: readonly string[],
+  current: string | null,
+): { value: string; label: string }[] {
+  const installed = new Set(installedMajors);
+  const majors = new Set(installed);
+  if (current !== null) majors.add(current);
+  return [
+    { value: '', label: 'None' },
+    ...[...majors]
+      .sort((a, b) => Number(b) - Number(a))
+      .map((major) => ({
+        value: major,
+        label: installed.has(major) ? `Node ${major}` : `Node ${major} (not installed)`,
+      })),
+  ];
+}
+
 export interface RunningDirChoice {
   /** The running directory, `/`-separated; `''` is the site directory itself. */
   value: string;

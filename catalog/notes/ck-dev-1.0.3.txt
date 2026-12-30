@@ -1,0 +1,2 @@
+CK Dev 1.0.3: Node 16, 18, 20, 22, 24 and 26 side by side, with node, npm and npx picking each project's version from .nvmrc, .node-version or the site's Node version. PostgreSQL 18 on the Database page (127.0.0.1:15432, user postgres, no password), with psql and pg_dump in the terminal. PHP gains the pgsql and pdo_pgsql extensions with its next builds.
+Note: once a site has a Node version, going back to 1.0.2 needs your sites added again.

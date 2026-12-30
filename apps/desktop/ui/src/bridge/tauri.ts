@@ -11,6 +11,7 @@ import type {
   ConfigText,
   InstallResult,
   LogChunk,
+  NodeManager,
   PathsInfo,
   PhpSettingsInfo,
   PortInfo,
@@ -61,6 +62,8 @@ export const tauriBridge: Bridge = {
   siteLine: (slug, line) => invoke<SiteInfo>('site_line', { slug, line }),
   siteSetDirs: (slug, root, webDir) => invoke<SiteInfo>('site_set_dirs', { slug, root, webDir }),
   siteSetHttps: (slug, https) => invoke<SiteInfo>('site_set_https', { slug, https }),
+  siteSetNode: (slug, major) => invoke<SiteInfo>('site_set_node', { slug, node: major }),
+  nodeManagers: () => invoke<NodeManager[]>('node_managers'),
   siteRewritePresets: () => invoke<RewritePreset[]>('site_rewrite_presets'),
   siteSetRewrite: (slug, preset, rules) =>
     invoke<RewriteSaved>('site_set_rewrite', { slug, preset, rules }),

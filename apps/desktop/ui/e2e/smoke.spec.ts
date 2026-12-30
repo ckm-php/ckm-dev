@@ -34,6 +34,7 @@ test('the shell shows the brand, the nav, the mock label, and old links land on 
     'Dashboard',
     'Sites',
     'PHP',
+    'Node',
     'Database',
     'Mail',
     'Runtimes',
@@ -42,7 +43,7 @@ test('the shell shows the brand, the nav, the mock label, and old links land on 
   ]) {
     await expect(nav.getByRole('link', { name: new RegExp(`^${name}\\b`) })).toBeVisible();
   }
-  await expect(nav.getByRole('link')).toHaveCount(8);
+  await expect(nav.getByRole('link')).toHaveCount(9);
   await expect(page.getByText('Mock data')).toBeVisible();
 
   await nav.getByRole('link', { name: /^Runtimes\b/ }).click();
@@ -186,8 +187,8 @@ test('the Database page installs MySQL and phpMyAdmin, then opens phpMyAdmin', a
   await pma.getByRole('button', { name: 'Install' }).click();
   await expect(pma.getByRole('button', { name: 'Open', exact: true })).toBeVisible();
 
-  // The only Install left is MySQL's, in its empty state.
-  await page.getByRole('button', { name: 'Install', exact: true }).click();
+  // MySQL's empty state comes before PostgreSQL's.
+  await page.getByRole('button', { name: 'Install', exact: true }).first().click();
   const mysql = page.getByRole('region', { name: 'MySQL', exact: true });
   await expect(mysql).toContainText('127.0.0.1:13306');
   await expect(mysql.getByLabel('MySQL connection lines, read-only')).toContainText(

@@ -45,6 +45,7 @@ use ck_core::service::restart::{self, Around, Live, NginxCheck};
 use ck_core::service::{ServiceId, ServiceState, desired, fleet};
 use ck_core::site::Rewrite;
 use ck_core::upgrade::Upgrade;
+use ck_core::version::{self, PatchVersion};
 use ck_core::{Error, ErrorBody, ErrorCode, client, install::InstallOutcome, layout, supervisor};
 use ck_net::HttpTransport;
 use serde::Serialize;
@@ -54,8 +55,9 @@ use tauri_plugin_opener::OpenerExt;
 /// The engine's one gate: every command that starts, stops or
 /// restarts the engine or changes what it runs holds it, so two of them
 /// never interleave — the boot, Start all and Stop all, a service's start
-/// and stop, Apply & restart, the runtime actions, the site setup and the
-/// hosts and trust repairs (each a prompt that must not overlap another).
+/// and stop, Apply & restart, the runtime actions, a site's changes and
+/// removal, the site setup and the hosts and trust repairs (each a prompt
+/// that must not overlap another).
 /// `status` never takes it, so the window keeps polling during a download.
 struct Engine {
     gate: Arc<tauri::async_runtime::Mutex<()>>,
@@ -524,11 +526,12 @@ fn runtime_installed() -> Result<Vec<InstalledInfo>, ErrorBody> {
 
 /// Installs a version from the signed catalog (`ck install`): the compiled
 /// trust and catalog URL only, exactly like the CLI. With no version, Nginx,
-/// MySQL, Valkey, Mailpit, phpMyAdmin and Composer get the newest the
-/// catalog offers; PHP needs one. A second version of a service, or a
-/// second patch of a PHP line, is refused ("update it instead"). An install
-/// that fills an empty slot stops the engine, installs and puts the engine
-/// back; anything else (Composer included) leaves it alone.
+/// MySQL, PostgreSQL, Valkey, Mailpit, phpMyAdmin and Composer get the newest
+/// the catalog offers; PHP and Node need one. A second version of a service, or a
+/// second patch of a PHP line or a Node major, is refused ("update it
+/// instead"). An install that fills an empty slot stops the engine, installs
+/// and puts the engine back; anything else (Composer and Node included)
+/// leaves it alone.
 #[tauri::command]
 async fn runtime_install(
     engine: tauri::State<'_, Engine>,
@@ -569,9 +572,10 @@ async fn runtime_install(
 /// kept only when its service reaches Running on it — then the old version
 /// is removed. Otherwise the old version comes back and the error says why.
 ///
-/// A tool (Composer) is brought to the newest catalog version instead
-/// (`RuntimeService::update_tool`), with the engine left alone; the
-/// version reported is the one installed.
+/// A tool is brought to the newest catalog version instead, with the engine
+/// left alone: Composer to the newest there is
+/// (`RuntimeService::update_tool`), Node to the newest of the major that
+/// `version` names (`update_line`). The version reported is the one in use.
 #[tauri::command]
 async fn runtime_update(
     engine: tauri::State<'_, Engine>,
@@ -582,11 +586,15 @@ async fn runtime_update(
     let paths = current_paths()?;
     if ck_core::runtime::is_tool(&name) {
         let task_name = name.clone();
+        let line = tool_line(&name, &version).map_err(|error| body(&error))?;
         let newest = run_engine(move || async move {
             let trust = Trust::release()?;
             let transport = HttpTransport::new(&TransportPolicy::current(paths.profile));
             let service = RuntimeService::new(&paths, &trust, &transport, catalog_url()?)?;
-            let (newest, _removed) = service.update_tool(&task_name, SystemTime::now)?;
+            let (newest, _removed) = match line {
+                Some(line) => service.update_line(&task_name, &line, SystemTime::now)?,
+                None => service.update_tool(&task_name, SystemTime::now)?,
+            };
             Ok(newest.to_string())
         })
         .await?;
@@ -600,8 +608,8 @@ async fn runtime_update(
     let kept = run_engine(move || async move {
         if !runtime::has_version_slots(&task_name) {
             return Err(Error::Internal(
-                "updates are available only for PHP, Nginx, MySQL, Valkey, Mailpit, phpMyAdmin \
-                 and Composer on Linux and macOS"
+                "updates are available only for PHP, Node, Nginx, MySQL, PostgreSQL, Valkey, \
+                 Mailpit, phpMyAdmin and Composer on Linux and macOS"
                     .to_owned(),
             ));
         }
@@ -629,6 +637,21 @@ async fn runtime_update(
             "current"
         },
     })
+}
+
+/// The line an update of the tool `name` stays within: the major of `version`
+/// for Node, none for Composer, which moves to the newest there is.
+fn tool_line(name: &str, version: &str) -> Result<Option<String>, Error> {
+    if !version::major_lined(name) {
+        return Ok(None);
+    }
+    let parsed = PatchVersion::parse_runtime(name, version).ok_or_else(|| {
+        Error::Internal(format!(
+            "{} is not a {name} version",
+            ck_core::error::escape_untrusted(version)
+        ))
+    })?;
+    Ok(Some(version::line_of(name, &parsed)))
 }
 
 /// Removes an installed version offline (`ck uninstall`), with the engine
@@ -927,6 +950,8 @@ struct SiteInfo {
     folder_reason: Option<ck_core::site::FolderProblem>,
     php_line: String,
     php_installed: bool,
+    /// The Node major the terminal commands use in the site's folder.
+    node: Option<String>,
     rewrite: RewriteInfo,
     https: bool,
     /// The site certificate's expiry as Unix seconds; `None` with HTTPS
@@ -955,6 +980,7 @@ fn site_info(paths: &Paths, site: &ck_core::site::Site) -> SiteInfo {
         folder_reason,
         php_line: site.php_line.clone(),
         php_installed: ck_core::site::line_installed(paths, &site.php_line),
+        node: site.node.clone(),
         rewrite: RewriteInfo {
             preset: site.rewrite.preset_id(),
             rules: site.rewrite.rules().to_owned(),
@@ -1051,6 +1077,7 @@ fn site_add(
             rewrite: new_site_rewrite(&rewrite)?,
             web_dir: web_dir.unwrap_or_default(),
             https: https.unwrap_or(true),
+            node: None,
         },
     )
     .map_err(|error| body(&error))?;
@@ -1099,6 +1126,7 @@ fn site_scaffold(
             rewrite: new_site_rewrite(&rewrite)?,
             web_dir: web_dir.unwrap_or_default(),
             https: https.unwrap_or(true),
+            node: None,
         },
     )
     .map_err(|error| body(&error))?;
@@ -1249,30 +1277,87 @@ async fn app_quit(
     Ok(())
 }
 
+/// Runs a write of the site list under the engine gate, so no engine action
+/// reads the list while it changes.
+async fn site_write<T: Send + 'static>(
+    engine: &Engine,
+    write: impl FnOnce() -> Result<T, Error> + Send + 'static,
+) -> Result<T, ErrorBody> {
+    let _gate = engine.gate.lock().await;
+    run_blocking(write).await
+}
+
 /// Changes a site's PHP line (`ck site line`).
 #[tauri::command]
-fn site_line(slug: String, line: String) -> Result<SiteInfo, ErrorBody> {
-    let paths = current_paths()?;
-    let site = ck_core::site::set_line(&paths, &slug, &line).map_err(|error| body(&error))?;
-    Ok(site_info(&paths, &site))
+async fn site_line(
+    engine: tauri::State<'_, Engine>,
+    slug: String,
+    line: String,
+) -> Result<SiteInfo, ErrorBody> {
+    site_write(&engine, move || {
+        let paths = Paths::current()?;
+        let site = ck_core::site::set_line(&paths, &slug, &line)?;
+        Ok(site_info(&paths, &site))
+    })
+    .await
 }
 
 /// Changes a site's directory and running directory (`ck site dir`).
 #[tauri::command]
-fn site_set_dirs(slug: String, root: String, web_dir: String) -> Result<SiteInfo, ErrorBody> {
-    let paths = current_paths()?;
-    let site = ck_core::site::set_dirs(&paths, &slug, root.into(), Some(web_dir))
-        .map_err(|error| body(&error))?;
-    Ok(site_info(&paths, &site))
+async fn site_set_dirs(
+    engine: tauri::State<'_, Engine>,
+    slug: String,
+    root: String,
+    web_dir: String,
+) -> Result<SiteInfo, ErrorBody> {
+    site_write(&engine, move || {
+        let paths = Paths::current()?;
+        let site = ck_core::site::set_dirs(&paths, &slug, root.into(), Some(web_dir))?;
+        Ok(site_info(&paths, &site))
+    })
+    .await
 }
 
 /// Turns a site's HTTPS on or off (`ck site https`); served at the next
 /// engine start. Off never removes the CA.
 #[tauri::command]
-fn site_set_https(slug: String, https: bool) -> Result<SiteInfo, ErrorBody> {
-    let paths = current_paths()?;
-    let site = ck_core::site::set_https(&paths, &slug, https).map_err(|error| body(&error))?;
-    Ok(site_info(&paths, &site))
+async fn site_set_https(
+    engine: tauri::State<'_, Engine>,
+    slug: String,
+    https: bool,
+) -> Result<SiteInfo, ErrorBody> {
+    site_write(&engine, move || {
+        let paths = Paths::current()?;
+        let site = ck_core::site::set_https(&paths, &slug, https)?;
+        Ok(site_info(&paths, &site))
+    })
+    .await
+}
+
+/// Sets or clears a site's Node major (`ck site node`). It only steers the
+/// terminal commands in the site's folder, so nothing restarts.
+#[tauri::command]
+async fn site_set_node(
+    engine: tauri::State<'_, Engine>,
+    slug: String,
+    node: Option<String>,
+) -> Result<SiteInfo, ErrorBody> {
+    site_write(&engine, move || {
+        let paths = Paths::current()?;
+        let site = ck_core::site::set_node(&paths, &slug, node.as_deref())?;
+        Ok(site_info(&paths, &site))
+    })
+    .await
+}
+
+/// The other Node version managers in the home folder, for the window's note,
+/// by their folders' existence only. None where there are no terminal commands.
+#[tauri::command]
+fn node_managers() -> Result<Vec<ck_core::launchers::NodeManager>, ErrorBody> {
+    if !cfg!(target_os = "linux") {
+        return Ok(Vec::new());
+    }
+    Ok(ck_core::launchers::node_managers(&current_paths()?))
 }
 
 /// The URL rewrite presets and their rules, which only the core holds.
@@ -1347,10 +1432,15 @@ async fn site_detect(root: String) -> Result<ck_core::site::Detect, ErrorBody> {
 
 /// Removes a site from the list (`ck site remove`).
 #[tauri::command]
-fn site_remove(slug: String) -> Result<SyncInfo, ErrorBody> {
-    let paths = current_paths()?;
-    ck_core::site::remove(&paths, &slug).map_err(|error| body(&error))?;
-    Ok(SyncInfo { status: "removed" })
+async fn site_remove(
+    engine: tauri::State<'_, Engine>,
+    slug: String,
+) -> Result<SyncInfo, ErrorBody> {
+    site_write(&engine, move || {
+        ck_core::site::remove(&Paths::current()?, &slug)?;
+        Ok(SyncInfo { status: "removed" })
+    })
+    .await
 }
 
 /// What the site setup did: each of `current` (already in place) or
@@ -2021,6 +2111,8 @@ pub fn run() -> tauri::Result<()> {
             site_line,
             site_set_dirs,
             site_set_https,
+            site_set_node,
+            node_managers,
             site_rewrite_presets,
             site_set_rewrite,
             site_detect,
@@ -2178,6 +2270,19 @@ mod tests {
             Some(PathBuf::from("/c"))
         );
         assert_eq!(trust_apply_arg(args(&["--ca", "c"])), None);
+    }
+
+    /// A site write holds the engine gate for as long as it runs.
+    #[test]
+    fn a_site_write_holds_the_engine_gate() {
+        let engine = Engine::new();
+        let gate = Arc::clone(&engine.gate);
+        tauri::async_runtime::block_on(site_write(&engine, move || {
+            assert!(gate.try_lock().is_err());
+            Ok(())
+        }))
+        .unwrap();
+        assert!(engine.gate.try_lock().is_ok());
     }
 
     /// Open inbox goes only to Mailpit's web UI on loopback (D20).

@@ -345,6 +345,7 @@ fn site_body(paths: &Paths, site: &ck_core::site::Site) -> output::SiteBody {
         web_dir: site.web_dir.clone(),
         php_line: site.php_line.clone(),
         php_installed: ck_core::site::line_installed(paths, &site.php_line),
+        node: site.node.clone(),
         rewrite: site.rewrite.preset_id(),
         https: site.https,
         folder_problem: site.folder_problem(paths).map(str::to_owned),
@@ -384,14 +385,19 @@ pub fn site_list(paths: Paths, json: bool) -> Result<()> {
                 preset => format!("  rewrite {}", preset.replace('_', "-")),
             };
             let https = if site.https { "" } else { "  http only" };
+            let node = site
+                .node
+                .as_ref()
+                .map(|major| format!("  node {major}"))
+                .unwrap_or_default();
             let problem = site
                 .folder_problem
                 .as_ref()
                 .map(|reason| format!("  not served (503): {reason}"))
                 .unwrap_or_default();
             format!(
-                "{}  {}  {}{}{}{}{}",
-                site.domain, line, site.root, web_dir, rewrite, https, problem
+                "{}  {}{}  {}{}{}{}{}",
+                site.domain, line, node, site.root, web_dir, rewrite, https, problem
             )
         })
         .collect();
@@ -431,6 +437,7 @@ pub fn site_add(paths: Paths, new: NewSite<'_>, json: bool) -> Result<()> {
             rewrite: ck_core::site::Rewrite::from_preset(new.rewrite, None)?,
             web_dir: new.web_dir,
             https: new.https,
+            node: None,
         },
     )?;
     if json {
@@ -519,6 +526,20 @@ pub fn site_line(paths: Paths, slug: &str, line: &str, json: bool) -> Result<()>
         site.domain(),
         site.php_line
     ))
+}
+
+/// `ck site node`: the Node major of the terminal commands in a site's
+/// folder, or none. They read it right away.
+pub fn site_node(paths: Paths, slug: &str, major: Option<&str>, json: bool) -> Result<()> {
+    let site = ck_core::site::set_node(&paths, slug, major)?;
+    if json {
+        return output::print_ok(site_body(&paths, &site));
+    }
+    let now = match &site.node {
+        Some(major) => format!("now uses Node {major} in its folder"),
+        None => "has no Node version of its own now".to_owned(),
+    };
+    output::print_line(&format!("{} {now}", site.domain()))
 }
 
 /// `ck site remove`: take a site out of the list; its config and hosts
@@ -668,8 +689,8 @@ pub fn trust_remove(paths: Paths, json: bool) -> Result<()> {
 }
 
 /// `ck install`: the compiled trust and catalog URL only. With no version,
-/// Nginx, MySQL, Valkey, Mailpit, phpMyAdmin and Composer install the newest
-/// the catalog offers this computer; PHP and the rest are refused in
+/// Nginx, MySQL, PostgreSQL, Valkey, Mailpit, phpMyAdmin and Composer install
+/// the newest the catalog offers this computer; PHP and the rest are refused in
 /// `ck_core::runtime`, which names the fix.
 /// An install that fills an empty slot runs with the engine stopped and
 /// puts it back; a version already present, a refused second one or a
@@ -712,7 +733,8 @@ pub async fn install(
 ///
 /// A tool takes no version: the newest the catalog offers is installed and
 /// the older ones are removed (`RuntimeService::update_tool`), with the
-/// engine left alone.
+/// engine left alone. A tool with lines (Node) takes the major and moves to
+/// the newest patch of that major only.
 #[cfg(feature = "net")]
 pub async fn update(
     paths: &Paths,
@@ -722,6 +744,16 @@ pub async fn update(
     json: bool,
 ) -> Result<()> {
     let tool = ck_core::runtime::is_tool(name);
+    if tool && ck_core::version::major_lined(name) {
+        let major = version.ok_or_else(|| {
+            ck_core::Error::Internal(format!("name the major, as in `ck update {name} <major>`"))
+        })?;
+        let trust = Trust::release()?;
+        let url = compiled_catalog_url()?;
+        let service = RuntimeService::new(paths, &trust, transport, url)?;
+        let (newest, _removed) = service.update_line(name, major, SystemTime::now)?;
+        return print_runtime_change(name, newest.as_str(), "selected", json);
+    }
     let version = match (tool, version) {
         (true, None) => None,
         (true, Some(_)) => {
@@ -737,8 +769,8 @@ pub async fn update(
         }
         (false, Some(_)) if !runtime::has_version_slots(name) => {
             return Err(ck_core::Error::Internal(
-                "updates are available only for PHP, Nginx, MySQL, Valkey, Mailpit, phpMyAdmin \
-                 and Composer on Linux and macOS"
+                "updates are available only for PHP, Node, Nginx, MySQL, PostgreSQL, Valkey, \
+                 Mailpit, phpMyAdmin and Composer on Linux and macOS"
                     .to_owned(),
             ));
         }

@@ -232,6 +232,14 @@ ck_php_ext_flag() {
       [ -n "$shared" ] || ck_die "php: $name is built shared only"
       echo "--with-$opt=shared,mysqlnd"
       ;;
+    pgsql | pdo_pgsql)
+      # The stack's prefix, so configure runs the stack's pg_config (from
+      # libpq.sh) and never searches /usr/bin for the runner's.
+      [ -n "$shared" ] || ck_die "php: $name is built shared only"
+      [ -x "${CK_DEPS_PREFIX:-}/bin/pg_config" ] ||
+        ck_die "php: no pg_config in the stack (${CK_DEPS_PREFIX:-unset}); run build.sh deps first"
+      echo "--with-$opt=shared,$CK_DEPS_PREFIX"
+      ;;
     curl | openssl | pdo_sqlite | sodium | sqlite3 | zlib)
       echo "--with-$opt${shared:+=shared}"
       ;;

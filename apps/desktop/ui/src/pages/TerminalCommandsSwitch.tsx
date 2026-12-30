@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import type { Bridge, TerminalCommandsStatus } from '../bridge';
+import type { Bridge, NodeManager, TerminalCommandsStatus } from '../bridge';
 import { ErrorBanner, Switch, useToast } from '../components';
 import { mapError, type MappedError } from '../state/errorMap';
 import { terminalCommandsView } from '../state/terminalCommandsView';
@@ -10,12 +10,19 @@ export function TerminalCommandsSwitch({ bridge }: { bridge: Bridge }) {
   const [status, setStatus] = useState<TerminalCommandsStatus | null>(null);
   const [error, setError] = useState<MappedError | null>(null);
   const [busy, setBusy] = useState(false);
+  const [managers, setManagers] = useState<NodeManager[]>([]);
 
   const read = useCallback(() => bridge.terminalCommandsStatus().then(setStatus), [bridge]);
 
   useEffect(() => {
     read().catch((reason: unknown) => setError(mapError(reason)));
   }, [read]);
+
+  useEffect(() => {
+    bridge
+      .nodeManagers()
+      .then(setManagers, (reason: unknown) => console.error('node_managers failed', reason));
+  }, [bridge]);
 
   const change = (on: boolean) => {
     setBusy(true);
@@ -30,14 +37,14 @@ export function TerminalCommandsSwitch({ bridge }: { bridge: Bridge }) {
       .finally(() => setBusy(false));
   };
 
-  const view = status ? terminalCommandsView(status) : null;
+  const view = status ? terminalCommandsView(status, managers) : null;
 
   return (
     <div>
       {error && <ErrorBanner error={error} onDismiss={() => setError(null)} />}
       <Switch
         label="Terminal commands"
-        description="php, composer, mysql and the other tools work by name in any terminal, on each site's PHP version."
+        description="php, composer, node, npm, mysql, psql and the other tools work by name in any terminal, on each site's PHP and Node versions."
         checked={view?.on ?? false}
         disabled={!view || busy}
         onChange={change}

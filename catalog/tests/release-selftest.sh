@@ -54,6 +54,9 @@ VALKEY_TAG='valkey-9.2.3-ck1'
 MAILPIT_TAG='mailpit-1.35.2-ck1'
 COMPOSER_TAG='composer-2.11.5-ck1'
 PHPMYADMIN_TAG='phpmyadmin-5.2.4-ck1'
+NODE16_TAG='node-16.20.3-20261231-01'
+NODE22_TAG='node-22.24.1-20261231-01'
+POSTGRESQL_TAG='postgresql-18.8-20261231-01'
 HEAD_C=3333333333333333333333333333333333333333
 FAKE_APP_VERSION='0.3.0'
 APP_DEB="ck-dev_${FAKE_APP_VERSION}_amd64.deb"
@@ -65,7 +68,7 @@ FAKE_REPO=$repo
 FORBIDDEN_LOG="$work/forbidden.log"
 : >"$FORBIDDEN_LOG"
 export FAKE FAKE_REPO FORBIDDEN_LOG PHP_TAG NGINX_TAG MYSQL_TAG VALKEY_TAG MAILPIT_TAG COMPOSER_TAG PHPMYADMIN_TAG \
-  FAKE_APP_VERSION APP_TITLE
+  NODE16_TAG NODE22_TAG POSTGRESQL_TAG FAKE_APP_VERSION APP_TITLE
 
 ok_count=0
 fail_count=0
@@ -272,6 +275,8 @@ title_of() {
     mysql-publish.yml) echo 'MySQL publish' ;;
     valkey-build.yml) echo 'Valkey build' ;;
     valkey-publish.yml) echo 'Valkey publish' ;;
+    postgresql-build.yml) echo 'PostgreSQL build' ;;
+    postgresql-publish.yml) echo 'PostgreSQL publish' ;;
     repack-build.yml) echo 'Repack build' ;;
     repack-publish.yml) echo 'Repack publish' ;;
     catalog-check.yml) echo 'Catalog check' ;;
@@ -290,6 +295,8 @@ release_title() { # <tag>
     mailpit) echo Mailpit ;;
     composer) echo Composer ;;
     phpmyadmin) echo phpMyAdmin ;;
+    node) echo Node.js ;;
+    postgresql) echo PostgreSQL ;;
     *) fail "no release title for $1" ;;
   esac
 }
@@ -305,6 +312,14 @@ php_version() { # <line>
   fail "no PHP version for line $1"
 }
 
+node_version() { # <major>
+  case $1 in
+    16) printf '%s\n' "${NODE16_TAG#node-}" ;;
+    22) printf '%s\n' "${NODE22_TAG#node-}" ;;
+    *) fail "no Node version for major ${1:-none}" ;;
+  esac
+}
+
 # The platforms a tag's release holds: $FAKE/platforms/<tag> when the test
 # wrote one (the old two-archive tags), else Linux for the Linux-only
 # runtimes, else the new builds' set. Kept in step with tag_platforms in the
@@ -312,7 +327,7 @@ php_version() { # <line>
 tag_platforms() { # <tag>
   if [[ -f $FAKE/platforms/$1 ]]; then
     cat "$FAKE/platforms/$1"
-  elif [[ $1 =~ ^(mysql|valkey|mailpit|composer|phpmyadmin)- ]]; then
+  elif [[ $1 =~ ^(mysql|valkey|mailpit|composer|phpmyadmin|node|postgresql)- ]]; then
     echo linux-x86_64
   else
     echo "${FAKE_NEW_PLATFORMS:-linux-x86_64}"
@@ -605,12 +620,16 @@ case $1 in
       nginx-build.yml) tag=$NGINX_TAG ;;
       mysql-build.yml) tag=$MYSQL_TAG ;;
       valkey-build.yml) tag=$VALKEY_TAG ;;
+      postgresql-build.yml) tag=$POSTGRESQL_TAG ;;
       repack-build.yml)
         name=$(fval name "$@") || fail 'repack-build.yml dispatched without a name'
+        line=$(fval line "$@" || true)
+        [[ $name == node || -z $line ]] || fail "repack-build.yml dispatched $name with a line"
         case $name in
           mailpit) tag=$MAILPIT_TAG ;;
           composer) tag=$COMPOSER_TAG ;;
           phpmyadmin) tag=$PHPMYADMIN_TAG ;;
+          node) tag="node-$(node_version "$line")" ;;
           *) fail "repack-build.yml has no name $name" ;;
         esac
         ;;
@@ -621,12 +640,21 @@ case $1 in
         if [[ $wf == repack-publish.yml ]]; then
           name=$(fval name "$@") || fail 'repack-publish.yml dispatched without a name'
           [[ $name == "${tag%%-*}" ]] || fail "repack-publish.yml dispatched for $name, but build run $build made $tag"
+          line=$(fval line "$@" || true)
+          if [[ $name == node ]]; then
+            major=${tag#node-}
+            [[ $line == "${major%%.*}" ]] || fail "repack-publish.yml dispatched for node ${line:-with no line}, but build run $build made $tag"
+          else
+            [[ -z $line ]] || fail "repack-publish.yml dispatched $name with a line"
+          fi
         elif fval name "$@" >/dev/null; then
           fail "$wf takes no name"
         fi
         ;;
     esac
-    if [[ $wf == repack-* ]]; then
+    if [[ $wf == repack-* ]] && line=$(fval line "$@"); then
+      title="$(title_of "$wf") $(fval name "$@") $line $request"
+    elif [[ $wf == repack-* ]]; then
       title="$(title_of "$wf") $(fval name "$@") $request"
     else
       title="$(title_of "$wf") $request"
@@ -746,6 +774,7 @@ case $1 in
           nginx-build.yml) want='nginx-release-set-1' ;;
           mysql-build.yml) want='mysql-release-set-1' ;;
           valkey-build.yml) want='valkey-release-set-1' ;;
+          postgresql-build.yml) want='postgresql-release-set-1' ;;
           repack-build.yml) want="$(jq -r '.tag | split("-")[0]' <<<"$run")-release-set-1" ;;
           desktop-build.yml) want='ck-dev-linux-deb' ;;
           *) fail "run $id has no release set" ;;
@@ -1295,7 +1324,7 @@ STUB
 tag_platforms() { # <tag>
   if [[ -f $FAKE/platforms/$1 ]]; then
     cat "$FAKE/platforms/$1"
-  elif [[ $1 =~ ^(mysql|valkey|mailpit|composer|phpmyadmin)- ]]; then
+  elif [[ $1 =~ ^(mysql|valkey|mailpit|composer|phpmyadmin|node|postgresql)- ]]; then
     echo linux-x86_64
   else
     echo "${FAKE_NEW_PLATFORMS:-linux-x86_64}"
@@ -1427,7 +1456,7 @@ reset() {
     "$FAKE/tree/crates/ck-core/src/catalog" \
     "$repo/catalog/notes" \
     "$repo/build/php" "$repo/build/nginx" "$repo/build/mysql" "$repo/build/valkey" "$repo/build/mailpit" \
-    "$repo/build/composer" "$repo/build/phpmyadmin" \
+    "$repo/build/composer" "$repo/build/phpmyadmin" "$repo/build/node/lines" "$repo/build/postgresql" \
     "$repo/target/debug" "$repo/crates/ck-core/src/catalog"
   cp "$REPO_ROOT/release.sh" "$repo/release.sh"
   # The tracked placeholder, committed as it is in the repository.
@@ -1450,7 +1479,7 @@ reset() {
   cp "$REPO_ROOT/catalog/php-lines.json" "$REPO_ROOT/catalog/sources.lock.json" "$repo/catalog/"
   cp "$REPO_ROOT/catalog/notes/README.md" "$repo/catalog/notes/"
   for tag in "$PHP_TAG" "$PHP84_TAG" "$PHP82_TAG" "$NGINX_TAG" "$MYSQL_TAG" "$VALKEY_TAG" "$MAILPIT_TAG" "$COMPOSER_TAG" \
-    "$PHPMYADMIN_TAG"; do
+    "$PHPMYADMIN_TAG" "$NODE16_TAG" "$NODE22_TAG" "$POSTGRESQL_TAG"; do
     printf 'Test notes for %s.\n' "$tag" >"$repo/catalog/notes/$tag.txt"
   done
   printf '%s\n' "${NGINX_TAG#nginx-}" >"$repo/build/nginx/version"
@@ -1459,6 +1488,9 @@ reset() {
   printf '%s\n' "${MAILPIT_TAG#mailpit-}" >"$repo/build/mailpit/version"
   printf '%s\n' "${COMPOSER_TAG#composer-}" >"$repo/build/composer/version"
   printf '%s\n' "${PHPMYADMIN_TAG#phpmyadmin-}" >"$repo/build/phpmyadmin/version"
+  printf '%s\n' "${NODE16_TAG#node-}" >"$repo/build/node/lines/16"
+  printf '%s\n' "${NODE22_TAG#node-}" >"$repo/build/node/lines/22"
+  printf '%s\n' "${POSTGRESQL_TAG#postgresql-}" >"$repo/build/postgresql/version"
   write_ck_stub
   : >"$FAKE/gh.log"
   : >"$FAKE/ck.log"
@@ -1823,12 +1855,109 @@ for name in composer phpmyadmin; do
     "the attestation of $repack_tag-linux-x86_64.tar.gz does not verify against repack-publish.yml" re-sign
 done
 
+# --- PostgreSQL: its own build and publish pair, Linux only, a two-number
+# version.
+reset
+plant_key
+must_pass "postgresql runs to the checked catalog" postgresql
+nonce=$(jstate postgresql .build_nonce)
+assert_contains "the postgresql build carries only the request" "$(gh_log)" \
+  "workflow run postgresql-build.yml -R ckm-php/ckm-dev --ref main -f request=$nonce"
+build_run=$(jstate postgresql .build_run_id)
+assert_contains "postgresql's candidate is named by run attempt" "$(gh_log)" \
+  "run download $build_run -n postgresql-release-set-1"
+assert_contains "the postgresql publish gets that build and commit" "$(gh_log)" \
+  "workflow run postgresql-publish.yml -R ckm-php/ckm-dev --ref main -f run_id=$build_run -f commit=$HEAD_A -f request="
+assert_contains "the new postgresql attests against postgresql-publish" "$(gh_log)" \
+  "attest $POSTGRESQL_TAG-linux-x86_64.tar.gz ckm-php/ckm-dev/.github/workflows/postgresql-publish.yml refs/heads/main"
+assert_equals "the postgresql payload holds the whole set, Linux only for the new one" \
+  "$(payload_runtimes) $(jq -r '.runtimes[] | select(.name == "postgresql") | [.artifacts[] | "\(.os)-\(.arch)"] | join(" ")' \
+    "$repo/catalog/payload-v1.json")" "nginx-1.30.8-ck1,php-8.5.13-ck1,$POSTGRESQL_TAG linux-x86_64"
+assert_contains "the postgresql commit hint" "$OUT" "catalog sequence 3 (postgresql ${POSTGRESQL_TAG#postgresql-})"
+publish_payload
+move_main "$HEAD_B"
+must_refuse "the last postgresql needs --last" 'is the last postgresql version' \
+  withdraw postgresql "${POSTGRESQL_TAG#postgresql-}"
+must_refuse "a postgresql version of three numbers is refused" 'not a postgresql release version: 18.8.1-20261231-01' \
+  withdraw postgresql 18.8.1-20261231-01
+must_pass "with --last it goes" withdraw postgresql "${POSTGRESQL_TAG#postgresql-}" --last
+assert_equals "the set holds no postgresql" "$(payload_runtimes)" 'nginx-1.30.8-ck1,php-8.5.13-ck1'
+publish_payload
+move_main "$HEAD_C"
+must_pass "restore brings it back from its release" restore postgresql "${POSTGRESQL_TAG#postgresql-}"
+assert_contains "the restored postgresql attests against postgresql-publish" "$(gh_log)" \
+  "attest $POSTGRESQL_TAG-linux-x86_64.tar.gz ckm-php/ckm-dev/.github/workflows/postgresql-publish.yml"
+assert_equals "it is back" "$(payload_runtimes)" "nginx-1.30.8-ck1,php-8.5.13-ck1,$POSTGRESQL_TAG"
+
+# --- Node: one job per major through the repack pair, with the name and the
+# major on both dispatches; each major is a line of its own.
+reset
+plant_key
+must_pass "node 16 runs to the checked catalog" node 16
+nonce=$(jstate node-16 .build_nonce)
+assert_contains "the repack build names node and its major" "$(gh_log)" \
+  "workflow run repack-build.yml -R ckm-php/ckm-dev --ref main -f name=node -f line=16 -f request=$nonce"
+assert_contains "the run title carries the major" \
+  "$(jq -r '.[] | select(.workflow == "repack-build.yml") | .displayTitle' "$FAKE/runs.json")" "Repack build node 16 $nonce"
+build_run=$(jstate node-16 .build_run_id)
+assert_contains "node's candidate is named by its name and run attempt" "$(gh_log)" \
+  "run download $build_run -n node-release-set-1"
+assert_contains "the repack publish names node, its major and that build" "$(gh_log)" \
+  "workflow run repack-publish.yml -R ckm-php/ckm-dev --ref main -f name=node -f line=16 -f run_id=$build_run -f commit=$HEAD_A -f request="
+assert_contains "the new node attests against repack-publish" "$(gh_log)" \
+  "attest $NODE16_TAG-linux-x86_64.tar.gz ckm-php/ckm-dev/.github/workflows/repack-publish.yml refs/heads/main"
+assert_equals "the node payload holds the whole set" "$(payload_runtimes)" \
+  "nginx-1.30.8-ck1,$NODE16_TAG,php-8.5.13-ck1"
+assert_contains "the version is checked against the served catalog" "$(ck_log)" "version check node ${NODE16_TAG#node-} --catalog"
+assert_contains "the node commit hint" "$OUT" "catalog sequence 3 (node ${NODE16_TAG#node-})"
+assert_equals "the job is node-16 at its line" "$(jstate node-16 .kind) $(jstate node-16 .line) $(jstate node-16 .phase)" 'node 16 done'
+must_pass "status names the major's command" status
+assert_contains "status resumes the major" "$OUT" 'node-16: done (./release.sh node 16,'
+reset
+must_refuse "a major we do not build is refused before any dispatch" \
+  'Node 18 is not a major we build: no build/node/lines/18' node 18
+must_refuse "a major that is not a number is refused" 'not a Node major: ../16' node ../16
+must_refuse "node needs its major" 'usage: ./release.sh node <major>' node --build-only
+printf '%s\n' "${NODE22_TAG#node-}" >"$repo/build/node/lines/16"
+must_refuse "a lines file of another major is refused" \
+  "build/node/lines/16 holds Node ${NODE22_TAG#node-}, not a 16.x version" node 16
+assert_absent "none dispatched anything" "$(gh_log)" 'workflow run'
+
+# Several majors and PostgreSQL in one command; a withdraw counts each major
+# on its own.
+reset
+plant_key
+must_pass "node 16, node 22 and postgresql in one command" node 16 node 22 postgresql
+assert_contains "it ends with the summary" "$OUT" 'BATCH DONE: node 16 node 22 postgresql'
+assert_equals "one build each, each with its major" \
+  "$(log_count 'repack-build.yml -R ckm-php/ckm-dev --ref main -f name=node -f line=16') $(log_count 'repack-build.yml -R ckm-php/ckm-dev --ref main -f name=node -f line=22') $(log_count 'workflow run postgresql-build.yml')" \
+  '1 1 1'
+assert_equals "three catalog commits in turn" \
+  "$(grep '^commit ' "$FAKE/git.log" | sed -E 's/.*catalog sequence ([0-9]+) \(([a-z]+) .*/\1 \2/' | paste -sd ,)" \
+  '3 node,4 node,5 postgresql'
+assert_equals "main's catalog holds all three" "$(payload_runtimes)" \
+  "nginx-1.30.8-ck1,$NODE16_TAG,$NODE22_TAG,php-8.5.13-ck1,$POSTGRESQL_TAG"
+assert_equals "every job is done" "$(jstate node-16 .phase) $(jstate node-22 .phase) $(jstate postgresql .phase)" 'done done done'
+must_pass "the same command again" node 16 node 22 postgresql
+assert_contains "skips the released majors" "$OUT" "$NODE22_TAG is already released"
+must_refuse "node needs its major in a several-job command" 'node takes its major' node 16 node postgresql
+must_refuse "a major named twice is refused" 'job node-16 is named twice' node 16 valkey node 16
+publish_payload
+move_main "$HEAD_B"
+must_refuse "the last Node 16 needs --last while Node 22 stays" 'is the last Node 16 version' \
+  withdraw node "${NODE16_TAG#node-}"
+assert_contains "the hint names the --last command" "$OUT" "./release.sh withdraw node ${NODE16_TAG#node-} --last"
+must_pass "with --last Node 16 goes" withdraw node "${NODE16_TAG#node-}" --last
+assert_equals "Node 22 stays" "$(payload_runtimes)" "nginx-1.30.8-ck1,$NODE22_TAG,php-8.5.13-ck1,$POSTGRESQL_TAG"
+
 reset
 set_active '["linux","macos"]'
 must_pass "with macOS active, mailpit still builds Linux only" mailpit --build-only
 must_pass "and valkey too" valkey --build-only
 must_pass "and composer too" composer --build-only
 must_pass "and phpmyadmin too" phpmyadmin --build-only
+must_pass "and a Node major too" node 22 --build-only
+must_pass "and postgresql too" postgresql --build-only
 
 # --- The platform switch (D37). A new release holds exactly the active
 # platforms; a release already in the catalog keeps the archives it was
@@ -2837,7 +2966,7 @@ reset
 must_refuse "the last PHP of a line needs --last" 'is the last PHP 8.5 version' withdraw php 8.5.13-ck1
 must_refuse "a version that is not listed" 'is not in the published catalog' withdraw php 8.5.99-ck1
 must_refuse "a malformed version" 'not a php release version: 8.5' withdraw php 8.5
-must_refuse "an unknown name" 'not a runtime name: node' withdraw node 1.0.0-ck1
+must_refuse "an unknown name" 'not a runtime name: go' withdraw go 1.0.0-ck1
 must_refuse "--last is for withdraw" '--last is for withdraw' restore php 8.5.13-ck1 --last
 must_refuse "restoring a listed version" 'is in the published catalog already' restore php 8.5.13-ck1
 must_refuse "restoring a version with no release" 'has no published release' restore php 8.5.99-ck1

@@ -510,6 +510,7 @@ mod tests {
             rewrite: ck_core::site::Rewrite::FrontController,
             web_dir: String::new(),
             https: true,
+            node: None,
         }
     }
 

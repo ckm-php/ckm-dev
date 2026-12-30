@@ -208,6 +208,10 @@ pub struct SiteBody {
     pub web_dir: String,
     pub php_line: String,
     pub php_installed: bool,
+    /// The Node major the terminal commands use in its folder; absent when
+    /// none is set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
     /// The URL rewrite preset's id, `custom` for the user's own rules.
     pub rewrite: &'static str,
     /// Whether the site answers over HTTPS too.

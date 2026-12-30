@@ -10,7 +10,8 @@
 # stamp <prefix>/.stamps/<name>-<version> last. With the stamp present it
 # does nothing, so a restored prefix is reused. Shared libraries for what
 # PHP links; static build tools; no docs, man pages, static archives of the
-# libraries or libtool .la files.
+# libraries or libtool .la files. libpq.sh builds the postgresql pin, so its
+# <name> in the stamp is postgresql.
 #
 # Recipes run every configure, make and install step through ck_dep_run,
 # which dies on failure. Call ck_deps_build and the recipes as plain
@@ -115,18 +116,23 @@ ck_dep_finish() {
 . "$CK_REPO_ROOT/build/php/deps/icu.sh"
 # shellcheck source=curl.sh
 . "$CK_REPO_ROOT/build/php/deps/curl.sh"
+# shellcheck source=libpq.sh
+. "$CK_REPO_ROOT/build/php/deps/libpq.sh"
+
+# ck_stack_builds <name>: true when the PHP stack builds the pin <name>
+# (it has a builder here). The lock also pins other runtimes' inputs
+# (nginx, mysql, pcre2, libaio), which `lock export --stack` lists too.
+# The postgresql pin is built only as far as libpq (libpq.sh).
+ck_stack_builds() {
+  local recipe=$1
+  if [ "$recipe" = postgresql ]; then recipe=libpq; fi
+  [ -f "$CK_REPO_ROOT/build/php/deps/$recipe.sh" ]
+}
 
 # ck_deps_build <legacy|current>: sets the hermetic build environment and the
 # platform flags (left exported for the PHP stage), loads the stack's pins,
 # then builds every library in dependency order: tools first, then zlib and
-# OpenSSL, which curl and libxml2 link.
-# ck_stack_builds <name>: true when the PHP stack builds the pin <name>
-# (it has a builder here). The lock also pins other runtimes' inputs
-# (nginx, mysql, pcre2, libaio), which `lock export --stack` lists too.
-ck_stack_builds() {
-  [ -f "$CK_REPO_ROOT/build/php/deps/$1.sh" ]
-}
-
+# OpenSSL, which curl, libxml2 and libpq link.
 ck_deps_build() {
   local os
   ck_check_stack "${1:-}"
@@ -146,5 +152,6 @@ ck_deps_build() {
   ck_dep_libsodium
   ck_dep_icu
   ck_dep_curl
+  ck_dep_libpq
   ck_log "deps: stack $1 is ready in $CK_DEPS_PREFIX"
 }

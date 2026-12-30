@@ -56,7 +56,8 @@
           "libgdk-pixbuf-2.0-0",
           "libdbus-1-3",
           "libnss3-tools",
-          "libayatana-appindicator3-1"
+          "libayatana-appindicator3-1",
+          "libatomic1"
         ],
         "files": {
           "/usr/share/doc/ck-dev/copyright": "../../../build/notices/THIRD-PARTY-NOTICES.txt",

@@ -21,6 +21,7 @@ use ck_release::lock::{
 use ck_release::pack::{self, PackSpec};
 use ck_release::payload::{self, AppChange, Change, PayloadSpec};
 use ck_release::sign::{self, Previous, SignRequest};
+use ck_release::version::LineRule;
 use ck_release::{Error, Result, base, notes, parse_cpu, parse_os, release_prefix, version};
 use clap::error::ErrorKind;
 use clap::{Args, CommandFactory as _, Parser, Subcommand};
@@ -279,7 +280,9 @@ enum VersionCommand {
     Next {
         #[arg(value_parser = parse_name)]
         name: RuntimeName,
-        /// The PHP minor line, such as 8.5: php only.
+        /// The line: the PHP minor line, such as 8.5, or the Node major,
+        /// such as 22 (both required); for postgresql the major, checked
+        /// against build/postgresql/version (optional).
         line: Option<String>,
         /// The payload whose versions count [default: catalog/payload-v1.json].
         #[arg(long)]
@@ -337,8 +340,8 @@ fn main() -> ExitCode {
     }
 }
 
-/// The usage rules clap cannot state: `version next` takes a line for php
-/// and for no other name, and `payload build --drop`/`--drop-app` need
+/// The usage rules clap cannot state: `version next` needs a line for php
+/// and node, takes one for postgresql and for no other name, and `payload build --drop`/`--drop-app` need
 /// `--base` (clap waives a `requires` whose target conflicts with a given
 /// argument, and `--sequence` conflicts with `--base`). Exit code 2, as for
 /// clap's own usage errors.
@@ -365,14 +368,21 @@ fn check_usage(command: &Command) -> std::result::Result<(), clap::Error> {
     else {
         return Ok(());
     };
-    match (name.as_str() == "php", line) {
-        (true, None) => Err(Cli::command().error(
+    match (version::line_rule(name), line) {
+        (LineRule::Required, None) => Err(Cli::command().error(
             ErrorKind::MissingRequiredArgument,
-            "`version next php` needs the PHP line, such as `version next php 8.5`",
+            if name.as_str() == "php" {
+                "`version next php` needs the PHP line, such as `version next php 8.5`"
+            } else {
+                "`version next node` needs the Node major, such as `version next node 22`"
+            },
         )),
-        (false, Some(line)) => Err(Cli::command().error(
+        (LineRule::Refused, Some(line)) => Err(Cli::command().error(
             ErrorKind::ArgumentConflict,
-            format!("`version next {name}` takes no line ({line:?}): only php has lines"),
+            format!(
+                "`version next {name}` takes no line ({line:?}): only php, node and postgresql \
+                 have lines"
+            ),
         )),
         _ => Ok(()),
     }
@@ -633,13 +643,13 @@ fn run(command: Command) -> Result<()> {
                     info.line.validate_on(today)?;
                     (info.php.version.as_str().to_owned(), info.version)
                 }
-                (false, None) => version::read_version_file(&version::version_file(&name))?,
-                // `check_usage` refuses these before `run`.
-                _ => {
+                // `check_usage` refuses php without a line before `run`.
+                (true, None) => {
                     return Err(Error::Invalid(
-                        "`version next` takes a line for php and for no other name".to_owned(),
+                        "`version next php` needs the PHP line".to_owned(),
                     ));
                 }
+                (false, line) => version::release_version(&name, line.as_deref())?,
             };
             let next = version::next(&name, &upstream, Some(&current), &catalog, today)?;
             print(&format!("{next}\n"))
@@ -921,17 +931,29 @@ mod tests {
     }
 
     #[test]
-    fn version_next_takes_a_line_for_php_only_and_version_check_a_restore_switch() {
+    fn version_next_takes_a_line_for_php_node_and_postgresql_and_version_check_a_restore_switch() {
         let next = |extra: &[&str]| {
             let cli = parse(&[&["version", "next"][..], extra].concat()).unwrap();
             check_usage(&cli.command)
         };
-        assert!(next(&["php", "8.5"]).is_ok());
-        assert!(next(&["nginx", "--catalog", "p.json"]).is_ok());
+        for extra in [
+            &["php", "8.5"][..],
+            &["nginx", "--catalog", "p.json"][..],
+            &["node", "22"][..],
+            &["postgresql"][..],
+            &["postgresql", "18"][..],
+        ] {
+            assert!(next(extra).is_ok(), "{extra:?}");
+        }
         for (case, extra, kind) in [
             (
                 "php without a line",
                 &["php"][..],
+                ErrorKind::MissingRequiredArgument,
+            ),
+            (
+                "node without its major",
+                &["node"][..],
                 ErrorKind::MissingRequiredArgument,
             ),
             (

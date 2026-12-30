@@ -2,12 +2,13 @@ import { useEffect, useState } from 'react';
 
 /** The app's pages. Each one is a hash route: `#/<page>`. */
 export type Page =
-  'dashboard' | 'sites' | 'php' | 'database' | 'mail' | 'runtimes' | 'settings' | 'about';
+  'dashboard' | 'sites' | 'php' | 'node' | 'database' | 'mail' | 'runtimes' | 'settings' | 'about';
 
 export const PAGES: readonly Page[] = [
   'dashboard',
   'sites',
   'php',
+  'node',
   'database',
   'mail',
   'runtimes',
@@ -63,6 +64,9 @@ export const DATABASE_TABS = [
 ] as const satisfies readonly RuntimeTab[];
 export type DatabaseTab = (typeof DATABASE_TABS)[number];
 
+/** PostgreSQL's tabs on the Database page: it has no settings form. */
+export const POSTGRESQL_TABS = ['config', 'logs', 'about'] as const satisfies readonly RuntimeTab[];
+
 /** The Runtimes dialog slots with a settings form (MySQL's is on the Database page). */
 const SETTINGS_SLOTS: readonly string[] = ['nginx'];
 
@@ -78,7 +82,7 @@ export const TOOL_SLOTS: readonly string[] = ['phpmyadmin', 'composer'];
 /**
  * The tabs the Runtimes dialog of `slot` shows, in order: Nginx has Settings and Config, Valkey
  * Config, every other service Service, Logs and About, and a tool row (`TOOL_SLOTS`) About only.
- * PHP, MySQL, phpMyAdmin and Mailpit have their own pages (`slotHref`), never the dialog.
+ * PHP, Node, MySQL, PostgreSQL, phpMyAdmin and Mailpit have their own pages (`slotHref`), never the dialog.
  */
 export function runtimeTabs(slot: string): readonly RuntimeTab[] {
   if (TOOL_SLOTS.includes(slot)) return ['about'];
@@ -133,8 +137,9 @@ export function siteHref(slug: string, tab?: SiteTab): string {
 
 /**
  * A runtime slot is the id of the one service it runs: `php-8-5` for a PHP line, `nginx`,
- * `mysql`, `valkey`, `mailpit`. Service controls and logs use it as is (`service:<slot>` is its
- * log). A tool row's slot is its runtime name (`phpmyadmin`, `composer`).
+ * `mysql`, `postgresql`, `valkey`, `mailpit`. Service controls and logs use it as is (`service:<slot>` is its
+ * log). A tool row's slot is its runtime name (`phpmyadmin`, `composer`), and `node-22` for a
+ * Node major.
  */
 export function phpSlot(line: string): string {
   return `php-${line.replace('.', '-')}`;
@@ -183,16 +188,18 @@ function knownTab<T extends string>(
 
 /**
  * Where a runtime slot's controls live, on `tab` when that page has it: a PHP line on the PHP page,
- * MySQL and phpMyAdmin on the Database page, Mailpit on the Mail page, and every other slot in its
- * Runtimes dialog. Every link to a runtime goes through here.
+ * a Node major on the Node page, MySQL, PostgreSQL and phpMyAdmin on the Database page, Mailpit on the Mail
+ * page, and every other slot in its Runtimes dialog. Every link to a runtime goes through here.
  */
 export function slotHref(slot: string, tab?: RuntimeTab | null): string {
   const line = lineOfSlot(slot);
   if (line !== null) return phpHref(line, knownTab(PHP_TABS, tab) ?? undefined);
+  if (/^node-\d+$/.test(slot)) return pageHref('node');
   switch (slot) {
     case 'mysql':
       return databaseHref(knownTab(DATABASE_TABS, tab) ?? undefined);
-    // phpMyAdmin's own About is a row on the Database page; that page's tabs are MySQL's.
+    // PostgreSQL's tabs are kept by the page, not the hash; phpMyAdmin's own About is a row.
+    case 'postgresql':
     case 'phpmyadmin':
       return databaseHref();
     case 'mailpit':

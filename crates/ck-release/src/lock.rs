@@ -39,10 +39,10 @@ pub const MANIFEST_SCHEMA: u32 = 1;
 
 /// The only hosts a pinned URL may name. Hosts compare exactly, never by
 /// suffix. GitHub's redirect to its asset host is the fetcher's concern; the
-/// lock records only the first URL. The five sources added 2026-11-28, and
-/// phpMyAdmin's download host (2026-12-25), are approved for CI and pin
-/// refresh only: the app continues to download runtime assets solely from
-/// verified GitHub Releases.
+/// lock records only the first URL. The five sources added 2026-11-28,
+/// phpMyAdmin's download host (2026-12-25), and Node's and PostgreSQL's
+/// (2026-12-30) are approved for CI and pin refresh only: the app continues
+/// to download runtime assets solely from verified GitHub Releases.
 pub const APPROVED_HOSTS: &[&str] = &[
     "www.php.net",
     "github.com",
@@ -60,6 +60,8 @@ pub const APPROVED_HOSTS: &[&str] = &[
     "repo.mysql.com",
     "deb.debian.org",
     "files.phpmyadmin.net",
+    "nodejs.org",
+    "ftp.postgresql.org",
 ];
 
 /// The lock entry name of the PHP source itself.
@@ -92,6 +94,12 @@ pub const PHP_BACKPORT: &str = "php-backport";
 /// commit>/SOURCES/<file>.patch`: one file of AlmaLinux's PHP package at one
 /// commit, never a branch.
 pub const PHP_BACKPORT_URL_PREFIX: &str = "https://git.almalinux.org/rpms/php/raw/commit/";
+
+/// The lock entry name of Node's official Linux x86_64 binary tarball. Each
+/// major we ship ("16", "22") has at most one pin, the version `X.Y.Z` that
+/// its URL names ([`node_url`]); a refresh replaces the major's pin. No
+/// stack lists it: each major's repack reads its own.
+pub const NODE: &str = "node";
 
 /// File names inside `catalog/`.
 pub const LOCK_FILE: &str = "sources.lock.json";
@@ -496,7 +504,7 @@ impl Manifest {
         }
         for (stack, series) in &self.stacks {
             for (name, prefix) in series {
-                if is_line_pin(name.as_str()) {
+                if is_stackless(name.as_str()) {
                     return Err(Error::Invalid(format!(
                         "stack {}: {name} is chosen by line, not by stack",
                         stack.as_str()
@@ -640,6 +648,8 @@ impl Inputs {
     ///   version its line pins, from one file of AlmaLinux's package at one
     ///   commit ([`PHP_BACKPORT_URL_PREFIX`]), and each line has at most one
     ///   per id;
+    /// - each `node` entry is a version `X.Y.Z` from exactly [`node_url`],
+    ///   and each major has at most one;
     /// - for each stack, each library has at most one entry it could use:
     ///   in the stack's series when the stack names one, otherwise any.
     pub fn new(lock: Lock, manifest: Manifest) -> Result<Self> {
@@ -654,9 +664,9 @@ impl Inputs {
     }
 
     /// Sets a pin and checks the cross-file rules. PHP has one source pin
-    /// and at most one `php-patches` pin per minor line; a refresh replaces
-    /// that line's previous pin of the same name. Other pins still use
-    /// [`Lock::set`]'s exact-version rule.
+    /// and at most one `php-patches` pin per minor line, and Node one pin
+    /// per major; a refresh replaces that line's previous pin of the same
+    /// name. Other pins still use [`Lock::set`]'s exact-version rule.
     ///
     /// A line's php pin cannot move to another patch while its
     /// `php-patches` or a `php-backport` pin is for the old one: those
@@ -832,6 +842,28 @@ impl Inputs {
                 }
             }
         }
+        let mut node_majors = HashSet::new();
+        for entry in self.entries_named(NODE) {
+            let version = entry.version.as_str();
+            let Some(major) = node_major(version) else {
+                return Err(Error::Invalid(format!(
+                    "{}: a node pin is a version X.Y.Z",
+                    entry.label()
+                )));
+            };
+            let url = node_url(version);
+            if entry.url != url {
+                return Err(Error::Invalid(format!(
+                    "{}: the URL must be {url}",
+                    entry.label()
+                )));
+            }
+            if !node_majors.insert(major) {
+                return Err(Error::Invalid(format!(
+                    "node {major} has more than one pin; a refresh replaces the major's pin"
+                )));
+            }
+        }
         for stack in self.manifest.stacks.keys() {
             self.resolve_stack(*stack, false)?;
         }
@@ -935,7 +967,7 @@ impl Inputs {
             .lock
             .entries
             .iter()
-            .filter(|entry| !is_line_pin(entry.name.as_str()))
+            .filter(|entry| !is_stackless(entry.name.as_str()))
             .map(|entry| &entry.name)
             .collect();
         let mut chosen = Vec::new();
@@ -1198,24 +1230,39 @@ fn php_line_of(version: &str) -> Option<&str> {
     (is_php_line(line) && is_number(patch)).then_some(line)
 }
 
-/// Pins chosen by PHP line, never by a stack.
-fn is_line_pin(name: &str) -> bool {
-    name == PHP || name == PHP_PATCHES || name == PHP_BACKPORT
+/// Pins chosen by PHP line or Node major, never by a stack.
+fn is_stackless(name: &str) -> bool {
+    name == PHP || name == PHP_PATCHES || name == PHP_BACKPORT || name == NODE
 }
 
 /// Pins a line has at most one of, which a refresh replaces whatever their
-/// version: [`PHP`] and [`PHP_PATCHES`].
+/// version: [`PHP`] and [`PHP_PATCHES`] per PHP line, [`NODE`] per major.
 fn is_one_per_line(name: &str) -> bool {
-    name == PHP || name == PHP_PATCHES
+    name == PHP || name == PHP_PATCHES || name == NODE
 }
 
-/// The line of a [`PHP`] or [`PHP_PATCHES`] pin's version.
+/// The line of a [`PHP`], [`PHP_PATCHES`] or [`NODE`] pin's version.
 fn line_pin_line<'a>(name: &str, version: &'a str) -> Option<&'a str> {
-    if name == PHP_PATCHES {
-        split_patches_version(version).and_then(|(php, _)| php_line_of(php))
-    } else {
-        php_line_of(version)
+    match name {
+        PHP_PATCHES => split_patches_version(version).and_then(|(php, _)| php_line_of(php)),
+        NODE => node_major(version),
+        _ => php_line_of(version),
     }
+}
+
+/// The major `X` of a Node version `X.Y.Z`.
+fn node_major(version: &str) -> Option<&str> {
+    let mut parts = version.split('.');
+    let major = parts.next()?;
+    let (minor, patch) = (parts.next()?, parts.next()?);
+    (parts.next().is_none() && is_number(major) && is_number(minor) && is_number(patch))
+        .then_some(major)
+}
+
+/// The one URL a `node` pin of `version` may have: nodejs.org's Linux
+/// x86_64 tarball of exactly that release.
+pub fn node_url(version: &str) -> String {
+    format!("https://nodejs.org/dist/v{version}/node-v{version}-linux-x64.tar.gz")
 }
 
 /// `<X.Y.Z>+<id>` split into the php version and the id, where the id is
@@ -1724,6 +1771,105 @@ mod tests {
         assert_eq!(inputs.php_entry("8.5").unwrap().version.as_str(), "8.5.99");
         assert_eq!(inputs.php_entry("7.4").unwrap(), &other);
         assert_eq!(inputs.lock.entries.len(), count);
+    }
+
+    /// Node is pinned once per major from nodejs.org, beside the stacks but
+    /// in none of them; PostgreSQL's one pin on its own host stays in every
+    /// stack, where the PHP build's libpq reads it.
+    #[test]
+    fn node_pins_are_one_per_major_outside_the_stacks() {
+        const MAJORS: [&str; 6] = [
+            "16.20.2", "18.20.8", "20.20.2", "22.24.0", "24.24.0", "26.15.1",
+        ];
+        let manifest = Manifest::parse(
+            json!({
+                "schema": 1,
+                "stacks": {"legacy": {"openssl": "1.1.1"}, "current": {"openssl": "3.5"}},
+                "lines": []
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+        let node = |version: &str| entry(NODE, version, &node_url(version));
+        let lock = |extra: Vec<Value>| {
+            let mut entries = vec![
+                entry("openssl", "3.5.9", OPENSSL_URL),
+                entry(
+                    "openssl",
+                    "1.1.1w",
+                    "https://github.com/openssl/openssl/releases/download/OpenSSL_1_1_1w/openssl-1.1.1w.tar.gz",
+                ),
+                entry(
+                    "postgresql",
+                    "18.7",
+                    "https://ftp.postgresql.org/pub/source/v18.7/postgresql-18.7.tar.bz2",
+                ),
+            ];
+            entries.extend(MAJORS.map(node));
+            entries.extend(extra);
+            Lock::parse(
+                json!({"schema": 1, "entries": entries})
+                    .to_string()
+                    .as_bytes(),
+            )
+        };
+
+        let mut inputs = Inputs::new(lock(vec![]).unwrap(), manifest.clone()).unwrap();
+        for stack in [Stack::Legacy, Stack::Current] {
+            let names: Vec<&str> = inputs
+                .stack_entries(stack)
+                .unwrap()
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect();
+            assert_eq!(names, ["openssl", "postgresql"], "stack {}", stack.as_str());
+        }
+
+        let refused = |extra: Vec<Value>, want: &str| {
+            let error = Inputs::new(lock(extra).unwrap(), manifest.clone())
+                .expect_err(want)
+                .to_string();
+            assert!(error.contains(want), "{want}: {error}");
+        };
+        refused(vec![node("22.23.0")], "node 22 has more than one pin");
+        let mut moved = node("20.20.1");
+        moved["url"] = json!(node_url("20.20.2"));
+        refused(vec![moved], "the URL must be");
+        let mut darwin = node("12.22.12");
+        darwin["url"] =
+            json!("https://nodejs.org/dist/v12.22.12/node-v12.22.12-darwin-arm64.tar.gz");
+        refused(vec![darwin], "the URL must be");
+        refused(vec![node("28.1")], "a node pin is a version X.Y.Z");
+        refused(vec![node("28.01.0")], "a node pin is a version X.Y.Z");
+
+        // A refresh moves one major's pin and keeps the other majors.
+        let count = inputs.lock.entries.len();
+        inputs
+            .set(serde_json::from_value(node("22.25.0")).unwrap())
+            .unwrap();
+        let mut pinned: Vec<&str> = inputs
+            .lock
+            .entries
+            .iter()
+            .filter(|entry| entry.name.as_str() == NODE)
+            .map(|entry| entry.version.as_str())
+            .collect();
+        pinned.sort_unstable();
+        assert_eq!(
+            pinned,
+            [
+                "16.20.2", "18.20.8", "20.20.2", "22.25.0", "24.24.0", "26.15.1"
+            ]
+        );
+        assert_eq!(inputs.lock.entries.len(), count);
+
+        let named = Manifest::parse(
+            json!({"schema": 1, "stacks": {"current": {"node": "22"}}, "lines": []})
+                .to_string()
+                .as_bytes(),
+        );
+        assert!(named.is_err(), "a stack cannot name a node series");
     }
 
     /// A `php-patches` pin is one per line, for exactly the line's php pin,
@@ -2314,14 +2460,29 @@ mod tests {
             inputs.manifest.security_warnings(after_8_2),
             Vec::<String>::new()
         );
-        // build/php/pecl.sh reads the phpredis source from the stack's pins.
+        // build/php/pecl.sh reads the phpredis source from the stack's pins,
+        // and libpq the postgresql source; no stack lists a node pin.
         for stack in inputs.manifest.stacks.keys() {
             let entries = inputs.stack_entries(*stack).unwrap();
-            let phpredis = entries
-                .iter()
-                .filter(|entry| entry.name.as_str() == "phpredis")
-                .count();
-            assert_eq!(phpredis, 1, "stack {}", stack.as_str());
+            let count = |name: &str| {
+                entries
+                    .iter()
+                    .filter(|entry| entry.name.as_str() == name)
+                    .count()
+            };
+            assert_eq!(count("phpredis"), 1, "stack {}", stack.as_str());
+            assert_eq!(count("postgresql"), 1, "stack {}", stack.as_str());
+            assert_eq!(count(NODE), 0, "stack {}", stack.as_str());
         }
+        // One Node pin for each major we ship, beside the stacks.
+        let mut majors: Vec<&str> = inputs
+            .lock
+            .entries
+            .iter()
+            .filter(|entry| entry.name.as_str() == NODE)
+            .filter_map(|entry| node_major(entry.version.as_str()))
+            .collect();
+        majors.sort_unstable_by_key(|major| major.parse::<u32>().unwrap_or(u32::MAX));
+        assert_eq!(majors, ["16", "18", "20", "22", "24", "26"]);
     }
 }

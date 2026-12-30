@@ -480,11 +480,12 @@ t_one_set() {
   (cd "$dir" && sha256sum "$stem.tar.gz" >SHA256SUMS)
 }
 
-# t_signer <runtime> <title> <publish workflow>: the runtime's draft text
-# tells how to verify its archives against the workflow that attests them.
+# t_signer <runtime> <title> <publish workflow> [<version file>]: the
+# runtime's draft text tells how to verify its archives against the workflow
+# that attests them.
 t_signer() {
   export RUNNER_TEMP="$T_ROOT/runner-$1" RELEASE_RUNTIME=$1 T_TITLE=$2
-  T_TAG="$1-$(cat "$PHP_DIR/../$1/version")"
+  T_TAG="$1-$(cat "${4:-$PHP_DIR/../$1/version}")"
   export T_TAG TAGS=$T_TAG
   mkdir -p "$RUNNER_TEMP/release-set"
   t_one_set "$RUNNER_TEMP/release-set" "$T_TAG"
@@ -499,6 +500,8 @@ t_signer valkey Valkey valkey-publish.yml
 t_signer mailpit Mailpit repack-publish.yml
 t_signer composer Composer repack-publish.yml
 t_signer phpmyadmin phpMyAdmin repack-publish.yml
+t_signer node Node.js repack-publish.yml "$PHP_DIR/../node/lines/22"
+t_signer postgresql PostgreSQL postgresql-publish.yml
 unset RELEASE_RUNTIME T_TITLE
 
 # build/nginx/check-release.sh and build/mysql/check-release.sh, in temporary
@@ -510,11 +513,13 @@ T_VALKEY_TAG="valkey-$(cat "$PHP_DIR/../valkey/version")"
 T_MAILPIT_TAG="mailpit-$(cat "$PHP_DIR/../mailpit/version")"
 T_COMPOSER_TAG="composer-$(cat "$PHP_DIR/../composer/version")"
 T_PHPMYADMIN_TAG="phpmyadmin-$(cat "$PHP_DIR/../phpmyadmin/version")"
+T_NODE22_TAG="node-$(cat "$PHP_DIR/../node/lines/22")"
+T_POSTGRESQL_TAG="postgresql-$(cat "$PHP_DIR/../postgresql/version")"
 
 # t_nginx_tree <dir> <switch file contents>: a copy holding every check.
 t_nginx_tree() {
   mkdir -p "$1/build/nginx" "$1/build/mysql" "$1/build/valkey" "$1/build/mailpit" "$1/build/composer" \
-    "$1/build/phpmyadmin" "$1/build/repack" \
+    "$1/build/phpmyadmin" "$1/build/repack" "$1/build/node" "$1/build/postgresql" \
     "$1/build/php" "$1/catalog"
   cp "$PHP_DIR/../nginx/check-release.sh" "$PHP_DIR/../nginx/version" "$1/build/nginx/"
   cp "$PHP_DIR/../mysql/check-release.sh" "$PHP_DIR/../mysql/version" "$1/build/mysql/"
@@ -523,6 +528,8 @@ t_nginx_tree() {
   cp "$PHP_DIR/../composer/version" "$1/build/composer/"
   cp "$PHP_DIR/../phpmyadmin/version" "$1/build/phpmyadmin/"
   cp "$PHP_DIR/../repack/check-release.sh" "$1/build/repack/"
+  cp -R "$PHP_DIR/../node/lines" "$1/build/node/lines"
+  cp "$PHP_DIR/../postgresql/check-release.sh" "$PHP_DIR/../postgresql/version" "$1/build/postgresql/"
   cp -R "$PHP_DIR/lib" "$1/build/php/lib"
   cp "$PHP_DIR/../platforms.sh" "$1/build/"
   printf '%s\n' "$2" >"$1/catalog/platforms.json"
@@ -542,12 +549,13 @@ t_nginx_set() {
   (cd "$dir" && sha256sum "${archives[@]}" >SHA256SUMS)
 }
 
-# t_nginx <what> <tree> <set> <expected reason, or empty> [runtime, or
-# repack/<name>]
+# t_nginx <what> <tree> <set> <expected reason, or empty> [runtime,
+# repack/<name> or repack/node/<major>]
 t_nginx() {
   local what=$1 tree=$2 set=$3 reason=$4 runtime=${5:-nginx} status=0
   local -a check
   case "$runtime" in
+    repack/node/*) check=("$tree/build/repack/check-release.sh" node "$set" "${runtime#repack/node/}") ;;
     repack/*) check=("$tree/build/repack/check-release.sh" "${runtime#repack/}" "$set") ;;
     *) check=("$tree/build/$runtime/check-release.sh" "$set") ;;
   esac
@@ -627,6 +635,22 @@ if [ "$(uname -s)" = Linux ]; then
     "$T_ROOT/nginx-macos" "$T_ROOT/phpmyadmin-set" "cannot read the active phpMyAdmin platforms" repack/phpmyadmin
   t_nginx "the repack check refuses Composer's set under phpMyAdmin's name" \
     "$T_ROOT/nginx-linux" "$T_ROOT/composer-set" "unexpected phpMyAdmin release set" repack/phpmyadmin
+  t_one_set "$T_ROOT/node-set" "$T_NODE22_TAG"
+  t_nginx "the Node 22 set passes the repack check under a Linux-only switch" \
+    "$T_ROOT/nginx-linux" "$T_ROOT/node-set" "" repack/node/22
+  t_nginx "the repack check refuses the Node 22 set under another major" \
+    "$T_ROOT/nginx-linux" "$T_ROOT/node-set" "unexpected Node.js 16 release set" repack/node/16
+  t_nginx "the repack check refuses Node without its major" \
+    "$T_ROOT/nginx-linux" "$T_ROOT/node-set" "not a Node major we build" repack/node
+  t_nginx "the repack check refuses a major that is a path" \
+    "$T_ROOT/nginx-linux" "$T_ROOT/node-set" "not a Node major we build" repack/node/../22
+  t_one_set "$T_ROOT/postgresql-set" "$T_POSTGRESQL_TAG"
+  t_nginx "the PostgreSQL set passes under a Linux-only switch" \
+    "$T_ROOT/nginx-linux" "$T_ROOT/postgresql-set" "" postgresql
+  t_nginx "a switch without Linux refuses the PostgreSQL set" \
+    "$T_ROOT/nginx-macos" "$T_ROOT/postgresql-set" "cannot read the active PostgreSQL platforms" postgresql
+  t_nginx "the PostgreSQL check refuses another runtime's set" \
+    "$T_ROOT/nginx-linux" "$T_ROOT/valkey-set" "unexpected PostgreSQL release set" postgresql
 else
   printf 'skip - the Nginx release check runs on Linux only\n'
 fi

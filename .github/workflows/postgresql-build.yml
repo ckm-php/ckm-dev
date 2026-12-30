@@ -1,0 +1,119 @@
+name: PostgreSQL build
+run-name: PostgreSQL build ${{ inputs.request }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      request:
+        description: Release command nonce (optional)
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: postgresql-build-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: Build and smoke-test (linux x86_64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Require main
+        run: test "$GITHUB_REF" = refs/heads/main
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The release tarball ships no parser output; OpenSSL 3 and zlib are the
+      # host's (libedit comes from the pinned packages, not apt).
+      - name: Install the build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bison flex libssl-dev zlib1g-dev
+
+      - name: Build the release tool
+        run: |
+          rustup toolchain install
+          cargo build -p ck-release --release --locked
+
+      - name: Build and audit PostgreSQL
+        env:
+          CK_RELEASE_BIN: ${{ github.workspace }}/target/release/ck-release
+        run: bash build/postgresql/build.sh "$RUNNER_TEMP/postgresql"
+
+      - name: Run the packed PostgreSQL from a moved folder, then through CK Dev
+        id: smoke
+        env:
+          TARGET: linux-x86_64
+        run: |
+          set -o pipefail
+          version=$(cat build/postgresql/version)
+          stem="$RUNNER_TEMP/postgresql/postgresql-$version-$TARGET"
+          bash build/postgresql/contract.sh "$stem.tar.gz"
+          # --exact on the full path, and exactly one passing test: a filter
+          # that matches nothing would pass too.
+          CK_POSTGRESQL_ARCHIVE="$stem.tar.gz" CK_POSTGRESQL_DESCRIPTOR="$stem.json" \
+            cargo test -p ck-core --locked --lib -- --ignored --exact --nocapture \
+            install::tests::postgresql::postgresql_candidate_runs_through_the_service_manager 2>&1 |
+            tee "$RUNNER_TEMP/contract.log"
+          grep -q '^test result: ok\. 1 passed' "$RUNNER_TEMP/contract.log"
+          echo "archive=$stem.tar.gz" >>"$GITHUB_OUTPUT"
+          echo "descriptor=$stem.json" >>"$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: postgresql-linux-x86_64-${{ github.run_attempt }}
+          path: |
+            ${{ steps.smoke.outputs.archive }}
+            ${{ steps.smoke.outputs.descriptor }}
+          if-no-files-found: error
+          compression-level: 0
+
+  release-set:
+    name: Check the complete candidate
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: postgresql-linux-x86_64-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/parts
+
+      - name: Check and pack the release set
+        run: |
+          rustup toolchain install
+          cargo build -p ck-release --release --locked
+          tag="postgresql-$(cat build/postgresql/version)"
+          dir="$RUNNER_TEMP/release-set/$tag"
+          mkdir -p "$dir"
+          stem="$tag-linux-x86_64"
+          actual=$(find "$RUNNER_TEMP/parts" -mindepth 1 -maxdepth 1 -printf '%f\n' | LC_ALL=C sort)
+          expected=$(printf '%s\n' "$stem.json" "$stem.tar.gz")
+          [[ "$actual" == "$expected" ]]
+          for file in "$stem.json" "$stem.tar.gz"; do
+            [[ -f "$RUNNER_TEMP/parts/$file" && ! -L "$RUNNER_TEMP/parts/$file" && ! -e "$dir/$file" ]]
+            cp -- "$RUNNER_TEMP/parts/$file" "$dir/$file"
+          done
+          (cd "$dir" && LC_ALL=C sha256sum "$stem.tar.gz" >SHA256SUMS)
+          CK_RELEASE_BIN="$PWD/target/release/ck-release" bash build/postgresql/check-release.sh "$RUNNER_TEMP/release-set"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: postgresql-release-set-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release-set/
+          if-no-files-found: error
+          compression-level: 0

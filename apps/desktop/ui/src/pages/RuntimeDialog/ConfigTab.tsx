@@ -19,6 +19,11 @@ function configChoices(name: string, line: string | null): { id: ConfigId; label
       return [{ id: 'nginx', label: 'nginx.conf' }];
     case 'mysql':
       return [{ id: 'mysql', label: 'mysql.cnf' }];
+    case 'postgresql':
+      return [
+        { id: 'postgresql', label: 'postgresql.conf' },
+        { id: 'postgresql-hba', label: 'pg_hba.conf' },
+      ];
     case 'valkey':
       return [{ id: 'valkey', label: 'valkey.conf' }];
     default:
@@ -28,7 +33,7 @@ function configChoices(name: string, line: string | null): { id: ConfigId; label
 
 interface ConfigTabProps {
   bridge: Bridge;
-  /** `php`, `nginx`, `mysql` or `valkey`. */
+  /** `php`, `nginx`, `mysql`, `postgresql` or `valkey`. */
   name: string;
   /** The PHP line (`8.5`); null for every other runtime. */
   line: string | null;
@@ -58,17 +63,30 @@ export function ConfigTab({ bridge, name, line }: ConfigTabProps) {
     ) : null;
   const label = choices.find((choice) => choice.id === id)?.label ?? id;
   // Keyed, so each file starts from "Loading…" with no text of the one before.
-  return <ConfigText key={id} bridge={bridge} id={id} label={label} picker={picker} />;
+  return (
+    <ConfigText
+      key={id}
+      bridge={bridge}
+      id={id}
+      label={label}
+      picker={picker}
+      fromSettings={HAS_SETTINGS.has(name)}
+    />
+  );
 }
+
+/** The runtimes whose generated files follow a settings form; the others' are fixed. */
+const HAS_SETTINGS = new Set(['php', 'nginx', 'mysql']);
 
 interface ConfigTextProps {
   bridge: Bridge;
   id: ConfigId;
   label: string;
   picker: ReactNode;
+  fromSettings: boolean;
 }
 
-function ConfigText({ bridge, id, label, picker }: ConfigTextProps) {
+function ConfigText({ bridge, id, label, picker, fromSettings }: ConfigTextProps) {
   const toast = useToast();
   // Undefined while loading; null when the file is not generated yet.
   const [text, setText] = useState<string | null | undefined>(undefined);
@@ -118,7 +136,9 @@ function ConfigText({ bridge, id, label, picker }: ConfigTextProps) {
         </pre>
       )}
       <p className="form-note">
-        Read-only: CK Dev writes this file from the settings each time the engine starts.
+        {fromSettings
+          ? 'Read-only: CK Dev writes this file from the settings each time the engine starts.'
+          : 'Read-only: CK Dev writes this file each time the engine starts.'}
       </p>
     </>
   );

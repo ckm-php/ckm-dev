@@ -6,6 +6,7 @@ import {
   Database,
   DatabaseZap,
   Globe,
+  Hexagon,
   Mail,
   Package,
   RefreshCw,
@@ -40,7 +41,7 @@ const closeDialog = () => {
 /**
  * The runtimes without a page of their own (Nginx, Valkey, Composer and any later name): installed
  * ones first, each row opening its dialog (`#/runtimes/<slot>`), then those the catalog offers to
- * install; a last card points at the PHP, Database and Mail pages. The listing is the App's shared
+ * install; a last card points at the PHP, Node, Database and Mail pages. The listing is the App's shared
  * catalog state (cached rows, then the one start-up refresh, D10); Refresh fetches it again, and
  * offline the cached rows stay.
  */
@@ -158,9 +159,15 @@ export function RuntimesPage({ bridge, catalog, statusState, actions }: RuntimeP
             href={pageHref('php')}
           />
           <ListRow
+            icon={Hexagon}
+            title="Node"
+            subtitle="Node versions for your projects"
+            href={pageHref('node')}
+          />
+          <ListRow
             icon={Database}
             title="Database"
-            subtitle="MySQL and phpMyAdmin"
+            subtitle="MySQL, PostgreSQL and phpMyAdmin"
             href={pageHref('database')}
           />
           <ListRow icon={Mail} title="Mail" subtitle="Mailpit" href={pageHref('mail')} />

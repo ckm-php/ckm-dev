@@ -1,10 +1,11 @@
 name: Repack build
-run-name: Repack build ${{ inputs.name }} ${{ inputs.request }}
+# A Node build names its major in the title, so the publish binds both.
+run-name: Repack build ${{ inputs.line && format('{0} {1}', inputs.name, inputs.line) || inputs.name }} ${{ inputs.request }}
 
 # One workflow for every runtime we repack from a pinned upstream release
-# instead of building it (build/<name>/build.sh). A service has its own
-# contract step below; Composer and phpMyAdmin are not services and get
-# only the static audit their build.sh runs.
+# instead of building it (build/<name>/build.sh). Mailpit and Node have their
+# own contract step below; Composer and phpMyAdmin get only the static audit
+# their build.sh runs.
 on:
   workflow_dispatch:
     inputs:
@@ -16,6 +17,11 @@ on:
           - mailpit
           - composer
           - phpmyadmin
+          - node
+      line:
+        description: Node major (node only, such as 22)
+        type: string
+        default: ''
       request:
         description: Release command nonce (optional)
         type: string
@@ -24,8 +30,10 @@ on:
 permissions:
   contents: read
 
+# Per Node major too: a group keeps one pending run and cancels an older one,
+# so the majors of one release command must not share it.
 concurrency:
-  group: repack-build-${{ inputs.name }}-${{ github.ref }}
+  group: repack-build-${{ inputs.name }}-${{ inputs.line }}-${{ github.ref }}
   cancel-in-progress: false
 
 defaults:
@@ -34,17 +42,23 @@ defaults:
 
 env:
   NAME: ${{ inputs.name }}
+  LINE: ${{ inputs.line }}
 
 jobs:
   build:
-    name: Repack and smoke-test ${{ inputs.name }} (linux x86_64)
+    name: Repack and smoke-test ${{ inputs.name }} ${{ inputs.line }} (linux x86_64)
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
-      - name: Require main and a repacked runtime
+      - name: Require main, a repacked runtime and its line
         run: |
           test "$GITHUB_REF" = refs/heads/main
-          [[ $NAME =~ ^(mailpit|composer|phpmyadmin)$ ]] || { echo "not a repacked runtime: $NAME" >&2; exit 1; }
+          [[ $NAME =~ ^(mailpit|composer|phpmyadmin|node)$ ]] || { echo "not a repacked runtime: $NAME" >&2; exit 1; }
+          if [[ $NAME == node ]]; then
+            [[ $LINE =~ ^(16|18|20|22|24|26)$ ]] || { echo "not a Node major: $LINE" >&2; exit 1; }
+          else
+            [[ -z $LINE ]] || { echo "$NAME takes no line: $LINE" >&2; exit 1; }
+          fi
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -58,7 +72,12 @@ jobs:
       - name: Repack and audit
         env:
           CK_RELEASE_BIN: ${{ github.workspace }}/target/release/ck-release
-        run: bash "build/$NAME/build.sh" "$RUNNER_TEMP/$NAME"
+        run: |
+          if [[ $NAME == node ]]; then
+            bash build/node/build.sh "$LINE" "$RUNNER_TEMP/$NAME"
+          else
+            bash "build/$NAME/build.sh" "$RUNNER_TEMP/$NAME"
+          fi
 
       - name: Install and run the packed Mailpit
         id: mailpit
@@ -74,20 +93,39 @@ jobs:
             tee "$RUNNER_TEMP/contract.log"
           grep -q '^test result: ok\. 1 passed' "$RUNNER_TEMP/contract.log"
 
-      # A skipped step counts as passed, so a service's candidate is handed
-      # on only when its own contract step ran and passed.
+      - name: Install the packed Node and run it through the launchers
+        id: node
+        if: inputs.name == 'node'
+        run: |
+          set -o pipefail
+          stem="$RUNNER_TEMP/node/node-$(cat "build/node/lines/$LINE")-linux-x86_64"
+          CK_NODE_ARCHIVE="$stem.tar.gz" CK_NODE_DESCRIPTOR="$stem.json" \
+            cargo test -p ck-core --locked --lib -- --ignored --exact --nocapture \
+            install::tests::node::node_candidate_runs_through_the_launchers 2>&1 |
+            tee "$RUNNER_TEMP/contract.log"
+          grep -q '^test result: ok\. 1 passed' "$RUNNER_TEMP/contract.log"
+
+      # A skipped step counts as passed, so a candidate with a contract step
+      # is handed on only when that step ran and passed.
       - name: Hand on the candidate
         id: smoke
         env:
           MAILPIT_CONTRACT: ${{ steps.mailpit.outcome }}
+          NODE_CONTRACT: ${{ steps.node.outcome }}
           TARGET: linux-x86_64
         run: |
           case $NAME in
             mailpit) [[ $MAILPIT_CONTRACT == success ]] ;;
+            node) [[ $NODE_CONTRACT == success ]] ;;
             composer | phpmyadmin) ;;
             *) exit 1 ;;
           esac
-          stem="$RUNNER_TEMP/$NAME/$NAME-$(cat "build/$NAME/version")-$TARGET"
+          if [[ $NAME == node ]]; then
+            version=$(cat "build/node/lines/$LINE")
+          else
+            version=$(cat "build/$NAME/version")
+          fi
+          stem="$RUNNER_TEMP/$NAME/$NAME-$version-$TARGET"
           [[ -f $stem.tar.gz && -f $stem.json ]]
           echo "archive=$stem.tar.gz" >>"$GITHUB_OUTPUT"
           echo "descriptor=$stem.json" >>"$GITHUB_OUTPUT"
@@ -107,8 +145,14 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - name: Require a repacked runtime
-        run: '[[ $NAME =~ ^(mailpit|composer|phpmyadmin)$ ]] || { echo "not a repacked runtime: $NAME" >&2; exit 1; }'
+      - name: Require a repacked runtime and its line
+        run: |
+          [[ $NAME =~ ^(mailpit|composer|phpmyadmin|node)$ ]] || { echo "not a repacked runtime: $NAME" >&2; exit 1; }
+          if [[ $NAME == node ]]; then
+            [[ $LINE =~ ^(16|18|20|22|24|26)$ ]] || { echo "not a Node major: $LINE" >&2; exit 1; }
+          else
+            [[ -z $LINE ]] || { echo "$NAME takes no line: $LINE" >&2; exit 1; }
+          fi
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -123,7 +167,11 @@ jobs:
         run: |
           rustup toolchain install
           cargo build -p ck-release --release --locked
-          tag="$NAME-$(cat "build/$NAME/version")"
+          if [[ $NAME == node ]]; then
+            tag="node-$(cat "build/node/lines/$LINE")"
+          else
+            tag="$NAME-$(cat "build/$NAME/version")"
+          fi
           dir="$RUNNER_TEMP/release-set/$tag"
           mkdir -p "$dir"
           stem="$tag-linux-x86_64"
@@ -135,7 +183,11 @@ jobs:
             cp -- "$RUNNER_TEMP/parts/$file" "$dir/$file"
           done
           (cd "$dir" && LC_ALL=C sha256sum "$stem.tar.gz" >SHA256SUMS)
-          CK_RELEASE_BIN="$PWD/target/release/ck-release" bash build/repack/check-release.sh "$NAME" "$RUNNER_TEMP/release-set"
+          if [[ $NAME == node ]]; then
+            CK_RELEASE_BIN="$PWD/target/release/ck-release" bash build/repack/check-release.sh node "$RUNNER_TEMP/release-set" "$LINE"
+          else
+            CK_RELEASE_BIN="$PWD/target/release/ck-release" bash build/repack/check-release.sh "$NAME" "$RUNNER_TEMP/release-set"
+          fi
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

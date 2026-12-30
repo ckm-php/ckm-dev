@@ -42,7 +42,8 @@
 
 use std::fs;
 use std::future::Future;
-use std::path::PathBuf;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime};
 
@@ -1407,9 +1408,11 @@ pub struct RewriteError {
 ///    there: the next engine start renders the config.
 /// 3. Renders the whole `nginx.conf` with the new rules into a private
 ///    folder under `run/` and runs `nginx_check` on it; a refusal changes
-///    nothing.
-/// 4. Saves and rewrites `nginx.conf` alone. A stopped Nginx is left
-///    stopped and reads it at its next start.
+///    nothing, and one that names a line of the site's custom rules says
+///    which.
+/// 4. Saves and writes the checked text over `nginx.conf` alone, so a site
+///    changed during the check waits for the next start. A stopped Nginx is
+///    left stopped and reads it then.
 /// 5. A running Nginx is restarted alone ([`restart_service`]).
 /// 6. When it is not `Running` after that, puts the site list's previous
 ///    bytes back, rewrites `nginx.conf` and restarts Nginx again, also when
@@ -1444,6 +1447,8 @@ where
 /// The Nginx a checked rewrite goes into, under a running supervisor.
 struct CheckedNginx {
     installed: Vec<InstalledRuntime>,
+    /// The `nginx.conf` that passed the check.
+    conf: String,
     running: bool,
 }
 
@@ -1470,17 +1475,50 @@ where
         return Ok(None);
     };
     let root = paths.runtime_dir(&nginx.name, &nginx.version);
-    let contents = config::render_nginx_conf(paths, &installed, &proposed)?;
-    let candidate = NginxCandidate::write(paths, &contents)?;
+    let conf = config::render_nginx_marked(paths, &installed, &proposed)?;
+    let candidate = NginxCandidate::write(paths, &conf.text)?;
     nginx_check(&NginxCheck {
         program: adapters::nginx(paths, &root)?.program,
         prefix: paths.data.clone(),
         conf: candidate.conf(),
+    })
+    .map_err(|error| {
+        let rules = conf.custom_rules.iter().filter(|(owner, _)| owner == slug);
+        in_rules(error, &candidate.conf(), rules.map(|(_, lines)| lines))
     })?;
     let running = services
         .iter()
         .any(|status| status.id.as_str() == "nginx" && status.state == ServiceState::Running);
-    Ok(Some(CheckedNginx { installed, running }))
+    Ok(Some(CheckedNginx {
+        installed,
+        conf: conf.text,
+        running,
+    }))
+}
+
+/// Nginx names a line of the whole config; one inside `rules` is told as a
+/// line of the user's own text. Anything else is returned as it is.
+fn in_rules<'a>(
+    error: Error,
+    conf: &Path,
+    mut rules: impl Iterator<Item = &'a Range<usize>>,
+) -> Error {
+    let Error::Internal(message) = &error else {
+        return error;
+    };
+    let Some((what, line)) = message.rsplit_once(&format!(" in {}:", conf.display())) else {
+        return error;
+    };
+    let Ok(line) = line.parse::<usize>() else {
+        return error;
+    };
+    match rules.find(|lines| lines.contains(&line)) {
+        Some(lines) => Error::Internal(format!(
+            "{what} on line {} of your rules",
+            line - lines.start + 1
+        )),
+        None => error,
+    }
 }
 
 /// [`apply_site_rewrite`] from the save on.
@@ -1491,7 +1529,12 @@ async fn save_rewrite<S: Session + ?Sized>(
     rewrite: Rewrite,
     nginx: Option<CheckedNginx>,
 ) -> Result<RewriteApplied> {
-    let Some(CheckedNginx { installed, running }) = nginx else {
+    let Some(CheckedNginx {
+        installed,
+        conf,
+        running,
+    }) = nginx
+    else {
         let site = site::set_rewrite(paths, slug, rewrite)?;
         return Ok(RewriteApplied {
             site,
@@ -1504,9 +1547,7 @@ async fn save_rewrite<S: Session + ?Sized>(
     // Read again by the save, so a site changed during the check stays.
     let site = site::set_rewrite(paths, slug, rewrite)?;
     let written = read()?;
-    if let Err(error) =
-        site::load(paths).and_then(|sites| config::write_nginx_conf(paths, &installed, &sites))
-    {
+    if let Err(error) = config::write_nginx_conf(paths, &conf) {
         // Nginx was not touched: it still serves the previous rules.
         layout::write_atomic(&store, &before)?;
         return Err(error);
@@ -1537,7 +1578,8 @@ async fn save_rewrite<S: Session + ?Sized>(
             ));
         }
         layout::write_atomic(&store, &before)?;
-        config::write_nginx_conf(paths, &installed, &site::load(paths)?)
+        let previous = config::render_nginx_conf(paths, &installed, &site::load(paths)?)?;
+        config::write_nginx_conf(paths, &previous)
     });
     // Also after a failed put-back, so Nginx is not left down.
     let restarted = restart_nginx(session, paths).await;
@@ -3105,6 +3147,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_failed_check_puts_back_the_exact_store_or_none() {
+        // The rollback takes the engine lock the save dropped.
+        let _spawns = crate::test_support::spawn_guard();
         block_on(async {
             let profile = Profile::new();
             let paths = &profile.paths;
@@ -3131,7 +3175,7 @@ mod tests {
                 .unwrap_err()
                 .to_string();
 
-            assert_eq!(std::fs::read(&store).unwrap(), before);
+            assert_eq!(std::fs::read(&store).unwrap(), before, "{error}");
             assert!(
                 error.starts_with("The settings were not kept, so the previous ones are back"),
                 "{error}"
@@ -3174,7 +3218,10 @@ mod tests {
             )
             .await
             .unwrap_err();
-            assert!(!store.exists(), "the store was absent and is again");
+            assert!(
+                !store.exists(),
+                "the store was absent and is again: {error}"
+            );
             assert!(error.to_string().contains("PHP refused"), "{error}");
             assert_eq!(fake.running, set(&["php-8-5", "nginx"]));
         });
@@ -3186,6 +3233,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_stopped_service_stays_stopped() {
+        // The second save takes the engine lock the first one dropped.
+        let _spawns = crate::test_support::spawn_guard();
         block_on(async {
             let profile = Profile::new();
             let paths = &profile.paths;
@@ -3399,6 +3448,60 @@ mod tests {
                 assert!(!candidate.borrow().parent().unwrap().exists());
             }
 
+            // Nginx names a line of the whole candidate: one inside the
+            // custom rules is told as a line of them, any other as it is.
+            for (marker, told) in [
+                ("return 204;", Some("on line 2 of your rules")),
+                ("worker_processes", None),
+            ] {
+                let named = std::cell::RefCell::new(String::new());
+                let mut fake = Fake::new(&["mysql", "nginx"]).running(&["mysql"]);
+                let error = apply_site_rewrite(&mut fake, paths, "myapp", ping(), |check| {
+                    let contents = std::fs::read_to_string(&check.conf).unwrap();
+                    let line = contents
+                        .lines()
+                        .position(|line| line.contains(marker))
+                        .unwrap();
+                    let message = format!(
+                        "Nginx refused the config: [emerg] no in {}:{}",
+                        check.conf.display(),
+                        line + 1
+                    );
+                    named.replace(message.clone());
+                    Err(Error::Internal(message))
+                })
+                .await
+                .unwrap_err()
+                .to_string();
+
+                match told {
+                    Some(told) => assert_eq!(
+                        error,
+                        format!("Nginx refused the config: [emerg] no {told}")
+                    ),
+                    None => assert_eq!(error, *named.borrow()),
+                }
+            }
+
+            // What is written is what was checked, although a site changed
+            // during the check; that change stays saved for the next start.
+            let checked = std::cell::RefCell::new(String::new());
+            let mut fake = Fake::new(&["mysql", "nginx"]).running(&["mysql"]);
+            let done = apply_site_rewrite(&mut fake, paths, "myapp", ping(), |check| {
+                checked.replace(std::fs::read_to_string(&check.conf).unwrap());
+                site::set_line(paths, "myapp", "8.4").unwrap();
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+            assert!(!done.applied);
+            assert_eq!(done.site.php_line, "8.4");
+            assert_eq!(site::load(paths).unwrap()[0].rewrite, ping());
+            assert_eq!(std::fs::read_to_string(&conf).unwrap(), *checked.borrow());
+            assert_eq!(fake.calls, ["status"]);
+
+            rewrite_site(&profile);
             let mut fake = Fake::new(&["mysql", "nginx"]).running(&["mysql"]);
             let done = apply_site_rewrite(&mut fake, paths, "myapp", ping(), |_| Ok(()))
                 .await

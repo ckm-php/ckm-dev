@@ -520,8 +520,14 @@ mod tests {
     #[cfg(unix)]
     mod valkey;
 
+    #[cfg(target_os = "linux")]
+    mod postgresql;
+
     #[cfg(unix)]
     mod mailpit;
+
+    #[cfg(target_os = "linux")]
+    mod node;
 
     use std::sync::Barrier;
     use std::thread;
@@ -739,6 +745,7 @@ mod tests {
             let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
             let port = listener.local_addr().unwrap().port();
             if ![
+                crate::ports::POSTGRESQL,
                 crate::ports::VALKEY,
                 crate::ports::MAIL_SMTP,
                 crate::ports::MAIL_UI,
@@ -1248,6 +1255,72 @@ mod tests {
         assert!(removed.is_empty());
         // Only a tool updates this way.
         assert!(service.update_tool("nginx", || at(NOW)).is_err());
+    }
+
+    /// Node majors sit side by side, one patch each: a second patch of an
+    /// installed major is refused before any request, another major
+    /// installs, both with the engine's lock held. A major's update
+    /// installs its newest catalog patch and removes only its own older
+    /// one; the version-less forms that would pick a major are refused.
+    #[cfg(unix)]
+    #[test]
+    fn node_majors_install_side_by_side_and_update_within_themselves() {
+        use crate::supervisor::lock::InstanceLock;
+
+        let _spawns = test_support::spawn_guard();
+        let (old22, new22, only16) = (
+            "22.23.0-20261201-01",
+            "22.24.0-20261230-01",
+            "16.20.2-20261230-01",
+        );
+        let setup = Setup::for_runtime(
+            "node",
+            &[
+                (old22, archive(old22)),
+                (new22, archive(new22)),
+                (only16, archive(only16)),
+            ],
+        );
+        let service = setup.runtime_service();
+        let _engine = InstanceLock::try_acquire(&setup.paths).unwrap().unwrap();
+        service.install("node", old22, || at(NOW)).unwrap();
+        let requests = setup.requests();
+        let refused = service.install("node", new22, || at(NOW)).unwrap_err();
+        assert!(
+            refused.to_string().contains(&format!(
+                "node {old22} is already installed; update it instead"
+            )),
+            "{refused}"
+        );
+        assert_eq!(setup.requests(), requests);
+        service.install("node", only16, || at(NOW)).unwrap();
+
+        let refused = service.install_newest("node", || at(NOW)).unwrap_err();
+        assert!(refused.to_string().contains("needs a version"), "{refused}");
+        assert!(service.update_tool("node", || at(NOW)).is_err());
+        assert!(service.update_line("node", "18", || at(NOW)).is_err());
+
+        let (version, removed) = service.update_line("node", "22", || at(NOW)).unwrap();
+        assert_eq!(version.as_str(), new22);
+        assert_eq!(
+            removed
+                .iter()
+                .map(|runtime| runtime.version.as_str())
+                .collect::<Vec<_>>(),
+            [old22]
+        );
+        let node = RuntimeName::new("node").unwrap();
+        assert!(is_gone(&setup.paths.runtime_dir(&node, &ver(old22))));
+        for kept in [new22, only16] {
+            assert!(
+                setup.paths.runtime_dir(&node, &ver(kept)).is_dir(),
+                "{kept}"
+            );
+        }
+        // Already the newest: nothing installed, nothing removed.
+        let (version, removed) = service.update_line("node", "22", || at(NOW)).unwrap();
+        assert_eq!(version.as_str(), new22);
+        assert!(removed.is_empty());
     }
 
     #[cfg(unix)]

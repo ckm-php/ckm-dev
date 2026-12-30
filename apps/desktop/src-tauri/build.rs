@@ -32,6 +32,8 @@ fn main() {
         "site_line",
         "site_set_dirs",
         "site_set_https",
+        "site_set_node",
+        "node_managers",
         "site_rewrite_presets",
         "site_set_rewrite",
         "site_detect",

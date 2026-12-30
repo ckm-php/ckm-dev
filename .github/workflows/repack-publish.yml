@@ -1,9 +1,10 @@
 name: Repack publish
-run-name: Repack publish ${{ inputs.name }} ${{ inputs.request }}
+run-name: Repack publish ${{ inputs.line && format('{0} {1}', inputs.name, inputs.line) || inputs.name }} ${{ inputs.request }}
 
 # Publishes a Repack build candidate. The attestation proves this workflow
-# made the release; the name is bound by the candidate's run title and
-# artifact, the tag, the descriptor, SHA256SUMS and the signed catalog.
+# made the release; the name (and a Node major) is bound by the candidate's
+# run title and artifact, the tag, the descriptor, SHA256SUMS and the signed
+# catalog.
 on:
   workflow_dispatch:
     inputs:
@@ -15,6 +16,11 @@ on:
           - mailpit
           - composer
           - phpmyadmin
+          - node
+      line:
+        description: Node major (node only, such as 22)
+        type: string
+        default: ''
       run_id:
         description: Successful Repack build run of this runtime on main
         required: true
@@ -31,7 +37,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: repack-publish-${{ inputs.name }}
+  group: repack-publish-${{ inputs.name }}-${{ inputs.line }}
   cancel-in-progress: false
 
 defaults:
@@ -40,6 +46,7 @@ defaults:
 
 env:
   NAME: ${{ inputs.name }}
+  LINE: ${{ inputs.line }}
   RUN_ID: ${{ inputs.run_id }}
   COMMIT: ${{ inputs.commit }}
   RELEASE_RUNTIME: ${{ inputs.name }}
@@ -61,17 +68,25 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          [[ $NAME =~ ^(mailpit|composer|phpmyadmin)$ ]] || { echo "not a repacked runtime: $NAME" >&2; exit 1; }
+          [[ $NAME =~ ^(mailpit|composer|phpmyadmin|node)$ ]] || { echo "not a repacked runtime: $NAME" >&2; exit 1; }
+          if [[ $NAME == node ]]; then
+            [[ $LINE =~ ^(16|18|20|22|24|26)$ ]] || { echo "not a Node major: $LINE" >&2; exit 1; }
+          else
+            [[ -z $LINE ]] || { echo "$NAME takes no line: $LINE" >&2; exit 1; }
+          fi
           [[ "$GITHUB_REF" == refs/heads/main && "$COMMIT" == "$GITHUB_SHA" ]]
           [[ "$COMMIT" =~ ^[0-9a-f]{40}$ && "$RUN_ID" =~ ^[1-9][0-9]{0,19}$ ]]
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" >"$RUNNER_TEMP/repack-run.json"
-          # The build's run title starts "Repack build <name>": it built this
-          # runtime, not another one of the pair.
-          attempt=$(jq -er --arg run "$RUN_ID" --arg commit "$COMMIT" --arg repo "$GITHUB_REPOSITORY" --arg name "$NAME" '
+          # The build's run title starts "Repack build <name>" (then the
+          # major for Node): it built this runtime and line, not another one
+          # of the pair.
+          words=$(jq -cn --arg name "$NAME" --arg line "$LINE" \
+            '["Repack", "build", $name] + (if $line == "" then [] else [$line] end)')
+          attempt=$(jq -er --arg run "$RUN_ID" --arg commit "$COMMIT" --arg repo "$GITHUB_REPOSITORY" --argjson words "$words" '
             select((.id | tostring) == $run and .head_sha == $commit and
               .repository.full_name == $repo and .head_repository.full_name == $repo and
               .path == ".github/workflows/repack-build.yml" and .head_branch == "main" and
-              ((.display_title // "") | split(" ") | .[0:3]) == ["Repack", "build", $name] and
+              ((.display_title // "") | split(" ") | .[0:($words | length)]) == $words and
               .event == "workflow_dispatch" and .status == "completed" and .conclusion == "success")
             | .run_attempt | select(type == "number")
           ' "$RUNNER_TEMP/repack-run.json")
@@ -96,8 +111,13 @@ jobs:
         run: |
           rustup toolchain install
           cargo build -p ck-release --release --locked
-          CK_RELEASE_BIN="$PWD/target/release/ck-release" bash build/repack/check-release.sh "$NAME" "$RUNNER_TEMP/release-set"
-          tag="$NAME-$(cat "build/$NAME/version")"
+          if [[ $NAME == node ]]; then
+            CK_RELEASE_BIN="$PWD/target/release/ck-release" bash build/repack/check-release.sh node "$RUNNER_TEMP/release-set" "$LINE"
+            tag="node-$(cat "build/node/lines/$LINE")"
+          else
+            CK_RELEASE_BIN="$PWD/target/release/ck-release" bash build/repack/check-release.sh "$NAME" "$RUNNER_TEMP/release-set"
+            tag="$NAME-$(cat "build/$NAME/version")"
+          fi
           TAGS="$tag" bash build/php/release-drafts.sh preflight
           echo "tag=$tag" >>"$GITHUB_OUTPUT"
           {
@@ -135,7 +155,12 @@ jobs:
           RELEASE_GATE: ${{ vars.RELEASE_GATE }}
           VERIFIED_ARTIFACT: ${{ needs.prepare.outputs.artifact }}
         run: |
-          [[ $NAME =~ ^(mailpit|composer|phpmyadmin)$ ]] || { echo "not a repacked runtime: $NAME" >&2; exit 1; }
+          [[ $NAME =~ ^(mailpit|composer|phpmyadmin|node)$ ]] || { echo "not a repacked runtime: $NAME" >&2; exit 1; }
+          if [[ $NAME == node ]]; then
+            [[ $LINE =~ ^(16|18|20|22|24|26)$ ]] || { echo "not a Node major: $LINE" >&2; exit 1; }
+          else
+            [[ -z $LINE ]] || { echo "$NAME takes no line: $LINE" >&2; exit 1; }
+          fi
           [[ "$RELEASE_GATE" == armed ]]
           [[ "$GITHUB_REF" == refs/heads/main && "$COMMIT" == "$GITHUB_SHA" ]]
           [[ "$VERIFIED_ARTIFACT" =~ ^[1-9][0-9]*$ ]]
@@ -153,10 +178,18 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          [[ "$TAGS" == "$NAME-$(cat "build/$NAME/version")" ]]
+          if [[ $NAME == node ]]; then
+            [[ "$TAGS" == "node-$(cat "build/node/lines/$LINE")" ]]
+          else
+            [[ "$TAGS" == "$NAME-$(cat "build/$NAME/version")" ]]
+          fi
           rustup toolchain install
           cargo build -p ck-release --release --locked
-          CK_RELEASE_BIN="$PWD/target/release/ck-release" bash build/repack/check-release.sh "$NAME" "$RUNNER_TEMP/release-set"
+          if [[ $NAME == node ]]; then
+            CK_RELEASE_BIN="$PWD/target/release/ck-release" bash build/repack/check-release.sh node "$RUNNER_TEMP/release-set" "$LINE"
+          else
+            CK_RELEASE_BIN="$PWD/target/release/ck-release" bash build/repack/check-release.sh "$NAME" "$RUNNER_TEMP/release-set"
+          fi
           bash build/php/release-drafts.sh preflight
 
       - name: Attest the archives

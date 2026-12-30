@@ -81,6 +81,7 @@ readonly CK_AUDIT_BAD_PATHS='/home/[A-Za-z0-9._-]+|/Users/[A-Za-z0-9._-]+|/tmp/[
 readonly CK_AUDIT_BAKED_DEPS='/opt/ck-dev-build/deps/(legacy|current)'
 readonly CK_AUDIT_BAKED_PHP='/opt/ck-dev-build/php/[0-9]+\.[0-9]+/prefix'
 readonly CK_AUDIT_BAKED="^(/opt/ck-dev-build/\
+|$CK_AUDIT_BAKED_DEPS\
 |$CK_AUDIT_BAKED_DEPS/lib/engines-[0-9.]+\
 |$CK_AUDIT_BAKED_DEPS/lib/ossl-modules\
 |$CK_AUDIT_BAKED_DEPS/etc/xml/catalog\

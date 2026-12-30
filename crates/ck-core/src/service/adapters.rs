@@ -15,6 +15,8 @@
 //!   database running, so the manager never kills it.
 //! - **PHP-FPM** stops with `SIGQUIT` and is Unix only: PHP-FPM is not
 //!   built on Windows, so there is no Windows stop command to invent.
+//! - **PostgreSQL** stops with `SIGINT` (its fast shutdown) to the
+//!   postmaster alone and is protected like MySQL. Unix only.
 //! - **Valkey** stops with `SIGTERM`, which saves its snapshot first, and
 //!   is protected like MySQL because it holds data. Unix only.
 //! - **Mailpit** stops with `SIGTERM` and is not protected. It listens on
@@ -54,6 +56,12 @@ const PHP_FPM_READY_TIMEOUT: Duration = Duration::from_secs(15);
 /// manager kills a pool that ignores the signal after this.
 #[cfg(unix)]
 const PHP_FPM_STOP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long PostgreSQL may take to accept connections (a start after a
+/// crash replays its log first), and to stop after `SIGINT` (a fast
+/// shutdown ends the sessions, then writes a checkpoint).
+#[cfg(unix)]
+const POSTGRESQL_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How long Valkey may take to accept connections, and to stop after
 /// `SIGTERM`: the stop writes the whole snapshot to disk first.
@@ -177,6 +185,59 @@ pub fn php_fpm(paths: &Paths, line: &str, root: &Path) -> Result<ServiceSpec> {
         protected: false,
         ready_timeout: PHP_FPM_READY_TIMEOUT,
         stop_timeout: PHP_FPM_STOP_TIMEOUT,
+        restart: RestartPolicy::PRODUCTION,
+    })
+}
+
+/// The PostgreSQL service of the runtime at `root`
+/// (`runtimes/postgresql/<version>`), whose major is `major`, on the fixed
+/// port (D15).
+#[cfg(unix)]
+pub fn postgresql(paths: &Paths, root: &Path, major: &str) -> Result<ServiceSpec> {
+    postgresql_on(paths, root, major, ports::POSTGRESQL)
+}
+
+/// [`postgresql`] on `port`, which a test picks free. `postgres` runs in
+/// the foreground on the major's data folder (`<data>/db/postgresql/<major>`,
+/// outside `runtimes/`) with the generated `postgresql.conf`, and with the
+/// fixed settings ([`config::postgresql_fixed`]: loopback, the port, the
+/// socket folder, the logins file) on its command line too, where nothing
+/// in the data folder can override them.
+///
+/// Protected (D20): it holds data, so the manager never kills it. `SIGINT`
+/// to the postmaster alone is PostgreSQL's fast shutdown: it ends the
+/// sessions, writes a checkpoint and exits; its own children are its to
+/// stop.
+#[cfg(unix)]
+pub(crate) fn postgresql_on(
+    paths: &Paths,
+    root: &Path,
+    major: &str,
+    port: u16,
+) -> Result<ServiceSpec> {
+    let mut config_file = OsString::from("config_file=");
+    config_file.push(config::postgresql_conf_path(paths));
+    let mut args = vec![
+        "-D".into(),
+        paths.postgresql_data_dir(major).into_os_string(),
+        "-c".into(),
+        config_file,
+    ];
+    for (name, value) in config::postgresql_fixed(paths, port)? {
+        args.push("-c".into());
+        args.push(format!("{name}={value}").into());
+    }
+    Ok(ServiceSpec {
+        id: ServiceId::new("postgresql")?,
+        program: bin(root, "postgres"),
+        args,
+        env: Vec::new(),
+        port,
+        extra_ports: Vec::new(),
+        stop: StopMethod::Signal(StopSignal::Int),
+        protected: true,
+        ready_timeout: POSTGRESQL_TIMEOUT,
+        stop_timeout: POSTGRESQL_TIMEOUT,
         restart: RestartPolicy::PRODUCTION,
     })
 }
@@ -403,6 +464,52 @@ mod tests {
         assert!(spec.protected, "the manager must never kill a data store");
         assert_eq!(spec.stop, StopMethod::Signal(StopSignal::Term));
         assert_eq!(spec.stop_timeout, Duration::from_secs(30));
+        spec.validate().unwrap();
+    }
+
+    /// Protected, stopped by `SIGINT` (fast shutdown), with the fixed
+    /// settings on the command line, where `ALTER SYSTEM` cannot reach.
+    #[cfg(unix)]
+    #[test]
+    fn postgresql_runs_protected_on_its_major_and_stops_by_sigint() {
+        let paths = fixture();
+        let root = paths
+            .data
+            .join("runtimes")
+            .join("postgresql")
+            .join("18.7-20261230-01");
+        let spec = postgresql(&paths, &root, "18").unwrap();
+
+        assert_eq!(spec.id.as_str(), "postgresql");
+        assert_eq!(spec.program, root.join("bin").join("postgres"));
+        assert_eq!(spec.port, ports::POSTGRESQL);
+        assert!(spec.protected, "the manager must never kill a database");
+        assert_eq!(spec.stop, StopMethod::Signal(StopSignal::Int));
+        assert_eq!(spec.stop_timeout, Duration::from_secs(60));
+        let data = paths.data.join("db").join("postgresql").join("18");
+        let conf = config::postgresql_conf_path(&paths);
+        let hba = config::postgresql_hba_path(&paths);
+        let run = paths.run_dir();
+        let want = [
+            "-D".to_owned(),
+            data.display().to_string(),
+            "-c".to_owned(),
+            format!("config_file={}", conf.display()),
+            "-c".to_owned(),
+            "listen_addresses=127.0.0.1".to_owned(),
+            "-c".to_owned(),
+            format!("port={}", ports::POSTGRESQL),
+            "-c".to_owned(),
+            format!("unix_socket_directories=\"{}\"", run.display()),
+            "-c".to_owned(),
+            "unix_socket_permissions=0700".to_owned(),
+            "-c".to_owned(),
+            format!("hba_file={}", hba.display()),
+        ];
+        assert_eq!(spec.args.len(), want.len());
+        for (index, want) in want.iter().enumerate() {
+            assert_eq!(&arg(&spec, index), want);
+        }
         spec.validate().unwrap();
     }
 

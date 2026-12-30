@@ -7,7 +7,7 @@
 //! any catalog request, so installed runtimes keep working when the catalog is
 //! expired or no longer lists them.
 //!
-//! **One version per slot (D32).** A slot is Nginx, MySQL,
+//! **One version per slot (D32).** A slot is Nginx, MySQL, PostgreSQL,
 //! Valkey, Mailpit, phpMyAdmin or one PHP line. On Linux and macOS a slot holds one version: a second
 //! install is refused ("update it instead"), and an update replaces the old
 //! version in two steps around a check the caller runs:
@@ -23,7 +23,7 @@
 //! interrupted step never leaves a selection naming a missing folder.
 //! [`pending`] lists the markers a crash left, for the next launch to
 //! resolve. At launch, each single slot (`SINGLE_SLOTS`) keeps its newest
-//! installed version (MySQL and Valkey within their line):
+//! installed version (MySQL, PostgreSQL and Valkey within their line):
 //! [`switch_targets`] names a slot whose newest allowed version is not the
 //! selected one, [`begin_switch`] is the offline first half of the update
 //! to it, and [`prune_extras`] then removes only versions older than the
@@ -32,10 +32,14 @@
 //! yet (D26): installs there are not refused and the launch rule
 //! does nothing.
 //!
-//! **Tools (`TOOLS`: Composer)** have no slot and no service. Installing
-//! one never stops the engine; [`RuntimeService::update_tool`] installs the
-//! newest catalog version, then removes the older ones, with no marker.
-//! The version in use is the newest installed one.
+//! **Tools (`TOOLS`: Composer and Node)** have no slot and no service.
+//! Installing one never stops the engine; [`RuntimeService::update_tool`]
+//! installs the newest catalog version, then removes the older ones, with
+//! no marker. The version in use is the newest installed one. Node is a
+//! tool with lines ([`version::major_lined`]): one patch per major, side by
+//! side; a second patch of an installed major is refused ("update it
+//! instead"), and [`RuntimeService::update_line`] replaces only that
+//! major's patch.
 
 use std::path::PathBuf;
 use std::time::SystemTime;
@@ -54,7 +58,7 @@ use crate::layout;
 use crate::paths::Paths;
 use crate::service::spec::ServiceId;
 use crate::supervisor::{lock::InstanceLock, registry};
-use crate::version::PatchVersion;
+use crate::version::{self, PatchVersion};
 use crate::{Error, Result};
 
 /// One runtime install path over an isolated profile.
@@ -177,8 +181,8 @@ impl<'a> RuntimeService<'a> {
 
     /// Installs the newest version of a single slot (`SINGLE_SLOTS`) or a
     /// tool (`TOOLS`) the signed catalog offers this computer, and returns
-    /// it with the outcome. PHP and every other runtime need an explicit
-    /// version: a PHP line is the user's choice.
+    /// it with the outcome. PHP, Node and every other runtime need an
+    /// explicit version: a PHP line or a Node major is the user's choice.
     pub fn install_newest<F>(
         &self,
         name: &str,
@@ -188,7 +192,9 @@ impl<'a> RuntimeService<'a> {
         F: Fn() -> SystemTime,
     {
         let name = RuntimeName::new(name)?;
-        if !SINGLE_SLOTS.contains(&name.as_str()) && !is_tool(name.as_str()) {
+        let unnamed_allowed = SINGLE_SLOTS.contains(&name.as_str())
+            || (is_tool(name.as_str()) && !version::major_lined(name.as_str()));
+        if !unnamed_allowed {
             return Err(Error::Internal(format!(
                 "{name} needs a version; choose one of the catalog's {name} versions"
             )));
@@ -216,6 +222,9 @@ impl<'a> RuntimeService<'a> {
     {
         if let Some(path) = install::installed_path(self.paths, name, version)? {
             return Ok(InstallOutcome::AlreadyPresent(path));
+        }
+        if is_tool(name.as_str()) && version::major_lined(name.as_str()) {
+            refuse_line_taken(self.paths, name, version)?;
         }
         if !has_slots(name) {
             return self.install_version(name, version, catalog, clock);
@@ -254,8 +263,9 @@ impl<'a> RuntimeService<'a> {
     /// without the install).
     ///
     /// Refused unless `version` is newer than the selected version of its
-    /// slot. PHP, MySQL and Valkey stay within their line (MySQL 8.4 moves
-    /// only to a newer 8.4); Nginx, Mailpit and phpMyAdmin move to any newer version. An update already
+    /// slot. PHP, MySQL, PostgreSQL and Valkey stay within their line
+    /// (MySQL 8.4 moves only to a newer 8.4, PostgreSQL 18 to a newer 18);
+    /// Nginx, Mailpit and phpMyAdmin move to any newer version. An update already
     /// pending for the slot is refused until it is finished or rolled back.
     ///
     /// Order: the old selection is pinned, the marker is written, the new
@@ -334,10 +344,62 @@ impl<'a> RuntimeService<'a> {
         if !is_tool(name.as_str()) {
             return Err(Error::Internal(format!("{name} is not a tool")));
         }
+        if version::major_lined(name.as_str()) {
+            return Err(Error::Internal(format!(
+                "{name} updates within one major; name the major to update"
+            )));
+        }
         let catalog = self.refresh(&clock)?;
         let newest = catalog::listing::newest(&catalog, &name).ok_or_else(|| {
             Error::Internal(format!("the catalog offers no {name} for this computer"))
         })?;
+        self.install_version(&name, &newest, Some(catalog), clock)?;
+        let kept = version_number(&name, &newest)?;
+        let removed = refreshed(self.paths, remove_older(self.paths, &name, &kept))?;
+        Ok((newest, removed))
+    }
+
+    /// Brings one line of a tool with lines (Node's major, `"22"`) to the
+    /// newest patch the signed catalog offers this computer in that line:
+    /// installs it, then removes that line's older patch, and returns the
+    /// version in use with what was removed. The other lines stay. Refused
+    /// when the line is not installed. An installed patch at or above the
+    /// catalog's newest is kept as it is, with nothing installed, so a line
+    /// never holds two patches. No service runs a tool, so the engine is
+    /// never stopped.
+    pub fn update_line<F>(
+        &self,
+        name: &str,
+        line: &str,
+        clock: F,
+    ) -> Result<(RuntimeVersion, Vec<InstalledRuntime>)>
+    where
+        F: Fn() -> SystemTime,
+    {
+        let name = RuntimeName::new(name)?;
+        if !is_tool(name.as_str()) || !version::major_lined(name.as_str()) {
+            return Err(Error::Internal(format!("{name} has no lines to update")));
+        }
+        let installed = install::installed(self.paths)?;
+        let Some(current) = newest_by_line(&installed, name.as_str())
+            .into_iter()
+            .find(|(installed_line, _)| installed_line == line)
+            .map(|(_, runtime)| runtime.version.clone())
+        else {
+            return Err(Error::Internal(format!(
+                "{name} {} is not installed; install it first",
+                crate::error::escape_untrusted(line)
+            )));
+        };
+        let catalog = self.refresh(&clock)?;
+        let newest = catalog::listing::newest_in_line(&catalog, &name, line).ok_or_else(|| {
+            Error::Internal(format!(
+                "the catalog offers no {name} {line} for this computer"
+            ))
+        })?;
+        if version_number(&name, &newest)? <= version_number(&name, &current)? {
+            return Ok((current, Vec::new()));
+        }
         self.install_version(&name, &newest, Some(catalog), clock)?;
         let kept = version_number(&name, &newest)?;
         let removed = refreshed(self.paths, remove_older(self.paths, &name, &kept))?;
@@ -354,8 +416,9 @@ pub fn begin_switch(paths: &Paths, name: &str, version: &str) -> Result<Option<P
     refreshed(paths, begin(paths, name, version, None))
 }
 
-/// Removes every installed version of `name` older than `kept`, and
-/// returns them.
+/// Removes every installed version of `name` that `kept` is an update of
+/// ([`update_allowed`]), and returns them: every older Composer, but only
+/// the older patches of `kept`'s own Node major, so the other majors stay.
 fn remove_older(
     paths: &Paths,
     name: &RuntimeName,
@@ -364,7 +427,8 @@ fn remove_older(
     let mut removed = Vec::new();
     for runtime in install::installed(paths)? {
         let older = runtime.name == *name
-            && PatchVersion::parse(runtime.version.as_str()).is_some_and(|version| version < *kept);
+            && PatchVersion::parse_runtime(name.as_str(), runtime.version.as_str())
+                .is_some_and(|version| update_allowed(name.as_str(), &version, kept));
         if older {
             remove_version(paths, &runtime.name, &runtime.version)?;
             removed.push(runtime);
@@ -422,7 +486,7 @@ fn begin(
     if !update_allowed(name.as_str(), &current_number, &target) {
         return Err(Error::Internal(format!(
             "{name} updates stay within the {} line; {version} is not in it",
-            current_number.line()
+            version::line_of(name.as_str(), &current_number)
         )));
     }
     let on_disk = install::installed_path(paths, &name, &version)?.is_some();
@@ -570,14 +634,14 @@ pub fn prune_extras(paths: &Paths, active: &[ServiceId]) -> Result<Vec<Installed
         let Some(selected) = slot.selected(paths, &installed)? else {
             continue;
         };
-        let Some(kept) = PatchVersion::parse(selected.as_str()) else {
+        let Some(kept) = PatchVersion::parse_runtime(slot.name(), selected.as_str()) else {
             continue;
         };
         let older: Vec<&InstalledRuntime> = installed
             .iter()
             .filter(|runtime| {
                 slot.includes(runtime)
-                    && PatchVersion::parse(runtime.version.as_str())
+                    && PatchVersion::parse_runtime(slot.name(), runtime.version.as_str())
                         .is_some_and(|version| version < kept)
             })
             .collect();
@@ -632,14 +696,15 @@ fn newer_allowed<'a>(
     let Some(selected) = slot.selected(paths, installed)? else {
         return Ok(None);
     };
-    let Some(current) = PatchVersion::parse(selected.as_str()) else {
+    let Some(current) = PatchVersion::parse_runtime(slot.name(), selected.as_str()) else {
         return Ok(None);
     };
     Ok(installed
         .iter()
         .filter(|runtime| slot.includes(runtime))
         .filter_map(|runtime| {
-            PatchVersion::parse(runtime.version.as_str()).map(|version| (version, runtime))
+            PatchVersion::parse_runtime(slot.name(), runtime.version.as_str())
+                .map(|version| (version, runtime))
         })
         .filter(|(version, runtime)| update_allowed(runtime.name.as_str(), &current, version))
         .max_by(|(a, _), (b, _)| a.cmp(b))
@@ -781,7 +846,8 @@ pub fn installed_with_selection(paths: &Paths) -> Result<Vec<(InstalledRuntime, 
 }
 
 /// The selected PHP patch of each line, and the selected version of each
-/// single slot and the newest of each tool that has one installed.
+/// single slot and the newest of each tool that has one installed (of each
+/// installed line, for a tool with lines).
 type Selections = (Vec<config::PhpLine>, Vec<(&'static str, RuntimeVersion)>);
 
 fn selected_versions(paths: &Paths, installed: &[InstalledRuntime]) -> Result<Selections> {
@@ -795,7 +861,11 @@ fn selected_versions(paths: &Paths, installed: &[InstalledRuntime]) -> Result<Se
         }
     }
     for name in TOOLS {
-        if let Some(newest) = registry::newest(installed, name) {
+        if version::major_lined(name) {
+            for (_, newest) in newest_by_line(installed, name) {
+                singles.push((name, newest.version.clone()));
+            }
+        } else if let Some(newest) = registry::newest(installed, name) {
             singles.push((name, newest.version.clone()));
         }
     }
@@ -805,11 +875,66 @@ fn selected_versions(paths: &Paths, installed: &[InstalledRuntime]) -> Result<Se
 /// The runtimes that hold one version in one slot, beside the PHP lines, in
 /// the order the launch handles them. Each installs its newest catalog
 /// version when none is named, and selects it in `state/<name>.active`.
-pub(crate) const SINGLE_SLOTS: [&str; 5] = ["nginx", "mysql", "valkey", "mailpit", "phpmyadmin"];
+pub(crate) const SINGLE_SLOTS: [&str; 6] = [
+    "nginx",
+    "mysql",
+    "postgresql",
+    "valkey",
+    "mailpit",
+    "phpmyadmin",
+];
 
 /// The runtimes that are tools: no slot, no service, no selection file.
-/// The newest installed version is the one in use.
-pub const TOOLS: [&str; 1] = ["composer"];
+/// The newest installed version is the one in use; for a tool with lines
+/// ([`version::major_lined`]: Node), the newest of each line.
+pub const TOOLS: [&str; 2] = ["composer", "node"];
+
+/// The newest installed version of each line of `name`, by line, the
+/// lines in ascending numeric order: for Node, the patch each installed
+/// major runs. A folder name that is not a version of `name` is left out.
+pub(crate) fn newest_by_line<'a>(
+    installed: &'a [InstalledRuntime],
+    name: &str,
+) -> Vec<(String, &'a InstalledRuntime)> {
+    let mut lines: Vec<(PatchVersion, String, &InstalledRuntime)> = Vec::new();
+    for runtime in installed
+        .iter()
+        .filter(|runtime| runtime.name.as_str() == name)
+    {
+        let Some(parsed) = PatchVersion::parse_runtime(name, runtime.version.as_str()) else {
+            continue;
+        };
+        let line = version::line_of(name, &parsed);
+        match lines.iter_mut().find(|(_, kept, _)| *kept == line) {
+            Some(entry) if parsed > entry.0 => *entry = (parsed, line, runtime),
+            Some(_) => {}
+            None => lines.push((parsed, line, runtime)),
+        }
+    }
+    lines.sort_by(|a, b| a.0.cmp(&b.0));
+    lines
+        .into_iter()
+        .map(|(_, line, runtime)| (line, runtime))
+        .collect()
+}
+
+/// Refuses a second patch in a line of a tool with lines (a Node major)
+/// that already holds one: the same message a slot gives.
+fn refuse_line_taken(paths: &Paths, name: &RuntimeName, version: &RuntimeVersion) -> Result<()> {
+    let wanted = version_number(name, version)?;
+    let line = version::line_of(name.as_str(), &wanted);
+    let installed = install::installed(paths)?;
+    match newest_by_line(&installed, name.as_str())
+        .into_iter()
+        .find(|(installed_line, _)| *installed_line == line)
+    {
+        Some((_, current)) => Err(Error::Internal(format!(
+            "{name} {} is already installed; update it instead",
+            current.version
+        ))),
+        None => Ok(()),
+    }
+}
 
 /// Whether `name` is a tool (`TOOLS`): a change to it never stops the
 /// engine.
@@ -821,6 +946,7 @@ enum VersionSlot {
     Php(String),
     Nginx,
     Mysql,
+    Postgresql,
     Valkey,
     Mailpit,
     Phpmyadmin,
@@ -831,8 +957,8 @@ impl VersionSlot {
         let single = Self::single(name.as_str());
         if !cfg!(unix) || (name.as_str() != "php" && single.is_none()) {
             return Err(Error::Internal(
-                "this operation is available only for PHP, Nginx, MySQL, Valkey, Mailpit \
-                 and phpMyAdmin on Linux and macOS"
+                "this operation is available only for PHP, Nginx, MySQL, PostgreSQL, Valkey, \
+                 Mailpit and phpMyAdmin on Linux and macOS"
                     .to_owned(),
             ));
         }
@@ -840,7 +966,7 @@ impl VersionSlot {
         let slot = match single {
             Some(slot) => slot,
             None => {
-                let line = parsed.line();
+                let line = version::line_of(name.as_str(), &parsed);
                 config::check_php_port(&line)?;
                 Self::Php(line)
             }
@@ -853,6 +979,7 @@ impl VersionSlot {
         match name {
             "nginx" => Some(Self::Nginx),
             "mysql" => Some(Self::Mysql),
+            "postgresql" => Some(Self::Postgresql),
             "valkey" => Some(Self::Valkey),
             "mailpit" => Some(Self::Mailpit),
             "phpmyadmin" => Some(Self::Phpmyadmin),
@@ -871,6 +998,7 @@ impl VersionSlot {
             Self::Php(_) => "php",
             Self::Nginx => "nginx",
             Self::Mysql => "mysql",
+            Self::Postgresql => "postgresql",
             Self::Valkey => "valkey",
             Self::Mailpit => "mailpit",
             Self::Phpmyadmin => "phpmyadmin",
@@ -881,8 +1009,8 @@ impl VersionSlot {
         match self {
             Self::Php(line) => {
                 runtime.name.as_str() == "php"
-                    && PatchVersion::parse(runtime.version.as_str())
-                        .is_some_and(|version| version.line() == *line)
+                    && PatchVersion::parse_runtime("php", runtime.version.as_str())
+                        .is_some_and(|parsed| version::line_of("php", &parsed) == *line)
             }
             _ => runtime.name.as_str() == self.name(),
         }
@@ -933,7 +1061,7 @@ impl VersionSlot {
 }
 
 fn version_number(name: &RuntimeName, version: &RuntimeVersion) -> Result<PatchVersion> {
-    PatchVersion::parse(version.as_str())
+    PatchVersion::parse_runtime(name.as_str(), version.as_str())
         .ok_or_else(|| Error::Internal(format!("{name} {version} must be an exact patch version")))
 }
 
@@ -991,15 +1119,17 @@ fn has_slots(name: &RuntimeName) -> bool {
 }
 
 /// The update rule `begin_update`, `update_tool` and the Runtimes listing
-/// share: a newer version, within the same line for PHP, MySQL and Valkey
-/// (MySQL 8.4 moves only to a newer 8.4; a newer Valkey may write a
-/// snapshot the older one cannot read, which would break a rollback), any
-/// newer version for Nginx, Mailpit, phpMyAdmin and the tools.
+/// share: a newer version, within the same line ([`version::line_of`]) for
+/// PHP, MySQL, Valkey, Node and PostgreSQL (MySQL 8.4 moves only to a newer
+/// 8.4, Node 22 and PostgreSQL 18 only within their major; a newer Valkey
+/// may write a snapshot the older one cannot read, which would break a
+/// rollback), any newer version for Nginx, Mailpit, phpMyAdmin and the
+/// other tools.
 pub(crate) fn update_allowed(name: &str, current: &PatchVersion, candidate: &PatchVersion) -> bool {
+    let any_line = !version::major_lined(name)
+        && (matches!(name, "nginx" | "mailpit" | "phpmyadmin") || is_tool(name));
     candidate > current
-        && (matches!(name, "nginx" | "mailpit" | "phpmyadmin")
-            || is_tool(name)
-            || candidate.line() == current.line())
+        && (any_line || version::line_of(name, candidate) == version::line_of(name, current))
 }
 
 /// Selects `previous` again, then removes `next` when the update installed
@@ -1322,6 +1452,84 @@ mod tests {
         let dated = RuntimeVersion::new("8.5.13-20261227-01").unwrap();
         let (slot, _) = VersionSlot::new(&php, &dated).unwrap();
         assert_eq!(slot.stem(), "php-8.5");
+    }
+
+    /// Node and PostgreSQL update only within their major, and a Node
+    /// update removes only the older patches of its own major, so the other
+    /// majors stay; Composer still loses every older version.
+    #[cfg(unix)]
+    #[test]
+    fn node_and_postgresql_stay_within_their_major() {
+        let parse = |name: &str, text: &str| {
+            PatchVersion::parse_runtime(name, text).unwrap_or_else(|| panic!("{name} {text}"))
+        };
+        let allowed = |name: &str, from: &str, to: &str| {
+            update_allowed(name, &parse(name, from), &parse(name, to))
+        };
+        assert!(allowed(
+            "node",
+            "22.23.0-20261201-01",
+            "22.24.0-20261230-01"
+        ));
+        assert!(!allowed(
+            "node",
+            "22.24.0-20261230-01",
+            "24.24.0-20261230-01"
+        ));
+        assert!(!allowed(
+            "node",
+            "22.24.0-20261230-01",
+            "22.23.0-20261230-01"
+        ));
+        assert!(allowed(
+            "postgresql",
+            "18.6-20261201-01",
+            "18.7-20261230-01"
+        ));
+        assert!(!allowed(
+            "postgresql",
+            "18.7-20261230-01",
+            "19.0-20261230-01"
+        ));
+        assert!(allowed("composer", "2.8.12-ck1", "2.9.0-ck1"));
+        assert!(!allowed("mysql", "8.4.14-ck1", "9.1.0-ck1"));
+
+        let (_root, paths) = planted(
+            "remove-older",
+            &[
+                ("node", "16.20.2-20261230-01"),
+                ("node", "22.23.0-20261201-01"),
+                ("node", "22.24.0-20261230-01"),
+                ("node", "26.15.1-20261230-01"),
+                ("composer", "2.8.11-ck1"),
+                ("composer", "2.8.12-ck1"),
+                ("composer", "2.9.0-ck1"),
+            ],
+        );
+        let removed = |name: &str, kept: &str| -> Vec<String> {
+            remove_older(&paths, &RuntimeName::new(name).unwrap(), &parse(name, kept))
+                .unwrap()
+                .iter()
+                .map(|runtime| runtime.version.to_string())
+                .collect()
+        };
+        assert_eq!(
+            removed("node", "22.24.0-20261230-01"),
+            ["22.23.0-20261201-01"]
+        );
+        assert_eq!(
+            removed("composer", "2.9.0-ck1"),
+            ["2.8.11-ck1", "2.8.12-ck1"]
+        );
+        assert_eq!(
+            versions(&paths),
+            [
+                "composer 2.9.0-ck1",
+                "node 16.20.2-20261230-01",
+                "node 22.24.0-20261230-01",
+                "node 26.15.1-20261230-01",
+            ]
+        );
     }
 
     /// The launch's switch targets: for each single slot, the newest

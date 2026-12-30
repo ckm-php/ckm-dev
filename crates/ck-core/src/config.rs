@@ -6,6 +6,11 @@
 //! <data>/config/nginx.conf                  Nginx on the web port, loopback only,
 //!                                           with one server block per site (D11)
 //! <data>/config/mysql.cnf                   MySQL on its fixed port, loopback only
+//! <data>/config/postgresql.conf            PostgreSQL on its fixed port, loopback
+//!                                           and a private socket only; only while
+//!                                           PostgreSQL is installed (Unix)
+//! <data>/config/pg_hba.conf                 PostgreSQL's logins: trust on that socket
+//!                                           and on 127.0.0.1 only
 //! <data>/config/valkey.conf                 Valkey on its fixed port, loopback only;
 //!                                           only while Valkey is installed
 //! <data>/config/phpmyadmin/config.inc.php   phpMyAdmin pointing at MySQL; our
@@ -77,6 +82,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -90,7 +96,7 @@ use crate::php_settings::{self, ErrorReporting, PhpIni, PhpSettings, PmMode};
 use crate::ports;
 use crate::service::spec::ServiceId;
 use crate::service_settings::{self, MysqlSettings, NginxSettings, Service, invalid_store};
-use crate::site::Site;
+use crate::site::{Rewrite, Site};
 use crate::supervisor::registry;
 use crate::version::PatchVersion;
 
@@ -106,9 +112,10 @@ use crate::version::PatchVersion;
 /// missing on disk, renders a 503 stub rather than failing the whole
 /// config.
 ///
-/// `valkey.conf` is written only while Valkey is installed, and every PHP
-/// line's ini sends mail to the selected Mailpit while one is installed
-/// (Unix; [`sendmail_command`]). While phpMyAdmin is installed, Nginx's
+/// `valkey.conf` is written only while Valkey is installed, and
+/// `postgresql.conf` and `pg_hba.conf` only while PostgreSQL is (Unix).
+/// Every PHP line's ini sends mail to the selected Mailpit while one is
+/// installed (Unix; [`sendmail_command`]). While phpMyAdmin is installed, Nginx's
 /// localhost server serves its selected version ([`render_nginx`]).
 ///
 /// Returns one note for each default PHP extension that is not loaded and
@@ -160,6 +167,13 @@ pub fn generate(
             render_valkey(paths, ports::VALKEY)?,
         ));
     }
+    if cfg!(unix) && registry::selected(paths, installed, "postgresql")?.is_some() {
+        files.push((
+            postgresql_conf_path(paths),
+            render_postgresql(paths, ports::POSTGRESQL)?,
+        ));
+        files.push((postgresql_hba_path(paths), render_postgresql_hba()));
+    }
     // The folders the files land in. Their parents exist ([`layout::ensure`]);
     // a folder that already exists is checked, never repaired.
     for (path, _) in &files {
@@ -193,7 +207,24 @@ pub fn render_nginx_conf(
     installed: &[InstalledRuntime],
     sites: &[Site],
 ) -> Result<String> {
-    render_nginx(
+    Ok(render_nginx_marked(paths, installed, sites)?.text)
+}
+
+/// A rendered `nginx.conf`, and where it holds the sites' custom rules.
+pub(crate) struct NginxConf {
+    pub(crate) text: String,
+    /// A site's slug and the lines of `text` (1-based) its custom rules
+    /// fill, once for each of its server blocks.
+    pub(crate) custom_rules: Vec<(String, Range<usize>)>,
+}
+
+/// [`render_nginx_conf`], with the lines of the sites' custom rules.
+pub(crate) fn render_nginx_marked(
+    paths: &Paths,
+    installed: &[InstalledRuntime],
+    sites: &[Site],
+) -> Result<NginxConf> {
+    render_nginx_parts(
         paths,
         &php_lines_configured(paths, installed)?,
         &service_settings::load_nginx(paths)?,
@@ -203,14 +234,9 @@ pub fn render_nginx_conf(
     )
 }
 
-/// Writes [`render_nginx_conf`] over `nginx.conf`, atomically, and no other
-/// file.
-pub fn write_nginx_conf(
-    paths: &Paths,
-    installed: &[InstalledRuntime],
-    sites: &[Site],
-) -> Result<()> {
-    let contents = render_nginx_conf(paths, installed, sites)?;
+/// Writes a rendered `nginx.conf` over the live one, atomically, and no
+/// other file.
+pub fn write_nginx_conf(paths: &Paths, contents: &str) -> Result<()> {
     layout::ensure_private_dir(&paths.config_dir())?;
     layout::write_atomic(&nginx_conf_path(paths), contents.as_bytes())
 }
@@ -494,6 +520,17 @@ pub(crate) fn valkey_conf_path(paths: &Paths) -> PathBuf {
     paths.config_dir().join("valkey.conf")
 }
 
+/// `<data>/config/postgresql.conf`: the file `postgres` starts with
+/// (`-c config_file=`).
+pub(crate) fn postgresql_conf_path(paths: &Paths) -> PathBuf {
+    paths.config_dir().join("postgresql.conf")
+}
+
+/// `<data>/config/pg_hba.conf`: PostgreSQL's logins (`hba_file`).
+pub(crate) fn postgresql_hba_path(paths: &Paths) -> PathBuf {
+    paths.config_dir().join("pg_hba.conf")
+}
+
 /// `<root>/bin/mailpit` of the Mailpit runtime at `root`: the program the
 /// adapter runs and the one `sendmail_path` names.
 pub(crate) fn mailpit_program(root: &Path) -> PathBuf {
@@ -553,8 +590,8 @@ pub(crate) fn ensure_mysql_initialized(
     };
     let datadir = paths.mysql_data_dir();
     match mysql_init(paths)? {
-        MysqlInit::Done => return Ok(()),
-        MysqlInit::Build { stale_marker } => {
+        DataInit::Done => return Ok(()),
+        DataInit::Build { stale_marker } => {
             // A marker whose databases were removed: the owner removed them
             // for a reason, and an empty datadir is ours to build.
             if stale_marker {
@@ -568,7 +605,7 @@ pub(crate) fn ensure_mysql_initialized(
         // Data CK Dev never finished initializing: foreign, corrupt, or
         // the relic of a cycle whose rollback failed. Not ours to touch,
         // and never something to run: refuse, with the way out named.
-        MysqlInit::Foreign => {
+        DataInit::Foreign => {
             return Err(Error::Internal(format!(
                 "the MySQL datadir {} holds data that CK Dev never finished initializing; \
                  inspect it, or remove the folder to rebuild it",
@@ -628,39 +665,48 @@ pub(crate) fn ensure_mysql_initialized(
     Ok(())
 }
 
-/// What the one-time initialization owes this profile, from the state
-/// marker and the datadir alone. The marker is the only completion record;
-/// the datadir's emptiness is the only "ours to build" signal.
-enum MysqlInit {
-    /// Fully built: the marker exists and the datadir holds the databases.
+/// What a one-time database initialization (MySQL's, PostgreSQL's) owes
+/// this profile, from the state marker and the data folder alone. The
+/// marker is the only completion record; the folder's emptiness is the only
+/// "ours to build" signal.
+enum DataInit {
+    /// Fully built: the marker exists and the folder holds the databases.
     Done,
     /// Ours to build: no marker (or one whose databases were removed) and
-    /// a datadir that is missing or empty.
+    /// a folder that is missing or empty.
     Build { stale_marker: bool },
     /// Data without a completed initialization: never built over, never run.
     Foreign,
 }
 
-fn mysql_init(paths: &Paths) -> Result<MysqlInit> {
-    let datadir = paths.mysql_data_dir();
-    let non_empty = match fs::read_dir(&datadir) {
-        Ok(mut entries) => entries.next().is_some(),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
-        Err(e) => return Err(Error::io("read", &datadir, e)),
-    };
-    if mysql_initialized_path(paths).exists() {
+/// True when `datadir` exists and holds anything.
+fn holds_data(datadir: &Path) -> Result<bool> {
+    match fs::read_dir(datadir) {
+        Ok(mut entries) => Ok(entries.next().is_some()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(Error::io("read", datadir, e)),
+    }
+}
+
+fn data_init(datadir: &Path, marker: &Path) -> Result<DataInit> {
+    let non_empty = holds_data(datadir)?;
+    if marker.exists() {
         if non_empty {
-            return Ok(MysqlInit::Done);
+            return Ok(DataInit::Done);
         }
-        return Ok(MysqlInit::Build { stale_marker: true });
+        return Ok(DataInit::Build { stale_marker: true });
     }
     Ok(if non_empty {
-        MysqlInit::Foreign
+        DataInit::Foreign
     } else {
-        MysqlInit::Build {
+        DataInit::Build {
             stale_marker: false,
         }
     })
+}
+
+fn mysql_init(paths: &Paths) -> Result<DataInit> {
+    data_init(&paths.mysql_data_dir(), &mysql_initialized_path(paths))
 }
 
 /// True when a supervisor start in this profile may first run the one-time
@@ -671,7 +717,7 @@ fn mysql_init(paths: &Paths) -> Result<MysqlInit> {
 /// standard wait — such a start refuses at the registry before any server
 /// is spawned.
 pub(crate) fn mysql_init_pending(paths: &Paths) -> bool {
-    matches!(mysql_init(paths), Ok(MysqlInit::Build { .. }))
+    matches!(mysql_init(paths), Ok(DataInit::Build { .. }))
 }
 
 /// Removes the half-built datadir of a failed cycle and leaves the empty
@@ -895,6 +941,181 @@ fn mysql_log_tail(paths: &Paths) -> String {
             escape_untrusted(&lines.join("; "))
         }
         Err(_) => "(no log)".to_owned(),
+    }
+}
+
+/// The state marker that the one-time PostgreSQL initialization of one
+/// major completed: its data folder was built whole by `initdb`. Written
+/// once, just before the built folder is moved into place; an uninstall
+/// never removes it, because an uninstall never removes the databases.
+pub(crate) fn postgresql_initialized_path(paths: &Paths, major: &str) -> PathBuf {
+    paths
+        .state_dir()
+        .join(format!("postgresql-{major}.initialized"))
+}
+
+/// The major of an installed PostgreSQL ("18" for `18.7-20261230-01`):
+/// its data folder's name, as each major needs its own.
+pub(crate) fn postgresql_major(runtime: &InstalledRuntime) -> Result<String> {
+    PatchVersion::parse_runtime("postgresql", runtime.version.as_str())
+        .map(|version| crate::version::line_of("postgresql", &version))
+        .ok_or_else(|| {
+            Error::Internal(format!(
+                "postgresql {} is not a PostgreSQL version",
+                runtime.version
+            ))
+        })
+}
+
+/// One-time PostgreSQL initialization of the major `postgresql` runs, with
+/// MySQL's three states ([`DataInit`]): done (the marker and a data
+/// folder that holds data), ours to build (no data), or foreign data,
+/// which is refused and never built over.
+///
+/// The build runs `initdb` (superuser `postgres`, no password, UTF-8, the
+/// built-in `C.UTF-8` locale and libc's `C`, so no host locale is needed)
+/// into a staging folder beside the data folder, checks again that the data
+/// folder holds nothing (else the build is dropped and the data refused as
+/// foreign), writes the marker, then renames the staging folder into
+/// place. A crash before the marker
+/// leaves only the staging folder, which the next build removes; a crash
+/// between the marker and the rename leaves a marker without data, which
+/// the next start treats as ours to build again, and a move that fails
+/// takes the marker back out, or reports that it could not. `initdb`
+/// binds no port.
+///
+/// `postgresql` is the runtime the registry is about to run, so the binary
+/// that builds the folder is the one that opens it.
+pub(crate) fn ensure_postgresql_initialized(
+    paths: &Paths,
+    postgresql: Option<&InstalledRuntime>,
+) -> Result<()> {
+    let Some(postgresql) = postgresql else {
+        return Ok(());
+    };
+    let major = postgresql_major(postgresql)?;
+    let datadir = paths.postgresql_data_dir(&major);
+    let marker = postgresql_initialized_path(paths, &major);
+    match data_init(&datadir, &marker)? {
+        DataInit::Done => return Ok(()),
+        DataInit::Build { stale_marker } => {
+            if stale_marker {
+                fs::remove_file(&marker).map_err(|e| Error::io("remove", &marker, e))?;
+            }
+        }
+        DataInit::Foreign => return Err(postgresql_foreign(&datadir)),
+    }
+    layout::ensure_private_dir(&paths.postgresql_dir())?;
+    let staging = paths.postgresql_dir().join(format!(".{major}.initdb"));
+    remove_tree_if_present(&staging)?;
+    let root = paths.runtime_dir(&postgresql.name, &postgresql.version);
+    let mut initdb = Command::new(root.join("bin").join("initdb"));
+    initdb
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("LC_ALL", "C")
+        .arg("-D")
+        .arg(&staging)
+        .args([
+            "-U",
+            "postgres",
+            "--auth=trust",
+            "-E",
+            "UTF8",
+            "--locale-provider=builtin",
+            "--builtin-locale=C.UTF-8",
+            "--locale=C",
+            "--no-instructions",
+        ]);
+    let output = run_bounded_within(
+        initdb,
+        "run the PostgreSQL initialization",
+        &root,
+        INITDB_TIMEOUT,
+    )?;
+    if !output.status.success() {
+        let _ = remove_tree_if_present(&staging);
+        let tail = String::from_utf8_lossy(&output.stderr);
+        let last = tail.lines().last().unwrap_or("(no output)");
+        return Err(Error::Internal(format!(
+            "PostgreSQL initialization failed: {}",
+            escape_untrusted(last)
+        )));
+    }
+    // Data that landed in the folder while initdb ran is someone else's:
+    // no marker is written beside it.
+    if holds_data(&datadir)? {
+        remove_tree_if_present(&staging)?;
+        return Err(postgresql_foreign(&datadir));
+    }
+    layout::write_atomic(&marker, b"initialized\n")?;
+    // An empty folder (one the user emptied) gives way to the built one.
+    let moved = match fs::remove_dir(&datadir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(Error::io("remove", &datadir, e)),
+    }
+    .and_then(|()| fs::rename(&staging, &datadir).map_err(|e| Error::io("rename", &staging, e)));
+    take_back_marker(moved, &marker)
+}
+
+fn postgresql_foreign(datadir: &Path) -> Error {
+    Error::Internal(format!(
+        "the PostgreSQL data folder {} holds data that CK Dev never finished \
+         initializing; inspect it, or move it away to build a new one",
+        datadir.display()
+    ))
+}
+
+/// After a failed move the marker must not stay beside whatever the folder
+/// holds, which would then read as done; when it cannot be removed, that
+/// is the error to report.
+fn take_back_marker(moved: Result<()>, marker: &Path) -> Result<()> {
+    let Err(error) = moved else {
+        return Ok(());
+    };
+    match fs::remove_file(marker) {
+        Ok(()) => Err(error),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Err(error),
+        Err(e) => Err(Error::Internal(format!(
+            "{error}; the marker {} must be removed by hand before the next start, \
+             as removing it failed: {e}",
+            marker.display()
+        ))),
+    }
+}
+
+/// True when the next supervisor start in this profile runs the one-time
+/// PostgreSQL initialization first (see [`ensure_postgresql_initialized`]),
+/// so the client grants it the longer wait. False when it cannot tell.
+pub(crate) fn postgresql_init_pending(paths: &Paths) -> bool {
+    let Ok(installed) = crate::install::installed(paths) else {
+        return false;
+    };
+    let Ok(Some(postgresql)) = registry::selected(paths, &installed, "postgresql") else {
+        return false;
+    };
+    let Ok(major) = postgresql_major(postgresql) else {
+        return false;
+    };
+    matches!(
+        data_init(
+            &paths.postgresql_data_dir(&major),
+            &postgresql_initialized_path(paths, &major)
+        ),
+        Ok(DataInit::Build { .. })
+    )
+}
+
+/// How long `initdb` may take: it writes and syncs a few dozen MB.
+const INITDB_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Removes `dir` and everything in it; one that is not there is fine.
+fn remove_tree_if_present(dir: &Path) -> Result<()> {
+    match fs::remove_dir_all(dir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(Error::io("remove", dir, e)),
     }
 }
 
@@ -1122,6 +1343,18 @@ fn render_nginx(
     sites: &[Site],
     missing: &[&str],
 ) -> Result<String> {
+    Ok(render_nginx_parts(paths, php, settings, phpmyadmin, sites, missing)?.text)
+}
+
+/// [`render_nginx`], with the lines of the sites' custom rules.
+fn render_nginx_parts(
+    paths: &Paths,
+    php: &[PhpLine],
+    settings: &NginxSettings,
+    phpmyadmin: Option<&Path>,
+    sites: &[Site],
+    missing: &[&str],
+) -> Result<NginxConf> {
     settings
         .validate()
         .map_err(|invalid| invalid_store(&Service::Nginx.store_path(paths), invalid))?;
@@ -1149,21 +1382,23 @@ fn render_nginx(
     let mut sorted: Vec<&Site> = sites.iter().collect();
     sorted.sort_unstable_by(|a, b| a.slug.cmp(&b.slug));
     let mut site_servers = String::new();
+    // Counted from the start of `site_servers`, then moved to the file's.
+    let mut custom_rules = Vec::new();
     let mut any_https = false;
     for site in sorted {
         let folder_missing = missing.contains(&site.slug.as_str());
-        site_servers.push_str(&render_site_server(
-            paths,
-            site,
-            php,
-            false,
-            folder_missing,
-        )?);
         let has_pair =
             paths.site_cert_file(&site.slug).exists() && paths.site_key_file(&site.slug).exists();
-        if site.https && has_pair {
-            site_servers.push_str(&render_site_server(paths, site, php, true, folder_missing)?);
-            any_https = true;
+        let https = site.https && has_pair;
+        any_https |= https;
+        let schemes: &[bool] = if https { &[false, true] } else { &[false] };
+        for &tls in schemes {
+            let (block, rules) = render_site_server(paths, site, php, tls, folder_missing)?;
+            if let Some(rules) = rules {
+                let before = site_servers.matches('\n').count();
+                custom_rules.push((site.slug.clone(), before + rules.start..before + rules.end));
+            }
+            site_servers.push_str(&block);
         }
     }
     if any_https {
@@ -1210,7 +1445,7 @@ fn render_nginx(
     let id = ServiceId::new("nginx").expect("\"nginx\" is a valid service id");
     let pid = ConfigPath::new(&paths.run_dir().join(format!("{id}.pid")))?.nginx()?;
     let log = ConfigPath::new(&paths.service_log(&id))?.nginx()?;
-    Ok(format!(
+    let text = format!(
         r#"# Generated by CK Dev. Do not edit: this file is regenerated from the
 # installed runtimes at every start. The adapter starts nginx with this file
 # only.
@@ -1302,7 +1537,14 @@ http {{
         site_servers = site_servers,
         http_limits = http_limits,
         read_timeout = FASTCGI_READ_TIMEOUT,
-    ))
+    );
+    let above = text
+        .rfind(&site_servers)
+        .map_or(0, |at| text[..at].matches('\n').count());
+    for (_, lines) in &mut custom_rules {
+        *lines = above + lines.start..above + lines.end;
+    }
+    Ok(NginxConf { text, custom_rules })
 }
 
 /// The http block's limits from the Nginx settings: `client_max_body_size`
@@ -1343,13 +1585,16 @@ const FOLDER_STUB: &str = "This site's folder can't be served. Open CK Dev to se
 /// The HTTPS twin renders only when the caller has checked the site's
 /// certificate pair exists, so the `ssl_certificate` lines always name
 /// files that exist; the HTTP block never depends on them.
+///
+/// With the block come the lines of it (1-based) that hold the site's custom
+/// rules, when it has any.
 fn render_site_server(
     paths: &Paths,
     site: &Site,
     php: &[PhpLine],
     https: bool,
     folder_missing: bool,
-) -> Result<String> {
+) -> Result<(String, Option<Range<usize>>)> {
     ports::php_fpm(&site.php_line)
         .expect("site validation refused a PHP line with no fixed FPM port");
     // A site that is not served never names its folder: the stub answers
@@ -1409,7 +1654,7 @@ fn render_site_server(
     };
     if folder_missing {
         // A fixed text, never the path: the body is all a visitor sees.
-        return Ok(format!(
+        let block = format!(
             r#"{head}
         # The site's folders break a folder rule; every path answers 503
         # until they are fixed or the site points at other folders.
@@ -1421,10 +1666,11 @@ fn render_site_server(
 "#,
             head = head,
             stub = FOLDER_STUB,
-        ));
+        );
+        return Ok((block, None));
     }
     let Some(served) = served else {
-        return Ok(format!(
+        let block = format!(
             r#"{head}
         # PHP {line} is not installed; every path answers 503 until it is,
         # and the app shows what is missing.
@@ -1435,7 +1681,8 @@ fn render_site_server(
 "#,
             head = head,
             line = site.php_line,
-        ));
+        );
+        return Ok((block, None));
     };
     let mut block = format!(
         r#"{head}{limits}
@@ -1464,15 +1711,21 @@ fn render_site_server(
         "\n        # URL rewrite ({}), set in CK Dev\n",
         site.rewrite.preset_id()
     ));
-    for line in site.rewrite.rules().lines() {
-        if !line.is_empty() {
+    let rules = site.rewrite.rules();
+    let continued = crate::site::rewrite::continued_lines(rules);
+    let first = 1 + block.matches('\n').count();
+    for (index, line) in rules.lines().enumerate() {
+        // An indent would become part of the word the line continues.
+        if !line.is_empty() && continued.binary_search(&(index + 1)).is_err() {
             block.push_str("        ");
-            block.push_str(line);
         }
+        block.push_str(line);
         block.push('\n');
     }
+    let custom = matches!(site.rewrite, Rewrite::Custom { .. })
+        .then(|| first..first + rules.lines().count());
     block.push_str("    }\n");
-    Ok(block)
+    Ok((block, custom))
 }
 
 /// The http block's `fastcgi_read_timeout`, in seconds, which a site's
@@ -1670,6 +1923,122 @@ enable-debug-command no
 enable-module-command no
 "#
     ))
+}
+
+/// The settings PostgreSQL must run with whatever else is set, as raw
+/// values in the order the config lists them: loopback TCP on `port`
+/// (D20), the private socket folder `<data>/run` (or none, see below), and
+/// the generated `pg_hba.conf`. The adapter passes each as `-c name=value`
+/// too: the command line outranks every config file, so `ALTER SYSTEM`
+/// (which writes `postgresql.auto.conf` in the data folder) cannot move
+/// the server off loopback or onto other logins.
+///
+/// The socket folder is one double-quoted element of PostgreSQL's
+/// directory list (a `"` doubled), so a space or a comma in the data path
+/// stays one folder. Without a socket folder ([`postgresql_socket_dir`])
+/// the list is empty: the server then listens on TCP only rather than
+/// refusing to start.
+pub(crate) fn postgresql_fixed(paths: &Paths, port: u16) -> Result<Vec<(&'static str, String)>> {
+    let directories = match postgresql_socket_dir(paths, port)? {
+        Some(run) => format!("\"{}\"", ConfigPath::new(&run)?.0.replace('"', "\"\"")),
+        None => String::new(),
+    };
+    Ok(vec![
+        ("listen_addresses", "127.0.0.1".to_owned()),
+        ("port", port.to_string()),
+        ("unix_socket_directories", directories),
+        ("unix_socket_permissions", "0700".to_owned()),
+        ("hba_file", ConfigPath::new(&postgresql_hba_path(paths))?.0),
+    ])
+}
+
+/// The private folder PostgreSQL's socket is in, `<data>/run` (0700), or
+/// `None` when `<run>/.s.PGSQL.<port>` is longer than the kernel's socket
+/// address holds.
+pub(crate) fn postgresql_socket_dir(paths: &Paths, port: u16) -> Result<Option<PathBuf>> {
+    let run = paths.run_dir();
+    let socket = format!("{}/.s.PGSQL.{port}", ConfigPath::new(&run)?.0);
+    Ok((socket.len() <= UNIX_SOCKET_PATH_MAX).then_some(run))
+}
+
+/// The longest socket path the kernel takes: `sun_path` less its NUL
+/// (108 bytes on Linux, 104 on macOS and the BSDs). PostgreSQL refuses a
+/// longer one and, with no socket at all, refuses to start.
+#[cfg(target_os = "linux")]
+const UNIX_SOCKET_PATH_MAX: usize = 107;
+#[cfg(not(target_os = "linux"))]
+const UNIX_SOCKET_PATH_MAX: usize = 103;
+
+/// `<data>/config/postgresql.conf`: PostgreSQL on `port` (the fixed
+/// [`ports::POSTGRESQL`]; a test passes a free one). The fixed settings
+/// ([`postgresql_fixed`]) come first; the rest are the small-machine
+/// values `initdb` would write, except that the time zone is UTC (as the
+/// PHP ini's default) and messages and formats use the C locale, so the
+/// file is the same on every machine. The log goes to standard error,
+/// which the manager writes to the service log. The data folder is not
+/// named here: the adapter passes it as `-D`, and its databases live
+/// outside `runtimes/`, so upgrades and uninstalls never touch them.
+pub(crate) fn render_postgresql(paths: &Paths, port: u16) -> Result<String> {
+    let mut fixed = String::new();
+    for (name, value) in postgresql_fixed(paths, port)? {
+        let value = match name {
+            "port" | "unix_socket_permissions" => value,
+            _ => postgresql_string(&value),
+        };
+        fixed.push_str(&format!("{name} = {value}\n"));
+    }
+    Ok(format!(
+        r#"# Generated by CK Dev. Do not edit: this file is regenerated from the
+# installed runtimes at every start. The adapter starts postgres with
+# -D <data folder> -c config_file=<this file>, and passes the first five
+# settings on its command line too, so ALTER SYSTEM cannot change them.
+
+# Loopback TCP and a private socket folder only (D20). An empty
+# unix_socket_directories means the folder's path was too long for a socket.
+{fixed}
+# The values initdb writes for a small machine.
+max_connections = 100
+shared_buffers = 128MB
+dynamic_shared_memory_type = posix
+max_wal_size = 1GB
+min_wal_size = 80MB
+
+# The log goes to standard error, which CK Dev writes to the service log.
+logging_collector = off
+log_destination = 'stderr'
+log_timezone = 'UTC'
+
+# The same on every machine: UTC and the C locale.
+datestyle = 'iso, mdy'
+timezone = 'UTC'
+lc_messages = 'C'
+lc_monetary = 'C'
+lc_numeric = 'C'
+lc_time = 'C'
+default_text_search_config = 'pg_catalog.english'
+"#
+    ))
+}
+
+/// `<data>/config/pg_hba.conf`: no password (trust) for every user on the
+/// private socket and on 127.0.0.1, the only places the server listens
+/// (D20), as MySQL's empty root. Nothing else may log in.
+pub(crate) fn render_postgresql_hba() -> String {
+    r#"# Generated by CK Dev. Do not edit: this file is regenerated at every start.
+# No password on the private socket and on 127.0.0.1, the only places the
+# server listens. A password you set yourself is not asked for here.
+
+# TYPE  DATABASE  USER  ADDRESS       METHOD
+local   all       all                 trust
+host    all       all   127.0.0.1/32  trust
+"#
+    .to_owned()
+}
+
+/// `value` as a single-quoted postgresql.conf string: `\` and `'` escaped,
+/// as its scanner reads them back.
+fn postgresql_string(value: &str) -> String {
+    format!("'{}'", value.replace('\\', "\\\\").replace('\'', "''"))
 }
 
 /// The shell command PHP's `sendmail_path` runs to hand a message to the
@@ -1914,7 +2283,6 @@ mod tests {
     use super::*;
     use crate::catalog::schema::{RuntimeName, RuntimeVersion};
     use crate::paths::Profile;
-    use crate::site::Rewrite;
     use crate::test_support::TempDir;
 
     /// A child that prints more than a pipe holds on both streams (64 KiB
@@ -2008,14 +2376,14 @@ mod tests {
         let (_root, paths) = profile("mysql-gate-done");
         fs::write(mysql_initialized_path(&paths), b"initialized\n").unwrap();
         fs::write(paths.mysql_data_dir().join("mysql"), b"schema").unwrap();
-        assert!(matches!(mysql_init(&paths).unwrap(), MysqlInit::Done));
+        assert!(matches!(mysql_init(&paths).unwrap(), DataInit::Done));
         assert!(!mysql_init_pending(&paths));
 
         // Build: the fresh profile, no marker, datadir empty.
         let (_root, paths) = profile("mysql-gate-build");
         assert!(matches!(
             mysql_init(&paths).unwrap(),
-            MysqlInit::Build {
+            DataInit::Build {
                 stale_marker: false
             }
         ));
@@ -2026,7 +2394,7 @@ mod tests {
         fs::write(mysql_initialized_path(&paths), b"initialized\n").unwrap();
         assert!(matches!(
             mysql_init(&paths).unwrap(),
-            MysqlInit::Build { stale_marker: true }
+            DataInit::Build { stale_marker: true }
         ));
         assert!(mysql_init_pending(&paths));
 
@@ -2036,8 +2404,236 @@ mod tests {
         // removes a stale one before it rebuilds.
         fs::remove_file(mysql_initialized_path(&paths)).unwrap();
         fs::write(paths.mysql_data_dir().join("junk"), b"someone's data").unwrap();
-        assert!(matches!(mysql_init(&paths).unwrap(), MysqlInit::Foreign));
+        assert!(matches!(mysql_init(&paths).unwrap(), DataInit::Foreign));
         assert!(!mysql_init_pending(&paths));
+    }
+
+    /// Both PostgreSQL files, byte for byte, for a data folder with a space
+    /// in it; a quote or backslash in the path is escaped as the conf
+    /// scanner and the directory list read it back.
+    #[test]
+    fn postgresql_configs_render_the_exact_bytes() {
+        let paths = fixture_paths();
+        let conf = render_postgresql(&paths, 15432).unwrap();
+        let fixed = "\
+listen_addresses = '127.0.0.1'
+port = 15432
+unix_socket_directories = '\"/ck-fixture/Application Support/run\"'
+unix_socket_permissions = 0700
+hba_file = '/ck-fixture/Application Support/config/pg_hba.conf'
+";
+        let expected = format!(
+            "# Generated by CK Dev. Do not edit: this file is regenerated from the
+# installed runtimes at every start. The adapter starts postgres with
+# -D <data folder> -c config_file=<this file>, and passes the first five
+# settings on its command line too, so ALTER SYSTEM cannot change them.
+
+# Loopback TCP and a private socket folder only (D20). An empty
+# unix_socket_directories means the folder's path was too long for a socket.
+{fixed}
+# The values initdb writes for a small machine.
+max_connections = 100
+shared_buffers = 128MB
+dynamic_shared_memory_type = posix
+max_wal_size = 1GB
+min_wal_size = 80MB
+
+# The log goes to standard error, which CK Dev writes to the service log.
+logging_collector = off
+log_destination = 'stderr'
+log_timezone = 'UTC'
+
+# The same on every machine: UTC and the C locale.
+datestyle = 'iso, mdy'
+timezone = 'UTC'
+lc_messages = 'C'
+lc_monetary = 'C'
+lc_numeric = 'C'
+lc_time = 'C'
+default_text_search_config = 'pg_catalog.english'
+"
+        );
+        assert_eq!(conf, expected);
+        assert_eq!(
+            render_postgresql_hba(),
+            "# Generated by CK Dev. Do not edit: this file is regenerated at every start.
+# No password on the private socket and on 127.0.0.1, the only places the
+# server listens. A password you set yourself is not asked for here.
+
+# TYPE  DATABASE  USER  ADDRESS       METHOD
+local   all       all                 trust
+host    all       all   127.0.0.1/32  trust
+"
+        );
+
+        if cfg!(unix) {
+            let odd = Paths {
+                data: PathBuf::from(r#"/ck/a'b"c\d,e"#),
+                ..fixture_paths()
+            };
+            let conf = render_postgresql(&odd, 15432).unwrap();
+            assert!(
+                conf.contains(r#"unix_socket_directories = '"/ck/a''b""c\\d,e/run"'"#),
+                "{conf}"
+            );
+            assert!(
+                conf.contains(r#"hba_file = '/ck/a''b"c\\d,e/config/pg_hba.conf'"#),
+                "{conf}"
+            );
+            let fixed = postgresql_fixed(&odd, 15432).unwrap();
+            assert_eq!(
+                fixed[2],
+                (
+                    "unix_socket_directories",
+                    r#""/ck/a'b""c\d,e/run""#.to_owned()
+                )
+            );
+        }
+    }
+
+    /// A socket path longer than the kernel takes renders TCP only, never a
+    /// server that refuses to start; one byte shorter keeps the socket.
+    #[test]
+    fn a_socket_path_too_long_for_the_kernel_renders_tcp_only() {
+        // `<data>/run/.s.PGSQL.15432` is the data path plus 21 bytes.
+        let at = |length: usize| Paths {
+            data: PathBuf::from(format!("/{}", "d".repeat(length - 1))),
+            ..fixture_paths()
+        };
+        let longest = UNIX_SOCKET_PATH_MAX - "/run/.s.PGSQL.15432".len();
+        let fits = postgresql_fixed(&at(longest), 15432).unwrap();
+        assert_eq!(fits[2].0, "unix_socket_directories");
+        assert!(fits[2].1.starts_with("\"/d"), "{:?}", fits[2]);
+        let over = at(longest + 1);
+        assert_eq!(
+            postgresql_fixed(&over, 15432).unwrap()[2],
+            ("unix_socket_directories", String::new())
+        );
+        assert!(
+            render_postgresql(&over, 15432)
+                .unwrap()
+                .contains("\nunix_socket_directories = ''\n")
+        );
+        // A shorter port number leaves room for one more byte.
+        assert!(!postgresql_fixed(&over, 5432).unwrap()[2].1.is_empty());
+    }
+
+    /// MySQL's three states for PostgreSQL's data folder, with a fake
+    /// `initdb`: an empty folder is built once (in a staging folder, then
+    /// renamed) with our flags; a done folder is never built again; data
+    /// without the marker is refused and left as it is; a failed `initdb`
+    /// leaves no marker and no staging folder.
+    #[cfg(unix)]
+    #[test]
+    fn postgresql_initializes_once_and_never_over_foreign_data() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _spawns = crate::test_support::spawn_guard();
+        let (_root, paths) = profile("postgresql-init");
+        let runtimes = installed("postgresql", &["18.7-20261230-01"]);
+        let runtime = &runtimes[0];
+        let bin = paths
+            .runtime_dir(&runtime.name, &runtime.version)
+            .join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let initdb = bin.join("initdb");
+        let runs = bin.join("runs");
+        let fake = |body: &str| {
+            fs::write(
+                &initdb,
+                format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >>\"${{0%/*}}/runs\"\n{body}"),
+            )
+            .unwrap();
+            fs::set_permissions(&initdb, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        fake("mkdir \"$2\" && printf '18\\n' >\"$2/PG_VERSION\"\n");
+        let data = paths.postgresql_data_dir("18");
+        let marker = postgresql_initialized_path(&paths, "18");
+        let staging = paths.postgresql_dir().join(".18.initdb");
+
+        // Ours to build: nothing there yet.
+        ensure_postgresql_initialized(&paths, None).unwrap();
+        assert!(!runs.exists(), "no PostgreSQL, nothing to build");
+        ensure_postgresql_initialized(&paths, Some(runtime)).unwrap();
+        assert_eq!(
+            fs::read_to_string(&runs).unwrap(),
+            format!(
+                "-D {} -U postgres --auth=trust -E UTF8 --locale-provider=builtin \
+                 --builtin-locale=C.UTF-8 --locale=C --no-instructions\n",
+                staging.display()
+            )
+        );
+        assert_eq!(fs::read(data.join("PG_VERSION")).unwrap(), b"18\n");
+        assert!(marker.is_file());
+        assert!(!staging.exists());
+
+        // Done: a second start runs nothing.
+        ensure_postgresql_initialized(&paths, Some(runtime)).unwrap();
+        assert_eq!(fs::read_to_string(&runs).unwrap().lines().count(), 1);
+
+        // Foreign: data without the marker is refused and kept.
+        fs::remove_file(&marker).unwrap();
+        let error = ensure_postgresql_initialized(&paths, Some(runtime)).unwrap_err();
+        assert!(
+            error.to_string().contains("never finished initializing"),
+            "{error}"
+        );
+        assert_eq!(fs::read(data.join("PG_VERSION")).unwrap(), b"18\n");
+        assert_eq!(fs::read_to_string(&runs).unwrap().lines().count(), 1);
+
+        // A failed initdb leaves no marker and no staging folder, and the
+        // next start tries again; a stale marker over an emptied folder
+        // counts as ours to build.
+        fs::remove_dir_all(&data).unwrap();
+        fs::create_dir(&data).unwrap();
+        fs::write(&marker, b"initialized\n").unwrap();
+        fake("mkdir \"$2\"; echo 'initdb: boom' >&2; exit 1\n");
+        let error = ensure_postgresql_initialized(&paths, Some(runtime)).unwrap_err();
+        assert!(error.to_string().contains("initdb: boom"), "{error}");
+        assert!(!marker.exists());
+        assert!(!staging.exists());
+        assert!(data.is_dir());
+        fake("mkdir \"$2\" && printf '18\\n' >\"$2/PG_VERSION\"\n");
+        ensure_postgresql_initialized(&paths, Some(runtime)).unwrap();
+        assert!(marker.is_file());
+        assert_eq!(fs::read(data.join("PG_VERSION")).unwrap(), b"18\n");
+
+        // Data that lands in the folder while initdb runs is refused as
+        // foreign before the marker is written, and the build is dropped.
+        fs::remove_dir_all(&data).unwrap();
+        fs::remove_file(&marker).unwrap();
+        fake(
+            "mkdir \"$2\" && printf '18\\n' >\"$2/PG_VERSION\" && \
+             mkdir -p \"${2%/*}/18\" && printf 'theirs\\n' >\"${2%/*}/18/PG_VERSION\"\n",
+        );
+        let error = ensure_postgresql_initialized(&paths, Some(runtime)).unwrap_err();
+        assert!(
+            error.to_string().contains("never finished initializing"),
+            "{error}"
+        );
+        assert!(!marker.exists());
+        assert!(!staging.exists());
+        assert_eq!(fs::read(data.join("PG_VERSION")).unwrap(), b"theirs\n");
+        let error = ensure_postgresql_initialized(&paths, Some(runtime)).unwrap_err();
+        assert!(
+            error.to_string().contains("never finished initializing"),
+            "{error}"
+        );
+
+        // After a failed move, a marker that is gone leaves the move's
+        // error; one that cannot be removed (here a folder) is reported.
+        let failed = || Err(Error::Internal("move failed".into()));
+        let error = take_back_marker(failed(), &marker).unwrap_err();
+        assert_eq!(error.to_string(), "move failed");
+        let stuck = paths.state_dir().join("stuck");
+        fs::create_dir_all(&stuck).unwrap();
+        let error = take_back_marker(failed(), &stuck).unwrap_err().to_string();
+        assert!(
+            error.starts_with("move failed; ") && error.contains("removed by hand"),
+            "{error}"
+        );
+        take_back_marker(Ok(()), &stuck).unwrap();
+        assert!(stuck.is_dir());
     }
 
     #[cfg(unix)]
@@ -2747,6 +3343,36 @@ $cfg['PmaNoRelation_DisableWarning'] = true;
             fs::read_to_string(nginx_conf_path(&paths)).unwrap(),
             render_nginx_conf(&paths, &installed, &sites).unwrap()
         );
+
+        // A line that continues a quoted string keeps its bytes, and the
+        // custom rules' lines are told for each site that has any.
+        let mut sites = sites;
+        sites[0].rewrite = Rewrite::Custom {
+            rules: "add_header X-Note \"one\ntwo\n  three\";\nreturn 204;\n".to_owned(),
+        };
+        let conf =
+            render_nginx_parts(&paths, &php, &NginxSettings::default(), None, &sites, &[]).unwrap();
+        assert!(
+            conf.text.contains(
+                "        add_header X-Note \"one\ntwo\n  three\";\n        return 204;\n    }\n"
+            ),
+            "{}",
+            conf.text
+        );
+        let lines: Vec<&str> = conf.text.lines().collect();
+        let [(slug, span)] = conf.custom_rules.as_slice() else {
+            panic!("{:?}", conf.custom_rules);
+        };
+        assert_eq!(slug, "alpha");
+        assert_eq!(
+            lines[span.start - 1..span.end - 1],
+            [
+                "        add_header X-Note \"one",
+                "two",
+                "  three\";",
+                "        return 204;",
+            ]
+        );
     }
 
     /// The folder every site's log lines name exists once the configs are
@@ -2982,6 +3608,7 @@ $cfg['PmaNoRelation_DisableWarning'] = true;
             },
             web_dir: String::new(),
             https: true,
+            node: None,
         }
     }
 

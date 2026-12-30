@@ -9,7 +9,7 @@ This file is the contract between the scripts, `crates/ck-release` and the app. 
 - Bash 3.2 features only (macOS ships 3.2). No associative arrays, `mapfile`, namerefs or `${var,,}`. Arguments are kept in arrays and expanded as `"${args[@]}"`. An array that may be empty is expanded as `${args[@]+"${args[@]}"}`, because bash before 4.4 fails on it under `set -u`.
 - Every script sources `lib/common.sh` first. It sets `set -euo pipefail` and `umask 022`.
 - No `sudo` anywhere. The workflow creates the build root on the CI runner. Nothing creates it on a developer's machine.
-- Every download is pinned in `catalog/sources.lock.json` and checked against its SHA256 before use. A mismatch deletes the file and fails. The build never refreshes a pin. Pin refresh may use only the hosts in `ck-release`'s exact allow-list. The extra build-only hosts approved 2026-11-28 (`downloads.php.net`, `git.almalinux.org`, `repo.almalinux.org`, `security.ubuntu.com`, `archive.ubuntu.com`) are for CI and review; the app still downloads runtime assets only from verified GitHub Releases.
+- Every download is pinned in `catalog/sources.lock.json` and checked against its SHA256 before use. A mismatch deletes the file and fails. The build never refreshes a pin. Pin refresh may use only the hosts in `ck-release`'s exact allow-list. The extra build-only hosts approved 2026-11-28 (`downloads.php.net`, `git.almalinux.org`, `repo.almalinux.org`, `security.ubuntu.com`, `archive.ubuntu.com`) and 2026-12-30 (`nodejs.org`, `ftp.postgresql.org`) are for CI and review; the app still downloads runtime assets only from verified GitHub Releases.
 - Compilers and tools run in the hermetic environment (`ck_hermetic_env`). Its `PATH` is the stack's `bin/` plus `/usr/bin:/bin:/usr/sbin:/sbin`, never `/usr/local` or Homebrew. `pkg-config` lookups use `PKG_CONFIG_LIBDIR` only, never `PKG_CONFIG_PATH`. The one exception is the autoconf that `phpize` runs (see [Out-of-tree extensions](#out-of-tree-extensions)), named by absolute path for `phpize` only.
 
 ## Library stacks
@@ -26,6 +26,8 @@ Every library PHP links is built from pinned source, as a shared library, into o
 Publishable lines are 8.0 to 8.5 (D49). 8.3, 8.4 and 8.5 build from the php.net source alone. 8.0, 8.1 and 8.2 build from the php.net source plus security backports ([End-of-life lines](#end-of-life-lines)). PHP 7.4 is only in the smoke matrix (`ci_only: true`); its existing immutable release is untouched. The 8.6 line is not planned yet.
 
 The build tools `pkgconf` and `patchelf` (Linux) are built from pins into each stack's `bin/`. They are never shipped.
+
+libpq, PostgreSQL's client library for the `pgsql` and `pdo_pgsql` extensions, is built from the `postgresql` pin (the same source as the PostgreSQL runtime) by `deps/libpq.sh`: only `src/interfaces/libpq`, the headers its users include and `pg_config`, against the stack's OpenSSL and zlib, with no ICU, readline, GSSAPI, LDAP, NLS or libcurl. PostgreSQL 18 needs OpenSSL 1.1.1 or later, so it builds in both stacks. Its stamp, source folder and saved licence keep the pin's name (`ck_stack_builds` maps the pin to the recipe). The one path libpq compiles in, the `pg_service.conf` folder (`SYSCONFDIR`), is `<null>/postgresql`. `pg_config` stays in the stack's `bin/` for PHP's configure, which gets the stack's prefix (`--with-pgsql=shared,<prefix>`, `--with-pdo-pgsql=shared,<prefix>`) and so never searches the system for another `pg_config`; it is never shipped. PostgreSQL's configure needs `bison` and `flex` (its release tarball ships no generated parsers), which the Linux `deps` job installs.
 
 ## End-of-life lines
 
@@ -130,9 +132,10 @@ Nothing about the install location is baked in. The app (M3) passes it at run ti
 | CA bundle                       | `openssl.cafile` and `curl.cainfo` set to `<root>/etc/ssl/cert.pem` |
 | `include_path`                  | `include_path="."`; no PEAR, `php-config`, `phpize` or headers ship |
 
-**Baked paths.** The defaults read at every start point into a null folder that no account can create, so opening anything there gives `ENOENT`: `/proc/ck-dev-none` on Linux, `/System/ck-dev-none` on macOS (`ck_platform_null_dir`). They are OpenSSL's config folder (`<null>/ssl`, so no `openssl.cnf` is read) and PHP's ini path and scan folder (`<null>/php`, `<null>/php.d`). The audit requires these strings in `libcrypto` and `bin/php`. Under `/opt` it allows only these build-root strings, each matched whole, which are read only on demand, only when a setting above is missing, or never:
+**Baked paths.** The defaults read at every start point into a null folder that no account can create, so opening anything there gives `ENOENT`: `/proc/ck-dev-none` on Linux, `/System/ck-dev-none` on macOS (`ck_platform_null_dir`). They are OpenSSL's config folder (`<null>/ssl`, so no `openssl.cnf` is read) and PHP's ini path and scan folder (`<null>/php`, `<null>/php.d`). libpq's `pg_service.conf` folder, read only when a connection names a service, is `<null>/postgresql`. The audit requires these strings in `libcrypto` and `bin/php`. Under `/opt` it allows only these build-root strings, each matched whole, which are read only on demand, only when a setting above is missing, or never:
 
 - `/opt/ck-dev-build/`, from `-ffile-prefix-map`
+- `deps/<stack>` itself, from the configure line's `--with-pgsql` and `--with-pdo-pgsql` (never read)
 - `deps/<stack>/`: `lib/engines-<n>`, `lib/ossl-modules`, `etc/xml/catalog`, `bin/pkgconf`, `lib/pkgconfig`, `share/pkgconfig`, `include`
 - `php/<line>/prefix`, and under it `bin`, `sbin`, `etc`, `var`, `lib/php`, `lib/php/extensions/no-debug-non-zts-<api>`, `php/man`, `share/php`
 
@@ -186,12 +189,13 @@ They run in the PHP build's `lint` job and in `/verify`, with no network:
 - **`catalog/sources.lock.json`:** `{"schema": 1, "entries": [...]}`. Each entry is `{name, version, url, sha256, size, license, signature}`, in that key order. Only `ck-release lock set` and `lock remove` write it, and `ck-release` refuses a file that is not byte for byte its canonical form (entries sorted by name, then version; two-space JSON; one trailing newline). Prettier ignores it.
   - `name`: `[a-z0-9][a-z0-9-]{0,31}`. The PHP source is `php`.
   - `version`: `ck-core`'s runtime version rule. A `php` version is `X.Y.Z`, and its line `X.Y` must be in `php-lines.json`, with at most one pin per line.
-  - `url`: HTTPS, written in normal form, with no user, port, query or fragment. Its host is exactly one of `ck_release::lock::APPROVED_HOSTS`: `www.php.net`, `github.com`, `download.gnome.org`, `www.sqlite.org`, `curl.se`, `downloads.php.net`, `git.almalinux.org`, `repo.almalinux.org`, `security.ubuntu.com`, `archive.ubuntu.com`, `nginx.org`, `cdn.mysql.com`, `dev.mysql.com`, `repo.mysql.com`, `deb.debian.org` or `files.phpmyadmin.net`. Every host after `curl.se` is a build-only source for the build and the pin refresh; the app never downloads runtime assets from them. Its last segment is a safe file name: `[A-Za-z0-9][A-Za-z0-9._+-]*`, at most 128 bytes, no `..`.
+  - `url`: HTTPS, written in normal form, with no user, port, query or fragment. Its host is exactly one of `ck_release::lock::APPROVED_HOSTS`: `www.php.net`, `github.com`, `download.gnome.org`, `www.sqlite.org`, `curl.se`, `downloads.php.net`, `git.almalinux.org`, `repo.almalinux.org`, `security.ubuntu.com`, `archive.ubuntu.com`, `nginx.org`, `cdn.mysql.com`, `dev.mysql.com`, `repo.mysql.com`, `deb.debian.org`, `files.phpmyadmin.net`, `nodejs.org` or `ftp.postgresql.org`. Every host after `curl.se` is a build-only source for the build and the pin refresh; the app never downloads runtime assets from them. Its last segment is a safe file name: `[A-Za-z0-9][A-Za-z0-9._+-]*`, at most 128 bytes, no `..`.
   - `sha256`: 64 lower-case hex characters. `size`: 1 byte to 2 GiB.
   - `license`: SPDX, 1 to 128 bytes, no control characters.
   - `signature`: what the pin refresh checked upstream besides the hash: `gpg`, `minisig`, `sha256-file` or `none`.
   - `patch_sha256`: on a `php-patches` pin, and only there, where it is required: 64 lower-case hex characters, the SHA256 of the line's `0000-security.patch`. `lock set --patch-sha256` writes it.
   - A `php-backport` pin's version is `<X.Y.Z>+<id>`, the line's `php` version and a lower-case `cve-YYYY-NNNN` or `ghsa-xxxx-xxxx-xxxx`, at most one per line and id; its URL is `https://git.almalinux.org/rpms/php/raw/commit/<40 lower-case hex>/SOURCES/<file>.patch`; its `sha256` and `size` are the patch file's own. While a line has one, its `php` pin cannot move to another version. `lock remove <name> <version>` takes a pin out, and fails when it is not there.
+  - A `node` pin's version is `X.Y.Z`, at most one per major; its URL is exactly `https://nodejs.org/dist/v<X.Y.Z>/node-v<X.Y.Z>-linux-x64.tar.gz`. `lock set` replaces the major's previous pin, and no stack lists it (`lock export --stack` leaves it out; each major's build picks its own pin from the full export).
   - No two entries share a name and version (versions compare ignoring case). Unknown fields are refused.
 - **`catalog/php-lines.json`:** hand-edited, holds no pins. `{"schema": 1, "stacks": {<stack>: {<library>: <series>}}, "lines": [...]}`. Each line is `{line, stack, platforms, ci_only, build, license, security_until, patches?, extensions: {builtin, default, optional}}`.
   - `security_until` is the last day of php.net's security support, `YYYY-MM-DD`. Past it, a line that is not CI-only needs `patches` before a release; `lock check` only warns.
@@ -398,8 +402,8 @@ The patch rules the build (`php.sh`) and the pin refresh share. Source it after 
   - `ck_platform_rpath <bin|ext|lib>` prints the rpath for each folder.
   - `ck_platform_null_dir` prints the null folder: `/proc/ck-dev-none` or `/System/ck-dev-none`.
   - `ck_platform_mtime <file>` prints a file's mtime in Unix seconds.
-- **`deps/all.sh`:** `ck_deps_build <stack>` builds every library in order: pkgconf, patchelf (Linux only), zlib, openssl, libxml2, sqlite, oniguruma, libsodium, icu, curl.
-- **`deps/<name>.sh`:** each defines `ck_dep_<name>`. It skips the build when the stamp `<prefix>/.stamps/<name>-<version>` already exists.
+- **`deps/all.sh`:** `ck_deps_build <stack>` builds every library in order: pkgconf, patchelf (Linux only), zlib, openssl, libxml2, sqlite, oniguruma, libsodium, icu, curl, libpq (the `postgresql` pin).
+- **`deps/<name>.sh`:** each defines `ck_dep_<name>`. It skips the build when the stamp `<prefix>/.stamps/<name>-<version>` already exists. `deps/libpq.sh` (`ck_dep_libpq`) builds the `postgresql` pin, and its stamp is `postgresql-<version>`.
 
 ### Keys
 

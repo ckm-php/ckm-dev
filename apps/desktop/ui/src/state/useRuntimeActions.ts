@@ -3,7 +3,7 @@ import type { Bridge, CatalogRow, CatalogUpdate } from '../bridge';
 import { useConfirm, useToast } from '../components';
 import { operationLabel, type OperationVerb } from '../operation';
 import { mapError, type MappedError } from './errorMap';
-import type { RuntimeSlot } from './runtimeGroups';
+import { uninstallMessage, type RuntimeSlot } from './runtimeGroups';
 import type { CatalogState } from './useCatalog';
 import type { StatusState } from './useStatus';
 import { buildText, versionText } from './versionText';
@@ -138,7 +138,7 @@ export function useRuntimeActions(
       const shown = `${slot.product} ${slot.leftovers.includes(row) ? buildText(row) : versionText(row.version)}`;
       const ok = await confirm({
         title: `Uninstall ${shown}?`,
-        message: 'Its files are removed from this computer. You can install it again later.',
+        message: uninstallMessage(row.name),
         confirmLabel: 'Uninstall',
         destructive: true,
       });

@@ -33,7 +33,7 @@ describe('routeFromHash', () => {
     expect(runtimeTabs('valkey')).toEqual(['service', 'config', 'logs', 'about']);
     expect(runtimeTabs('composer')).toEqual(['about']);
     // A runtime added later gets the plain service tabs.
-    expect(runtimeTabs('node')).toEqual(['service', 'logs', 'about']);
+    expect(runtimeTabs('later')).toEqual(['service', 'logs', 'about']);
     expect(defaultRuntimeTab('nginx')).toBe('settings');
     expect(defaultRuntimeTab('valkey')).toBe('service');
     expect(defaultRuntimeTab('composer')).toBe('about');
@@ -92,7 +92,9 @@ describe('slotHref', () => {
     expect(slotHref('mysql', 'settings')).toBe('#/database?tab=settings');
     expect(slotHref('mysql', 'service')).toBe('#/database');
     expect(slotHref('phpmyadmin', 'about')).toBe('#/database');
+    expect(slotHref('postgresql', 'logs')).toBe('#/database');
     expect(slotHref('mailpit', 'logs')).toBe('#/mail');
+    expect(slotHref('node-22', 'about')).toBe('#/node');
     expect(slotHref('nginx', 'settings')).toBe('#/runtimes/nginx?tab=settings');
     expect(slotHref('valkey', 'settings')).toBe('#/runtimes/valkey');
   });
@@ -108,6 +110,7 @@ describe('movedHash', () => {
     '#/runtimes/mysql?tab=config',
     '#/runtimes/mysql?tab=service',
     '#/runtimes/phpmyadmin?tab=about',
+    '#/runtimes/postgresql?tab=logs',
     '#/runtimes/mailpit?tab=logs',
   ];
 
@@ -119,6 +122,7 @@ describe('movedHash', () => {
       '#/php/8.5?tab=fpm',
       '#/php/8.4',
       '#/database?tab=config',
+      '#/database',
       '#/database',
       '#/database',
       '#/mail',

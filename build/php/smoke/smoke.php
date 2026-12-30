@@ -165,6 +165,39 @@ check('sodium', function () {
     return same('ck', sodium_crypto_box_open($box, $nonce, $pair));
 });
 
+check('pgsql', function () {
+    // pgsql and pdo_pgsql are built from 8.0 on (catalog/php-lines.json).
+    if (PHP_VERSION_ID < 80000) {
+        return true;
+    }
+    need('pgsql');
+    need('pdo_pgsql');
+    // The stack's libpq (18), never the runner's.
+    if (strpos(PGSQL_LIBPQ_VERSION, '18.') !== 0) {
+        return 'PGSQL_LIBPQ_VERSION is ' . PGSQL_LIBPQ_VERSION . ', expected 18.x';
+    }
+    if (!in_array('pgsql', PDO::getAvailableDrivers(), true)) {
+        return 'PDO has no pgsql driver';
+    }
+    // No server: libpq's own message for a socket that does not exist proves
+    // it runs, with no network.
+    $socket = '/ck-dev-no-such-folder/.s.PGSQL.5432';
+    $link = @pg_connect('host=/ck-dev-no-such-folder port=5432 dbname=ck user=ck connect_timeout=1');
+    same(false, $link);
+    $error = error_get_last();
+    if (strpos((string) ($error['message'] ?? ''), $socket) === false) {
+        return 'pg_connect did not report libpq\'s socket error: ' . var_export($error, true);
+    }
+    try {
+        new PDO('pgsql:host=/ck-dev-no-such-folder;port=5432;dbname=ck', 'ck', null);
+    } catch (PDOException $exception) {
+        return strpos($exception->getMessage(), $socket) !== false
+            ? true
+            : 'PDO did not report libpq\'s socket error: ' . $exception->getMessage();
+    }
+    return 'PDO connected to a socket that does not exist';
+});
+
 check('mbstring', function () {
     need('mbstring');
     same("\u{c4}", mb_strtoupper("\u{e4}", 'UTF-8'));

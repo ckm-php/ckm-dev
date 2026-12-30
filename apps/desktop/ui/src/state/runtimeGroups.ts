@@ -7,16 +7,19 @@ export type SlotAction =
   { kind: 'install'; version: string } | { kind: 'update'; update: CatalogUpdate } | null;
 
 /**
- * One row of the Runtimes store: a slot holds one version (Nginx, MySQL, Valkey, Mailpit,
- * phpMyAdmin, each PHP line), and Composer's row its newest installed version. A service row's id
- * is the id of the service it runs (`php-8-5`, `nginx`, `mysql`, `valkey`, `mailpit`), so the
- * dialog's route, Service tab and log (`service:<slot>`) all use it as is; a tool row's id is its
- * name (`phpmyadmin`, `composer`).
+ * One row of the Runtimes store: a slot holds one version (Nginx, MySQL, PostgreSQL, Valkey,
+ * Mailpit, phpMyAdmin, each PHP line, each Node major), and Composer's row its newest installed
+ * version. A service row's id is the id of the service it runs (`php-8-5`, `nginx`, `mysql`,
+ * `postgresql`, `valkey`, `mailpit`), so the dialog's route, Service tab and log (`service:<slot>`) all use it as is; a
+ * tool row's id is its name (`phpmyadmin`, `composer`), and `node-22` for a Node major.
  */
 export interface RuntimeSlot {
   slot: string;
   name: string;
-  /** `tool`: no service of its own (phpMyAdmin is Nginx's, Composer is a command), so no state. */
+  /**
+   * `tool`: no service of its own (phpMyAdmin is Nginx's, Composer and Node are commands), so no
+   * state.
+   */
   kind: 'service' | 'tool';
   /** `PHP 8.5`, `Nginx`, `MySQL`: the row and the dialog. */
   title: string;
@@ -34,22 +37,36 @@ export interface RuntimeSlot {
 
 const DESCRIPTIONS: Record<string, string> = {
   php: 'Runs your sites’ PHP code.',
+  node: 'Runs your projects’ JavaScript tools.',
   nginx: 'The web server in front of every site.',
   mysql: 'The database server for your sites.',
+  postgresql: 'The PostgreSQL database server for your sites.',
   valkey: 'Redis-compatible cache and queue server.',
   mailpit: 'Catches the mail your sites send.',
   phpmyadmin: 'Manage your MySQL databases in the browser.',
   composer: 'PHP’s dependency manager.',
 };
 
-const NAME_ORDER = ['php', 'nginx', 'mysql', 'valkey', 'mailpit', 'phpmyadmin', 'composer'];
+const NAME_ORDER = [
+  'php',
+  'node',
+  'nginx',
+  'mysql',
+  'postgresql',
+  'valkey',
+  'mailpit',
+  'phpmyadmin',
+  'composer',
+];
 
 /** What Composer's About tab offers to copy: run in a project folder, on that project's line. */
 export const COMPOSER_EXAMPLE = 'composer install';
 
-/** Whether installing or updating `name` stops the services briefly; Composer runs none. */
+/**
+ * Whether installing or updating `name` stops the services briefly; Composer and Node run none.
+ */
 export function restartsServices(name: string): boolean {
-  return name !== 'composer';
+  return name !== 'composer' && name !== 'node';
 }
 
 /** The Redis client an app should use: CK Dev's PHP builds load phpredis by default. */
@@ -71,9 +88,26 @@ export function connectionLines(name: string): readonly string[] {
         'DB_USERNAME=root',
         'DB_PASSWORD=',
       ];
+    // Laravel's default database name; the server starts with none but `postgres`.
+    case 'postgresql':
+      return [
+        'DB_CONNECTION=pgsql',
+        'DB_HOST=127.0.0.1',
+        'DB_PORT=15432',
+        'DB_DATABASE=laravel',
+        'DB_USERNAME=postgres',
+        'DB_PASSWORD=',
+      ];
     default:
       return [];
   }
+}
+
+/** What Uninstall's confirmation says; a PostgreSQL's data folder stays on disk. */
+export function uninstallMessage(name: string): string {
+  return name === 'postgresql'
+    ? 'Its files are removed from this computer. Your databases are kept. You can install it again later.'
+    : 'Its files are removed from this computer. You can install it again later.';
 }
 
 /** The PHP line of a version: `8.5` of `8.5.13-ck1`. */
@@ -81,8 +115,14 @@ function phpLine(version: string): string {
   return version.split('.').slice(0, 2).join('.');
 }
 
+/** The Node major of a version: `22` of `22.24.0-20261230-01`. */
+export function nodeMajorOf(version: string): string {
+  return version.split('.')[0];
+}
+
 function slotOf(row: Pick<CatalogRow, 'name' | 'version'>): string {
-  return row.name === 'php' ? phpSlot(phpLine(row.version)) : row.name;
+  if (row.name === 'php') return phpSlot(phpLine(row.version));
+  return row.name === 'node' ? `node-${nodeMajorOf(row.version)}` : row.name;
 }
 
 /** The display name of a runtime: `php` is `PHP`, `valkey` is `Redis (Valkey)`. */
@@ -90,10 +130,14 @@ export function productOf(name: string): string {
   switch (name) {
     case 'php':
       return 'PHP';
+    case 'node':
+      return 'Node';
     case 'nginx':
       return 'Nginx';
     case 'mysql':
       return 'MySQL';
+    case 'postgresql':
+      return 'PostgreSQL';
     case 'valkey':
       return 'Redis (Valkey)';
     case 'mailpit':
@@ -117,7 +161,8 @@ export function slotTitle(id: string): string {
 }
 
 function titleOf(row: Pick<CatalogRow, 'name' | 'version'>): string {
-  return row.name === 'php' ? `PHP ${phpLine(row.version)}` : productOf(row.name);
+  if (row.name === 'php') return `PHP ${phpLine(row.version)}`;
+  return row.name === 'node' ? `Node ${nodeMajorOf(row.version)}` : productOf(row.name);
 }
 
 function newestOf(rows: CatalogRow[]): CatalogRow {
@@ -125,8 +170,9 @@ function newestOf(rows: CatalogRow[]): CatalogRow {
 }
 
 /**
- * The catalog's rows as one row per slot: PHP lines newest first, then Nginx, MySQL, Valkey,
- * Mailpit, phpMyAdmin and Composer, then anything else in catalog order. The slot's version is its selected installed row
+ * The catalog's rows as one row per slot: PHP lines and then Node majors, newest first, then
+ * Nginx, MySQL, PostgreSQL, Valkey, Mailpit, phpMyAdmin and Composer, then anything else in catalog order.
+ * The slot's version is its selected installed row
  * (else its newest installed one); an update comes only from the catalog's own update notice for
  * exactly that version, so the window never offers what `ck update` would refuse.
  */
@@ -155,7 +201,7 @@ export function runtimeSlots(
     return {
       slot,
       name: newest.name,
-      kind: TOOL_SLOTS.includes(slot) ? 'tool' : 'service',
+      kind: TOOL_SLOTS.includes(slot) || newest.name === 'node' ? 'tool' : 'service',
       title: titleOf(newest),
       product: productOf(newest.name),
       description: DESCRIPTIONS[newest.name] ?? '',
@@ -169,24 +215,28 @@ export function runtimeSlots(
     const index = NAME_ORDER.indexOf(name);
     return index === -1 ? NAME_ORDER.length : index;
   };
-  // A stable sort keeps the catalog order inside a name; PHP lines go newest first.
+  // A stable sort keeps the catalog order inside a name; PHP lines and Node majors go newest
+  // first.
   return slots.sort(
     (a, b) =>
       rank(a.name) - rank(b.name) ||
-      (a.name === 'php' && b.name === 'php'
-        ? compareVersions(phpLine(b.newest.version), phpLine(a.newest.version))
+      (a.name === b.name && (a.name === 'php' || a.name === 'node')
+        ? compareVersions(b.newest.version, a.newest.version)
         : 0),
   );
 }
 
-/** The sidebar item that holds a runtime: PHP, Database, Mail, or Runtimes for the rest. */
-export type NavGroup = 'php' | 'database' | 'mail' | 'runtimes';
+/** The sidebar item that holds a runtime: PHP, Node, Database, Mail, or Runtimes for the rest. */
+export type NavGroup = 'php' | 'node' | 'database' | 'mail' | 'runtimes';
 
 export function navGroupOf(name: string): NavGroup {
   switch (name) {
     case 'php':
       return 'php';
+    case 'node':
+      return 'node';
     case 'mysql':
+    case 'postgresql':
     case 'phpmyadmin':
       return 'database';
     case 'mailpit':
@@ -200,7 +250,13 @@ export function navGroupOf(name: string): NavGroup {
 export function updateCounts(
   updates: readonly Pick<CatalogUpdate, 'name'>[],
 ): Record<NavGroup, number> {
-  const counts: Record<NavGroup, number> = { php: 0, database: 0, mail: 0, runtimes: 0 };
+  const counts: Record<NavGroup, number> = {
+    php: 0,
+    node: 0,
+    database: 0,
+    mail: 0,
+    runtimes: 0,
+  };
   for (const update of updates) counts[navGroupOf(update.name)] += 1;
   return counts;
 }

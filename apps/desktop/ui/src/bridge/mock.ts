@@ -13,6 +13,7 @@ import type {
   LogLine,
   MysqlSettings,
   NginxSettings,
+  NodeManager,
   PhpExtensionInfo,
   PhpSettings,
   PhpSettingsInfo,
@@ -43,8 +44,9 @@ import { compareVersions, parseVersion } from '../operation';
  * commands' shape and rules: no engine means no service rows
  * until something starts it; Start all starts what the sites need and Stop
  * all leaves the engine running; runtime actions work while it runs; one
- * version per slot (Nginx, MySQL, Valkey, Mailpit, phpMyAdmin, each PHP line), so a second
- * install is refused and an update replaces the old version; and the site setup
+ * version per slot (Nginx, MySQL, PostgreSQL, Valkey, Mailpit, phpMyAdmin, each PHP line, each
+ * Node major),
+ * so a second install is refused and an update replaces the old version; and the site setup
  * simulates success. Runtime settings saves are kept in memory after a
  * light check (post ≥ upload); the real saves also restart the engine and
  * roll back when the check fails. A URL rewrite save checks custom rules'
@@ -56,8 +58,8 @@ import { compareVersions, parseVersion } from '../operation';
  * journeys: `?mock-upgrade=engine` or `?mock-upgrade=app` (the two upgrade
  * banners), `?mock-app-update=available` (or `=1`: the app's update offer; `downloading`,
  * `password`, `installing`, `installed` or `failed` pin that phase, see `mockAppUpdatePhase`),
- * `?mock-installed=all` (every catalog runtime already installed: MySQL, phpMyAdmin, Mailpit,
- * Valkey and Composer beside PHP and Nginx, with their services),
+ * `?mock-installed=all` (every catalog runtime already installed: MySQL, PostgreSQL, phpMyAdmin,
+ * Mailpit, Valkey and Composer beside PHP and Nginx, with their services),
  * `?mock-port-conflict=1` (another program on MySQL's port),
  * `?mock-slow=<ms>` (each runtime install and the site setup take that long,
  * at most 10 s, so a journey can leave the Add site flow mid-way),
@@ -69,7 +71,9 @@ import { compareVersions, parseVersion } from '../operation';
  * `?mock-command-foreign=composer` (`~/.local/bin/composer` is the user's own file),
  * `?mock-command-first=php` (another `php` comes before CK Dev's on PATH),
  * `?mock-command-off-path=1` (`~/.local/bin` is not on PATH),
- * `?mock-command-linked=1` (`~/.local/bin` is a link, so no command is written there) and
+ * `?mock-command-linked=1` (`~/.local/bin` is a link, so no command is written there),
+ * `?mock-node-manager=nvm` (another Node manager's folder is in the home folder; `fnm`, `volta`
+ * or `asdf`) and
  * `?mock-http-only=1` (the trust word follows the real rule: `not_needed` while no site uses
  * HTTPS and the CA is not trusted, and the site setup leaves the CA out).
  */
@@ -111,6 +115,8 @@ const services: MockService[] = [
 const installed: InstalledInfo[] = [
   { name: 'php', version: '8.5.13-ck1', selected: true },
   { name: 'nginx', version: '1.30.8-ck1', selected: true },
+  { name: 'node', version: '22.24.0-20261230-01', selected: true },
+  { name: 'node', version: '16.20.2-20261230-01', selected: true },
 ];
 
 /**
@@ -119,6 +125,7 @@ const installed: InstalledInfo[] = [
  */
 const SERVICE_TEMPLATES: Record<string, Pick<MockService, 'port' | 'protected'>> = {
   mysql: { port: 13306, protected: true },
+  postgresql: { port: 15432, protected: true },
   valkey: { port: 16379, protected: true },
   mailpit: { port: 11025, protected: false },
 };
@@ -163,17 +170,32 @@ const catalogVersions: CatalogVersion[] = [
   { name: 'php', version: '8.4.29-20261228-01', license: 'PHP-3.01', notes: null },
   { name: 'php', version: '8.0.30-20261228-01', license: 'PHP-3.01', notes: null },
   { name: 'mysql', version: '8.4.13.1-ck1', license: 'GPL-2.0-only', notes: null },
+  { name: 'postgresql', version: '18.7-20261230-01', license: 'PostgreSQL', notes: null },
   { name: 'valkey', version: '9.2.2-ck1', license: 'BSD-3-Clause', notes: null },
   { name: 'mailpit', version: '1.35.1-ck1', license: 'MIT', notes: null },
   { name: 'phpmyadmin', version: '5.2.3-ck1', license: 'GPL-2.0-only', notes: null },
   { name: 'composer', version: '2.11.4-ck1', license: 'MIT', notes: null },
+  { name: 'node', version: '26.15.1-20261230-01', license: 'MIT', notes: null },
+  { name: 'node', version: '24.24.0-20261230-01', license: 'MIT', notes: null },
+  { name: 'node', version: '22.24.0-20261230-01', license: 'MIT', notes: null },
+  { name: 'node', version: '20.20.2-20261230-01', license: 'MIT', notes: null },
+  { name: 'node', version: '18.20.8-20261230-01', license: 'MIT', notes: null },
+  { name: 'node', version: '16.20.2-20261230-01', license: 'MIT', notes: null },
 ];
 
 /**
  * The runtimes `installRuntime(name, null)` fills with the catalog's newest, as `SINGLE_SLOTS`
  * and `TOOLS`.
  */
-const NEWEST_BY_DEFAULT = ['nginx', 'mysql', 'valkey', 'mailpit', 'phpmyadmin', 'composer'];
+const NEWEST_BY_DEFAULT = [
+  'nginx',
+  'mysql',
+  'postgresql',
+  'valkey',
+  'mailpit',
+  'phpmyadmin',
+  'composer',
+];
 
 /** `?mock-installed=all`: the newest of every other runtime is on disk from the start. */
 if (mockSwitch('mock-installed') === 'all') {
@@ -263,6 +285,19 @@ const MOCK_COMMANDS: readonly (readonly [tool: string, runtime: string])[] = [
   ['mysql_config_editor', 'mysql'],
   ['valkey-cli', 'valkey'],
   ['redis-cli', 'valkey'],
+  ['node', 'node'],
+  ['npm', 'node'],
+  ['npx', 'node'],
+  ['corepack', 'node'],
+  ['psql', 'postgresql'],
+  ['pg_dump', 'postgresql'],
+  ['pg_dumpall', 'postgresql'],
+  ['pg_restore', 'postgresql'],
+  ['createdb', 'postgresql'],
+  ['dropdb', 'postgresql'],
+  ['createuser', 'postgresql'],
+  ['dropuser', 'postgresql'],
+  ['pg_isready', 'postgresql'],
 ];
 let commandsOn = true;
 let engineRestarted = false;
@@ -396,6 +431,16 @@ const SERVICE_LOGS: Record<string, LogLine[]> = {
       level: 'info',
     },
   ],
+  postgresql: [
+    {
+      text: '2026-12-09 09:14:02.481 UTC [2404] LOG:  starting PostgreSQL 18.7',
+      level: 'info',
+    },
+    {
+      text: '2026-12-09 09:14:02.730 UTC [2404] LOG:  database system is ready to accept connections',
+      level: 'info',
+    },
+  ],
   valkey: [
     { text: '2403:M 09 Dec 2026 09:14:02.517 * Server initialized', level: 'info' },
     { text: '2403:M 09 Dec 2026 09:14:02.518 * Ready to accept connections tcp', level: 'info' },
@@ -495,6 +540,7 @@ function portsView(): PortInfo[] {
     web('HTTP', 8900),
     web('HTTPS', 8443),
     mysql,
+    free('PostgreSQL', 15432),
     free('Valkey', 16379),
     free('Mailpit SMTP', 11025),
     free('Mailpit inbox', 18025),
@@ -624,16 +670,20 @@ function phpLine(version: string): string {
   return version.split('.').slice(0, 2).join('.');
 }
 
-/** The slot a version fills: Nginx, MySQL, Valkey and Mailpit have one each, PHP one per line. */
+/**
+ * The slot a version fills: Nginx, MySQL, PostgreSQL, Valkey and Mailpit have one each, PHP one
+ * per line and Node one per major.
+ */
 function slotOf(name: string, version: string): string {
-  return name === 'php' ? `php-${phpLine(version)}` : name;
+  if (name === 'php') return `php-${phpLine(version)}`;
+  return name === 'node' ? `node-${version.split('.')[0]}` : name;
 }
 
-/** What the sites need, in registry order: MySQL, each site's PHP line, Nginx. */
+/** What the sites need, in registry order: MySQL, PostgreSQL, each site's PHP line, Nginx. */
 function neededServices(): MockService[] {
   const lines = new Set(sites.map((site) => `php-${site.php_line.replace('.', '-')}`));
   return services.filter(
-    (entry) => entry.id === 'mysql' || entry.id === 'nginx' || lines.has(entry.id),
+    (entry) => ['mysql', 'postgresql', 'nginx'].includes(entry.id) || lines.has(entry.id),
   );
 }
 
@@ -707,6 +757,7 @@ function addSite(
     php_installed: installed.some(
       (row) => row.name === 'php' && row.version.startsWith(`${line}.`),
     ),
+    node: null,
     rewrite: mockRewrite(slug, rewrite, null),
     https,
     certificate_expires: https ? MOCK_CERTIFICATE_EXPIRES : null,
@@ -920,6 +971,16 @@ export const mockBridge: Bridge = {
     found.url = siteUrl(slug, https);
     found.certificate_expires = https ? MOCK_CERTIFICATE_EXPIRES : null;
     return { ...found };
+  },
+  siteSetNode: async (slug, major) => {
+    const found = findSite(slug);
+    found.node = major;
+    return { ...found };
+  },
+  nodeManagers: () => {
+    const wanted = mockSwitch('mock-node-manager');
+    const managers: NodeManager[] = ['nvm', 'fnm', 'volta', 'asdf'];
+    return Promise.resolve(managers.filter((manager) => manager === wanted));
   },
   siteRewritePresets: () => Promise.resolve(REWRITE_PRESETS.map((preset) => ({ ...preset }))),
   siteSetRewrite: async (slug, preset, rules) => {
@@ -1227,8 +1288,20 @@ function trustWord(): string {
 /** The build's extensions of the mock's PHP, by class. */
 const MOCK_EXTENSIONS: Record<PhpExtensionInfo['class'], string[]> = {
   builtin: ['core', 'ctype', 'date', 'dom', 'fileinfo', 'filter', 'hash', 'json', 'pcre'],
-  default: ['bcmath', 'curl', 'gd', 'intl', 'mbstring', 'opcache', 'openssl', 'pdo_mysql', 'zip'],
-  optional: ['gmp', 'pdo_pgsql', 'pgsql', 'soap', 'xsl'],
+  default: [
+    'bcmath',
+    'curl',
+    'gd',
+    'intl',
+    'mbstring',
+    'opcache',
+    'openssl',
+    'pdo_mysql',
+    'pdo_pgsql',
+    'pgsql',
+    'zip',
+  ],
+  optional: ['gmp', 'soap', 'xsl'],
 };
 
 /** One PHP line's form; an unknown or uninstalled line is refused, as the real store does. */
@@ -1304,6 +1377,9 @@ const MOCK_CONFIGS: Record<string, string> = {
   nginx:
     '# Generated by CK Dev (mock).\nworker_processes 1;\n\nhttp {\n    client_max_body_size 64m;\n}\n',
   mysql: '# Generated by CK Dev (mock).\n[mysqld]\nbind-address = 127.0.0.1\nport = 13306\n',
+  postgresql: "# Generated by CK Dev (mock).\nlisten_addresses = '127.0.0.1'\nport = 15432\n",
+  'postgresql-hba':
+    '# Generated by CK Dev (mock).\nlocal all all trust\nhost all all 127.0.0.1/32 trust\n',
   valkey: '# Generated by CK Dev (mock).\nbind 127.0.0.1\nprotected-mode yes\nport 16379\n',
 };
 

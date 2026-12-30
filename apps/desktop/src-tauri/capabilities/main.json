@@ -32,6 +32,8 @@
     "allow-site-line",
     "allow-site-set-dirs",
     "allow-site-set-https",
+    "allow-site-set-node",
+    "allow-node-managers",
     "allow-site-rewrite-presets",
     "allow-site-set-rewrite",
     "allow-site-detect",

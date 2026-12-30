@@ -239,6 +239,7 @@ mod tests {
             rewrite: crate::site::Rewrite::FrontController,
             web_dir: String::new(),
             https: true,
+            node: None,
         };
         site::save(&paths, std::slice::from_ref(&app)).unwrap();
         let block = render_block(&[app]);
@@ -337,6 +338,7 @@ mod tests {
             rewrite: crate::site::Rewrite::FrontController,
             web_dir: String::new(),
             https: true,
+            node: None,
         }]);
         let current = format!("{FOREIGN}{block}");
         let fixture = fixture(&current);
@@ -406,6 +408,7 @@ mod tests {
             rewrite: crate::site::Rewrite::CleanUrls,
             web_dir: String::new(),
             https,
+            node: None,
         }
     }
 

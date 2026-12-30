@@ -987,4 +987,148 @@ php_sh 'CK_PHP_VERSION=$2; ck_php_version_check "$1"' "$PP/ver" 8.1.33
 t_expect_fail "the patched source names another version" "names PHP_VERSION '8.1.34', not 8.1.33"
 t_ok "the patches never change PHP_VERSION"
 
+# --- node, postgresql and Ubuntu package refreshes ------------------------
+
+names_case() { # <name> <version> <url> <licence>
+  t_sh "$REFRESH" 'ck_refresh_url "$1" "$2"' "$1" "$2"
+  t_expect_ok "the URL of $1"
+  [ "$T_OUT" = "$3" ] || t_fail "the URL of $1: printed '$T_OUT'"
+  t_sh "$REFRESH" 'ck_refresh_license "$1" "$2"' "$1" "$2"
+  t_expect_ok "the licence of $1"
+  [ "$T_OUT" = "$4" ] || t_fail "the licence of $1: printed '$T_OUT'"
+}
+UBUNTU_POOL=https://archive.ubuntu.com/ubuntu/pool/main
+names_case node 22.24.0 https://nodejs.org/dist/v22.24.0/node-v22.24.0-linux-x64.tar.gz MIT
+names_case postgresql 18.7 https://ftp.postgresql.org/pub/source/v18.7/postgresql-18.7.tar.bz2 PostgreSQL
+names_case libedit2 3.1-20230828-1build1 \
+  "$UBUNTU_POOL/libe/libedit/libedit2_3.1-20230828-1build1_amd64.deb" BSD-3-Clause
+names_case libedit-dev 3.1-20230828-1build1 \
+  "$UBUNTU_POOL/libe/libedit/libedit-dev_3.1-20230828-1build1_amd64.deb" BSD-3-Clause
+names_case libbsd0 0.12.1-1build1.1 "$UBUNTU_POOL/libb/libbsd/libbsd0_0.12.1-1build1.1_amd64.deb" \
+  'BSD-3-Clause AND BSD-2-Clause AND ISC AND MIT AND Beerware AND LicenseRef-Public-Domain'
+names_case libmd0 1.1.0-2build1.1 "$UBUNTU_POOL/libm/libmd/libmd0_1.1.0-2build1.1_amd64.deb" \
+  'BSD-3-Clause AND BSD-2-Clause AND ISC AND Beerware AND LicenseRef-Public-Domain'
+t_ok "node, postgresql and the Ubuntu packages have their upstream URL and licence"
+
+# refresh_run <args...>: the whole refresh-pins.sh with the stubs, the stub
+# git and the stub gpgv first on PATH; CI is unset for the child only.
+T_GPGBIN="$T_ROOT/gpgbin"
+mkdir "$T_GPGBIN"
+cat >"$T_GPGBIN/gpgv" <<'GPGV'
+#!/usr/bin/env bash
+# A gpgv stand-in: a good detached signature by $T_GPG_FPR, on the pinned
+# binary node keyring and SHASUMS256.txt only.
+keyring='' sig='' file=''
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --keyring) keyring=$2; shift 2 ;;
+    --homedir | --status-fd) shift 2 ;;
+    --) sig=$2; file=$3; break ;;
+    *) shift ;;
+  esac
+done
+case "$keyring" in */build/php/keys/node.gpg) ;; *) echo "stub gpgv: keyring $keyring" >&2; exit 90 ;; esac
+[ "${sig##*/}" = SHASUMS256.txt.sig ] && [ "${file##*/}" = SHASUMS256.txt ] ||
+  { echo "stub gpgv: not the detached SHASUMS256.txt signature" >&2; exit 90; }
+printf '[GNUPG:] NEWSIG\n[GNUPG:] VALIDSIG %s 2026-12-09 1796804557 0 4 0 22 8 01 %s\n' \
+  "$T_GPG_FPR" "$T_GPG_FPR" >&3
+GPGV
+chmod 755 "$T_GPGBIN/gpgv"
+refresh_run() {
+  T_STATUS=0
+  T_OUT=$(env -u CI -u GITHUB_ACTIONS PATH="$T_BIN:$T_GITBIN:$T_GPGBIN:$PATH" TMPDIR="$T_ROOT" \
+    bash "$REFRESH" "$@" 2>"$T_ROOT/stderr") || T_STATUS=$?
+  T_ERR=$(cat "$T_ROOT/stderr")
+}
+
+: >"$T_RELEASE_LOG"
+calls=$(t_curl_calls)
+refresh_run node 22.24
+t_expect_fail "a node version without its patch" "a node version is X.Y.Z"
+refresh_run node 22.24.0 --url https://github.com/x/node-v22.24.0-linux-x64.tar.gz
+t_expect_fail "node with --url" "node takes no --url"
+refresh_run postgresql 18.7.1
+t_expect_fail "a postgresql version with three numbers" "a postgresql version is X.Y"
+[ "$(t_curl_calls)" = "$calls" ] || t_fail "a malformed node or postgresql version: a download ran"
+[ ! -s "$T_RELEASE_LOG" ] || t_fail "a malformed node or postgresql version: lock set was called"
+t_ok "node takes only X.Y.Z and its own URL, postgresql only X.Y, before any download"
+
+# The signers of the six pinned releases are all on the allow-list.
+t_sh "$REFRESH" 'ck_allowlist_load "$1"' "$PHP_DIR/keys/node.fingerprints"
+t_expect_ok "node allow-list"
+for fpr in 890C08DB8579162FEE0DF9DB8BEAB4DFCF555EF4 C82FA3AE1CBEDC6BE46B9360C43CEC45C17AB93C \
+  CC68F5A3106FF448322E48ED27F5E38D5B0A215F 5BE8A3F6C8A5C01D106C0AD820B1A390B168D356; do
+  case $'\n'"$T_OUT"$'\n' in
+    *$'\n'"$fpr"$'\n'*) ;;
+    *) t_fail "node allow-list: $fpr is not on it" ;;
+  esac
+done
+NODE_FILE=node-v22.24.0-linux-x64.tar.gz
+NODE_URL=https://nodejs.org/dist/v22.24.0/$NODE_FILE
+cp "$T_ROOT/good.tar.gz" "$T_SERVE/$NODE_FILE"
+NODE_SHA=$(ck_sha256 "$T_SERVE/$NODE_FILE")
+NODE_SIZE=$(ck_size "$T_SERVE/$NODE_FILE")
+printf 'signature bytes\n' >"$T_SERVE/SHASUMS256.txt.sig"
+printf '%s  node-v22.24.0-darwin-arm64.tar.gz\n%s  %s\n' "$WRONG_SHA" "$NODE_SHA" "$NODE_FILE" \
+  >"$T_SERVE/SHASUMS256.txt"
+T_GPG_FPR=5BE8A3F6C8A5C01D106C0AD820B1A390B168D356 refresh_run node 22.24.0
+t_expect_ok "refresh node"
+[ "$(cat "$T_RELEASE_LOG")" = "lock set node 22.24.0 --url $NODE_URL --sha256 $NODE_SHA --size $NODE_SIZE --license MIT --signature gpg" ] ||
+  t_fail "refresh node: lock set was called as '$(cat "$T_RELEASE_LOG")'"
+case "$T_OUT" in
+  *"checked: gpg signature https://nodejs.org/dist/v22.24.0/SHASUMS256.txt.sig by allowed key 5BE8A3F6C8A5C01D106C0AD820B1A390B168D356"*) ;;
+  *) t_fail "refresh node: the report does not name the signature and its key" ;;
+esac
+: >"$T_RELEASE_LOG"
+T_GPG_FPR=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA refresh_run node 22.24.0
+t_expect_fail "node signed by another key" "no valid signature from a key on the allow-list"
+[ ! -s "$T_RELEASE_LOG" ] || t_fail "node signed by another key: lock set was called"
+printf '%s  %s\n' "$WRONG_SHA" "$NODE_FILE" >"$T_SERVE/SHASUMS256.txt"
+T_GPG_FPR=5BE8A3F6C8A5C01D106C0AD820B1A390B168D356 refresh_run node 22.24.0
+t_expect_fail "node with another hash in SHASUMS256.txt" "the signed SHASUMS256.txt gives $WRONG_SHA"
+[ ! -s "$T_RELEASE_LOG" ] || t_fail "node with another hash: lock set was called"
+t_ok "a node pin needs SHASUMS256.txt signed by an allowed release key, and its hash there"
+
+# PostgreSQL: the release tarball and GitHub's archive of the tag, made from
+# the commit the tag names, with the same tree. The stub git gives every
+# archive the commit T_GIT_HEAD.
+PG="$T_ROOT/pg"
+mkdir -p "$PG/release/postgresql-18.7/src" "$PG/tag/postgres-REL_18_7/src"
+for tree in "$PG/release/postgresql-18.7" "$PG/tag/postgres-REL_18_7"; do
+  printf 'int main(void) { return 0; }\n' >"$tree/src/main.c"
+  printf 'PostgreSQL Database Management System\n' >"$tree/COPYRIGHT"
+done
+PG_FILE=postgresql-18.7.tar.bz2
+PG_URL=https://ftp.postgresql.org/pub/source/v18.7/$PG_FILE
+tar -cjf "$T_SERVE/$PG_FILE" -C "$PG/release" postgresql-18.7
+tar -czf "$T_SERVE/REL_18_7.tar.gz" -C "$PG/tag" postgres-REL_18_7
+PG_SHA=$(ck_sha256 "$T_SERVE/$PG_FILE")
+PG_SIZE=$(ck_size "$T_SERVE/$PG_FILE")
+printf '%s  %s\n' "$PG_SHA" "$PG_FILE" >"$T_SERVE/$PG_FILE.sha256"
+PG_TAG=$(printf '%s\trefs/tags/REL_18_7' "$HEAD_HEX")
+T_GIT_OUT=$PG_TAG T_GIT_HEAD=$HEAD_HEX refresh_run postgresql 18.7
+t_expect_ok "refresh postgresql"
+[ "$(cat "$T_RELEASE_LOG")" = "lock set postgresql 18.7 --url $PG_URL --sha256 $PG_SHA --size $PG_SIZE --license PostgreSQL --signature sha256-file" ] ||
+  t_fail "refresh postgresql: lock set was called as '$(cat "$T_RELEASE_LOG")'"
+case "$T_OUT" in
+  *"checked: the tarball holds exactly the tree of GitHub's archive of that tag (2 files)"*) ;;
+  *) t_fail "refresh postgresql: the report does not name the tree check" ;;
+esac
+: >"$T_RELEASE_LOG"
+T_GIT_OUT=$(printf '%s\trefs/tags/REL_18_7' "$OTHER_HEX") T_GIT_HEAD=$HEAD_HEX refresh_run postgresql 18.7
+t_expect_fail "postgresql from another commit" "but the tag REL_18_7 of https://github.com/postgres/postgres names $OTHER_HEX"
+[ ! -s "$T_RELEASE_LOG" ] || t_fail "postgresql from another commit: lock set was called"
+printf 'int main(void) { return 1; }\n' >"$PG/tag/postgres-REL_18_7/src/main.c"
+printf 'new\n' >"$PG/tag/postgres-REL_18_7/README"
+tar -czf "$T_SERVE/REL_18_7.tar.gz" -C "$PG/tag" postgres-REL_18_7
+T_GIT_OUT=$PG_TAG T_GIT_HEAD=$HEAD_HEX refresh_run postgresql 18.7
+t_expect_fail "postgresql with another tree" "the release tarball is not the tree of REL_18_7"
+case "$T_ERR" in
+  *"differs from the tag: src/main.c"*"only in the tag: README"* | *"only in the tag: README"*"differs from the tag: src/main.c"*) ;;
+  *) t_fail "postgresql with another tree: the error does not name both files" ;;
+esac
+[ ! -s "$T_RELEASE_LOG" ] || t_fail "postgresql with another tree: lock set was called"
+[ -z "$(find "$T_ROOT" -maxdepth 1 -name 'ck-refresh.*')" ] || t_fail "postgresql: temporary folder left"
+t_ok "a postgresql pin needs its .sha256, and exactly the tree of the GitHub tag's commit"
+
 printf 'fetch-selftest: %d checks passed\n' "$T_PASSED"

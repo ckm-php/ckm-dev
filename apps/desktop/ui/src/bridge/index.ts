@@ -85,6 +85,8 @@ export interface SiteInfo {
   folder_reason?: FolderReason | null;
   php_line: string;
   php_installed: boolean;
+  /** The Node major the terminal commands use in the site's folder; null when none is set. */
+  node: string | null;
   rewrite: SiteRewrite;
   /** The site gets a certificate and answers over HTTPS too. */
   https: boolean;
@@ -108,6 +110,9 @@ export interface RewritePreset {
   label: string;
   rules: string;
 }
+
+/** Another Node version manager found in the home folder (the core's `NodeManager`). */
+export type NodeManager = 'nvm' | 'fnm' | 'volta' | 'asdf';
 
 /** What saving a rewrite did; `applied` is false when it waits for Nginx's next start. */
 export interface RewriteSaved {
@@ -308,7 +313,7 @@ export interface TerminalChoices {
 /** A command's file in `~/.local/bin`; `not_installed` when its runtime is not on this computer. */
 export type TerminalToolState = 'missing' | 'ours' | 'foreign' | 'not_installed';
 
-/** The commands by their own names: `php`, `composer`, `mysql` and the other tools. */
+/** The commands by their own names: `php`, `composer`, `mysql`, `psql` and the other tools. */
 export interface TerminalCommandsStatus {
   /** The stored switch, on by default. */
   enabled: boolean;
@@ -326,7 +331,7 @@ export type PortState = 'free' | 'ck' | 'other' | 'unknown';
 
 /** One port the engine needs and who holds it. */
 export interface PortInfo {
-  /** `HTTP`, `HTTPS`, `MySQL`, `Valkey`, `Mailpit SMTP` or `Mailpit inbox`. */
+  /** `HTTP`, `HTTPS`, `MySQL`, `PostgreSQL`, `Valkey`, `Mailpit SMTP` or `Mailpit inbox`. */
   label: string;
   port: number;
   state: PortState;
@@ -485,10 +490,18 @@ export type ServiceSettingsInfo =
   | { name: 'mysql'; settings: MysqlSettings; defaults: MysqlSettings };
 
 /**
- * A config the viewer shows: `php-ini:<line>`, `php-fpm:<line>`, `nginx`, `mysql` or `valkey`.
+ * A config the viewer shows: `php-ini:<line>`, `php-fpm:<line>`, `nginx`, `mysql`, `postgresql`,
+ * `postgresql-hba` or `valkey`.
  * Never a path, and never phpMyAdmin's config.
  */
-export type ConfigId = `php-ini:${string}` | `php-fpm:${string}` | 'nginx' | 'mysql' | 'valkey';
+export type ConfigId =
+  | `php-ini:${string}`
+  | `php-fpm:${string}`
+  | 'nginx'
+  | 'mysql'
+  | 'postgresql'
+  | 'postgresql-hba'
+  | 'valkey';
 
 export interface ConfigText {
   id: string;
@@ -506,8 +519,8 @@ export interface Bridge {
   paths(): Promise<PathsInfo>;
   status(): Promise<StatusInfo>;
   /**
-   * Starts the engine if needed, then what the sites need (MySQL, Valkey, Mailpit, their PHP lines,
-   * Nginx; each only when installed).
+   * Starts the engine if needed, then what the sites need (MySQL, PostgreSQL, Valkey, Mailpit, their
+   * PHP lines, Nginx; each only when installed).
    */
   startAll(): Promise<StatusInfo>;
   /** Stops every running service, Nginx first; the engine itself keeps running. */
@@ -522,14 +535,16 @@ export interface Bridge {
   /** Refreshes the signed catalog from the network and returns its list. */
   refreshCatalog(): Promise<CatalogListing>;
   /**
-   * Installs a version; null installs the newest Nginx, MySQL, Valkey, Mailpit, phpMyAdmin or
-   * Composer. A second version of a service, or a second patch of a PHP line, is refused ("update
-   * it instead"). The engine is restored after; Composer's install leaves it alone.
+   * Installs a version; null installs the newest Nginx, MySQL, PostgreSQL, Valkey, Mailpit,
+   * phpMyAdmin or Composer. A second version of a service, or a second patch of a PHP line or a Node major, is
+   * refused ("update it instead"). The engine is restored after; Composer's and Node's installs
+   * leave it alone.
    */
   installRuntime(name: string, version: string | null): Promise<InstallResult>;
   /**
    * Replaces the slot's version, keeping it only when its service starts; else rolls back. Composer
-   * moves to the newest catalog version (the one returned) with the engine left alone.
+   * moves to the newest catalog version (the one returned) with the engine left alone, and Node
+   * to the newest of the major that `version` names.
    */
   updateRuntime(name: string, version: string): Promise<RuntimeChange>;
   uninstallRuntime(name: string, version: string): Promise<RuntimeChange>;
@@ -565,6 +580,10 @@ export interface Bridge {
   siteSetDirs(slug: string, root: string, webDir: string): Promise<SiteInfo>;
   /** Turns HTTPS on or off; served at the next engine start. Off never removes the CA. */
   siteSetHttps(slug: string, https: boolean): Promise<SiteInfo>;
+  /** Sets or clears a site's Node major; the terminal commands follow at once. */
+  siteSetNode(slug: string, major: string | null): Promise<SiteInfo>;
+  /** The other Node version managers in the home folder; only their folders' existence is read. */
+  nodeManagers(): Promise<NodeManager[]>;
   /** The URL rewrite presets and their rules. */
   siteRewritePresets(): Promise<RewritePreset[]>;
   /**
@@ -611,7 +630,7 @@ export interface Bridge {
   terminalCommandsStatus(): Promise<TerminalCommandsStatus>;
   /** Stores the switch and writes or removes CK Dev's commands; other files are left alone. */
   terminalCommandsSet(enabled: boolean): Promise<TerminalCommandsStatus>;
-  /** The ports the services need (HTTP, HTTPS, MySQL, Valkey, Mailpit) and who holds each. */
+  /** The ports the services need (HTTP, HTTPS, MySQL, PostgreSQL, Valkey, Mailpit) and who holds each. */
   checkPorts(): Promise<PortInfo[]>;
   /** Opens Mailpit's inbox (its fixed loopback address) in the default browser. */
   openMailInbox(): Promise<void>;

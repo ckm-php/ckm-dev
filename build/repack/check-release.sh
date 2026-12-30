@@ -2,27 +2,45 @@
 # Validate exactly one release of a repacked runtime (the shared repack
 # workflow pair) for its one supported platform (Linux x86_64), which this
 # checkout's catalog/platforms.json must list as active (D37). The name picks
-# build/<name>/version; only the names below are repacked.
+# build/<name>/version, and for Node the major picks build/node/lines/<major>;
+# only the names below are repacked.
 
 repack_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 # shellcheck source=../php/lib/common.sh
 . "$repack_dir/../php/lib/common.sh"
 
-[ "$#" -eq 2 ] || ck_die "usage: check-release.sh <name> <release-set directory>"
+[ "$#" -eq 2 ] || [ "$#" -eq 3 ] ||
+  ck_die "usage: check-release.sh <name> <release-set directory> [<node major>]"
 name=$1
 set_dir=$2
-# Checked before the name reaches a path.
+line=${3:-}
+# Checked before the name or the major reaches a path.
 case "$name" in
   mailpit) title=Mailpit ;;
   composer) title=Composer ;;
   phpmyadmin) title=phpMyAdmin ;;
+  node) title=Node.js ;;
   *) ck_die "not a repacked runtime: $name" ;;
 esac
+if [ "$name" = node ]; then
+  case "$line" in
+    16 | 18 | 20 | 22 | 24 | 26) ;;
+    *) ck_die "not a Node major we build (16, 18, 20, 22, 24, 26): ${line:-none}" ;;
+  esac
+  version_file="$repack_dir/../node/lines/$line"
+  title="Node.js $line"
+else
+  [ -z "$line" ] || ck_die "$title takes no line: $line"
+  version_file="$repack_dir/../$name/version"
+fi
 platforms=$(bash "$repack_dir/../platforms.sh" runtime "$name") ||
   ck_die "cannot read the active $title platforms from catalog/platforms.json"
 [[ $platforms == linux-x86_64 ]] || ck_die "the active $title platforms are not exactly linux-x86_64: $platforms"
-version=$(cat "$repack_dir/../$name/version")
+version=$(cat "$version_file")
 ck_check_release_version 3 "$version" "$title"
+if [ "$name" = node ] && [ "${version%%.*}" != "$line" ]; then
+  ck_die "build/node/lines/$line names Node $version, not a $line.x version"
+fi
 tag="$name-$version"
 folder="$set_dir/$tag"
 linux="$tag-linux-x86_64"

@@ -228,6 +228,15 @@ const STATES: State[] = [
     },
   },
   {
+    // The majors, one installed row each way, and the note about another manager.
+    name: 'node',
+    main: true,
+    setup: async (page) => {
+      await page.goto('/?mock-node-manager=nvm#/node');
+      await expect(page.getByRole('region', { name: 'Versions' })).toBeVisible();
+    },
+  },
+  {
     name: 'php-settings',
     main: true,
     setup: phpTab('settings', async (page) => {
@@ -305,6 +314,21 @@ const STATES: State[] = [
           exact: true,
         }),
       ).toBeVisible();
+    },
+  },
+  {
+    name: 'database-postgresql',
+    scrolled: true,
+    setup: async (page) => {
+      await startEngine(page, ALL_INSTALLED);
+      await dismissToasts(page);
+      await page.goto(`/${ALL_INSTALLED}#/database`);
+      await expect(page.getByRole('region', { name: 'PostgreSQL', exact: true })).toContainText(
+        'DB_CONNECTION=pgsql',
+      );
+      await expect(page.getByRole('region', { name: 'PostgreSQL config and logs' })).toContainText(
+        'listen_addresses',
+      );
     },
   },
   {

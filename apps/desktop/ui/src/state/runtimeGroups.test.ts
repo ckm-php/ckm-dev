@@ -5,9 +5,11 @@ import {
   groupSlots,
   navGroupOf,
   phpLines,
+  restartsServices,
   runtimeSlots,
   slotTitle,
   splitInstalled,
+  uninstallMessage,
   updateCounts,
 } from './runtimeGroups';
 
@@ -131,7 +133,7 @@ describe('runtimeSlots', () => {
     expect(all.find((item) => item.slot === 'nginx')?.kind).toBe('service');
   });
 
-  it('gives Valkey, Mailpit and MySQL the lines an app’s .env needs, and nothing to the rest', () => {
+  it('gives Valkey, Mailpit and the databases the lines an app’s .env needs, nothing to the rest', () => {
     expect(connectionLines('valkey')).toEqual([
       'REDIS_HOST=127.0.0.1',
       'REDIS_PORT=16379',
@@ -149,37 +151,59 @@ describe('runtimeSlots', () => {
       'DB_USERNAME=root',
       'DB_PASSWORD=',
     ]);
+    expect(connectionLines('postgresql')).toEqual([
+      'DB_CONNECTION=pgsql',
+      'DB_HOST=127.0.0.1',
+      'DB_PORT=15432',
+      'DB_DATABASE=laravel',
+      'DB_USERNAME=postgres',
+      'DB_PASSWORD=',
+    ]);
     expect(connectionLines('nginx')).toEqual([]);
+  });
+
+  it('gives PostgreSQL, with its two-number version, a service row after MySQL', () => {
+    const all = runtimeSlots([row('postgresql', '18.7-20261230-01', true, true), ...rows], updates);
+    expect(all.slice(-2).map((item) => [item.slot, item.kind, item.title])).toEqual([
+      ['mysql', 'service', 'MySQL'],
+      ['postgresql', 'service', 'PostgreSQL'],
+    ]);
+    expect(all.at(-1)?.current?.version).toBe('18.7-20261230-01');
+    expect(slotTitle('postgresql')).toBe('PostgreSQL');
+  });
+
+  it('says the databases are kept when PostgreSQL is uninstalled', () => {
+    expect(uninstallMessage('postgresql')).toContain('Your databases are kept.');
+    expect(uninstallMessage('nginx')).not.toContain('databases');
   });
 });
 
 describe('sidebar groups', () => {
-  it('puts PHP, the database pair and Mailpit on their own items, the rest under Runtimes', () => {
-    expect(
-      ['php', 'mysql', 'phpmyadmin', 'mailpit', 'nginx', 'valkey', 'composer', 'node'].map(
-        navGroupOf,
-      ),
-    ).toEqual([
-      'php',
-      'database',
-      'database',
-      'mail',
-      'runtimes',
-      'runtimes',
-      'runtimes',
-      'runtimes',
-    ]);
+  it('puts PHP, the databases and Mailpit on their own items, the rest under Runtimes', () => {
+    const groups: [string, string][] = [
+      ['php', 'php'],
+      ['node', 'node'],
+      ['mysql', 'database'],
+      ['postgresql', 'database'],
+      ['phpmyadmin', 'database'],
+      ['mailpit', 'mail'],
+      ['nginx', 'runtimes'],
+      ['valkey', 'runtimes'],
+      ['composer', 'runtimes'],
+    ];
+    expect(groups.map(([name]) => navGroupOf(name))).toEqual(groups.map(([, group]) => group));
   });
 
   it('counts each item’s updates for its badge', () => {
-    expect(updateCounts(updates)).toEqual({ php: 1, database: 0, mail: 0, runtimes: 1 });
+    expect(updateCounts(updates)).toEqual({ php: 1, node: 0, database: 0, mail: 0, runtimes: 1 });
     expect(updateCounts([{ name: 'mysql' }, { name: 'phpmyadmin' }, { name: 'mailpit' }])).toEqual({
       php: 0,
+      node: 0,
       database: 2,
       mail: 1,
       runtimes: 0,
     });
-    expect(updateCounts([])).toEqual({ php: 0, database: 0, mail: 0, runtimes: 0 });
+    expect(updateCounts([])).toEqual({ php: 0, node: 0, database: 0, mail: 0, runtimes: 0 });
   });
 
   it('splits one item’s slots into installed and available', () => {
@@ -191,6 +215,35 @@ describe('sidebar groups', () => {
     expect(
       splitInstalled(groupSlots(slots, 'database')).available.map((item) => item.slot),
     ).toEqual(['mysql']);
+  });
+});
+
+describe('Node majors', () => {
+  const nodeRows = [
+    row('node', '16.20.2-20261230-01', true, true),
+    row('node', '22.23.0-20261101-01', true, true),
+    row('node', '22.24.0-20261230-01'),
+    row('node', '26.15.1-20261230-01'),
+  ];
+  const nodeUpdate: CatalogUpdate = {
+    name: 'node',
+    installed: '22.23.0-20261101-01',
+    newest: '22.24.0-20261230-01',
+    newest_installed: false,
+    kind: 'upstream',
+    changes: [],
+  };
+
+  it('gives each major its own row, newest first, with install, update or nothing', () => {
+    const majors = groupSlots(runtimeSlots(nodeRows, [nodeUpdate]), 'node');
+    expect(
+      majors.map((item) => [item.slot, item.title, item.kind, item.action?.kind ?? null]),
+    ).toEqual([
+      ['node-26', 'Node 26', 'tool', 'install'],
+      ['node-22', 'Node 22', 'tool', 'update'],
+      ['node-16', 'Node 16', 'tool', null],
+    ]);
+    expect(restartsServices('node')).toBe(false);
   });
 });
 

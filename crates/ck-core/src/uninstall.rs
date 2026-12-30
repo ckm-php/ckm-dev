@@ -551,6 +551,7 @@ mod imp {
                 rewrite: crate::site::Rewrite::CleanUrls,
                 web_dir: "public".to_owned(),
                 https: false,
+                node: None,
             };
             fs::write(
                 crate::site::store_path(&paths),

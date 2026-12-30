@@ -169,6 +169,16 @@ pub fn check(rules: &str) -> Result<()> {
     Lexer::new(rules).run().map_err(Error::Internal)
 }
 
+/// The lines of checked `rules` (1-based, ascending) that start inside a
+/// quoted string or right after an escaped line break, so an indent put in
+/// front of one would change the word it continues.
+pub(crate) fn continued_lines(rules: &str) -> Vec<usize> {
+    let mut lexer = Lexer::new(rules);
+    // Rules that passed `check` always read to the end.
+    let _ = lexer.run();
+    lexer.continued
+}
+
 /// Splits the rules into words and punctuation the way Nginx's
 /// `ngx_conf_read_token` does: a quote, `#` or `}` means something only
 /// where a word can start, `\` takes the next character literally, and a
@@ -182,6 +192,8 @@ struct Lexer<'a> {
     /// The line that named the current statement's directive, while one is
     /// open.
     statement: Option<usize>,
+    /// The lines that start inside a word.
+    continued: Vec<usize>,
 }
 
 impl<'a> Lexer<'a> {
@@ -191,6 +203,7 @@ impl<'a> Lexer<'a> {
             line: 1,
             depth: 0,
             statement: None,
+            continued: Vec::new(),
         }
     }
 
@@ -202,7 +215,7 @@ impl<'a> Lexer<'a> {
         next
     }
 
-    fn run(mut self) -> std::result::Result<(), String> {
+    fn run(&mut self) -> std::result::Result<(), String> {
         while let Some(c) = self.bump() {
             match c {
                 ' ' | '\t' | '\n' => {}
@@ -247,6 +260,9 @@ impl<'a> Lexer<'a> {
             Some('r') => word.push('\r'),
             Some('n') => word.push('\n'),
             Some(c) => {
+                if c == '\n' {
+                    self.continued.push(self.line);
+                }
                 word.push('\\');
                 word.push(c);
             }
@@ -295,7 +311,12 @@ impl<'a> Lexer<'a> {
                 None => return Err(format!("the quote opened on line {line} is never closed")),
                 Some('\\') => self.escaped(&mut word),
                 Some(c) if c == quote => break,
-                Some(c) => word.push(c),
+                Some(c) => {
+                    if c == '\n' {
+                        self.continued.push(self.line);
+                    }
+                    word.push(c);
+                }
             }
         }
         self.directive(&word, line)?;
@@ -434,6 +455,23 @@ mod tests {
             "set $a b\\}\\{;",
         ] {
             check(rules).unwrap_or_else(|error| panic!("{rules}: {error}"));
+        }
+    }
+
+    #[test]
+    fn lines_that_continue_a_word_are_named() {
+        let rules = "# a \"comment\n\
+                     add_header X-A \"one\n\
+                     two\n\
+                     \n\
+                     \";\n\
+                     set $a b\\\n\
+                     c;\n\
+                     return 204;\n";
+        check(rules).unwrap();
+        assert_eq!(continued_lines(rules), [3, 4, 5, 7]);
+        for preset in PRESETS {
+            assert!(continued_lines(preset.rules).is_empty());
         }
     }
 

@@ -15,8 +15,9 @@
 //! <data>/state/phpmyadmin-secret   phpMyAdmin's blowfish_secret (see the config module)
 //! <data>/state/desired-services.json  the services the user last left running (service::desired)
 //! <data>/state/settings.json       the window's settings (the settings module)
-//! <data>/state/<slot>.active       the selected version of a slot: nginx, mysql, valkey,
-//!                                  mailpit or php-<line>
+//! <data>/state/<slot>.active       the selected version of a slot: nginx, mysql, postgresql,
+//!                                  valkey, mailpit or php-<line>
+//! <data>/state/postgresql-<major>.initialized  the one-time PostgreSQL initialization completed
 //! <data>/state/<slot>.pending      an update between its install and its check (runtime)
 //! <data>/state/app-update.json     the app update the window started: from and to versions
 //! <data>/catalog/catalog.json      the accepted catalog: its exact signed envelope
@@ -30,8 +31,12 @@
 //! <data>/web/phpmyadmin/           served while phpMyAdmin is not installed; its TempDir
 //! <data>/db/mysql/                 MySQL's datadir, outside `runtimes/` so upgrades and
 //!                                  uninstalls never touch the databases
+//! <data>/db/postgresql/<major>/    PostgreSQL's data folder for one major, kept the same way
+//!                                  (built once by `initdb`, in a staging folder beside it)
 //! <data>/db/valkey/                Valkey's snapshot (`dump.rdb`), kept the same way
 //! <data>/db/mailpit/               Mailpit's message store (`mailpit.db`), kept the same way
+//! <data>/node/<major>/             npm's global folder for one Node major (`bin`, `lib`,
+//!                                  `etc/npmrc`), kept across its updates and uninstall
 //! ```
 //!
 //! On Unix, folders are 0700 and files 0600. On Windows managed folders are
@@ -64,7 +69,9 @@ const STAGING_DIR: &str = ".staging";
 const CONFIG_DIR: &str = "config";
 const WEB_DIR: &str = "web";
 const DB_DIR: &str = "db";
+const NODE_DIR: &str = "node";
 const MYSQL_DATA_DIR_NAME: &str = "mysql";
+const POSTGRESQL_DIR_NAME: &str = "postgresql";
 const VALKEY_DATA_DIR_NAME: &str = "valkey";
 const MAILPIT_DATA_DIR_NAME: &str = "mailpit";
 const PART_SUFFIX: &str = ".part";
@@ -272,6 +279,19 @@ impl Paths {
         self.db_dir().join(MYSQL_DATA_DIR_NAME)
     }
 
+    /// `<data>/db/postgresql`: the PostgreSQL data folders, one per major,
+    /// and the one-time initialization's staging folder.
+    pub fn postgresql_dir(&self) -> PathBuf {
+        self.db_dir().join(POSTGRESQL_DIR_NAME)
+    }
+
+    /// `<data>/db/postgresql/<major>`: the data folder of one PostgreSQL
+    /// major ("18"). A later major needs a new folder and a dump and
+    /// restore, so each major has its own.
+    pub fn postgresql_data_dir(&self, major: &str) -> PathBuf {
+        self.postgresql_dir().join(major)
+    }
+
     /// `<data>/db/valkey`: Valkey's working folder, where it saves its
     /// snapshot.
     pub fn valkey_data_dir(&self) -> PathBuf {
@@ -281,6 +301,19 @@ impl Paths {
     /// `<data>/db/mailpit`: the folder of Mailpit's message store.
     pub fn mailpit_data_dir(&self) -> PathBuf {
         self.db_dir().join(MAILPIT_DATA_DIR_NAME)
+    }
+
+    /// `<data>/node`: npm's global folders, one per Node major, outside
+    /// `runtimes/` so a patch update or an uninstall keeps the global
+    /// packages.
+    pub fn node_dir(&self) -> PathBuf {
+        self.data.join(NODE_DIR)
+    }
+
+    /// `<data>/node/<major>`: the npm `prefix` of one Node major (`bin`,
+    /// `lib`, and `etc/npmrc`, the generated global npmrc naming it).
+    pub fn node_prefix_dir(&self, major: &str) -> PathBuf {
+        self.node_dir().join(major)
     }
 
     /// `<data>/state/phpmyadmin-secret`: phpMyAdmin's `blowfish_secret`, created
@@ -413,6 +446,7 @@ pub fn ensure(paths: &Paths) -> Result<()> {
         paths.web_dir(),
         paths.db_dir(),
         paths.mysql_data_dir(),
+        paths.postgresql_dir(),
         paths.valkey_data_dir(),
         paths.mailpit_data_dir(),
     ] {
@@ -945,6 +979,7 @@ mod tests {
             paths.web_dir(),
             paths.db_dir(),
             paths.mysql_data_dir(),
+            paths.postgresql_dir(),
             paths.valkey_data_dir(),
             paths.mailpit_data_dir(),
         ] {
@@ -966,6 +1001,7 @@ mod tests {
             paths.web_dir(),
             paths.db_dir(),
             paths.mysql_data_dir(),
+            paths.postgresql_dir(),
             paths.valkey_data_dir(),
             paths.mailpit_data_dir(),
         ] {

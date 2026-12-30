@@ -113,11 +113,12 @@ impl Summary {
 ///    under `trust` and the new sequence must be higher than its sequence;
 ///    with [`Previous::First`], `request.out` must not exist.
 /// 3. The versions: every runtime version is one the app can order, the
-///    first dated build waits for an app entry that reads it, and the app
+///    first dated build waits for an app entry that reads it, the first
+///    Node or PostgreSQL runtime for an app entry that runs it, and the app
 ///    entry is not older than the previous one (`version::check_orderable`,
-///    `version::check_dated_guard` and `version::check_app_forward` against
-///    the previous envelope's payload; with [`Previous::First`] there is
-///    none).
+///    `version::check_dated_guard`, `version::check_new_runtimes_guard` and
+///    `version::check_app_forward` against the previous envelope's payload;
+///    with [`Previous::First`] there is none).
 /// 4. The signature: `key` signs `SIGNING_CONTEXT` followed by the payload
 ///    bytes, into envelope format 1.
 /// 5. The self-check: the envelope must pass
@@ -182,6 +183,7 @@ pub fn sign(
     };
     version::check_orderable(&payload)?;
     version::check_dated_guard(&payload, previous.as_ref())?;
+    version::check_new_runtimes_guard(&payload, previous.as_ref())?;
     version::check_app_forward(&payload, previous.as_ref())?;
 
     let public = key.verifying_key();
@@ -966,6 +968,62 @@ mod tests {
             error.contains("php 8.5-ck1 is not a version the app can order"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn the_first_node_or_postgresql_is_signed_only_beside_app_1_0_3() {
+        let temp = TempDir::new();
+        let key = new_key();
+        let trust = trusting(&key);
+        let now = days_before_expiry(90);
+        // A PHP payload whose one runtime is renamed to Node, at the URL
+        // its new name and version give it.
+        let with_node = |app: &str, file: &str| {
+            let php = write_versions(
+                &temp.0,
+                &format!("php-{file}"),
+                1,
+                &["8.5.13-ck3"],
+                Some(app),
+            );
+            let (_, mut node) = payload::read(&php).unwrap();
+            let runtime = &mut node.runtimes[0];
+            runtime.name = RuntimeName::new("node").unwrap();
+            runtime.version = RuntimeVersion::new("22.24.0-20261230-01").unwrap();
+            runtime.artifacts[0].url = payload::artifact_url(
+                release_prefix().unwrap(),
+                &runtime.name,
+                &runtime.version,
+                APP_PLATFORM,
+                &TransportPolicy::current(Profile::Standard),
+            )
+            .unwrap();
+            let path = temp.0.join(file);
+            payload::write(&node, &path).unwrap();
+            path
+        };
+        let sign_first = |payload: &Path, out: &str| {
+            let out = temp.0.join(out);
+            let request = SignRequest {
+                payload,
+                out: &out,
+                previous: Previous::First,
+            };
+            sign(&request, &key, &trust, now).map(|_| out)
+        };
+
+        let error = sign_first(&with_node("1.0.2", "node-old-app.json"), "refused.json")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(
+                "node 22.24.0-20261230-01 would be the first Node or PostgreSQL runtime in the \
+                 catalog, and apps older than 1.0.3 cannot run it"
+            ),
+            "{error}"
+        );
+        assert!(fs::symlink_metadata(temp.0.join("refused.json")).is_err());
+        sign_first(&with_node("1.0.3", "node-new-app.json"), "signed.json").unwrap();
     }
 
     #[test]

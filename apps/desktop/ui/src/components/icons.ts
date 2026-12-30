@@ -19,6 +19,7 @@ export {
   Folder,
   FolderOpen,
   Globe,
+  Hexagon,
   Inbox,
   Info,
   LayoutDashboard,

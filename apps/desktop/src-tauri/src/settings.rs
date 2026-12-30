@@ -89,10 +89,11 @@ pub fn autostart_set(enabled: bool) -> Result<bool, ErrorBody> {
 
 /// The ports the engine needs, with the service that serves each. The
 /// labels key the window's rows, so each is distinct.
-const CHECKED: [(&str, u16, &str); 6] = [
+const CHECKED: [(&str, u16, &str); 7] = [
     ("HTTP", ports::WEB, "nginx"),
     ("HTTPS", ports::HTTPS, "nginx"),
     ("MySQL", ports::MYSQL, "mysql"),
+    ("PostgreSQL", ports::POSTGRESQL, "postgresql"),
     ("Valkey", ports::VALKEY, "valkey"),
     ("Mailpit SMTP", ports::MAIL_SMTP, "mailpit"),
     ("Mailpit inbox", ports::MAIL_UI, "mailpit"),

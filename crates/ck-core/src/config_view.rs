@@ -1,7 +1,7 @@
 //! The read-only config viewer behind the runtime dialog's Config tab.
 //!
 //! - **Ids, never paths:** `php-ini:<line>`, `php-fpm:<line>`, `nginx`,
-//!   `mysql` and `valkey`. Each maps to one generated file under `<data>/config/`
+//!   `mysql`, `postgresql`, `postgresql-hba` and `valkey`. Each maps to one generated file under `<data>/config/`
 //!   (the config module's path helpers), and a line must be one with a
 //!   fixed FPM port, so no id can name another file.
 //! - **Never phpMyAdmin's config:** it holds the cookie key, and no id
@@ -41,6 +41,10 @@ pub enum ConfigId {
     Nginx,
     /// `<data>/config/mysql.cnf`
     Mysql,
+    /// `<data>/config/postgresql.conf`
+    Postgresql,
+    /// `<data>/config/pg_hba.conf`
+    PostgresqlHba,
     /// `<data>/config/valkey.conf`
     Valkey,
 }
@@ -52,6 +56,8 @@ impl ConfigId {
             Self::PhpFpm(line) => config::php_fpm_conf_path(paths, line),
             Self::Nginx => config::nginx_conf_path(paths),
             Self::Mysql => config::mysql_cnf_path(paths),
+            Self::Postgresql => config::postgresql_conf_path(paths),
+            Self::PostgresqlHba => config::postgresql_hba_path(paths),
             Self::Valkey => config::valkey_conf_path(paths),
         }
     }
@@ -65,6 +71,8 @@ impl FromStr for ConfigId {
         let parsed = match id {
             "nginx" => Some(Self::Nginx),
             "mysql" => Some(Self::Mysql),
+            "postgresql" => Some(Self::Postgresql),
+            "postgresql-hba" => Some(Self::PostgresqlHba),
             "valkey" => Some(Self::Valkey),
             _ => {
                 if let Some(rest) = id.strip_prefix(PHP_INI_PREFIX) {
@@ -87,6 +95,8 @@ impl fmt::Display for ConfigId {
             Self::PhpFpm(line) => write!(f, "{PHP_FPM_PREFIX}{line}"),
             Self::Nginx => f.write_str("nginx"),
             Self::Mysql => f.write_str("mysql"),
+            Self::Postgresql => f.write_str("postgresql"),
+            Self::PostgresqlHba => f.write_str("postgresql-hba"),
             Self::Valkey => f.write_str("valkey"),
         }
     }
@@ -153,6 +163,8 @@ mod tests {
             ("php-fpm:7.4", ConfigId::PhpFpm("7.4".into())),
             ("nginx", ConfigId::Nginx),
             ("mysql", ConfigId::Mysql),
+            ("postgresql", ConfigId::Postgresql),
+            ("postgresql-hba", ConfigId::PostgresqlHba),
             ("valkey", ConfigId::Valkey),
         ] {
             let parsed: ConfigId = id.parse().unwrap();
@@ -169,6 +181,8 @@ mod tests {
             "php-ini:8.5/../../state/phpmyadmin-secret",
             "nginx.conf",
             "valkey.conf",
+            "pg_hba.conf",
+            "postgresql.conf",
             "mailpit",
             "../config/nginx.conf",
             "/etc/passwd",

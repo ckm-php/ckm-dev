@@ -607,6 +607,7 @@ mod tests {
             rewrite: crate::site::Rewrite::FrontController,
             web_dir: String::new(),
             https: true,
+            node: None,
         }
     }
 

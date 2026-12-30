@@ -26,19 +26,20 @@ pub const SUPERVISOR_RUN_ARGS: [&str; 3] = ["supervisor", "run", "--detached"];
 /// How long `ensure` waits for a new supervisor to answer.
 pub const SPAWN_WAIT: Duration = Duration::from_secs(10);
 
-/// How long `ensure` waits instead when the profile's one-time MySQL
-/// initialization may run first (see
-/// [`crate::config::mysql_init_pending`]): the initialize and bootstrap
-/// cycle takes seconds to half a minute, once per profile, and the
-/// supervisor binds its socket before it runs.
+/// How long `ensure` waits instead when the profile's one-time MySQL or
+/// PostgreSQL initialization may run first (see
+/// [`crate::config::mysql_init_pending`] and
+/// [`crate::config::postgresql_init_pending`]): it takes seconds to half a
+/// minute, once per profile, and the supervisor binds its socket before it
+/// runs.
 const SPAWN_WAIT_INIT: Duration = Duration::from_secs(60);
 
 /// How long connecting and the `hello` exchange may take.
 const CONNECT_DEADLINE: Duration = Duration::from_secs(5);
 
 /// How long one request may take: longer than a start or a stop with the
-/// default timeouts (15 s ready; 10 s stop plus 5 s after a kill).
-const CALL_DEADLINE: Duration = Duration::from_secs(60);
+/// longest timeouts (PostgreSQL's 60 s to be ready or to stop).
+const CALL_DEADLINE: Duration = Duration::from_secs(90);
 
 /// How long `shutdown` waits for its reply, which comes only after every
 /// service has stopped, one after the other.
@@ -97,8 +98,8 @@ async fn open_client(paths: &Paths) -> Result<Client> {
 /// `logs/supervisor.log`, detached (on Windows: no window, a new process group,
 /// breakaway from the caller's Job when allowed, and std handles made
 /// non-inheritable first). It then retries the connection for up to
-/// [`SPAWN_WAIT`] — or 60 s in total when the profile's one-time MySQL
-/// initialization may run first; if the child exits early, the error
+/// [`SPAWN_WAIT`] — or 60 s in total when the profile's one-time MySQL or
+/// PostgreSQL initialization may run first; if the child exits early, the error
 /// carries the end of the log.
 pub async fn ensure(paths: &Paths) -> Result<Client> {
     match connect(paths).await {
@@ -235,15 +236,17 @@ fn not_running() -> Error {
 }
 
 /// Retries the connection every [`POLL_INTERVAL`] for up to [`SPAWN_WAIT`],
-/// or up to [`SPAWN_WAIT_INIT`] when a one-time MySQL initialization may
-/// run before the supervisor answers (its socket is bound by then, so the
+/// or up to [`SPAWN_WAIT_INIT`] when a one-time MySQL or PostgreSQL
+/// initialization may run before the supervisor answers (its socket is bound by then, so the
 /// stalled handshake counts as "not yet", never as "broken").
 ///
 /// A child that exits 0 lost the lock to another supervisor (two `ensure`
 /// calls at once), so the wait goes on for that one. Any other exit ends it
 /// early.
 async fn wait_for_supervisor(paths: &Paths, mut child: Child) -> Result<Client> {
-    let wait = if crate::config::mysql_init_pending(paths) {
+    let wait = if crate::config::mysql_init_pending(paths)
+        || crate::config::postgresql_init_pending(paths)
+    {
         SPAWN_WAIT_INIT
     } else {
         SPAWN_WAIT

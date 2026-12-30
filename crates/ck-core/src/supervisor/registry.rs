@@ -1,9 +1,10 @@
 //! Which services the supervisor manages.
 //!
 //! A standard profile registers the real web stack: the installed
-//! `nginx`, the installed `mysql`, and on Unix the installed `valkey` and
-//! `mailpit` and one `php-<line>` service per installed PHP line — PHP-FPM,
-//! Valkey and Mailpit are not built for Windows. The specs come from the service adapters and the installed
+//! `nginx`, the installed `mysql`, and on Unix the installed `postgresql`,
+//! `valkey` and `mailpit` and one `php-<line>` service per installed PHP
+//! line — PHP-FPM, PostgreSQL, Valkey and Mailpit are not built for
+//! Windows. The specs come from the service adapters and the installed
 //! layout alone: no catalog, no network, and the IPC still carries
 //! service ids only.
 //!
@@ -184,7 +185,8 @@ fn check_ca(paths: &Paths, validate: Option<CaValidator>) -> Result<()> {
 ///    commands' scripts are rewritten beside them (`launchers::refresh`).
 /// 3. One adapter builds each spec: the selected or newest installed
 ///    `nginx` and `mysql` ([`selected`]), and on Unix the selected
-///    `valkey` and `mailpit` and one `php-<line>` per installed PHP line —
+///    `postgresql` (its data folder initialized once first), `valkey` and
+///    `mailpit` and one `php-<line>` per installed PHP line —
 ///    none of those is built for Windows, so none is registered there.
 ///
 /// The specs are registered in reverse stop order: the manager's
@@ -218,11 +220,33 @@ fn real(paths: &Paths) -> Result<Vec<ServiceSpec>> {
     // a failure refuses the supervisor start. The binary that builds it is
     // the one about to run, so the schema and the server always match.
     config::ensure_mysql_initialized(paths, mysql)?;
+    // PostgreSQL's data folder the same way, on Unix only (not built for
+    // Windows).
+    let postgresql = if cfg!(unix) {
+        selected(paths, &installed, "postgresql")?
+    } else {
+        None
+    };
+    if postgresql.is_some() && config::postgresql_init_pending(paths) {
+        super::log::info(
+            "the one-time PostgreSQL initialization is running; \
+             the supervisor answers once it completes",
+        );
+    }
+    config::ensure_postgresql_initialized(paths, postgresql)?;
     let mut specs = Vec::new();
     if let Some(mysql) = mysql {
         specs.push(adapters::mysql(
             paths,
             &paths.runtime_dir(&mysql.name, &mysql.version),
+        )?);
+    }
+    #[cfg(unix)]
+    if let Some(postgresql) = postgresql {
+        specs.push(adapters::postgresql(
+            paths,
+            &paths.runtime_dir(&postgresql.name, &postgresql.version),
+            &config::postgresql_major(postgresql)?,
         )?);
     }
     #[cfg(unix)]
@@ -260,7 +284,7 @@ pub(crate) fn selection_path(paths: &Paths, name: &str) -> PathBuf {
 }
 
 /// The installed version of a single slot `name` (`nginx`, `mysql`,
-/// `valkey`, `mailpit` or `phpmyadmin`) to register or serve: the recorded selection when one
+/// `postgresql`, `valkey`, `mailpit` or `phpmyadmin`) to register or serve: the recorded selection when one
 /// exists, else the newest. The selection file
 /// is a Linux/macOS convention (D26 keeps Windows as it stands), so on
 /// Windows this is just the newest.
@@ -461,6 +485,18 @@ mod tests {
             .unwrap();
             fs::write(paths.mysql_data_dir().join("mysql"), b"system schema").unwrap();
         }
+        if name.as_str() == "postgresql" {
+            // The same for PostgreSQL's one-time initialization.
+            let major = version.as_str().split('.').next().unwrap();
+            fs::write(
+                crate::config::postgresql_initialized_path(paths, major),
+                b"initialized\n",
+            )
+            .unwrap();
+            let data = paths.postgresql_data_dir(major);
+            fs::create_dir(&data).unwrap();
+            fs::write(data.join("PG_VERSION"), b"18\n").unwrap();
+        }
     }
 
     /// The ids of `specs`, in registration order.
@@ -539,6 +575,7 @@ mod tests {
         plant(&paths, "php", "8.4.8");
         plant(&paths, "valkey", "9.2.2-ck1");
         plant(&paths, "mailpit", "1.35.1-ck1");
+        plant(&paths, "postgresql", "18.7-20261230-01");
         // A runtime no adapter serves is installed but never registered.
         plant(&paths, "node", "22.11.0");
 
@@ -547,7 +584,15 @@ mod tests {
             // The backing services, then the PHP lines, then the front door.
             assert_eq!(
                 ids(&specs),
-                ["mysql", "valkey", "mailpit", "php-8-4", "php-8-5", "nginx"]
+                [
+                    "mysql",
+                    "postgresql",
+                    "valkey",
+                    "mailpit",
+                    "php-8-4",
+                    "php-8-5",
+                    "nginx"
+                ]
             );
         } else {
             assert_eq!(ids(&specs), ["mysql", "nginx"]);
@@ -581,6 +626,17 @@ mod tests {
             assert_eq!(php.program, program(&paths, "php", "8.5.13-ck1", "php-fpm"));
             assert_eq!(php.port, ports::php_fpm("8.5").unwrap());
             assert!(config::valkey_conf_path(&paths).exists());
+            assert!(config::postgresql_conf_path(&paths).exists());
+            assert!(config::postgresql_hba_path(&paths).exists());
+            let postgresql = specs
+                .iter()
+                .find(|spec| spec.id.as_str() == "postgresql")
+                .unwrap();
+            assert!(
+                postgresql.protected,
+                "the manager must never kill a database"
+            );
+            assert_eq!(postgresql.port, ports::POSTGRESQL);
         }
 
         // The same layout gives the same specs on a second load, and the

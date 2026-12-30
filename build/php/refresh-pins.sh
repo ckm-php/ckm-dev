@@ -8,8 +8,8 @@
 # for it: the build never refreshes pins, and this script refuses to run in
 # CI. It downloads the file into a new empty temporary folder, measures its
 # size and SHA256, checks every upstream channel the component has (a second
-# published hash, a GPG or minisign signature), prints what it checked, and
-# writes the pin with `ck-release lock set`. A check that exists for the
+# published hash, a GPG or minisign signature, PostgreSQL's GitHub mirror),
+# prints what it checked, and writes the pin with `ck-release lock set`. A check that exists for the
 # component and fails, or cannot be fetched, stops the script.
 #
 # GPG signatures are checked with gpgv in a temporary home against the
@@ -26,8 +26,9 @@
 #
 # Needs: CK_RELEASE_BIN (the absolute path of ck-release), curl, gpgv, gpg
 # (only to de-armour a keyring), jq (only for php), minisign (optional, for
-# libsodium); for php-patches also git (read-only: ls-remote and
-# get-tar-commit-id), diff and patch; for php-backport curl and patch.
+# libsodium); for postgresql and php-patches also git (read-only: ls-remote
+# and get-tar-commit-id); for php-patches diff and patch; for php-backport
+# curl and patch.
 
 CK_REFRESH_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 # shellcheck source=lib/common.sh
@@ -50,6 +51,11 @@ readonly CK_PATCHES_DIR="$CK_REFRESH_DIR/patches"
 readonly CK_BACKPORT_URL_PREFIX=https://git.almalinux.org/rpms/php/raw/commit/
 # The cap on a downloaded patch, spec or id list.
 readonly CK_REFRESH_TEXT_MAX_BYTES=16777216
+# Node's release folders, and the GitHub mirror PostgreSQL's tarballs are
+# compared with.
+readonly CK_NODE_DIST=https://nodejs.org/dist
+readonly CK_POSTGRESQL_REPO=https://github.com/postgres/postgres
+readonly CK_UBUNTU_POOL=https://archive.ubuntu.com/ubuntu/pool/main
 
 ck_refresh_usage() {
   cat >&2 <<'EOF'
@@ -61,9 +67,14 @@ usage: refresh-pins.sh <name> <version> [--url <url>]
 
 names: php openssl icu curl libxml2 sqlite zlib oniguruma libsodium cacert
        pkgconf patchelf nginx mysql libaio valkey mailpit phpmyadmin
-       composer phpredis
+       composer phpredis node postgresql libedit2 libedit-dev libbsd0
+       libmd0
 --url is required for sqlite and pkgconf, and replaces the known URL for
-any other name.
+any other name except node.
+
+node takes X.Y.Z and keeps one pin per major; postgresql takes X.Y.
+libedit2, libedit-dev, libbsd0 and libmd0 take the full Ubuntu 24.04
+package version, such as 3.1-20230828-1build1.
 
 php-patches: the security patch of an end-of-life line, from the head of
 Remi Collet's PHP-<line>-security-backports branch. --commit is that head,
@@ -133,6 +144,12 @@ ck_refresh_url() {
     composer) echo "$gh/composer/composer/releases/download/$v/composer.phar" ;;
     # GitHub's tag archive, like valkey.
     phpredis) echo "$gh/phpredis/phpredis/archive/refs/tags/$v.tar.gz" ;;
+    node) echo "$CK_NODE_DIST/v$v/node-v$v-linux-x64.tar.gz" ;;
+    postgresql) echo "https://ftp.postgresql.org/pub/source/v$v/postgresql-$v.tar.bz2" ;;
+    # Ubuntu 24.04's packages, bundled into the PostgreSQL build.
+    libedit2 | libedit-dev) echo "$CK_UBUNTU_POOL/libe/libedit/${name}_${v}_amd64.deb" ;;
+    libbsd0) echo "$CK_UBUNTU_POOL/libb/libbsd/libbsd0_${v}_amd64.deb" ;;
+    libmd0) echo "$CK_UBUNTU_POOL/libm/libmd/libmd0_${v}_amd64.deb" ;;
     sqlite | pkgconf) ck_die "$name has no known URL; pass --url" ;;
     *) ck_die "unknown component: $name" ;;
   esac
@@ -167,6 +184,12 @@ ck_refresh_license() {
     phpmyadmin) echo GPL-2.0-only ;;
     composer) echo MIT ;;
     phpredis) echo PHP-3.01 ;;
+    node) echo MIT ;;
+    postgresql) echo PostgreSQL ;;
+    libedit2 | libedit-dev) echo BSD-3-Clause ;;
+    # The licences the package's debian/copyright lists.
+    libbsd0) echo 'BSD-3-Clause AND BSD-2-Clause AND ISC AND MIT AND Beerware AND LicenseRef-Public-Domain' ;;
+    libmd0) echo 'BSD-3-Clause AND BSD-2-Clause AND ISC AND Beerware AND LicenseRef-Public-Domain' ;;
     *) ck_die "unknown component: $1" ;;
   esac
 }
@@ -184,7 +207,8 @@ ck_refresh_check_host() {
     www.php.net | github.com | download.gnome.org | www.sqlite.org | curl.se | \
       downloads.php.net | git.almalinux.org | repo.almalinux.org | \
       security.ubuntu.com | archive.ubuntu.com | nginx.org | cdn.mysql.com | \
-      dev.mysql.com | repo.mysql.com | deb.debian.org | files.phpmyadmin.net) ;;
+      dev.mysql.com | repo.mysql.com | deb.debian.org | files.phpmyadmin.net | \
+      nodejs.org | ftp.postgresql.org) ;;
     *) ck_die "host not approved for pins: $host ($url)" ;;
   esac
   [ "$rest" != "$host" ] || ck_die "the URL has no path: $url"
@@ -610,11 +634,16 @@ ck_ids_check() {
   [ -z "$missing" ] || ck_die "a cross-check lists ids that NEWS lacks; review them, then fix the commit, pin each with refresh-pins.sh php-backport, or waive each in $file with a reason:$nl$missing"
 }
 
-# ck_tar_commit <archive.tar.gz>: prints the commit a GitHub archive was
-# made from.
+# ck_tar_commit <archive.tar.gz or .tar.bz2>: prints the commit a
+# `git archive` tarball (GitHub's, or PostgreSQL's release) was made from.
 ck_tar_commit() {
-  local commit
-  commit=$(git get-tar-commit-id < <(gzip -dc -- "$1")) ||
+  local commit unzip
+  case "$1" in
+    *.tar.gz | *.tgz) unzip=gzip ;;
+    *.tar.bz2) unzip=bzip2 ;;
+    *) ck_die "ck_tar_commit: not a .tar.gz or .tar.bz2: $1" ;;
+  esac
+  commit=$(git get-tar-commit-id < <("$unzip" -dc -- "$1")) ||
     ck_die "$1 carries no commit id"
   printf '%s\n' "$commit"
 }
@@ -642,23 +671,28 @@ ck_security_branch_head() {
   printf '%s\n' "${head%%[[:space:]]*}"
 }
 
-# ck_php_tag_commit <version>: prints the commit php-src's tag php-<version>
-# names (an annotated tag peeled to its commit), from git ls-remote. Dies
-# when git cannot read the tags or the tag is not there.
-ck_php_tag_commit() {
-  local out hash ref plain='' peeled='' commit_re='^[0-9a-f]{40}$' tab=$'\t'
+# ck_git_tag_commit <repository> <tag>: prints the commit the tag names (an
+# annotated tag peeled to its commit), from git ls-remote. Dies when git
+# cannot read the tags or the tag is not there.
+ck_git_tag_commit() {
+  local repo=$1 tag=$2 out hash ref plain='' peeled='' commit_re='^[0-9a-f]{40}$' tab=$'\t'
   out=$(GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 \
-    git ls-remote --tags "$CK_PHP_SRC_REPO" "refs/tags/php-$1" "refs/tags/php-$1^{}") ||
-    ck_die "cannot read the tags of $CK_PHP_SRC_REPO"
+    git ls-remote --tags "$repo" "refs/tags/$tag" "refs/tags/$tag^{}") ||
+    ck_die "cannot read the tags of $repo"
   while IFS="$tab" read -r hash ref; do
     case "$ref" in
-      "refs/tags/php-$1^{}") peeled=$hash ;;
-      "refs/tags/php-$1") plain=$hash ;;
+      "refs/tags/$tag^{}") peeled=$hash ;;
+      "refs/tags/$tag") plain=$hash ;;
     esac
   done <<<"$out"
   hash=${peeled:-$plain}
-  [[ $hash =~ $commit_re ]] || ck_die "$CK_PHP_SRC_REPO has no tag php-$1"
+  [[ $hash =~ $commit_re ]] || ck_die "$repo has no tag $tag"
   printf '%s\n' "$hash"
+}
+
+# ck_php_tag_commit <version>: the commit of php-src's tag php-<version>.
+ck_php_tag_commit() {
+  ck_git_tag_commit "$CK_PHP_SRC_REPO" "php-$1"
 }
 
 # ck_patch_install <patch> <dir> <name> <lock set args...>: puts <patch> in
@@ -1183,6 +1217,42 @@ ck_backport_main() {
   done
 }
 
+# --- node and postgresql --------------------------------------------------
+
+# ck_postgresql_mirror_check <version> <tarball> <work>: prints the commit
+# the release tarball was made from. PostgreSQL signs nothing, so this is
+# its second channel: the commit must be the one GitHub's mirror tag
+# REL_<X>_<Y> names, GitHub's archive of that tag must be made from it too,
+# and both must hold the same tree, file for file and byte for byte.
+ck_postgresql_mirror_check() {
+  local version=$1 tarball=$2 work=$3 tag commit got t_url t_file diff tab=$'\t' nl=$'\n'
+  tag="REL_${version//./_}"
+  commit=$(ck_git_tag_commit "$CK_POSTGRESQL_REPO" "$tag") || exit 1
+  got=$(ck_tar_commit "$tarball") || exit 1
+  [ "$got" = "$commit" ] ||
+    ck_die "$(basename -- "$tarball") was made from $got, but the tag $tag of $CK_POSTGRESQL_REPO names $commit"
+  t_url="$CK_POSTGRESQL_REPO/archive/refs/tags/$tag.tar.gz"
+  ck_refresh_check_host "$t_url"
+  mkdir "$work/dl-tag" || ck_die "cannot create $work/dl-tag"
+  t_file="$work/dl-tag/$tag.tar.gz"
+  ck_log "downloading $t_url"
+  ck_download "$t_url" "$t_file" "$CK_REFRESH_MAX_BYTES"
+  got=$(ck_tar_commit "$t_file") || exit 1
+  [ "$got" = "$commit" ] || ck_die "$t_url was made from $got, but the tag $tag names $commit"
+  ck_unpack "$tarball" "$work/tree-release"
+  ck_unpack "$t_file" "$work/tree-tag"
+  ck_tree_manifest "$work/tree-release" "$work/m-release"
+  ck_tree_manifest "$work/tree-tag" "$work/m-tag"
+  diff=$(ck_join_manifests "$work/m-release" "$work/m-tag" | awk -F "$tab" '
+    $2 == "-" { print "  only in the tag: " $1; next }
+    $3 == "-" { print "  only in the release tarball: " $1; next }
+    $2 != $3 { print "  differs from the tag: " $1 }
+  ') || ck_die "cannot compare the release tarball with the tag"
+  [ -z "$diff" ] ||
+    ck_die "the release tarball is not the tree of $tag:$nl$(printf '%s\n' "$diff" | sed -n 1,20p)"
+  printf '%s\n' "$commit"
+}
+
 ck_refresh_main() {
   # A read of the branch, never a pin: release.sh asks it before a release.
   if [ "${1:-}" = php-patches-head ]; then
@@ -1224,6 +1294,18 @@ ck_refresh_main() {
   [[ $name =~ $name_re ]] || ck_die "not a component name: $name"
   [[ $version =~ $version_re ]] || ck_die "not a version: $version"
   case "$version" in *..*) ck_die "not a version: $version" ;; esac
+  # The forms ck-release accepts for these pins, checked before a download.
+  local number='(0|[1-9][0-9]{0,3})'
+  local node_re="^$number\\.$number\\.$number\$" postgresql_re="^[1-9][0-9]{0,3}\\.$number\$"
+  case "$name" in
+    node)
+      [ -z "$url" ] || ck_die "node takes no --url: its pin is always $CK_NODE_DIST/v<version>/node-v<version>-linux-x64.tar.gz"
+      [[ $version =~ $node_re ]] || ck_die "a node version is X.Y.Z, such as 22.24.0: $version"
+      ;;
+    postgresql)
+      [[ $version =~ $postgresql_re ]] || ck_die "a postgresql version is X.Y, such as 18.7: $version"
+      ;;
+  esac
   license=$(ck_refresh_license "$name" "$version") || exit 1
   if [ -z "$url" ]; then
     url=$(ck_refresh_url "$name" "$version") || exit 1
@@ -1257,7 +1339,7 @@ ck_refresh_main() {
       [ "$expected" = "$sha" ] || ck_die "php.net's release JSON gives $expected for $file, the download is $sha"
       checked+=("sha256 matches php.net's release JSON")
       ;;
-    openssl | oniguruma | cacert | phpmyadmin)
+    openssl | oniguruma | cacert | phpmyadmin | postgresql)
       ck_refresh_check_host "$url.sha256"
       ck_download "$url.sha256" "$work/sum" 65536
       expected=$(ck_sumfile_hash "$work/sum" "$file") || exit 1
@@ -1273,6 +1355,22 @@ ck_refresh_main() {
       [ "$expected" = "$sha" ] || ck_die "${sum_url##*/} gives $expected, the download is $sha"
       checked+=("sha256 matches $sum_url")
       kind=sha256-file
+      ;;
+    node)
+      # The detached .sig covers SHASUMS256.txt byte for byte; the .asc is
+      # clearsigned, and gpg's check refuses embedded signed data.
+      local sums_url="${url%/*}/SHASUMS256.txt"
+      ck_require_cmd gpgv
+      ck_refresh_check_host "$sums_url"
+      ck_refresh_check_host "$sums_url.sig"
+      ck_download "$sums_url" "$work/SHASUMS256.txt" 1048576
+      ck_download "$sums_url.sig" "$work/SHASUMS256.txt.sig" 65536
+      fpr=$(ck_gpg_verify node "$work/SHASUMS256.txt.sig" "$work/SHASUMS256.txt" "$work") || exit 1
+      checked+=("gpg signature $sums_url.sig by allowed key $fpr")
+      expected=$(ck_sumfile_hash "$work/SHASUMS256.txt" "$file") || exit 1
+      [ "$expected" = "$sha" ] || ck_die "the signed SHASUMS256.txt gives $expected for $file, the download is $sha"
+      checked+=("sha256 matches the signed $sums_url")
+      kind=gpg
       ;;
   esac
 
@@ -1309,6 +1407,13 @@ ck_refresh_main() {
       fi
       ;;
   esac
+  if [ "$name" = postgresql ]; then
+    ck_require_cmd git gzip bzip2
+    local commit
+    commit=$(ck_postgresql_mirror_check "$version" "$work/dl/$file" "$work") || exit 1
+    checked+=("the tarball was made from $commit, the commit the tag REL_${version//./_} of $CK_POSTGRESQL_REPO names")
+    checked+=("the tarball holds exactly the tree of GitHub's archive of that tag ($(grep -c . "$work/m-release") files)")
+  fi
   if [ "$kind" = none ]; then
     ck_log "WARNING: nothing upstream was checked for $name $version besides this download; review the hash by hand"
   fi

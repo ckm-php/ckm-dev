@@ -59,6 +59,18 @@ case "$rd_runtime" in
     rd_version_re=$(ck_release_version_re 3)
     rd_tags_re="^phpmyadmin-$rd_version_re$"
     ;;
+  node)
+    rd_title=Node.js
+    rd_signer=repack-publish.yml
+    rd_version_re=$(ck_release_version_re 3)
+    rd_tags_re="^node-$rd_version_re$"
+    ;;
+  postgresql)
+    rd_title=PostgreSQL
+    # PostgreSQL's versions have two dotted numbers (18.7-20261230-01).
+    rd_version_re=$(ck_release_version_re 2)
+    rd_tags_re="^postgresql-$rd_version_re$"
+    ;;
   *) ck_die "release drafts: unsupported runtime" ;;
 esac
 [[ ${TAGS:-} =~ $rd_tags_re ]] || ck_die "release drafts: invalid release tag set"

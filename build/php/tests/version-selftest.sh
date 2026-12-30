@@ -32,16 +32,18 @@ t_fail() {
   exit 1
 }
 
+re2=$(ck_release_version_re 2)
 re3=$(ck_release_version_re 3)
 re4=$(ck_release_version_re 4)
 
-# t_matches <3|4> <version>: whether the anchored pattern accepts it.
+# t_matches <2|3|4> <version>: whether the anchored pattern accepts it.
 t_matches() {
   local re
   case "$1" in
+    2) re=$re2 ;;
     3) re=$re3 ;;
     4) re=$re4 ;;
-    *) t_fail "not 3 or 4: $1" ;;
+    *) t_fail "not 2, 3 or 4: $1" ;;
   esac
   [[ $2 =~ ^${re}$ ]]
 }
@@ -99,10 +101,12 @@ fi
 if t_matches 3 $'8.5.13-ck3\n'; then t_fail "a trailing line feed is accepted"; fi
 if t_matches 3 $'x\n8.5.13-ck3'; then t_fail "a leading line is accepted"; fi
 if ck_release_version_re 5 >/dev/null 2>&1; then t_fail "ck_release_version_re 5 is accepted"; fi
+if ck_release_version_re 1 >/dev/null 2>&1; then t_fail "ck_release_version_re 1 is accepted"; fi
 
 [ "$(ck_release_upstream 8.5.13-ck3)" = 8.5.13 ] || t_fail "upstream of 8.5.13-ck3"
 [ "$(ck_release_upstream 8.5.13-20261227-01)" = 8.5.13 ] || t_fail "upstream of a dated build"
 [ "$(ck_release_upstream 8.4.13.1-ck1)" = 8.4.13.1 ] || t_fail "upstream of a four-number version"
+[ "$(ck_release_upstream 18.7-20261230-01)" = 18.7 ] || t_fail "upstream of a two-number version"
 
 # ck_check_release_version, through common.sh as the build scripts use it.
 t_check() {

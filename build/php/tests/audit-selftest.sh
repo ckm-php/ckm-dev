@@ -79,6 +79,7 @@ t_strings "allowed: every named baked string" 0 '' lib/libcrypto.so.3 \
   "compiler: gcc -ffile-prefix-map=$T_B/= -I$T_B/deps/current/include" \
   "-DENGINESDIR=\"\\\"$T_B/deps/current/lib/engines-3\\\"\"" \
   "$T_B/deps/current/lib/ossl-modules" \
+  "'--with-pgsql=shared,$T_B/deps/current'" "'--with-pdo-pgsql=shared,$T_B/deps/legacy'" \
   "$T_B/deps/legacy/lib/engines-1.1" \
   "file://$T_B/deps/legacy/etc/xml/catalog" \
   "'PKG_CONFIG=$T_B/deps/current/bin/pkgconf'" \

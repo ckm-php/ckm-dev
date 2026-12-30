@@ -6,6 +6,7 @@ import {
   detectedChoice,
   editRewrite,
   folderProblemText,
+  nodeChoices,
   parentSuggestion,
   phpChoices,
   resetRewrite,
@@ -56,6 +57,22 @@ describe('slugProblem', () => {
     expect(slugProblem('-myapp')).not.toBeNull();
     expect(slugProblem('myapp-')).not.toBeNull();
     expect(slugProblem('localhost')).not.toBeNull();
+  });
+});
+
+describe('nodeChoices', () => {
+  test('offers None and the installed majors, and keeps a stored one that is not installed', () => {
+    expect(nodeChoices(['16', '22'], null)).toEqual([
+      { value: '', label: 'None' },
+      { value: '22', label: 'Node 22' },
+      { value: '16', label: 'Node 16' },
+    ]);
+    expect(nodeChoices(['16', '22'], '18').map((choice) => choice.label)).toEqual([
+      'None',
+      'Node 22',
+      'Node 18 (not installed)',
+      'Node 16',
+    ]);
   });
 });
 

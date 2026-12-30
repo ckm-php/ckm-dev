@@ -26,6 +26,7 @@ import {
   Folder,
   FolderOpen,
   Globe,
+  Hexagon,
   Lock,
   Pause,
   Play,
@@ -37,10 +38,12 @@ import { pageHref, phpSlot, siteHref, slotHref, useRoute, type SiteTab } from '.
 import { mapError, type MappedError } from '../state/errorMap';
 import { siteLogId } from '../state/logView';
 import { certificateText, trustDetails, trustLine } from '../state/repairText';
+import { nodeMajorOf } from '../state/runtimeGroups';
 import {
   chooseRewrite,
   editRewrite,
   folderProblemText,
+  nodeChoices,
   parentSuggestion,
   phpLineOf,
   resetRewrite,
@@ -71,7 +74,7 @@ type SaveAndRestart = (save: () => Promise<unknown>, done: string) => void;
 
 /**
  * One site: the header's Open, Copy URL, Open folder and Open terminal, then three tabs: Overview
- * (PHP, directories, SSL and Remove in one scroll), URL rewrite and Logs.
+ * (PHP and Node, directories, SSL and Remove in one scroll), URL rewrite and Logs.
  */
 export function SiteDetailsPage({ bridge, slug, onServicesChanged }: SiteDetailsPageProps) {
   const toast = useToast();
@@ -80,6 +83,7 @@ export function SiteDetailsPage({ bridge, slug, onServicesChanged }: SiteDetails
   const tab = route.siteTab ?? 'overview';
   const [site, setSite] = useState<SiteInfo | null | undefined>(undefined);
   const [lines, setLines] = useState<string[]>([]);
+  const [nodeMajors, setNodeMajors] = useState<string[]>([]);
   const [presets, setPresets] = useState<RewritePreset[]>([]);
   const [error, setError] = useState<MappedError | null>(null);
   // Set only when a restart failed after the change was saved.
@@ -100,6 +104,9 @@ export function SiteDetailsPage({ bridge, slug, onServicesChanged }: SiteDetails
               installed.filter((row) => row.name === 'php').map((row) => phpLineOf(row.version)),
             ),
           ].sort(),
+        );
+        setNodeMajors(
+          installed.filter((row) => row.name === 'node').map((row) => nodeMajorOf(row.version)),
         );
       },
       (reason: unknown) => {
@@ -339,6 +346,39 @@ export function SiteDetailsPage({ bridge, slug, onServicesChanged }: SiteDetails
                       {lines.map((option) => (
                         <option key={option} value={option}>
                           PHP {option}
+                        </option>
+                      ))}
+                    </select>
+                  }
+                />
+                <ListRow
+                  icon={Hexagon}
+                  title="Node version"
+                  subtitle={
+                    site.node !== null && !nodeMajors.includes(site.node)
+                      ? `Node ${site.node} is not installed: install it on the Node page.`
+                      : 'For node and npm in this folder. A .nvmrc or .node-version file there wins.'
+                  }
+                  trailing={
+                    <select
+                      className="input input-sm"
+                      aria-label="Node version"
+                      value={site.node ?? ''}
+                      disabled={busy}
+                      onChange={(event) => {
+                        // Nothing is served by Node, so the save needs no restart.
+                        const next = event.target.value;
+                        void run(async () => {
+                          await bridge.siteSetNode(site.slug, next || null);
+                          return next
+                            ? `${site.domain} now uses Node ${next}.`
+                            : `${site.domain} has no Node version now.`;
+                        });
+                      }}
+                    >
+                      {nodeChoices(nodeMajors, site.node).map((choice) => (
+                        <option key={choice.value} value={choice.value}>
+                          {choice.label}
                         </option>
                       ))}
                     </select>

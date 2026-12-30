@@ -76,7 +76,7 @@
       "stack": "legacy",
       "platforms": ["linux-x86_64", "macos-aarch64"],
       "ci_only": false,
-      "build": "20261228-01",
+      "build": "20261230-01",
       "license": "PHP-3.01",
       "security_until": "2023-11-26",
       "patches": {
@@ -123,7 +123,9 @@
           "opcache",
           "openssl",
           "pdo_mysql",
+          "pdo_pgsql",
           "pdo_sqlite",
+          "pgsql",
           "redis",
           "sodium",
           "sqlite3"
@@ -136,7 +138,7 @@
       "stack": "current",
       "platforms": ["linux-x86_64", "macos-aarch64"],
       "ci_only": false,
-      "build": "20261228-01",
+      "build": "20261230-01",
       "license": "PHP-3.01",
       "security_until": "2025-12-31",
       "patches": {
@@ -183,7 +185,9 @@
           "opcache",
           "openssl",
           "pdo_mysql",
+          "pdo_pgsql",
           "pdo_sqlite",
+          "pgsql",
           "redis",
           "sodium",
           "sqlite3"
@@ -196,7 +200,7 @@
       "stack": "current",
       "platforms": ["linux-x86_64", "macos-aarch64"],
       "ci_only": false,
-      "build": "20261228-01",
+      "build": "20261230-01",
       "license": "PHP-3.01",
       "security_until": "2026-12-31",
       "patches": {
@@ -244,7 +248,9 @@
           "opcache",
           "openssl",
           "pdo_mysql",
+          "pdo_pgsql",
           "pdo_sqlite",
+          "pgsql",
           "redis",
           "sodium",
           "sqlite3"
@@ -257,7 +263,7 @@
       "stack": "current",
       "platforms": ["linux-x86_64", "macos-aarch64"],
       "ci_only": false,
-      "build": "20261228-01",
+      "build": "20261230-01",
       "license": "PHP-3.01",
       "security_until": "2027-12-31",
       "extensions": {
@@ -301,7 +307,9 @@
           "opcache",
           "openssl",
           "pdo_mysql",
+          "pdo_pgsql",
           "pdo_sqlite",
+          "pgsql",
           "redis",
           "sodium",
           "sqlite3"
@@ -314,7 +322,7 @@
       "stack": "current",
       "platforms": ["linux-x86_64", "macos-aarch64"],
       "ci_only": false,
-      "build": "20261228-01",
+      "build": "20261230-01",
       "license": "PHP-3.01",
       "security_until": "2028-12-31",
       "extensions": {
@@ -358,7 +366,9 @@
           "opcache",
           "openssl",
           "pdo_mysql",
+          "pdo_pgsql",
           "pdo_sqlite",
+          "pgsql",
           "redis",
           "sodium",
           "sqlite3"
@@ -371,7 +381,7 @@
       "stack": "current",
       "platforms": ["linux-x86_64", "macos-aarch64"],
       "ci_only": false,
-      "build": "20261229-01",
+      "build": "20261230-01",
       "license": "PHP-3.01",
       "security_until": "2029-12-31",
       "extensions": {
@@ -417,7 +427,9 @@
           "mysqli",
           "openssl",
           "pdo_mysql",
+          "pdo_pgsql",
           "pdo_sqlite",
+          "pgsql",
           "redis",
           "sodium",
           "sqlite3"

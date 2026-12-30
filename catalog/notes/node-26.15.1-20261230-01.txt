@@ -1,0 +1,1 @@
+Node.js 26.15.1 LTS, supported by the Node.js project until 2029-04-30: the official Linux x64 build from nodejs.org, unchanged. It ships no corepack command. It needs the system's libatomic1 library, which the CK Dev package depends on. A project picks it with .nvmrc or .node-version (26), or with its site's Node version. Updates stay within 26.x.

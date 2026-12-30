@@ -227,8 +227,8 @@ jobs:
           echo "CK_RELEASE_BIN=$RUNNER_TEMP/ck-release/ck-release" >>"$GITHUB_ENV"
           "$RUNNER_TEMP/ck-release/ck-release" lock check
 
-      # The fixed build root. Only this runner step uses sudo; the build
-      # scripts never do.
+      # The fixed build root. Only runner steps use sudo (this one and the
+      # package install); the build scripts never do.
       - name: Create the build root
         run: |
           sudo mkdir -p /opt/ck-dev-build
@@ -245,6 +245,17 @@ jobs:
         with:
           path: /opt/ck-dev-build/deps/${{ matrix.stack }}
           key: php-deps-${{ matrix.runner }}-${{ runner.arch }}-${{ matrix.stack }}-${{ hashFiles('catalog/sources.lock.json', 'catalog/php-lines.json', 'build/php/build.sh', 'build/php/deps/**', 'build/php/lib/**', 'build/php/relocate.sh', 'build/php/audit.sh') }}
+
+      # libpq (build/php/deps/libpq.sh): PostgreSQL's configure refuses to run
+      # without bison and flex, whose output its release tarball no longer
+      # ships. macOS has both in the Command Line Tools.
+      - name: Install bison and flex
+        if: ${{ matrix.os == 'linux' && steps.cache.outputs.cache-hit != 'true' }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bison flex
+          /usr/bin/bison --version
+          /usr/bin/flex --version
 
       - name: Build the library stack
         if: steps.cache.outputs.cache-hit != 'true'

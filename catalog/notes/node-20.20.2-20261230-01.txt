@@ -1,0 +1,1 @@
+Node.js 20.20.2, the official Linux x64 build from nodejs.org, unchanged. Node.js 20 reached its end of life on 2026-04-30 and gets no security fixes from the Node.js project: for old projects only; move to a supported major when you can. A project picks it with .nvmrc or .node-version (20), or with its site's Node version. Updates stay within 20.x.

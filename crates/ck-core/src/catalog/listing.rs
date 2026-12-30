@@ -53,7 +53,8 @@ pub struct AvailableRuntime {
     pub installed: bool,
     /// This is the version the runtime runs: the selected patch of its PHP
     /// line, the selected version of a single slot (Nginx, MySQL, Valkey,
-    /// Mailpit, phpMyAdmin), or a tool's newest installed version.
+    /// Mailpit, phpMyAdmin), or a tool's newest installed version (the
+    /// patch of each installed Node major).
     pub selected: bool,
 }
 
@@ -175,7 +176,7 @@ fn build(paths: &Paths, catalog: &Catalog, now: SystemTime) -> Result<Listing> {
         .iter()
         .map(|entry| {
             let key = (entry.name.as_str(), entry.version.as_str());
-            let (upstream, build) = split(&entry.version);
+            let (upstream, build) = split(&entry.name, &entry.version);
             AvailableRuntime {
                 name: entry.name.clone(),
                 version: entry.version.clone(),
@@ -236,7 +237,7 @@ fn entries(catalog: &Catalog) -> Vec<Entry> {
     entries.sort_by(|a, b| {
         a.name
             .cmp(&b.name)
-            .then_with(|| newest_first(&a.version, &b.version))
+            .then_with(|| newest_first(&a.name, &a.version, &b.version))
     });
     entries
 }
@@ -251,21 +252,40 @@ pub(crate) fn newest(catalog: &Catalog, name: &RuntimeName) -> Option<RuntimeVer
         .map(|entry| entry.version)
 }
 
+/// The newest version of `name` in `line` ([`crate::version::line_of`]:
+/// Node's major) the catalog offers this computer: what a Node major's
+/// update installs.
+pub(crate) fn newest_in_line(
+    catalog: &Catalog,
+    name: &RuntimeName,
+    line: &str,
+) -> Option<RuntimeVersion> {
+    entries(catalog)
+        .into_iter()
+        .filter(|entry| entry.name == *name)
+        .find(|entry| {
+            PatchVersion::parse_runtime(name.as_str(), entry.version.as_str())
+                .is_some_and(|parsed| crate::version::line_of(name.as_str(), &parsed) == line)
+        })
+        .map(|entry| entry.version)
+}
+
 /// A version's upstream part and build label; the whole version and no
-/// build when it is not in the shape our builds use.
-fn split(version: &RuntimeVersion) -> (String, Option<String>) {
-    match PatchVersion::parse(version.as_str()) {
+/// build when it is not in the shape our builds use for `name`.
+fn split(name: &RuntimeName, version: &RuntimeVersion) -> (String, Option<String>) {
+    match PatchVersion::parse_runtime(name.as_str(), version.as_str()) {
         Some(parsed) => (parsed.upstream(), parsed.build().label()),
         None => (version.as_str().to_owned(), None),
     }
 }
 
-/// Newest first: dotted versions and their build part compare as
-/// [`PatchVersion`] orders them; anything else sorts after them, by text.
-fn newest_first(a: &RuntimeVersion, b: &RuntimeVersion) -> Ordering {
+/// Newest first among the versions of `name`: dotted versions and their
+/// build part compare as [`PatchVersion`] orders them; anything else sorts
+/// after them, by text.
+fn newest_first(name: &RuntimeName, a: &RuntimeVersion, b: &RuntimeVersion) -> Ordering {
     match (
-        PatchVersion::parse(a.as_str()),
-        PatchVersion::parse(b.as_str()),
+        PatchVersion::parse_runtime(name.as_str(), a.as_str()),
+        PatchVersion::parse_runtime(name.as_str(), b.as_str()),
     ) {
         (Some(parsed_a), Some(parsed_b)) => parsed_b
             .cmp(&parsed_a)
@@ -278,9 +298,10 @@ fn newest_first(a: &RuntimeVersion, b: &RuntimeVersion) -> Ordering {
 
 /// Updates mirror `ck update`'s own rules ([`runtime::update_allowed`]): a
 /// newer exact patch of the same PHP line, a newer MySQL or Valkey of the
-/// same line (8.4 stays 8.4, 9.2 stays 9.2), or any newer Nginx, Mailpit,
-/// phpMyAdmin or tool (Composer). Only the selected installed version of a
-/// runtime (a tool's newest) is the thing that would change, so only it is
+/// same line (8.4 stays 8.4, 9.2 stays 9.2), a newer Node or PostgreSQL of
+/// the same major, or any newer Nginx, Mailpit, phpMyAdmin or Composer.
+/// Only the selected installed version of a runtime (a tool's newest, each
+/// Node major's patch) is the thing that would change, so only it is
 /// offered, and an unparseable version never is (update refuses those).
 /// Every version the same rules allow is one of the update's changes.
 fn updates_of(installed: &[(InstalledRuntime, bool)], entries: &[Entry]) -> Vec<Update> {
@@ -296,7 +317,9 @@ fn updates_of(installed: &[(InstalledRuntime, bool)], entries: &[Entry]) -> Vec<
         if !*selected || !slotted {
             continue;
         }
-        let Some(current) = PatchVersion::parse(runtime.version.as_str()) else {
+        let Some(current) =
+            PatchVersion::parse_runtime(runtime.name.as_str(), runtime.version.as_str())
+        else {
             continue;
         };
         // `entries` is newest first per name, so the first change is the
@@ -305,7 +328,8 @@ fn updates_of(installed: &[(InstalledRuntime, bool)], entries: &[Entry]) -> Vec<
             .iter()
             .filter(|entry| entry.name == runtime.name)
             .filter_map(|entry| {
-                let candidate = PatchVersion::parse(entry.version.as_str())?;
+                let candidate =
+                    PatchVersion::parse_runtime(entry.name.as_str(), entry.version.as_str())?;
                 runtime::update_allowed(runtime.name.as_str(), &current, &candidate)
                     .then_some((candidate, entry))
             })
@@ -726,6 +750,54 @@ mod tests {
         // picks: a first MySQL is not an update.
         let catalog = cached(&fixture.paths, &fixture.trust).unwrap().unwrap();
         assert_eq!(newest(&catalog, &name("mysql")), Some(version("9.1.0-ck1")));
+    }
+
+    /// Every installed Node major runs its own patch, so each is selected
+    /// and offered its own update, within its major only; a major's update
+    /// installs that major's newest catalog patch.
+    #[cfg(unix)]
+    #[test]
+    fn each_node_major_is_selected_and_updates_within_itself() {
+        let here = Platform::current().expect("a v1 computer");
+        let fixture = Fixture::new(json!([
+            runtime_for(here, "node", "16.20.2-20261230-01", b"16"),
+            runtime_for(here, "node", "22.23.0-20261201-01", b"22 old"),
+            runtime_for(here, "node", "22.24.0-20261230-01", b"22 new"),
+            runtime_for(here, "node", "26.15.1-20261230-01", b"26"),
+        ]));
+        fixture.install_folder("node", "16.20.2-20261230-01");
+        fixture.install_folder("node", "22.23.0-20261201-01");
+        let listing = fixture.listing(NOW);
+        let selected: Vec<&str> = listing
+            .runtimes
+            .iter()
+            .filter(|row| row.selected)
+            .map(|row| row.version.as_str())
+            .collect();
+        assert_eq!(selected, ["22.23.0-20261201-01", "16.20.2-20261230-01"]);
+        assert_eq!(
+            listing.updates,
+            [Update {
+                name: name("node"),
+                installed: version("22.23.0-20261201-01"),
+                newest: version("22.24.0-20261230-01"),
+                newest_installed: false,
+                kind: UpdateKind::Upstream,
+                changes: vec![change(
+                    "22.24.0-20261230-01",
+                    "22.24.0",
+                    "2026-12-30",
+                    false,
+                    None
+                )],
+            }]
+        );
+        let catalog = cached(&fixture.paths, &fixture.trust).unwrap().unwrap();
+        assert_eq!(
+            newest_in_line(&catalog, &name("node"), "22"),
+            Some(version("22.24.0-20261230-01"))
+        );
+        assert_eq!(newest_in_line(&catalog, &name("node"), "18"), None);
     }
 
     #[test]

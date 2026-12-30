@@ -115,11 +115,11 @@ enum Command {
         command: TrustCommand,
     },
     /// Install a runtime version from the signed catalog. Nginx, MySQL,
-    /// Valkey, Mailpit, phpMyAdmin and Composer default to the newest
-    /// version for this computer; PHP needs one. One version of each
-    /// service and one patch per PHP line (Linux and macOS): a second is
-    /// refused, so update it instead. The running services are restarted
-    /// around it; Composer's install leaves them alone.
+    /// PostgreSQL, Valkey, Mailpit, phpMyAdmin and Composer default to the
+    /// newest version for this computer; PHP and Node need one. One version of each
+    /// service and one patch per PHP line or Node major (Linux and macOS): a
+    /// second is refused, so update it instead. The running services are
+    /// restarted around it; Composer's and Node's installs leave them alone.
     #[cfg(feature = "net")]
     Install {
         name: String,
@@ -128,11 +128,11 @@ enum Command {
         flag: JsonFlag,
     },
     /// Install and select a newer PHP patch, or a newer Nginx, MySQL,
-    /// Valkey, Mailpit or phpMyAdmin version, keeping it only when its
+    /// PostgreSQL, Valkey, Mailpit or phpMyAdmin version, keeping it only when its
     /// service starts on it (Linux and macOS). The running services are
     /// restarted around it. `ck update composer` takes no version: it
     /// installs the newest Composer and removes the older ones, with no
-    /// restart.
+    /// restart. `ck update node <major>` does the same within that major.
     #[cfg(feature = "net")]
     Update {
         name: String,
@@ -140,8 +140,8 @@ enum Command {
         #[command(flatten)]
         flag: JsonFlag,
     },
-    /// Select an installed PHP, Nginx, MySQL, Valkey, Mailpit or phpMyAdmin
-    /// version, including a rollback (Linux and macOS). The running
+    /// Select an installed PHP, Nginx, MySQL, PostgreSQL, Valkey, Mailpit or
+    /// phpMyAdmin version, including a rollback (Linux and macOS). The running
     /// services are restarted around it.
     #[cfg(feature = "net")]
     Use {
@@ -150,10 +150,10 @@ enum Command {
         #[command(flatten)]
         flag: JsonFlag,
     },
-    /// Remove an installed PHP, Nginx, MySQL, Valkey, Mailpit, phpMyAdmin or
-    /// Composer version (Linux and macOS). The running services are
-    /// restarted around it, except for Composer. Valkey's data folder is
-    /// kept. With `--all`, take CK
+    /// Remove an installed PHP, Node, Nginx, MySQL, PostgreSQL, Valkey,
+    /// Mailpit, phpMyAdmin or Composer version (Linux and macOS). The running
+    /// services are restarted around it, except for Composer and Node. The
+    /// databases' data folders are kept. With `--all`, take CK
     /// Dev off this computer for you instead (Linux): stop the engine, take
     /// the local CA out of your browsers' stores and remove start at login
     /// and the terminal commands; then `sudo apt remove ck-dev` removes the
@@ -265,6 +265,15 @@ enum SiteCommand {
     Line {
         slug: String,
         line: String,
+        #[command(flatten)]
+        flag: JsonFlag,
+    },
+    /// Set the Node major the terminal commands use in a site's folder, or
+    /// `none`. A `.nvmrc` or `.node-version` file there comes first.
+    Node {
+        slug: String,
+        /// A Node major ("22"), or `none`.
+        major: String,
         #[command(flatten)]
         flag: JsonFlag,
     },
@@ -388,6 +397,7 @@ impl Command {
                 | SiteCommand::Https { flag, .. }
                 | SiteCommand::Rewrite { flag, .. }
                 | SiteCommand::Line { flag, .. }
+                | SiteCommand::Node { flag, .. }
                 | SiteCommand::Remove { flag, .. } => flag.json,
             },
             Self::Php { command } => match command {
@@ -529,6 +539,10 @@ async fn dispatch(command: Command, paths: Paths) -> Result<()> {
             SiteCommand::Line { slug, line, flag } => {
                 commands::site_line(paths, &slug, &line, flag.json)
             }
+            SiteCommand::Node { slug, major, flag } => {
+                let major = (major != "none").then_some(major.as_str());
+                commands::site_node(paths, &slug, major, flag.json)
+            }
             SiteCommand::Remove { slug, flag } => commands::site_remove(paths, &slug, flag.json),
         },
         Command::Php { command } => match command {
@@ -637,6 +651,7 @@ mod tests {
         for runtime in [
             "nginx",
             "mysql",
+            "postgresql",
             "valkey",
             "mailpit",
             "phpmyadmin",
@@ -655,6 +670,24 @@ mod tests {
             panic!("update command was not parsed");
         };
         assert_eq!((name.as_str(), version), ("composer", None));
+
+        // PostgreSQL's version has two numbers.
+        let cli = Cli::try_parse_from(["ck", "update", "postgresql", "18.8-20261230-01"])
+            .expect("parse update");
+        let Command::Update { name, version, .. } = cli.command else {
+            panic!("update command was not parsed");
+        };
+        assert_eq!(
+            (name.as_str(), version.as_deref()),
+            ("postgresql", Some("18.8-20261230-01"))
+        );
+
+        // `ck update node` names the major that it stays within.
+        let cli = Cli::try_parse_from(["ck", "update", "node", "22"]).expect("parse update");
+        let Command::Update { name, version, .. } = cli.command else {
+            panic!("update command was not parsed");
+        };
+        assert_eq!((name.as_str(), version.as_deref()), ("node", Some("22")));
 
         let cli = Cli::try_parse_from(["ck", "installed", "--json"]).expect("parse installed");
         assert!(cli.command.json());
@@ -750,6 +783,17 @@ mod tests {
                 command: SiteCommand::Dir { web_dir: Some(ref dir), .. }
             } if dir.is_empty()
         ));
+
+        let cli = Cli::try_parse_from(["ck", "site", "node", "myapp", "none", "--json"])
+            .expect("parse site node");
+        assert!(cli.command.json());
+        assert!(matches!(
+            cli.command,
+            Command::Site {
+                command: SiteCommand::Node { ref major, .. }
+            } if major == "none"
+        ));
+        assert!(Cli::try_parse_from(["ck", "site", "node", "myapp"]).is_err());
 
         let cli = Cli::try_parse_from(["ck", "restart", "nginx"]).expect("parse restart");
         assert!(matches!(cli.command, Command::Restart { .. }));

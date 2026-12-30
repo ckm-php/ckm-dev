@@ -1,6 +1,7 @@
-# Release versions of ours: <ok|bad><TAB><dotted numbers, 3 or 4><TAB><version>.
+# Release versions of ours: <ok|bad><TAB><dotted numbers, 2, 3 or 4><TAB><version>.
 # "ok" means a release version with that many dotted numbers and a build
-# part, -ck<N> or -YYYYMMDD-NN (D43). build/php/lib/version.sh and
+# part, -ck<N> or -YYYYMMDD-NN (D43). Two numbers is PostgreSQL's shape,
+# three or four every other runtime's. build/php/lib/version.sh and
 # ck-release's version module both read this file.
 ok	3	8.5.13-ck3
 ok	3	7.4.33-ck12
@@ -9,6 +10,8 @@ ok	3	8.5.13-20261227-01
 ok	3	8.5.13-20261231-99
 ok	4	8.4.13.1-ck1
 ok	4	8.4.13.1-20261227-02
+ok	2	18.7-20261230-01
+ok	2	19.0-ck1
 bad	4	8.4.13-ck1
 bad	3	8.5.13
 bad	3	8.5-ck1
@@ -29,6 +32,12 @@ bad	3	8.5.13-2026127-01
 bad	3	8.5.13-20261227
 bad	3	8.5.13-20261227-01-ck1
 bad	3	8.5.13-ck1-20261227-01
+bad	3	18.7-20261230-01
+bad	2	18.7.1-20261230-01
+bad	2	18-20261230-01
+bad	2	18.7
+bad	2	18.07-20261230-01
+bad	2	18.7-20261330-01
 # Digits of other scripts (Arabic-Indic, fullwidth) are not digits here.
 bad	3	8.5.١٣-ck3
 bad	3	8.5.13-ck٣

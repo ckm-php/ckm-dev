@@ -61,6 +61,13 @@ pub struct Site {
     pub web_dir: String,
     /// Whether the site gets a certificate and answers over HTTPS too.
     pub https: bool,
+    /// The Node major the terminal commands run in the site's folders
+    /// (`"22"`), when the user chose one; no Node process is started for a
+    /// site. Left out of the store while unset, so a store that never had
+    /// one is written back byte for byte and stays readable by app
+    /// versions before the field.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
 }
 
 /// A site as a store holds it, older forms included: `front_controller` is
@@ -77,6 +84,8 @@ struct StoredSite {
     web_dir: String,
     #[serde(default = "https_default")]
     https: bool,
+    #[serde(default)]
+    node: Option<String>,
 }
 
 impl TryFrom<StoredSite> for Site {
@@ -96,6 +105,7 @@ impl TryFrom<StoredSite> for Site {
             rewrite,
             web_dir: stored.web_dir,
             https: stored.https,
+            node: stored.node,
         })
     }
 }
@@ -167,6 +177,17 @@ impl Site {
         if let Rewrite::Custom { rules } = &self.rewrite {
             rewrite::check(rules)
                 .map_err(|e| invalid(&self.slug, format!("the URL rewrite rules: {e}")))?;
+        }
+        if let Some(major) = &self.node
+            && !is_node_major(major)
+        {
+            return Err(invalid(
+                &self.slug,
+                format!(
+                    "the Node version {} is not a major such as 22",
+                    escape_untrusted(major)
+                ),
+            ));
         }
         if ports::php_fpm(&self.php_line).is_none() {
             return Err(invalid(
@@ -668,6 +689,29 @@ pub fn set_line(paths: &Paths, slug: &str, php_line: &str) -> Result<Site> {
     Ok(changed)
 }
 
+/// Chooses the Node major the terminal commands run in a site's folders
+/// (`Some("22")`), or clears the choice (`None`). The major need not be
+/// installed: until it is, `node` there says how to install it.
+pub fn set_node(paths: &Paths, slug: &str, node: Option<&str>) -> Result<Site> {
+    let mut sites = load(paths)?;
+    let site = sites
+        .iter_mut()
+        .find(|site| site.slug == slug)
+        .ok_or_else(|| invalid(slug, "is not in the site list"))?;
+    site.node = node.map(str::to_owned);
+    let changed = site.clone();
+    save(paths, &sites)?;
+    Ok(changed)
+}
+
+/// Whether `text` is a Node major as a site stores it: 1 to 3 ASCII
+/// digits with no leading zero, the shape the `node` launcher reads.
+fn is_node_major(text: &str) -> bool {
+    (1..=3).contains(&text.len())
+        && text.bytes().all(|byte| byte.is_ascii_digit())
+        && !text.starts_with('0')
+}
+
 /// Changes a site's directory and, when given, its running directory
 /// (`None` keeps the stored one). Both must exist and pass every rule, as
 /// when the site is added; `save` checks the whole list's shape again.
@@ -942,6 +986,7 @@ mod tests {
             rewrite: Rewrite::FrontController,
             web_dir: String::new(),
             https: true,
+            node: None,
         }
     }
 
@@ -966,6 +1011,40 @@ mod tests {
         let text = fs::read_to_string(store_path(&paths)).unwrap();
         assert!(text.contains("\"slug\": \"myapp\""));
         assert!(!text.contains("unexpected"));
+    }
+
+    /// A store that never had a Node choice is written back byte for byte
+    /// (so app versions before the field still read it); a chosen major
+    /// is stored and cleared again, and one that is not a major is refused
+    /// on save and on load.
+    #[test]
+    fn a_node_choice_is_stored_only_while_set() {
+        let (_dir, paths) = profile();
+        save(&paths, &[site(&paths, "myapp", "8.5")]).unwrap();
+        let before = fs::read(store_path(&paths)).unwrap();
+        assert!(!String::from_utf8_lossy(&before).contains("node"));
+        save(&paths, &load(&paths).unwrap()).unwrap();
+        assert_eq!(fs::read(store_path(&paths)).unwrap(), before);
+
+        let changed = set_node(&paths, "myapp", Some("16")).unwrap();
+        assert_eq!(changed.node.as_deref(), Some("16"));
+        assert_eq!(load(&paths).unwrap()[0].node.as_deref(), Some("16"));
+        assert!(
+            String::from_utf8_lossy(&fs::read(store_path(&paths)).unwrap())
+                .contains("\"node\": \"16\"")
+        );
+        set_node(&paths, "myapp", None).unwrap();
+        assert_eq!(fs::read(store_path(&paths)).unwrap(), before);
+
+        for bad in ["", "022", "v22", "22.1", "1234", "lts/jod"] {
+            let err = set_node(&paths, "myapp", Some(bad)).unwrap_err();
+            assert!(err.to_string().contains("is not a major"), "{bad}: {err}");
+        }
+        let mut entry = serde_json::to_value(site(&paths, "myapp", "8.5")).unwrap();
+        entry["node"] = serde_json::Value::String("x".to_owned());
+        write_raw(&paths, serde_json::to_string(&[entry]).unwrap().as_bytes());
+        let err = load(&paths).unwrap_err();
+        assert!(matches!(err, Error::SiteStoreInvalid { .. }), "{err:?}");
     }
 
     #[test]

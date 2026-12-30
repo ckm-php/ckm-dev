@@ -1,0 +1,1 @@
+Node.js 16.20.2, the official Linux x64 build from nodejs.org, unchanged. Node.js 16 reached its end of life on 2023-09-11 and gets no security fixes from the Node.js project: for old projects only; move to a supported major when you can. A project picks it with .nvmrc or .node-version (16), or with its site's Node version. Updates stay within 16.x.

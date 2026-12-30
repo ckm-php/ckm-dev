@@ -2,9 +2,10 @@
 //! line.
 //!
 //! D15 names the ports a user types: web `8900`, HTTPS `8443` and MySQL
-//! `13306`. Valkey and Mailpit follow the same offset style, so none clashes
-//! with a server the system already runs on a standard port. Each PHP minor line gets one fixed loopback port of its own for
-//! PHP-FPM, so a line's FastCGI address never changes between runs. No port
+//! `13306`. PostgreSQL, Valkey and Mailpit follow the same offset style, so
+//! none clashes with a server the system already runs on a standard port.
+//! Each PHP minor line gets one fixed loopback port of its own for PHP-FPM,
+//! so a line's FastCGI address never changes between runs. No port
 //! is ever silently reassigned (D15, D20): a line missing from the map has
 //! no port, and the caller refuses such a line instead of picking one.
 
@@ -16,6 +17,9 @@ pub const HTTPS: u16 = 8443;
 
 /// MySQL's classic protocol port (D15).
 pub const MYSQL: u16 = 13306;
+
+/// PostgreSQL (its own default is 5432).
+pub const POSTGRESQL: u16 = 15432;
 
 /// Valkey, the Redis-compatible server (Redis's own port is 6379).
 pub const VALKEY: u16 = 16379;
@@ -56,7 +60,7 @@ mod tests {
 
     #[test]
     fn the_fixed_ports_are_distinct_and_non_zero() {
-        let mut ports = vec![WEB, HTTPS, MYSQL, VALKEY, MAIL_SMTP, MAIL_UI];
+        let mut ports = vec![WEB, HTTPS, MYSQL, POSTGRESQL, VALKEY, MAIL_SMTP, MAIL_UI];
         ports.extend(PHP_FPM_PORTS.iter().map(|(_, port)| *port));
         assert!(ports.iter().all(|port| *port != 0), "{ports:?}");
         let unique: HashSet<_> = ports.iter().collect();

@@ -1,12 +1,13 @@
 //! Terminal commands by their own names (Linux, D47): `php`, `composer`,
-//! the MySQL clients, `valkey-cli` and `redis-cli` in every terminal.
+//! the MySQL clients, `valkey-cli`, `redis-cli`, and `node`, `npm`, `npx`
+//! and `corepack` in every terminal.
 //!
 //! - **Two layers.** Generated POSIX `sh` scripts in `<data>/launchers/bin`
 //!   ([`refresh`]) exec the runtime's own binary with their data embedded;
 //!   they never call a program of ours. A fixed stub per tool in
 //!   `<home>/.local/bin` ([`reconcile`]) runs that script when it is
-//!   executable, otherwise the next real tool on PATH, otherwise exits
-//!   127. So `~/.local/bin` changes only when a runtime comes or goes, and
+//!   executable, otherwise the next real tool on PATH after ours,
+//!   otherwise exits 127. So `~/.local/bin` changes only when a runtime comes or goes, and
 //!   a purged data folder falls through to the system tool.
 //! - **`php` and `composer`** pick the PHP line as D11 orders it: the
 //!   nearest `.php-version` walking up from `pwd -P` (a regular file, not
@@ -17,6 +18,24 @@
 //!   line's ini, so a PHP started from `PHP_BINARY` (Composer's `@php`
 //!   scripts) keeps it. `composer self-update` is refused (D38): it would
 //!   overwrite the verified `composer.phar`.
+//! - **`node`, `npm`, `npx` and `corepack`** pick the Node major in this
+//!   order: the nearest `.nvmrc` or `.node-version` walking up from
+//!   `pwd -P` (`.nvmrc` first in one folder; the same owner rule as
+//!   `.php-version`), read as `22`, `v22.24.0`, `lts/jod` or `lts/*`,
+//!   `node`, `stable` and `latest` (the newest installed major); else the
+//!   deepest site that holds the folder, when it has a Node choice; else
+//!   the first program of the same name on PATH after the first entry of
+//!   ours (the machine's own Node, run untouched; one before ours called
+//!   us, so handing back would loop), else the newest installed major
+//!   that has the command (for `corepack`, the newest that ships it).
+//!   A major asked for that is not installed is an error naming the fix,
+//!   never another Node. Our Node runs with its `bin` and the major's npm
+//!   global folder `<data>/node/<major>/bin` first on PATH, and with
+//!   `NPM_CONFIG_GLOBALCONFIG` naming `<data>/node/<major>/etc/npmrc`
+//!   (whose `prefix` is that folder) unless the user set a prefix or a
+//!   global config file; a `prefix` in `~/.npmrc` still wins, as npm reads
+//!   it after the global file. `corepack` is written only while an
+//!   installed major ships it (Node 26 does not).
 //! - **Our defaults apply only when the user targets nothing.** The MySQL
 //!   clients read `<data>/launchers/mysql-client.cnf` first
 //!   (`--defaults-extra-file`: our socket, and `root` for each tool), so
@@ -26,7 +45,9 @@
 //!   whole long names, bundled short ones), or when `MYSQL_HOST`,
 //!   `MYSQL_TCP_PORT` or `MYSQL_UNIX_PORT` is set. `valkey-cli` and
 //!   `redis-cli` add `-p 16379` only when no `-h`, `-p`, `-s` or `-u` comes
-//!   before the command.
+//!   before the command. The PostgreSQL clients get our socket folder (or
+//!   `127.0.0.1`) and port as leading `--host=` and `--port=`, and
+//!   `PGUSER=postgres`, unless an argument or variable targets a server.
 //! - **The generated `sh`** runs its helper programs (`tr`, `ls`, `awk`,
 //!   `id`, `dd`, `sed`) with `PATH=/usr/bin:/bin`, and names its own
 //!   variables `_l_*`, so neither the caller's PATH nor an exported
@@ -58,7 +79,7 @@ use crate::paths::Paths;
 
 /// Every command a launcher is written for, with the runtime it runs, in
 /// the order they are reported.
-pub const TOOLS: [(&str, &str); 13] = [
+pub const TOOLS: [(&str, &str); 26] = [
     ("php", "php"),
     ("composer", "composer"),
     ("mysql", "mysql"),
@@ -72,7 +93,60 @@ pub const TOOLS: [(&str, &str); 13] = [
     ("mysql_config_editor", "mysql"),
     ("valkey-cli", "valkey"),
     ("redis-cli", "valkey"),
+    ("node", "node"),
+    ("npm", "node"),
+    ("npx", "node"),
+    ("corepack", "node"),
+    ("psql", "postgresql"),
+    ("pg_dump", "postgresql"),
+    ("pg_dumpall", "postgresql"),
+    ("pg_restore", "postgresql"),
+    ("createdb", "postgresql"),
+    ("dropdb", "postgresql"),
+    ("createuser", "postgresql"),
+    ("dropuser", "postgresql"),
+    ("pg_isready", "postgresql"),
 ];
+
+/// Another Node version manager whose folder is in the home folder: its
+/// `node` comes first in a terminal where its own setup put it on PATH.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeManager {
+    Nvm,
+    Fnm,
+    Volta,
+    Asdf,
+}
+
+/// The other Node version managers found in the user's home folder, by
+/// their folders' existence alone: `~/.nvm`, `~/.local/share/fnm` or
+/// `~/.fnm`, `~/.volta` and `~/.asdf`. Nothing in them is read, run or
+/// changed.
+pub fn node_managers(paths: &Paths) -> Vec<NodeManager> {
+    let home = &paths.home;
+    let found = |dirs: &[&[&str]]| {
+        dirs.iter().any(|parts| {
+            parts
+                .iter()
+                .fold(home.clone(), |path, part| path.join(part))
+                .exists()
+        })
+    };
+    [
+        (NodeManager::Nvm, &[&[".nvm"][..]][..]),
+        (
+            NodeManager::Fnm,
+            &[&[".local", "share", "fnm"][..], &[".fnm"]],
+        ),
+        (NodeManager::Volta, &[&[".volta"]]),
+        (NodeManager::Asdf, &[&[".asdf"]]),
+    ]
+    .into_iter()
+    .filter(|(_, dirs)| found(dirs))
+    .map(|(manager, _)| manager)
+    .collect()
+}
 
 /// What is at a tool's path in `~/.local/bin`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -169,6 +243,20 @@ pub fn remove_all(paths: &Paths) -> Result<bool> {
     imp::remove_all(paths)
 }
 
+/// The `tool` launcher of the PostgreSQL client at `program` for the
+/// server of `paths` on `port`, as [`refresh`] writes it for the fixed
+/// port: the contract test runs the real client this way against a server
+/// on a free port.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn postgresql_script(
+    paths: &Paths,
+    tool: &str,
+    program: &std::path::Path,
+    port: u16,
+) -> Result<String> {
+    imp::postgresql_script(tool, program, &imp::postgresql_host(paths, port)?, port)
+}
+
 #[cfg(target_os = "linux")]
 mod imp {
     use std::collections::BTreeSet;
@@ -187,6 +275,7 @@ mod imp {
     use crate::layout;
     use crate::paths::{BuildKind, Paths, Profile};
     use crate::ports;
+    use crate::runtime;
     use crate::settings;
     use crate::site;
     use crate::supervisor::registry;
@@ -212,6 +301,28 @@ mod imp {
     const ENTER: &str = "enter";
     const MYSQL_CNF: &str = "mysql-client.cnf";
 
+    /// Each Node command's script inside a Node version folder, run by that
+    /// version's `bin/node`; `node` itself has none.
+    pub(super) fn node_main(tool: &str) -> Option<&'static str> {
+        match tool {
+            "npm" => Some("lib/node_modules/npm/bin/npm-cli.js"),
+            "npx" => Some("lib/node_modules/npm/bin/npx-cli.js"),
+            "corepack" => Some("lib/node_modules/corepack/dist/corepack.js"),
+            _ => None,
+        }
+    }
+
+    /// The LTS codenames a version file may name as `lts/<codename>`, with
+    /// their majors (the `lts` field of nodejs.org's release index).
+    const NODE_CODENAMES: [(&str, &str); 6] = [
+        ("gallium", "16"),
+        ("hydrogen", "18"),
+        ("iron", "20"),
+        ("jod", "22"),
+        ("krypton", "24"),
+        ("lithium", "26"),
+    ];
+
     /// Older versions' session folder under the data folder.
     const LEGACY_SESSION_DIR: &str = "shims";
 
@@ -226,6 +337,18 @@ mod imp {
     /// Older versions' shims' second line. Frozen as a literal, never built
     /// from the branding, so those shims stay ours after a rename.
     pub(super) const LEGACY_MARKER: &str = "# CK Dev shim (ck shims off removes it)";
+
+    /// The variable a stub or Node script sets to `<tool>:<pid>:<hops>` just
+    /// before it hands over to another program on PATH. Seen again with the
+    /// same tool and pid, another manager's shim has `exec`ed back to ours,
+    /// so the walk is skipped instead of looping. A child process has
+    /// another pid, and another tool in the same process (the machine's
+    /// `npm` running `env node`) another name, so both hand over as usual;
+    /// `<hops>` counts the hand-overs of one tool in a row, and after eight
+    /// (the `[0-7]` in both scripts) the walk is skipped too, which ends a
+    /// shim after ours that starts its target as a child. Opaque, like
+    /// [`MARKER`].
+    const HANDOVER_GUARD: &str = "_l_5e0c7a91d2b4";
 
     /// The words Composer would read as `self-update`: unambiguous
     /// prefixes of three letters or more, in any case.
@@ -397,6 +520,19 @@ mod imp {
             .map(|mysql| paths.runtime_dir(&mysql.name, &mysql.version));
         let valkey = registry::selected(paths, &installed, "valkey")?
             .map(|valkey| paths.runtime_dir(&valkey.name, &valkey.version));
+        let postgresql = registry::selected(paths, &installed, "postgresql")?
+            .map(|postgresql| paths.runtime_dir(&postgresql.name, &postgresql.version));
+        let node: Vec<NodeTarget> = runtime::newest_by_line(&installed, "node")
+            .into_iter()
+            .filter_map(|(major, runtime)| {
+                let root = paths.runtime_dir(&runtime.name, &runtime.version);
+                is_program(&root.join("bin").join("node")).then(|| NodeTarget {
+                    prefix: paths.node_prefix_dir(&major),
+                    major,
+                    root,
+                })
+            })
+            .collect();
 
         let dir = paths.launchers_dir();
         layout::ensure_private_dir(&dir)?;
@@ -418,10 +554,25 @@ mod imp {
             sites: &table,
             helper_path: HELPER_PATH,
         };
+        let node_resolver = NodeResolver {
+            majors: &node,
+            sites: &table,
+            helper_path: HELPER_PATH,
+            own_dir: &scripts,
+        };
 
-        // The option file first, so no script names one that is not there.
+        // The option file first, so no script names one that is not there;
+        // the npm global folders too. A global folder that cannot be made
+        // leaves its major on npm's own default, so the scripts are written
+        // all the same and the error is returned after them.
         if mysql.is_some() {
             write_private(&cnf, &mysql_cnf(paths)?, DATA_MODE)?;
+        }
+        let mut prefix_error = None;
+        for target in &node {
+            if let Err(error) = node_prefix(paths, target) {
+                prefix_error.get_or_insert(error);
+            }
         }
         let mut written = BTreeSet::new();
         for (tool, runtime) in TOOLS {
@@ -443,6 +594,18 @@ mod imp {
                     }
                     _ => None,
                 },
+                "node" if node_resolver.serves(tool) => Some(node_resolver.script(tool)?),
+                "postgresql" => match &postgresql {
+                    Some(root) if is_program(&root.join("bin").join(tool)) => {
+                        Some(postgresql_script(
+                            tool,
+                            &root.join("bin").join(tool),
+                            &postgresql_host(paths, ports::POSTGRESQL)?,
+                            ports::POSTGRESQL,
+                        )?)
+                    }
+                    _ => None,
+                },
                 _ => None,
             };
             let file = scripts.join(tool);
@@ -459,7 +622,53 @@ mod imp {
             remove_file(&cnf)?;
         }
         write_private(&dir.join(ENTER), &enter_text(&scripts)?, EXEC_MODE)?;
-        Ok(written)
+        match prefix_error {
+            Some(error) => Err(error),
+            None => Ok(written),
+        }
+    }
+
+    /// Makes one major's npm global folder, `<data>/node/<major>` with
+    /// `bin`, `lib` and `etc`, and writes `etc/npmrc` naming it as npm's
+    /// `prefix`. What is there is kept: npm installs into it. A path npm
+    /// would read differently (a `$`, which npm expands) gets no npmrc, so
+    /// that major keeps npm's own default.
+    fn node_prefix(paths: &Paths, target: &NodeTarget) -> Result<()> {
+        layout::ensure_private_dir(&paths.node_dir())?;
+        layout::ensure_private_dir(&target.prefix)?;
+        for sub in ["bin", "lib", "etc"] {
+            let dir = target.prefix.join(sub);
+            layout::create_private_dir(&dir)?;
+            if !fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir()) {
+                return Err(Error::Internal(format!(
+                    "{} is not a folder, so npm's global folder for Node {} is not set",
+                    dir.display(),
+                    target.major
+                )));
+            }
+        }
+        let npmrc = target.prefix.join("etc").join("npmrc");
+        match npmrc_text(&target.prefix, &target.major) {
+            Some(text) => write_private(&npmrc, &text, DATA_MODE),
+            None => remove_file(&npmrc),
+        }
+    }
+
+    /// The global npmrc of one major: `prefix` as a JSON string, which
+    /// npm's `ini` reads back exactly, so a space, `;` or `#` in the path
+    /// stays. `None` for a path that is not plain UTF-8 or holds a `$`
+    /// (npm expands `${NAME}` in every value).
+    pub(super) fn npmrc_text(prefix: &Path, major: &str) -> Option<String> {
+        let text = plain_text(prefix).ok()?;
+        if text.contains('$') {
+            return None;
+        }
+        let quoted = serde_json::to_string(text).ok()?;
+        Some(format!(
+            "; Generated by {DISPLAY_NAME}: npm's global folder for Node {major}, kept across\n\
+             ; its updates. A prefix in your ~/.npmrc or npm_config_prefix still wins.\n\
+             prefix={quoted}\n"
+        ))
     }
 
     fn is_program(path: &Path) -> bool {
@@ -474,11 +683,13 @@ mod imp {
     }
 
     /// One site of the table: its canonical folder without a trailing `/`
-    /// (`""` for `/`), its line and its slug.
+    /// (`""` for `/`), its line, its slug and its Node major (`""` when it
+    /// has no Node choice).
     pub(super) struct SiteRow {
         pub(super) root: String,
         pub(super) line: String,
         pub(super) slug: String,
+        pub(super) node: String,
     }
 
     /// The sites whose folder resolves to a path a script can quote. One
@@ -497,6 +708,7 @@ mod imp {
                     root: text.trim_end_matches('/').to_owned(),
                     line: site.php_line.clone(),
                     slug: site.slug.clone(),
+                    node: site.node.clone().unwrap_or_default(),
                 })
             })
             .collect()
@@ -757,6 +969,295 @@ exec "$_l_php" -c "$_l_ini" "$_l_phar" "$@"
         patterns.join(" | ")
     }
 
+    /// One installed Node major, as the scripts run it.
+    pub(super) struct NodeTarget {
+        pub(super) major: String,
+        /// The version folder: `bin/node` and the npm and corepack
+        /// scripts under `lib/node_modules`.
+        pub(super) root: PathBuf,
+        /// `<data>/node/<major>`: npm's global folder for the major.
+        pub(super) prefix: PathBuf,
+    }
+
+    /// The data the Node scripts embed.
+    pub(super) struct NodeResolver<'a> {
+        /// Ascending by major, so the last is the newest.
+        pub(super) majors: &'a [NodeTarget],
+        pub(super) sites: &'a [SiteRow],
+        /// The PATH their helper programs run with ([`HELPER_PATH`]).
+        pub(super) helper_path: &'a str,
+        /// `<data>/launchers/bin`, which the PATH walk skips.
+        pub(super) own_dir: &'a Path,
+    }
+
+    impl NodeResolver<'_> {
+        /// Whether `tool` gets a script: `corepack` only while an
+        /// installed major ships it, the others while any major is
+        /// installed.
+        pub(super) fn serves(&self, tool: &str) -> bool {
+            self.fallback(tool).is_some()
+        }
+
+        /// The newest major that has `tool`, which runs it when no version
+        /// file, site or other program names one: the newest major, or for
+        /// `corepack` the newest that ships it.
+        fn fallback(&self, tool: &str) -> Option<&str> {
+            self.majors
+                .iter()
+                .rev()
+                .find(|target| match node_main(tool) {
+                    Some(main) if tool == "corepack" => target.root.join(main).is_file(),
+                    _ => true,
+                })
+                .map(|target| target.major.as_str())
+        }
+
+        /// The script for `tool`: the major resolved as the module notes
+        /// say, then that version's `node`, with the command's script for
+        /// `npm`, `npx` and `corepack`.
+        pub(super) fn script(&self, tool: &str) -> Result<String> {
+            let mut text = format!(
+                "{SHEBANG}\n{MARKER}\n\
+                 # {tool} on the Node major of the current folder: its .nvmrc or .node-version,\n\
+                 # else the site that holds it, else the first {tool} on PATH after ours,\n\
+                 # else the newest installed major with {tool}. Rewritten by\n\
+                 # {DISPLAY_NAME} whenever runtimes or sites change.\n\
+                 set -f\n\
+                 _l_tool={}\n\
+                 _l_app={}\n\
+                 _l_newest={}\n\
+                 _l_fallback={}\n\
+                 _l_helpers={}\n\
+                 _l_self={}\n\
+                 _l_marker={}\n\
+                 _l_legacy={}\n\
+                 _l_main={}\n{HELPER}",
+                sh_str(tool)?,
+                sh_str(DISPLAY_NAME)?,
+                sh_str(
+                    self.majors
+                        .last()
+                        .map_or("", |target| target.major.as_str())
+                )?,
+                sh_str(self.fallback(tool).unwrap_or(""))?,
+                sh_str(self.helper_path)?,
+                sh_path(self.own_dir)?,
+                sh_str(MARKER)?,
+                sh_str(LEGACY_MARKER)?,
+                sh_str(node_main(tool).unwrap_or(""))?,
+            );
+            text.push_str("_l_node_major() {\n\tcase $1 in\n");
+            for target in self.majors {
+                // Both folders go on the PATH the major runs with, where a
+                // ':' would split them.
+                if let Some(folder) = [&target.root, &target.prefix]
+                    .into_iter()
+                    .find(|folder| folder.to_string_lossy().contains(':'))
+                {
+                    let message = format!(
+                        "Node {} is in a folder whose path holds a ':', which PATH cannot \
+                         carry: {}",
+                        target.major,
+                        plain_text(folder)?
+                    );
+                    text.push_str(&format!(
+                        "\t{}) _l_fail {} ;;\n",
+                        sh_str(&target.major)?,
+                        sh_str(&message)?
+                    ));
+                    continue;
+                }
+                text.push_str(&format!(
+                    "\t{}) _l_root={}; _l_prefix={} ;;\n",
+                    sh_str(&target.major)?,
+                    sh_path(&target.root)?,
+                    sh_path(&target.prefix)?
+                ));
+            }
+            text.push_str("\t*) return 1 ;;\n\tesac\n}\n");
+            text.push_str("_l_to_codename() {\n\tcase $1 in\n");
+            for (codename, major) in NODE_CODENAMES {
+                text.push_str(&format!("\tlts/{codename}) _l_major={major} ;;\n"));
+            }
+            text.push_str("\t*) return 1 ;;\n\tesac\n}\n");
+            text.push_str("_l_node_site() {\n");
+            for row in self.sites {
+                text.push_str(&format!(
+                    "\t_l_site {} {} {}\n",
+                    sh_str(&row.root)?,
+                    sh_str(&row.node)?,
+                    sh_str(&row.slug)?
+                ));
+            }
+            text.push_str("\t:\n}\n");
+            text.push_str(&fill(NODE_RESOLVE, &[("@GUARD@", HANDOVER_GUARD)]));
+            if tool == "corepack" {
+                text.push_str(COREPACK_INSTALL_DIRECTORY);
+            }
+            text.push_str(NODE_EXEC);
+            Ok(text)
+        }
+    }
+
+    /// The major resolution every Node script shares. `$@` is untouched
+    /// here. The hand-over goes only to a program on PATH after the first
+    /// entry of ours (the launcher folder or a stub), since one before it
+    /// called us; only [`HANDOVER_GUARD`] is exported, before any other
+    /// variable of ours.
+    const NODE_RESOLVE: &str = r#"_l_clean() {
+	printf '%s' "$1" | _l_run tr -c '[:print:]' '?'
+}
+_l_fail() {
+	printf '%s: %s\n' "$_l_tool" "$1" >&2
+	exit 1
+}
+_l_number() {
+	case $1 in
+	0) return 0 ;;
+	'' | 0* | *[!0-9]*) return 1 ;;
+	esac
+	[ ${#1} -le 3 ]
+}
+_l_owned() {
+	[ -f "$1" ] && [ ! -L "$1" ] || return 1
+	_l_owner=$(_l_run ls -nd -- "$1" 2>/dev/null | _l_run awk '{ print $3 }')
+	[ "$_l_owner" = 0 ] || [ "$_l_owner" = "$(_l_run id -u)" ]
+}
+_l_to_major() {
+	_l_text=$(printf '%s' "$1" | _l_run tr '[:upper:]' '[:lower:]')
+	case $_l_text in
+	'lts/*' | node | stable | latest)
+		_l_major=$_l_newest
+		return 0
+		;;
+	lts/*) _l_to_codename "$_l_text"; return ;;
+	esac
+	_l_text=${_l_text#v}
+	_l_major=${_l_text%%.*}
+	_l_number "$_l_major" || return 1
+	_l_text=${_l_text#"$_l_major"}
+	[ -n "$_l_text" ] || return 0
+	case $_l_text in .*) ;; *) return 1 ;; esac
+	_l_text=${_l_text#.}
+	_l_minor=${_l_text%%.*}
+	_l_number "$_l_minor" || return 1
+	_l_text=${_l_text#"$_l_minor"}
+	[ -n "$_l_text" ] || return 0
+	case $_l_text in .*) ;; *) return 1 ;; esac
+	_l_number "${_l_text#.}"
+}
+_l_major=
+_l_from=
+_l_cwd=$(pwd -P 2>/dev/null) || _l_cwd=
+_l_dir=${_l_cwd%/}
+while [ -n "$_l_cwd" ]; do
+	for _l_name in .nvmrc .node-version; do
+		_l_file=$_l_dir/$_l_name
+		_l_owned "$_l_file" || continue
+		_l_first=$(_l_run dd if="$_l_file" bs=256 count=1 2>/dev/null | _l_run sed -n 's/#.*//;s/^[[:space:]]*//;s/[[:space:]]*$//;/./{p;q;}')
+		_l_to_major "$_l_first" || _l_fail "$(_l_clean "$_l_file") does not name a Node version such as 22"
+		_l_from=$(_l_clean "$_l_file")
+		break 2
+	done
+	[ -n "$_l_dir" ] || break
+	_l_dir=${_l_dir%/*}
+done
+if [ -z "$_l_from" ] && [ -n "$_l_cwd" ]; then
+	_l_depth=-1
+	_l_site() {
+		case $_l_cwd/ in
+		"$1"/*)
+			if [ ${#1} -gt "$_l_depth" ]; then
+				_l_depth=${#1}
+				_l_major=$2
+				_l_from="the site $3"
+			fi
+			;;
+		esac
+	}
+	_l_node_site
+	[ -n "$_l_major" ] || _l_from=
+fi
+if [ -z "$_l_from" ]; then
+	_l_rest=${PATH-}:
+	_l_hops=0
+	case ${@GUARD@-} in
+	"$_l_tool:$$:"*) _l_rest= ;;
+	"$_l_tool:"*:*) _l_hops=${@GUARD@##*:} ;;
+	esac
+	case $_l_hops in [0-7]) ;; *) _l_rest= ;; esac
+	_l_seen=0
+	while [ -n "$_l_rest" ]; do
+		_l_dir=${_l_rest%%:*}
+		_l_rest=${_l_rest#*:}
+		case $_l_dir in /*) ;; *) continue ;; esac
+		if [ "$_l_dir" = "$_l_self" ]; then
+			_l_seen=1
+			continue
+		fi
+		_l_candidate=$_l_dir/$_l_tool
+		{ [ -f "$_l_candidate" ] && [ -x "$_l_candidate" ]; } || continue
+		_l_line2=
+		{ IFS= read -r _l_line1 && IFS= read -r _l_line2; } 2>/dev/null <"$_l_candidate"
+		case $_l_line2 in
+		"$_l_marker" | "$_l_legacy")
+			_l_seen=1
+			continue
+			;;
+		esac
+		[ "$_l_seen" = 1 ] || continue
+		@GUARD@=$_l_tool:$$:$((_l_hops + 1))
+		export @GUARD@
+		exec "$_l_candidate" "$@"
+	done
+	_l_major=$_l_fallback
+	_l_from="the newest installed major with $_l_tool"
+fi
+_l_node_major "$_l_major" || _l_fail "Node $_l_major (from $_l_from) is not installed: install it in $_l_app → Node"
+if [ -n "$_l_main" ]; then
+	_l_main=$_l_root/$_l_main
+	[ -f "$_l_main" ] || _l_fail "Node $_l_major has no $_l_tool"
+fi
+PATH=$_l_root/bin:$_l_prefix/bin${PATH:+:$PATH}
+export PATH
+if [ -z "${NPM_CONFIG_PREFIX+x}${npm_config_prefix+x}${NPM_CONFIG_GLOBALCONFIG+x}${npm_config_globalconfig+x}" ] && [ -f "$_l_prefix/etc/npmrc" ]; then
+	NPM_CONFIG_GLOBALCONFIG=$_l_prefix/etc/npmrc
+	export NPM_CONFIG_GLOBALCONFIG
+fi
+"#;
+
+    /// The run every Node script ends with.
+    const NODE_EXEC: &str = r#"[ -z "$_l_main" ] || exec "$_l_root/bin/node" "$_l_main" "$@"
+exec "$_l_root/bin/node" "$@"
+"#;
+
+    /// Before the Node tail of `corepack`: `enable` and `disable` without
+    /// an `--install-directory` (as corepack's option parser reads it,
+    /// whole, with its value after `=` or as the next argument) get the
+    /// major's npm global `bin`, so corepack's yarn and pnpm links never
+    /// land in the verified runtime folder, where its default (the folder
+    /// of the `corepack` it finds first on PATH) would put them.
+    const COREPACK_INSTALL_DIRECTORY: &str = r#"case ${1-} in
+enable | disable)
+	_l_given=0
+	for _l_arg in "$@"; do
+		case $_l_arg in
+		--) break ;;
+		--install-directory | --install-directory=*)
+			_l_given=1
+			break
+			;;
+		esac
+	done
+	if [ "$_l_given" = 0 ] && [ -d "$_l_prefix/bin" ]; then
+		_l_verb=$1
+		shift
+		set -- "$_l_verb" --install-directory "$_l_prefix/bin" "$@"
+	fi
+	;;
+esac
+"#;
+
     /// A MySQL client launcher: the option file first, only when the user
     /// targets nothing. Then the tool runs with its own defaults when an
     /// argument before `--` names the option files or a login path
@@ -887,6 +1388,320 @@ done
 exec "$_l_bin" -p "$_l_port" "$@"
 "#;
 
+    /// A PostgreSQL client launcher: our server (`host`, the port, and the
+    /// user `postgres`), and only when the user targets nothing. The host and
+    /// port go first as `--host=` and `--port=`, so they never reach the
+    /// environment of what the client starts (`\!` in `psql`); the user
+    /// stays `PGUSER`, because a `--username` would hide `psql`'s second
+    /// operand. The tool runs untouched when `PGHOST`,
+    /// `PGHOSTADDR`, `PGPORT` or `PGSERVICE` is set (even empty), or when an
+    /// argument names a host or port, or gives a connection string (a value
+    /// with `=`, or one starting `postgresql://` or `postgres://`) where the
+    /// tool reads a database to connect to. A plain database name keeps our
+    /// server. A user (`-U`) or `PGUSER` keeps our server with that user:
+    /// `PGUSER` is added only when neither is given.
+    ///
+    /// Read as glibc's `getopt_long` reads them for these tools: options
+    /// anywhere before `--`, after operands too; a long option by its whole
+    /// name or any unambiguous prefix, its value after `=` or as the next
+    /// argument; short options bundled, the first that takes a value taking
+    /// the rest of the word or else the next argument. Only `psql` and
+    /// `pg_dump` take a database as an operand, before or after `--`.
+    pub(super) fn postgresql_script(
+        tool: &str,
+        program: &Path,
+        host: &str,
+        port: u16,
+    ) -> Result<String> {
+        let options = postgresql_options(tool).ok_or_else(|| {
+            Error::Internal(format!(
+                "{tool} is not a PostgreSQL client the launchers know"
+            ))
+        })?;
+        let mut short = String::new();
+        if !options.short_dbs.is_empty() {
+            short.push_str(&format!("\t\t\t[{}]) _l_kind=d ;;\n", options.short_dbs));
+        }
+        if !options.short_values.is_empty() {
+            short.push_str(&format!("\t\t\t[{}]) _l_kind=v ;;\n", options.short_values));
+        }
+        let mut text = format!(
+            "{SHEBANG}\n{MARKER}\n\
+             # {tool} on {DISPLAY_NAME}'s PostgreSQL server as postgres unless you name a\n\
+             # host, port, service or connection string; -U or PGUSER changes only the user.\n\
+             _l_bin={}\n\
+             _l_host={}\n\
+             _l_port={port}\n\
+             _l_user='postgres'\n\
+             _l_longs={}\n\
+             _l_operand={}\n",
+            sh_path(program)?,
+            sh_str(host)?,
+            sh_str(options.longs)?,
+            u8::from(options.operand_db),
+        );
+        text.push_str(&fill(POSTGRESQL_BODY, &[("@SHORT@", &short)]));
+        Ok(text)
+    }
+
+    /// The host the PostgreSQL launchers name: the server's private socket
+    /// folder whenever it has one, as the MySQL clients use the socket,
+    /// else `127.0.0.1`. libpq reads a `,` in a host as a list with no
+    /// escape, so a socket folder holding one gets TCP too.
+    pub(super) fn postgresql_host(paths: &Paths, port: u16) -> Result<String> {
+        Ok(match config::postgresql_socket_dir(paths, port)? {
+            Some(run) if !plain_text(&run)?.contains(',') => plain_text(&run)?.to_owned(),
+            _ => "127.0.0.1".to_owned(),
+        })
+    }
+
+    /// One PostgreSQL client's options, from its `getopt_long` call and its
+    /// long option table in PostgreSQL 18. `-h` (host), `-p` (port) and `-U`
+    /// (user) are the same in every tool and not listed.
+    pub(super) struct PostgresqlOptions {
+        /// Short options whose value may be a connection string.
+        pub(super) short_dbs: &'static str,
+        /// The other short options that take a value.
+        pub(super) short_values: &'static str,
+        /// Every long option as `name:kind`, space-separated: `h` host,
+        /// `p` port, `U` user, `d` a database that may be a connection
+        /// string, `v` another value, `f` no value.
+        pub(super) longs: &'static str,
+        /// Whether an operand may be the database (`psql`, `pg_dump`).
+        pub(super) operand_db: bool,
+    }
+
+    pub(super) fn postgresql_options(tool: &str) -> Option<PostgresqlOptions> {
+        let (short_dbs, short_values, longs, operand_db) = match tool {
+            "psql" => (
+                "d",
+                "cfFLoPRTv",
+                "echo-all:f no-align:f command:v dbname:d echo-queries:f echo-errors:f \
+                 echo-hidden:f file:v field-separator:v field-separator-zero:f host:h html:f \
+                 list:f log-file:v no-readline:f single-transaction:f output:v port:p pset:v \
+                 quiet:f record-separator:v record-separator-zero:f single-step:f \
+                 single-line:f tuples-only:f table-attr:v username:U set:v variable:v \
+                 version:f no-password:f password:f expanded:f no-psqlrc:f help:f csv:f",
+                true,
+            ),
+            "pg_dump" => (
+                "d",
+                "eEfFjnNStTZ",
+                "data-only:f blobs:f large-objects:f no-blobs:f no-large-objects:f clean:f \
+                 create:f dbname:d extension:v file:v format:v host:h jobs:v no-reconnect:f \
+                 no-owner:f port:p schema:v exclude-schema:v schema-only:f superuser:v \
+                 table:v exclude-table:v no-password:f password:f username:U verbose:f \
+                 no-privileges:f no-acl:f compress:v encoding:v help:f version:f \
+                 attribute-inserts:f binary-upgrade:f column-inserts:f \
+                 disable-dollar-quoting:f disable-triggers:f enable-row-security:f \
+                 exclude-table-data:v extra-float-digits:v if-exists:f inserts:f \
+                 lock-wait-timeout:v no-table-access-method:f no-tablespaces:f \
+                 quote-all-identifiers:f load-via-partition-root:f role:v section:v \
+                 serializable-deferrable:f snapshot:v statistics:f statistics-only:f \
+                 strict-names:f use-set-session-authorization:f no-comments:f no-data:f \
+                 no-policies:f no-publications:f no-schema:f no-security-labels:f \
+                 no-statistics:f no-subscriptions:f no-toast-compression:f \
+                 no-unlogged-table-data:f no-sync:f on-conflict-do-nothing:f \
+                 rows-per-insert:v include-foreign-data:v table-and-children:v \
+                 exclude-table-and-children:v exclude-table-data-and-children:v \
+                 sync-method:v filter:v exclude-extension:v sequence-data:f restrict-key:v",
+                true,
+            ),
+            // `-l` names the database to connect to first, which pg_dumpall
+            // reads as a connection string too.
+            "pg_dumpall" => (
+                "dl",
+                "EfS",
+                "data-only:f clean:f encoding:v file:v globals-only:f host:h dbname:d \
+                 database:d no-owner:f port:p roles-only:f schema-only:f superuser:v \
+                 tablespaces-only:f username:U verbose:f no-password:f password:f \
+                 no-privileges:f no-acl:f attribute-inserts:f binary-upgrade:f \
+                 column-inserts:f disable-dollar-quoting:f disable-triggers:f \
+                 exclude-database:v extra-float-digits:v if-exists:f inserts:f \
+                 lock-wait-timeout:v no-table-access-method:f no-tablespaces:f \
+                 quote-all-identifiers:f load-via-partition-root:f role:v \
+                 use-set-session-authorization:f no-comments:f no-data:f no-policies:f \
+                 no-publications:f no-role-passwords:f no-schema:f no-security-labels:f \
+                 no-subscriptions:f no-statistics:f no-sync:f no-toast-compression:f \
+                 no-unlogged-table-data:f on-conflict-do-nothing:f rows-per-insert:v \
+                 statistics:f statistics-only:f filter:v sequence-data:f restrict-key:v",
+                false,
+            ),
+            // The operand is the archive file.
+            "pg_restore" => (
+                "d",
+                "fFIjLnNPStT",
+                "clean:f create:f data-only:f dbname:d exit-on-error:f exclude-schema:v \
+                 file:v format:v function:v host:h index:v jobs:v list:f no-privileges:f \
+                 no-acl:f no-owner:f no-reconnect:f port:p no-password:f password:f \
+                 schema:v schema-only:f superuser:v table:v trigger:v use-list:v \
+                 username:U verbose:f single-transaction:f disable-triggers:f \
+                 enable-row-security:f if-exists:f no-data-for-failed-tables:f \
+                 no-table-access-method:f no-tablespaces:f role:v section:v \
+                 strict-names:f transaction-size:v use-set-session-authorization:f \
+                 no-comments:f no-data:f no-policies:f no-publications:f no-schema:f \
+                 no-security-labels:f no-subscriptions:f no-statistics:f statistics:f \
+                 statistics-only:f filter:v restrict-key:v",
+                false,
+            ),
+            // The operands are the database or role to create or drop; the
+            // server is reached through --maintenance-db.
+            "createdb" => (
+                "",
+                "DElOST",
+                "host:h port:p username:U no-password:f password:f echo:f owner:v \
+                 tablespace:v template:v encoding:v strategy:v lc-collate:v lc-ctype:v \
+                 locale:v maintenance-db:d locale-provider:v builtin-locale:v \
+                 icu-locale:v icu-rules:v",
+                false,
+            ),
+            "dropdb" => (
+                "",
+                "",
+                "host:h port:p username:U no-password:f password:f echo:f interactive:f \
+                 if-exists:f maintenance-db:d force:f",
+                false,
+            ),
+            "createuser" => (
+                "",
+                "acgmv",
+                "with-admin:v connection-limit:v createdb:f no-createdb:f echo:f \
+                 encrypted:f role:v member-of:v host:h inherit:f no-inherit:f login:f \
+                 no-login:f with-member:v port:p pwprompt:f createrole:f no-createrole:f \
+                 superuser:f no-superuser:f username:U valid-until:v no-password:f \
+                 password:f replication:f no-replication:f interactive:f bypassrls:f \
+                 no-bypassrls:f",
+                false,
+            ),
+            "dropuser" => (
+                "",
+                "",
+                "host:h port:p username:U no-password:f password:f echo:f interactive:f \
+                 if-exists:f",
+                false,
+            ),
+            "pg_isready" => (
+                "d",
+                "t",
+                "dbname:d host:h port:p quiet:f timeout:v username:U",
+                false,
+            ),
+            _ => return None,
+        };
+        Some(PostgresqlOptions {
+            short_dbs,
+            short_values,
+            longs,
+            operand_db,
+        })
+    }
+
+    /// The scan every PostgreSQL launcher shares. `_l_long` resolves a long
+    /// name as glibc does: an exact name wins, else the one name it is a
+    /// prefix of (several of one kind count as that kind; mixed ones are
+    /// glibc's "ambiguous" error and add nothing to decide). Help and
+    /// version run with nothing added: every tool but `psql` reads them
+    /// only as the first argument.
+    const POSTGRESQL_BODY: &str = r#"case ${1-} in
+--help | --version | -V | '-?') exec "$_l_bin" "$@" ;;
+esac
+[ -z "${PGHOST+x}${PGHOSTADDR+x}${PGPORT+x}${PGSERVICE+x}" ] || exec "$_l_bin" "$@"
+_l_conninfo() {
+	case $1 in
+	*=* | postgresql://* | postgres://*) return 0 ;;
+	esac
+	return 1
+}
+_l_targets() {
+	case $1 in
+	d) _l_conninfo "$2" ;;
+	U)
+		_l_named_user=1
+		return 1
+		;;
+	*) return 1 ;;
+	esac
+}
+_l_long() {
+	_l_kind=
+	_l_found=
+	_l_left=$_l_longs
+	while [ -n "$_l_left" ]; do
+		_l_entry=${_l_left%%" "*}
+		_l_left=${_l_left#"$_l_entry"}
+		_l_left=${_l_left#" "}
+		case ${_l_entry%:*} in
+		"$1")
+			_l_kind=${_l_entry##*:}
+			return
+			;;
+		"$1"*)
+			if [ -z "$_l_found" ]; then
+				_l_found=${_l_entry##*:}
+			elif [ "$_l_found" != "${_l_entry##*:}" ]; then
+				_l_found=-
+			fi
+			;;
+		esac
+	done
+	[ "$_l_found" = - ] || _l_kind=$_l_found
+}
+_l_named_user=0
+_l_value=
+_l_options=1
+for _l_arg in "$@"; do
+	if [ -n "$_l_value" ]; then
+		! _l_targets "$_l_value" "$_l_arg" || exec "$_l_bin" "$@"
+		_l_value=
+		continue
+	fi
+	case $_l_options$_l_arg in
+	1--)
+		_l_options=0
+		continue
+		;;
+	1--*)
+		_l_name=${_l_arg#--}
+		_l_long "${_l_name%%=*}"
+		case $_l_kind in
+		h | p) exec "$_l_bin" "$@" ;;
+		'' | f) continue ;;
+		esac
+		case $_l_name in
+		*=*) ! _l_targets "$_l_kind" "${_l_name#*=}" || exec "$_l_bin" "$@" ;;
+		*) _l_value=$_l_kind ;;
+		esac
+		continue
+		;;
+	1-?*)
+		_l_rest=${_l_arg#-}
+		while [ -n "$_l_rest" ]; do
+			_l_char=${_l_rest%"${_l_rest#?}"}
+			_l_rest=${_l_rest#?}
+			case $_l_char in
+			[hp]) exec "$_l_bin" "$@" ;;
+			U) _l_kind=U ;;
+@SHORT@			*) continue ;;
+			esac
+			if [ -n "$_l_rest" ]; then
+				! _l_targets "$_l_kind" "$_l_rest" || exec "$_l_bin" "$@"
+			else
+				_l_value=$_l_kind
+			fi
+			break
+		done
+		continue
+		;;
+	esac
+	[ "$_l_operand" = 0 ] || ! _l_conninfo "$_l_arg" || exec "$_l_bin" "$@"
+done
+if [ "$_l_named_user" = 0 ] && [ -z "${PGUSER+x}" ]; then
+	PGUSER=$_l_user
+	export PGUSER
+fi
+exec "$_l_bin" --host="$_l_host" --port="$_l_port" "$@"
+"#;
+
     /// `<data>/launchers/mysql-client.cnf`: the socket for every client and
     /// `root` for each launched tool in its own group. No port and no host:
     /// a client with no host uses `localhost`, which is the socket, and a
@@ -950,7 +1765,8 @@ exec /bin/sh
     /// The stub for `tool` in `own_dir`, running `target`. Fixed per tool and
     /// profile and free of any product name. Without the target, the PATH
     /// walk skips relative entries, its own folder and any file carrying
-    /// either marker, so stubs and old shims on PATH cannot call each other.
+    /// either marker, so stubs and old shims on PATH cannot call each other,
+    /// and everything before the first of those, which called it.
     pub(super) fn stub(tool: &str, target: &Path, own_dir: &Path) -> Result<String> {
         Ok(fill(
             STUB,
@@ -961,6 +1777,7 @@ exec /bin/sh
                 ("@MARKER@", MARKER),
                 ("@MARKER_Q@", &sh_str(MARKER)?),
                 ("@LEGACY_Q@", &sh_str(LEGACY_MARKER)?),
+                ("@GUARD@", HANDOVER_GUARD),
             ],
         ))
     }
@@ -989,7 +1806,8 @@ exec /bin/sh
 
     /// The PATH is split by hand, never through `IFS`, so the program run
     /// gets the caller's `IFS` and every variable of the caller untouched
-    /// (ours are named `_l_*`).
+    /// (ours are named `_l_*`). As in the Node scripts, only a program
+    /// after the first entry of ours is run, under [`HANDOVER_GUARD`].
     const STUB: &str = r#"#!/bin/sh
 @MARKER@
 # Runs @TOOL@ from the launcher folder; without it, the next @TOOL@ on PATH.
@@ -999,18 +1817,34 @@ if [ -x "$_l_target" ]; then
 fi
 _l_self=@SELF@
 _l_rest=${PATH-}:
+_l_hops=0
+case ${@GUARD@-} in
+"@TOOL@:$$:"*) _l_rest= ;;
+"@TOOL@:"*:*) _l_hops=${@GUARD@##*:} ;;
+esac
+case $_l_hops in [0-7]) ;; *) _l_rest= ;; esac
+_l_seen=0
 while [ -n "$_l_rest" ]; do
 	_l_dir=${_l_rest%%:*}
 	_l_rest=${_l_rest#*:}
 	case $_l_dir in /*) ;; *) continue ;; esac
-	[ "$_l_dir" = "$_l_self" ] && continue
+	if [ "$_l_dir" = "$_l_self" ]; then
+		_l_seen=1
+		continue
+	fi
 	_l_candidate=$_l_dir/@TOOL@
 	{ [ -f "$_l_candidate" ] && [ -x "$_l_candidate" ]; } || continue
 	_l_line2=
 	{ IFS= read -r _l_line1 && IFS= read -r _l_line2; } 2>/dev/null <"$_l_candidate"
 	case $_l_line2 in
-	@MARKER_Q@ | @LEGACY_Q@) continue ;;
+	@MARKER_Q@ | @LEGACY_Q@)
+		_l_seen=1
+		continue
+		;;
 	esac
+	[ "$_l_seen" = 1 ] || continue
+	@GUARD@=@TOOL@:$$:$((_l_hops + 1))
+	export @GUARD@
 	exec "$_l_candidate" "$@"
 done
 printf '%s\n' '@TOOL@: command not found' >&2
@@ -1448,9 +2282,9 @@ mod tests {
     use std::process::{Command, Output, Stdio};
 
     use super::imp::{
-        Found, LEGACY_MARKER, MARKER, PhpTarget, Resolver, bin_dir, find, may_change,
-        mysql_short_values, reconcile_in, remove_all_in, status_with, still_same, stub,
-        write_scripts,
+        Found, LEGACY_MARKER, MARKER, NodeResolver, NodeTarget, PhpTarget, Resolver, bin_dir, find,
+        may_change, mysql_short_values, npmrc_text, postgresql_host, postgresql_options,
+        reconcile_in, remove_all_in, status_with, still_same, stub, write_scripts,
     };
     use super::*;
     use crate::catalog::schema::{RuntimeName, RuntimeVersion};
@@ -1530,6 +2364,38 @@ mod tests {
             .unwrap()
     }
 
+    /// [`run_in`] for a run that might never end: after 10 s its whole
+    /// process group is killed and the test fails.
+    fn run_bounded(program: &Path, cwd: &Path, path: &str, args: &[&str]) -> Output {
+        use std::os::unix::process::CommandExt;
+        use std::time::{Duration, Instant};
+
+        let _guard = spawn_guard();
+        let mut child = Command::new(program)
+            .args(args)
+            .current_dir(cwd)
+            .env_clear()
+            .env("PATH", path)
+            .process_group(0)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() > deadline {
+                let group = format!("-{}", child.id());
+                let _ = Command::new("/bin/kill")
+                    .args(["-KILL", "--", &group])
+                    .status();
+                let _ = child.wait();
+                panic!("{} still ran after 10 s", program.display());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        child.wait_with_output().unwrap()
+    }
+
     fn stdout(out: &Output) -> String {
         String::from_utf8(out.stdout.clone()).unwrap()
     }
@@ -1546,6 +2412,7 @@ mod tests {
             rewrite: crate::site::Rewrite::CleanUrls,
             web_dir: String::new(),
             https: false,
+            node: None,
         }
     }
 
@@ -1956,6 +2823,179 @@ mod tests {
         }
     }
 
+    /// The PostgreSQL clients get our server (the private socket folder as
+    /// `--host=`, the port as `--port=`, both before the user's arguments,
+    /// and `PGUSER=postgres`) only when nothing is targeted: a plain
+    /// database keeps it;
+    /// a host, port, service or connection string (as a database value or
+    /// `psql`'s operand) adds nothing; `-U` or `PGUSER` keeps our server
+    /// with that user. Option values are never read as targets.
+    #[test]
+    fn postgresql_clients_reach_our_server_unless_targeted() {
+        let (root, paths) = profile("launchers-postgresql");
+        let tools: Vec<&str> = TOOLS
+            .iter()
+            .filter(|(_, runtime)| *runtime == "postgresql")
+            .map(|(tool, _)| *tool)
+            .collect();
+        let dir = plant(&paths, "postgresql", "18.7-20261230-01", &[]);
+        for tool in &tools {
+            executable(
+                &dir.join("bin").join(tool),
+                &format!(
+                    "#!/bin/sh\nprintf 'ran {tool} %s %s %s' \"${{PGHOST-unset}}\" \
+                     \"${{PGPORT-unset}}\" \"${{PGUSER-unset}}\"\n\
+                     for arg; do printf ' <%s>' \"$arg\"; done\necho\n"
+                ),
+            );
+        }
+        write_scripts(&paths).unwrap();
+        for tool in &tools {
+            assert!(postgresql_options(tool).is_some(), "{tool}");
+            assert!(script(&paths, tool).is_file(), "{tool}");
+        }
+        let run_env = |tool: &str, args: &[&str], env: &[(&str, &str)]| {
+            let _guard = spawn_guard();
+            let out = Command::new(script(&paths, tool))
+                .args(args)
+                .current_dir(root.path())
+                .env_clear()
+                .env("PATH", SYSTEM_PATH)
+                .envs(env.iter().copied())
+                .output()
+                .unwrap();
+            stdout(&out)
+        };
+        let socket = paths.run_dir().display().to_string();
+        let words = |args: &[&str]| -> String { args.iter().map(|a| format!(" <{a}>")).collect() };
+        let ran = |tool: &str, user: &str, ours: bool, args: &[&str]| {
+            let server = if ours {
+                format!(" <--host={socket}> <--port=15432>")
+            } else {
+                String::new()
+            };
+            format!("ran {tool} unset unset {user}{server}{}\n", words(args))
+        };
+        let ours = |tool: &str, args: &[&str]| ran(tool, "postgres", true, args);
+        let plain = |tool: &str, args: &[&str]| ran(tool, "unset", false, args);
+        let user = |tool: &str, args: &[&str]| ran(tool, "unset", true, args);
+
+        for (tool, args) in [
+            ("psql", &[][..]),
+            ("psql", &["shop"]),
+            ("psql", &["-d", "shop"]),
+            ("psql", &["-dshop"]),
+            ("psql", &["--dbname=shop", "-X"]),
+            ("psql", &["--db", "shop"]),
+            ("psql", &["-c", "select a=1", "-v", "x=y", "--set=y=z"]),
+            ("psql", &["-Xc", "host=x"]),
+            ("psql", &["-f", "-h", "shop"]),
+            ("psql", &["--", "shop"]),
+            ("pg_dump", &["shop"]),
+            ("pg_dumpall", &["-l", "postgres"]),
+            ("pg_restore", &["-d", "shop", "dump=1.sql"]),
+            ("createdb", &["shop", "a=b"]),
+            ("createdb", &["-T", "template0", "shop"]),
+            ("dropdb", &["--maintenance-db=postgres", "shop"]),
+            ("createuser", &["-d", "-c", "5", "bob"]),
+            ("dropuser", &["bob"]),
+            ("pg_isready", &["-t", "3"]),
+        ] {
+            assert_eq!(
+                run_env(tool, args, &[]),
+                ours(tool, args),
+                "{tool} {args:?}"
+            );
+        }
+        for (tool, args) in [
+            ("psql", &["-h", "db"][..]),
+            ("psql", &["-hdb"]),
+            ("psql", &["--host=db"]),
+            ("psql", &["--host", "db"]),
+            ("psql", &["--hos=db"]),
+            ("psql", &["shop", "-p", "5432"]),
+            ("psql", &["-Xp5432"]),
+            ("psql", &["--port=5432"]),
+            ("psql", &["host=db dbname=shop"]),
+            ("psql", &["postgresql://db/shop"]),
+            ("psql", &["postgres://db/shop"]),
+            ("psql", &["--", "service=dev"]),
+            ("psql", &["-d", "service=dev"]),
+            ("psql", &["-Xdservice=dev"]),
+            ("psql", &["--dbname=postgresql://db/shop"]),
+            ("pg_dump", &["-d", "host=db"]),
+            ("pg_dump", &["host=db"]),
+            ("pg_dumpall", &["-l", "host=db"]),
+            ("pg_dumpall", &["--database=host=db"]),
+            ("pg_restore", &["--dbname", "host=db", "dump.sql"]),
+            ("createdb", &["--maintenance-db", "host=db", "shop"]),
+            ("createdb", &["--maint=host=db", "shop"]),
+            ("dropdb", &["-p", "5432", "shop"]),
+            ("createuser", &["-h", "db", "bob"]),
+            ("dropuser", &["--port=5432", "bob"]),
+            ("pg_isready", &["-d", "postgresql://db"]),
+        ] {
+            assert_eq!(
+                run_env(tool, args, &[]),
+                plain(tool, args),
+                "{tool} {args:?}"
+            );
+        }
+        // Help and version as the first argument, the only place every tool
+        // but psql reads them, run with nothing added.
+        for tool in &tools {
+            for flag in ["--help", "--version", "-V", "-?"] {
+                assert_eq!(
+                    run_env(tool, &[flag], &[]),
+                    plain(tool, &[flag]),
+                    "{tool} {flag}"
+                );
+            }
+        }
+        // Set at all, even empty, is the user's target.
+        for (name, expected) in [
+            ("PGHOST", "ran psql  unset unset\n"),
+            ("PGHOSTADDR", "ran psql unset unset unset\n"),
+            ("PGPORT", "ran psql unset  unset\n"),
+            ("PGSERVICE", "ran psql unset unset unset\n"),
+        ] {
+            assert_eq!(run_env("psql", &[], &[(name, "")]), expected, "{name}");
+        }
+        for args in [
+            &["-U", "bob"][..],
+            &["-Ubob"],
+            &["--username=bob"],
+            &["--user", "bob"],
+            &["-XUbob", "shop"],
+        ] {
+            assert_eq!(run_env("psql", args, &[]), user("psql", args), "{args:?}");
+        }
+        assert_eq!(
+            run_env("psql", &[], &[("PGUSER", "bob")]),
+            ran("psql", "bob", true, &[])
+        );
+        // `-d` takes no value in createuser, and `-l` none in psql.
+        assert_eq!(
+            run_env("createuser", &["-d", "host=db"], &[]),
+            ours("createuser", &["-d", "host=db"])
+        );
+        assert_eq!(
+            run_env("psql", &["-l", "host=db"], &[]),
+            plain("psql", &["-l", "host=db"])
+        );
+
+        // TCP when the socket folder's path is too long for a socket, or
+        // holds a ',' (libpq's host list separator).
+        assert_eq!(postgresql_host(&paths, 15432).unwrap(), socket);
+        for odd in ["a,b".to_owned(), "x".repeat(120)] {
+            let odd = Paths {
+                data: root.path().join(odd),
+                ..paths.clone()
+            };
+            assert_eq!(postgresql_host(&odd, 15432).unwrap(), "127.0.0.1");
+        }
+    }
+
     /// The fallback of an older version's shim, as it runs once `/usr/bin/ck`
     /// is gone.
     fn legacy_shim(tool: &str, own_dir: &Path) -> String {
@@ -2221,6 +3261,501 @@ mod tests {
                 .unwrap()
                 .first_on_path
                 .is_empty()
+        );
+    }
+
+    /// A fake `node` that says which one ran, the global npmrc it was
+    /// handed, its PATH and each argument.
+    fn fake_node(tag: &str) -> String {
+        format!(
+            "#!/bin/sh\nprintf 'ran {tag}\\n'\n\
+             printf 'GLOBALCONFIG=%s\\n' \"${{NPM_CONFIG_GLOBALCONFIG-unset}}\"\n\
+             printf 'PATH=%s\\n' \"${{PATH-unset}}\"\n\
+             for arg; do printf '<%s>\\n' \"$arg\"; done\n"
+        )
+    }
+
+    /// Plants a Node version folder: a fake `bin/node`, npm's two
+    /// scripts, and corepack's when `corepack`.
+    fn plant_node(paths: &Paths, version: &str, corepack: bool) -> PathBuf {
+        let major = version.split('.').next().unwrap();
+        let dir = plant(paths, "node", version, &[]);
+        executable(
+            &dir.join("bin").join("node"),
+            &fake_node(&format!("node {major}")),
+        );
+        let mut mains = vec!["npm/bin/npm-cli.js", "npm/bin/npx-cli.js"];
+        if corepack {
+            mains.push("corepack/dist/corepack.js");
+        }
+        for main in mains {
+            let file = dir.join("lib").join("node_modules").join(main);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, "").unwrap();
+        }
+        dir
+    }
+
+    /// The order of the module notes in `sh`, run with the caller's PATH
+    /// holding no `node` (this machine may have one in `/usr/bin`): the
+    /// nearest version file in its forms (`.nvmrc` first in one folder, the
+    /// nearest folder first; another owner's or a link passed over; one
+    /// that names no version, or a major not installed, an error naming
+    /// it), then the deepest site, then the newest major. `npm` runs
+    /// npm's script on the chosen major with its `bin` and global folder
+    /// first on PATH and the global npmrc exported only while the user set
+    /// none; a major without corepack says so.
+    #[test]
+    fn node_runs_the_major_of_the_folder() {
+        let (root, paths) = profile("launchers-node");
+        let node16 = plant_node(&paths, "16.20.2-20261230-01", true);
+        let node22 = plant_node(&paths, "22.24.0-20261230-01", true);
+        let node26 = plant_node(&paths, "26.15.1-20261230-01", false);
+        let projects = root.path().join("projects");
+        let site16 = projects.join("old app");
+        let plain = site16.join("plain");
+        let outside = root.path().join("outside");
+        let nested = outside.join("a").join("b");
+        let empty = root.path().join("empty-path");
+        for dir in [&plain, &nested, &empty] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let mut sited = site("oldapp", &site16, "8.5");
+        sited.node = Some("16".to_owned());
+        site::save(&paths, &[sited, site("plain", &plain, "8.5")]).unwrap();
+        write_scripts(&paths).unwrap();
+        for tool in ["node", "npm", "npx", "corepack"] {
+            assert!(script(&paths, tool).is_file(), "{tool}");
+        }
+        let caller = empty.to_str().unwrap().to_owned();
+        let run_env = |tool: &str, cwd: &Path, args: &[&str], env: &[(&str, &str)]| {
+            let _guard = spawn_guard();
+            Command::new(script(&paths, tool))
+                .args(args)
+                .current_dir(cwd)
+                .env_clear()
+                .env("PATH", &caller)
+                .envs(env.iter().copied())
+                .output()
+                .unwrap()
+        };
+        let run = |cwd: &Path| run_env("node", cwd, &["-v"], &[]);
+        let ran = |out: &Output| stdout(out).lines().next().unwrap_or("").to_owned();
+
+        // No version file and no site: the newest major, the arguments
+        // intact.
+        let out = run(&outside);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(ran(&out), "ran node 26");
+        assert!(stdout(&out).ends_with("<-v>\n"), "{out:?}");
+
+        // The version file's forms.
+        let nvmrc = outside.join(".nvmrc");
+        for (text, major) in [
+            ("16\n", "16"),
+            ("v16.20.2\n", "16"),
+            ("16.20\n", "16"),
+            ("lts/gallium\n", "16"),
+            ("LTS/Jod\r\n", "22"),
+            ("# pinned\n  22  # the LTS\n", "22"),
+            ("lts/*\n", "26"),
+            ("node\n", "26"),
+            ("latest\n", "26"),
+        ] {
+            fs::write(&nvmrc, text).unwrap();
+            assert_eq!(ran(&run(&nested)), format!("ran node {major}"), "{text:?}");
+        }
+        // `.nvmrc` before `.node-version` in one folder; a nearer folder
+        // first.
+        fs::write(&nvmrc, "16\n").unwrap();
+        fs::write(outside.join(".node-version"), "22\n").unwrap();
+        assert_eq!(ran(&run(&nested)), "ran node 16");
+        fs::write(nested.join(".node-version"), "22\n").unwrap();
+        assert_eq!(ran(&run(&nested)), "ran node 22");
+        fs::remove_file(nested.join(".node-version")).unwrap();
+        fs::remove_file(outside.join(".node-version")).unwrap();
+        // A major not installed, or a file that names none, is an error
+        // naming the file and the fix, never another Node.
+        fs::write(&nvmrc, "18\n").unwrap();
+        let out = run(&nested);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(stdout(&out).is_empty());
+        assert_eq!(
+            stderr(&out),
+            format!(
+                "node: Node 18 (from {}) is not installed: install it in CK Dev → Node\n",
+                nvmrc.display()
+            )
+        );
+        for text in ["lts/argon\n", "22.x\n", "\n", "v\n", "16.020\n"] {
+            fs::write(&nvmrc, text).unwrap();
+            let out = run(&nested);
+            assert_eq!(out.status.code(), Some(1), "{text:?} {out:?}");
+            assert!(
+                stderr(&out).contains(&format!(
+                    "{} does not name a Node version such as 22",
+                    nvmrc.display()
+                )),
+                "{text:?} {out:?}"
+            );
+        }
+        // A link named .nvmrc is passed over.
+        fs::remove_file(&nvmrc).unwrap();
+        let target = root.path().join("nvmrc-target");
+        fs::write(&target, "16\n").unwrap();
+        symlink(&target, &nvmrc).unwrap();
+        assert_eq!(ran(&run(&nested)), "ran node 26");
+        fs::remove_file(&nvmrc).unwrap();
+        // Owned by someone else (as the helpers' `id -u` says): passed
+        // over, as `.php-version` is.
+        fs::write(&nvmrc, "16\n").unwrap();
+        let helpers = root.path().join("helpers");
+        fs::create_dir(&helpers).unwrap();
+        for tool in ["tr", "ls", "awk", "dd", "sed"] {
+            let real = ["/usr/bin", "/bin"]
+                .iter()
+                .map(|dir| Path::new(dir).join(tool))
+                .find(|path| path.exists())
+                .unwrap();
+            symlink(real, helpers.join(tool)).unwrap();
+        }
+        executable(&helpers.join("id"), "#!/bin/sh\necho 4242\n");
+        let target = |major: &str, root: &Path| NodeTarget {
+            major: major.to_owned(),
+            root: root.to_path_buf(),
+            prefix: paths.node_prefix_dir(major),
+        };
+        let majors = [target("16", &node16), target("26", &node26)];
+        let resolver = NodeResolver {
+            majors: &majors,
+            sites: &[],
+            helper_path: helpers.to_str().unwrap(),
+            own_dir: &paths.launchers_dir().join("bin"),
+        };
+        let other_owner = root.path().join("other-owner-node");
+        executable(&other_owner, &resolver.script("node").unwrap());
+        let out = run_in(&other_owner, &nested, &caller, &[]);
+        assert_eq!(ran(&out), "ran node 26", "{out:?}");
+        fs::remove_file(&nvmrc).unwrap();
+        // A ':' in a major's folders would split the PATH it is run with:
+        // an error naming it, never a broken PATH.
+        let odd = root.path().join("odd:data");
+        let majors = [
+            target("16", &node16),
+            NodeTarget {
+                major: "26".to_owned(),
+                root: odd.join("node"),
+                prefix: odd.join("prefix"),
+            },
+        ];
+        let resolver = NodeResolver {
+            majors: &majors,
+            ..resolver
+        };
+        let colon = root.path().join("colon-node");
+        executable(&colon, &resolver.script("node").unwrap());
+        let out = run_in(&colon, &outside, &caller, &[]);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert_eq!(
+            stderr(&out),
+            format!(
+                "node: Node 26 is in a folder whose path holds a ':', which PATH cannot \
+                 carry: {}\n",
+                odd.join("node").display()
+            )
+        );
+
+        // The deepest site decides: its major, or none when it has no Node
+        // choice.
+        assert_eq!(ran(&run(&site16)), "ran node 16");
+        assert_eq!(ran(&run(&plain)), "ran node 26");
+        let out = run_env("npm", &site16, &[], &[]);
+        assert!(
+            stdout(&out).contains(&format!(
+                "<{}>\n",
+                node16.join("lib/node_modules/npm/bin/npm-cli.js").display()
+            )),
+            "{out:?}"
+        );
+
+        // npm: npm's script on the major, its bin and global folder first
+        // on PATH, the global npmrc while the user set none.
+        fs::write(&nvmrc, "22\n").unwrap();
+        let prefix = paths.node_prefix_dir("22");
+        let npmrc = prefix.join("etc").join("npmrc");
+        let out = run_env("npm", &nested, &["install", "-g", "x y"], &[]);
+        assert_eq!(
+            stdout(&out),
+            format!(
+                "ran node 22\nGLOBALCONFIG={}\nPATH={}:{}:{caller}\n<{}>\n<install>\n<-g>\n<x y>\n",
+                npmrc.display(),
+                node22.join("bin").display(),
+                prefix.join("bin").display(),
+                node22.join("lib/node_modules/npm/bin/npm-cli.js").display()
+            )
+        );
+        for name in [
+            "NPM_CONFIG_PREFIX",
+            "npm_config_prefix",
+            "NPM_CONFIG_GLOBALCONFIG",
+            "npm_config_globalconfig",
+        ] {
+            let out = run_env("npx", &nested, &[], &[(name, "")]);
+            let expected = if name == "NPM_CONFIG_GLOBALCONFIG" {
+                "GLOBALCONFIG=\n"
+            } else {
+                "GLOBALCONFIG=unset\n"
+            };
+            assert!(stdout(&out).contains(expected), "{name}: {out:?}");
+            assert!(stdout(&out).contains("npx-cli.js>"), "{name}: {out:?}");
+        }
+        for sub in ["bin", "lib"] {
+            assert!(prefix.join(sub).is_dir(), "{sub}");
+        }
+        assert_eq!(
+            fs::read_to_string(&npmrc).unwrap(),
+            npmrc_text(&prefix, "22").unwrap()
+        );
+        assert!(
+            npmrc_text(&prefix, "22")
+                .unwrap()
+                .ends_with(&format!("\nprefix=\"{}\"\n", prefix.display()))
+        );
+        assert_eq!(npmrc_text(Path::new("/a/${HOME}/b"), "22"), None);
+
+        // Node 26 ships no corepack: asked for, an error naming it, never
+        // another major; with nothing asked for, the newest that ships it.
+        fs::write(&nvmrc, "26\n").unwrap();
+        let out = run_env("corepack", &nested, &["enable"], &[]);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert_eq!(stderr(&out), "corepack: Node 26 has no corepack\n");
+        fs::remove_file(&nvmrc).unwrap();
+        let out = run_env("corepack", &nested, &[], &[]);
+        assert!(
+            stdout(&out).starts_with(&format!("ran node 22\nGLOBALCONFIG={}\n", npmrc.display())),
+            "{out:?}"
+        );
+
+        // `corepack enable` and `disable` put their links in the major's
+        // global bin unless an install directory is given; nothing else
+        // changes.
+        let corepack_args = |args: &[&str]| {
+            let out = run_env("corepack", &nested, args, &[]);
+            assert!(out.status.success(), "{out:?}");
+            stdout(&out)
+                .lines()
+                .filter(|line| line.starts_with('<') && !line.ends_with("corepack.js>"))
+                .map(|line| line[1..line.len() - 1].to_owned())
+                .collect::<Vec<_>>()
+        };
+        let global_bin = prefix.join("bin").display().to_string();
+        assert_eq!(
+            corepack_args(&["enable"]),
+            ["enable", "--install-directory", &global_bin]
+        );
+        assert_eq!(
+            corepack_args(&["disable", "yarn"]),
+            ["disable", "--install-directory", &global_bin, "yarn"]
+        );
+        for args in [
+            &["enable", "--install-directory", "/x"][..],
+            &["enable", "pnpm", "--install-directory=/x"],
+            &["prepare", "pnpm@9"],
+            &["--version"],
+        ] {
+            assert_eq!(corepack_args(args), args, "{args:?}");
+        }
+    }
+
+    /// With no version file and no site, each Node command hands over to
+    /// the first program of its name on PATH after our stubs or the
+    /// launcher folder, through the stub as a terminal
+    /// runs it, with the caller's PATH and no npmrc of ours; with none, the
+    /// newest installed major. Without a major that ships corepack there
+    /// is no `corepack` command, and Node going takes the commands along.
+    #[test]
+    fn node_outside_a_project_is_the_machines_own() {
+        let (root, paths) = profile("launchers-node-system");
+        plant_node(&paths, "26.15.1-20261230-01", false);
+        reconcile_in(BuildKind::Debug, &paths).unwrap();
+        let stubs = bin_dir(&paths.home);
+        let ours = paths.launchers_dir().join("bin");
+        for tool in ["node", "npm", "npx"] {
+            assert!(stubs.join(tool).is_file(), "{tool}");
+        }
+        assert!(!ours.join("corepack").exists());
+        assert!(!stubs.join("corepack").exists());
+        let system = root.path().join("system");
+        executable(&system.join("node"), &fake_node("system node"));
+        let folder = root.path().join("folder");
+        fs::create_dir(&folder).unwrap();
+        let caller = format!(
+            "{}:{}:{}",
+            stubs.display(),
+            ours.display(),
+            system.display()
+        );
+
+        let out = run_in(&stubs.join("node"), &folder, &caller, &["a b"]);
+        assert_eq!(
+            stdout(&out),
+            format!("ran system node\nGLOBALCONFIG=unset\nPATH={caller}\n<a b>\n")
+        );
+        // No npm on PATH but ours: the newest major's.
+        let out = run_in(&stubs.join("npm"), &folder, &caller, &[]);
+        assert!(stdout(&out).starts_with("ran node 26\n"), "{out:?}");
+        // A real program (an ELF, whose first lines the walk reads) is
+        // handed over to as well.
+        let real = root.path().join("real");
+        fs::create_dir(&real).unwrap();
+        symlink("/usr/bin/dash", real.join("npm")).unwrap();
+        let with_real = format!("{caller}:{}", real.display());
+        let out = run_in(
+            &stubs.join("npm"),
+            &folder,
+            &with_real,
+            &["-c", "echo real $0"],
+        );
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            stdout(&out),
+            format!("real {}\n", real.join("npm").display())
+        );
+        let out = run_in(
+            &stubs.join("node"),
+            &folder,
+            &ours.display().to_string(),
+            &[],
+        );
+        assert!(stdout(&out).starts_with("ran node 26\n"), "{out:?}");
+
+        // Node goes: so do its commands and stubs.
+        fs::remove_dir_all(paths.runtime_versions_dir(&RuntimeName::new("node").unwrap())).unwrap();
+        reconcile_in(BuildKind::Debug, &paths).unwrap();
+        for tool in ["node", "npm", "npx"] {
+            assert!(!stubs.join(tool).exists(), "{tool}");
+            assert!(!ours.join(tool).exists(), "{tool}");
+        }
+        // The npm global folder stays.
+        assert!(
+            paths
+                .node_prefix_dir("26")
+                .join("etc")
+                .join("npmrc")
+                .is_file()
+        );
+
+        // Another manager's folder is reported by its existence alone.
+        assert!(node_managers(&paths).is_empty());
+        fs::create_dir_all(paths.home.join(".local/share/fnm")).unwrap();
+        fs::create_dir(paths.home.join(".volta")).unwrap();
+        assert_eq!(
+            node_managers(&paths),
+            [NodeManager::Fnm, NodeManager::Volta]
+        );
+    }
+
+    /// Another manager's `node` shim that hands over to the next `node` on
+    /// PATH past its own folder (as nodenv, asdf or mise do), by `exec`
+    /// with PATH unchanged, never loops with ours: placed first, the walk
+    /// passes it over and runs the program after ours; placed after ours,
+    /// the chain comes back in the same process and our newest major
+    /// runs. A `node` the machine's program starts as a child is handed
+    /// over again. A stub without its script exits rather than loop.
+    #[test]
+    fn a_shim_that_hands_back_to_ours_never_loops() {
+        let (root, paths) = profile("launchers-node-shim");
+        plant_node(&paths, "26.15.1-20261230-01", false);
+        reconcile_in(BuildKind::Debug, &paths).unwrap();
+        let stubs = bin_dir(&paths.home);
+        let shims = root.path().join("shims");
+        let shim = shims.join("node");
+        executable(
+            &shim,
+            &format!(
+                "#!/bin/sh\nself='{}'\nrest=$PATH:\nwhile [ -n \"$rest\" ]; do\n\
+                 \tdir=${{rest%%:*}}\n\trest=${{rest#*:}}\n\
+                 \t[ \"$dir\" = \"$self\" ] && continue\n\
+                 \t[ -x \"$dir/node\" ] && exec \"$dir/node\" \"$@\"\ndone\nexit 127\n",
+                shims.display()
+            ),
+        );
+        let system = root.path().join("system");
+        executable(
+            &system.join("node"),
+            "#!/bin/sh\nprintf 'ran system node\\n'\n\
+             if [ \"${1-}\" = child ]; then node; printf 'back\\n'; fi\n",
+        );
+        let folder = root.path().join("folder");
+        fs::create_dir(&folder).unwrap();
+        let shim_first = format!(
+            "{}:{}:{}",
+            shims.display(),
+            stubs.display(),
+            system.display()
+        );
+        let ours_first = format!(
+            "{}:{}:{}",
+            stubs.display(),
+            shims.display(),
+            system.display()
+        );
+
+        let out = run_bounded(&shim, &folder, &shim_first, &[]);
+        assert_eq!(stdout(&out), "ran system node\n", "{out:?}");
+        let out = run_bounded(&stubs.join("node"), &folder, &ours_first, &["-v"]);
+        assert!(stdout(&out).starts_with("ran node 26\n"), "{out:?}");
+        let out = run_bounded(&shim, &folder, &shim_first, &["child"]);
+        assert_eq!(
+            stdout(&out),
+            "ran system node\nran system node\nback\n",
+            "{out:?}"
+        );
+        // The machine's npm runs its node in the same process (as
+        // `#!/usr/bin/env node` does): that is another tool, not a loop.
+        executable(&system.join("npm"), "#!/bin/sh\nexec node \"$@\"\n");
+        let plain = format!("{}:{}", stubs.display(), system.display());
+        let out = run_bounded(&stubs.join("npm"), &folder, &plain, &[]);
+        assert_eq!(stdout(&out), "ran system node\n", "{out:?}");
+        // A shim that starts the next `node` as its child (a new pid each
+        // time), after ours, is handed over to eight times, then our newest
+        // major runs.
+        let child_shims = root.path().join("child-shims");
+        executable(
+            &child_shims.join("node"),
+            &format!(
+                "#!/bin/sh\nprintf 'hop\\n' >&2\nself='{}'\nrest=$PATH:\n\
+                 while [ -n \"$rest\" ]; do\n\
+                 \tdir=${{rest%%:*}}\n\trest=${{rest#*:}}\n\
+                 \t[ \"$dir\" = \"$self\" ] && continue\n\
+                 \tif [ -x \"$dir/node\" ]; then \"$dir/node\" \"$@\"; exit $?; fi\n\
+                 done\nexit 127\n",
+                child_shims.display()
+            ),
+        );
+        let ours_then_child = format!(
+            "{}:{}:{}",
+            stubs.display(),
+            child_shims.display(),
+            system.display()
+        );
+        let hops = "hop\n".repeat(8);
+        let out = run_bounded(&stubs.join("node"), &folder, &ours_then_child, &["-v"]);
+        assert!(stdout(&out).starts_with("ran node 26\n"), "{out:?}");
+        assert_eq!(stderr(&out), hops, "{out:?}");
+
+        fs::remove_file(paths.launchers_dir().join("bin").join("node")).unwrap();
+        let out = run_bounded(&shim, &folder, &shim_first, &[]);
+        assert_eq!(stdout(&out), "ran system node\n", "{out:?}");
+        let out = run_bounded(&stubs.join("node"), &folder, &ours_first, &[]);
+        assert_eq!(out.status.code(), Some(127), "{out:?}");
+        assert_eq!(stderr(&out), "node: command not found\n");
+        let out = run_bounded(&stubs.join("node"), &folder, &ours_then_child, &[]);
+        assert_eq!(out.status.code(), Some(127), "{out:?}");
+        assert_eq!(
+            stderr(&out),
+            format!("{hops}node: command not found\n"),
+            "{out:?}"
         );
     }
 

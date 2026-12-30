@@ -97,6 +97,17 @@ ck_deps_save_licenses() {
       [ -n "$path" ] || continue
       ck_run cp "$path" "$dest/${path##*/}"
     done <<<"$files"
+    case "$name" in
+      postgresql)
+        # Only libpq is built from this source (deps/libpq.sh).
+        printf '%s\n' \
+          "lib/ holds libpq, PostgreSQL's client library, built from the" \
+          "postgresql-$version source (src/interfaces/libpq and the parts of" \
+          "src/common and src/port it links), unmodified. Licence: the PostgreSQL" \
+          "Licence in COPYRIGHT; some files in src/common and src/port also carry" \
+          "their own BSD-style notices in the source." >"$dest/NOTICE"
+        ;;
+    esac
   done <<<"$CK_PINS"
 }
 

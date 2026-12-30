@@ -1,7 +1,8 @@
 //! Release-version rules on top of the app's own ordering
-//! (`ck_core::version`): which versions the app can order, the guard that
-//! keeps dated builds (`X.Y.Z-YYYYMMDD-NN`) out of the catalog until it
-//! offers an app that reads them, and the next dated version of a runtime.
+//! (`ck_core::version`): which versions the app can order, the guards that
+//! keep dated builds (`X.Y.Z-YYYYMMDD-NN`) and the Node and PostgreSQL
+//! runtimes out of the catalog until it offers an app that reads them, and
+//! the next dated version of a runtime.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -9,7 +10,7 @@ use std::path::{Path, PathBuf};
 use ck_core::catalog::schema::{
     AppVersion, Payload, Runtime, RuntimeName, RuntimeVersion, parse_app_version,
 };
-use ck_core::version::{Build, PatchVersion};
+use ck_core::version::{self as core_version, Build, PatchVersion};
 use time::Date;
 
 use crate::{Error, Result, lock};
@@ -17,13 +18,35 @@ use crate::{Error, Result, lock};
 /// The first app version that reads dated builds.
 pub const DATED_APP_FLOOR: AppVersion = (1, 0, 0);
 
+/// The first app version that runs Node and PostgreSQL. An older app would
+/// list them as rows that install files nothing runs.
+pub const NEW_RUNTIMES_APP_FLOOR: AppVersion = (1, 0, 3);
+
+/// The runtimes [`NEW_RUNTIMES_APP_FLOOR`] holds back.
+const NEW_RUNTIMES: [&str; 2] = ["node", "postgresql"];
+
 /// More builds than this on one day need another day.
 const MAX_BUILDS_PER_DAY: u8 = 99;
 
-/// Whether `version` is a dated build, `X.Y.Z-YYYYMMDD-NN`.
-pub fn is_dated(version: &RuntimeVersion) -> bool {
-    PatchVersion::parse(version.as_str())
-        .is_some_and(|parsed| matches!(parsed.build(), Build::Dated { .. }))
+/// Whether `version` of `name` is a dated build, `X.Y.Z-YYYYMMDD-NN`
+/// (`X.Y-YYYYMMDD-NN` for PostgreSQL).
+pub fn is_dated(name: &RuntimeName, version: &RuntimeVersion) -> bool {
+    parse(name, version).is_some_and(|parsed| matches!(parsed.build(), Build::Dated { .. }))
+}
+
+/// `version` read by the rules of the runtime `name`.
+fn parse(name: &RuntimeName, version: &RuntimeVersion) -> Option<PatchVersion> {
+    PatchVersion::parse_runtime(name.as_str(), version.as_str())
+}
+
+/// "2 dotted numbers" for PostgreSQL, "3 or 4 dotted numbers" for the rest.
+fn numbers_text(name: &RuntimeName) -> String {
+    let count = core_version::numbers_of(name.as_str());
+    if count.start() == count.end() {
+        format!("{} dotted numbers", count.start())
+    } else {
+        format!("{} or {} dotted numbers", count.start(), count.end())
+    }
 }
 
 /// Refuses a runtime the app cannot order: an app would never offer it as
@@ -43,12 +66,13 @@ pub fn check_version_orderable(name: &RuntimeName, version: &RuntimeVersion) -> 
 /// Every release of ours carries a build part; a bare upstream version is
 /// the official archive, never a catalog entry.
 fn orderable(name: &RuntimeName, version: &RuntimeVersion) -> Result<PatchVersion> {
-    PatchVersion::parse(version.as_str())
+    parse(name, version)
         .filter(|parsed| parsed.build() != Build::None)
         .ok_or_else(|| {
             Error::Invalid(format!(
-                "{name} {version} is not a version the app can order (three or four dotted \
-                 numbers, then -ck<N> or -YYYYMMDD-NN), so no app would ever offer it"
+                "{name} {version} is not a version the app can order ({}, then -ck<N> or \
+                 -YYYYMMDD-NN), so no app would ever offer it",
+                numbers_text(name)
             ))
         })
 }
@@ -58,9 +82,7 @@ fn orderable(name: &RuntimeName, version: &RuntimeVersion) -> Result<PatchVersio
 /// that day. One day of slack covers a build made before midnight UTC
 /// elsewhere. A `-ckN` build passes.
 pub fn check_not_future(name: &RuntimeName, version: &RuntimeVersion, today: Date) -> Result<()> {
-    let Some(Build::Dated { date, .. }) =
-        PatchVersion::parse(version.as_str()).map(|parsed| parsed.build())
-    else {
+    let Some(Build::Dated { date, .. }) = parse(name, version).map(|parsed| parsed.build()) else {
         return Ok(());
     };
     let Some(tomorrow) = today.next_day() else {
@@ -115,20 +137,44 @@ pub fn check_dated_guard(new: &Payload, previous: Option<&Payload>) -> Result<()
     let Some(dated) = first_dated(new) else {
         return Ok(());
     };
-    if previous.is_some_and(|previous| first_dated(previous).is_some()) || offers_floor(new) {
+    if previous.is_some_and(|previous| first_dated(previous).is_some())
+        || offers(new, DATED_APP_FLOOR)
+    {
         return Ok(());
     }
-    let has = new
-        .app
-        .as_ref()
-        .map_or_else(|| "no app entry".to_owned(), |app| app.version.clone());
     Err(Error::Invalid(format!(
         "{} {} would be the first dated build in the catalog, and apps older than {floor} \
          cannot read one: the catalog must offer the app update first, an app entry of \
          {floor} or newer (this payload has {has})",
         dated.name,
         dated.version,
-        floor = floor_text()
+        floor = floor_text(DATED_APP_FLOOR),
+        has = app_text(new)
+    )))
+}
+
+/// Passes when `new` lists no Node or PostgreSQL runtime, or `previous`
+/// lists one already, or `new` offers an app at [`NEW_RUNTIMES_APP_FLOOR`]
+/// or newer: the app that runs them must be on offer before the first one,
+/// and a later catalog may still drop the app entry (`withdraw app`).
+pub fn check_new_runtimes_guard(new: &Payload, previous: Option<&Payload>) -> Result<()> {
+    let Some(first) = first_new_runtime(new) else {
+        return Ok(());
+    };
+    if previous.is_some_and(|previous| first_new_runtime(previous).is_some())
+        || offers(new, NEW_RUNTIMES_APP_FLOOR)
+    {
+        return Ok(());
+    }
+    Err(Error::Invalid(format!(
+        "{} {} would be the first Node or PostgreSQL runtime in the catalog, and apps older \
+         than {floor} cannot run it: the catalog must offer the app update first, an app entry \
+         of {floor} or newer (this payload has {has}); release the app first (./release.sh \
+         desktop --release <x.y.z>)",
+        first.name,
+        first.version,
+        floor = floor_text(NEW_RUNTIMES_APP_FLOOR),
+        has = app_text(new)
     )))
 }
 
@@ -140,30 +186,33 @@ pub fn check_dated_ready(
     version: &RuntimeVersion,
     catalog: &Payload,
 ) -> Result<()> {
-    if !is_dated(version) || first_dated(catalog).is_some() || offers_floor(catalog) {
+    if !is_dated(name, version)
+        || first_dated(catalog).is_some()
+        || offers(catalog, DATED_APP_FLOOR)
+    {
         return Ok(());
     }
     Err(Error::Invalid(format!(
         "{name} {version} is a dated build, and the catalog does not offer app {floor} or newer \
          yet: release the app first (./release.sh desktop --release <x.y.z>)",
-        floor = floor_text()
+        floor = floor_text(DATED_APP_FLOOR)
     )))
 }
 
 /// `version` must parse and be newer than every catalog version of its
-/// line: the PHP minor line for `php`, the whole runtime for any other
-/// name. A version that is not newer is never offered as an update.
+/// line: the PHP minor line for `php`, the major for `node` and
+/// `postgresql` ([`core_version::line_of`]), the whole runtime for any
+/// other name. A version that is not newer is never offered as an update.
 pub fn check_newer(name: &RuntimeName, version: &RuntimeVersion, catalog: &Payload) -> Result<()> {
     let parsed = orderable(name, version)?;
-    let is_php = name.as_str() == "php";
+    let per_line = name.as_str() == "php" || core_version::major_lined(name.as_str());
+    let line = core_version::line_of(name.as_str(), &parsed);
     let newest = catalog
         .runtimes
         .iter()
         .filter(|runtime| runtime.name == *name)
-        .filter_map(|runtime| {
-            PatchVersion::parse(runtime.version.as_str()).map(|other| (other, &runtime.version))
-        })
-        .filter(|(other, _)| !is_php || other.major_minor() == parsed.major_minor())
+        .filter_map(|runtime| parse(name, &runtime.version).map(|other| (other, &runtime.version)))
+        .filter(|(other, _)| !per_line || core_version::line_of(name.as_str(), other) == line)
         .max_by(|(a, _), (b, _)| a.cmp(b));
     let Some((newest, newest_text)) = newest else {
         return Ok(());
@@ -171,11 +220,10 @@ pub fn check_newer(name: &RuntimeName, version: &RuntimeVersion, catalog: &Paylo
     if parsed > newest {
         return Ok(());
     }
-    let (scope, line) = if is_php {
-        let line = parsed.line();
-        (format!("PHP {line}"), format!(" {line}"))
-    } else {
-        (name.to_string(), String::new())
+    let (scope, line) = match (per_line, name.as_str()) {
+        (true, "php") => (format!("PHP {line}"), format!(" {line}")),
+        (true, _) => (format!("{name} {line}"), format!(" {line}")),
+        (false, _) => (name.to_string(), String::new()),
     };
     Err(Error::Invalid(format!(
         "{name} {version} is not newer than {newest_text}, the newest {scope} version in the \
@@ -195,11 +243,12 @@ pub fn next(
     catalog: &Payload,
     today: Date,
 ) -> Result<RuntimeVersion> {
-    let base = PatchVersion::parse(upstream)
+    let base = PatchVersion::parse_runtime(name.as_str(), upstream)
         .filter(|parsed| parsed.build() == Build::None)
         .ok_or_else(|| {
             Error::Invalid(format!(
-                "{name}: {upstream:?} is not an upstream version (three or four dotted numbers)"
+                "{name}: {upstream:?} is not an upstream version ({})",
+                numbers_text(name)
             ))
         })?;
     let date = date_number(today)?;
@@ -209,7 +258,7 @@ pub fn next(
         .filter(|runtime| runtime.name == *name)
         .map(|runtime| &runtime.version)
         .chain(current)
-        .filter_map(|version| PatchVersion::parse(version.as_str()))
+        .filter_map(|version| parse(name, version))
         .filter(|parsed| parsed.same_upstream(&base))
         .filter_map(|parsed| match parsed.build() {
             Build::Dated { date: day, number } if day == date => Some(number),
@@ -223,7 +272,7 @@ pub fn next(
         )));
     }
     let version = RuntimeVersion::new(format!("{upstream}-{date:08}-{:02}", highest + 1))?;
-    if !is_dated(&version) {
+    if !is_dated(name, &version) {
         return Err(Error::Invalid(format!(
             "{name} {version} does not read back as a dated build"
         )));
@@ -238,20 +287,97 @@ pub fn default_catalog_path() -> PathBuf {
     lock::default_lock_path().with_file_name("payload-v1.json")
 }
 
-/// `build/<name>/version` in this repository: the whole release version of
-/// a runtime other than PHP.
-pub fn version_file(name: &RuntimeName) -> PathBuf {
+/// Whether `version next <name>` takes a line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineRule {
+    /// PHP's minor line, or a Node major: each releases on its own.
+    Required,
+    /// PostgreSQL's one major, checked against its version file.
+    Optional,
+    Refused,
+}
+
+pub fn line_rule(name: &RuntimeName) -> LineRule {
+    match name.as_str() {
+        "php" | "node" => LineRule::Required,
+        "postgresql" => LineRule::Optional,
+        _ => LineRule::Refused,
+    }
+}
+
+/// `build/` in this repository.
+fn build_dir() -> PathBuf {
     // The lock sits in `catalog/`; `build/` is its sibling.
-    lock::default_lock_path()
-        .with_file_name("..")
-        .join("build")
-        .join(name.as_str())
-        .join("version")
+    lock::default_lock_path().with_file_name("..").join("build")
+}
+
+/// The file under `build` that holds the whole release version a runtime
+/// other than PHP releases now: `node/lines/<major>` for a Node major,
+/// `<name>/version` for the rest.
+fn version_file_in(build: &Path, name: &RuntimeName, line: Option<&str>) -> PathBuf {
+    let dir = build.join(name.as_str());
+    match (name.as_str(), line) {
+        ("node", Some(major)) => dir.join("lines").join(major),
+        _ => dir.join("version"),
+    }
+}
+
+/// The upstream part and the whole release version a runtime other than
+/// PHP releases now, from this repository's version file.
+pub fn release_version(name: &RuntimeName, line: Option<&str>) -> Result<(String, RuntimeVersion)> {
+    release_version_in(&build_dir(), name, line)
+}
+
+/// [`release_version`] under `build`. A line must be a plain major, since
+/// it becomes a path, and the file's version must be of that major.
+fn release_version_in(
+    build: &Path,
+    name: &RuntimeName,
+    line: Option<&str>,
+) -> Result<(String, RuntimeVersion)> {
+    match (line_rule(name), line) {
+        (LineRule::Required, None) => {
+            return Err(Error::Invalid(format!(
+                "`version next {name}` needs its line"
+            )));
+        }
+        (LineRule::Refused, Some(line)) => {
+            return Err(Error::Invalid(format!(
+                "`version next {name}` takes no line ({line:?})"
+            )));
+        }
+        _ => {}
+    }
+    if let Some(line) = line
+        && !is_major(line)
+    {
+        return Err(Error::Invalid(format!(
+            "{name}: {line:?} is not a major version, such as 22"
+        )));
+    }
+    let path = version_file_in(build, name, line);
+    let (upstream, version) = read_version_file(&path)?;
+    if let Some(line) = line
+        && upstream.split('.').next() != Some(line)
+    {
+        return Err(Error::Invalid(format!(
+            "{}: {name} {version} is not of major {line}",
+            path.display()
+        )));
+    }
+    Ok((upstream, version))
+}
+
+/// One to four digits without a leading zero.
+fn is_major(text: &str) -> bool {
+    (1..=4).contains(&text.len())
+        && text.bytes().all(|byte| byte.is_ascii_digit())
+        && !text.starts_with('0')
 }
 
 /// Reads a version file: one release version and a line feed. Returns the
 /// upstream part (before the first `-`) and the whole version.
-pub fn read_version_file(path: &Path) -> Result<(String, RuntimeVersion)> {
+fn read_version_file(path: &Path) -> Result<(String, RuntimeVersion)> {
     let text = fs::read_to_string(path).map_err(|e| Error::io("read", path, e))?;
     let line = text.strip_suffix('\n').unwrap_or(&text);
     let version = RuntimeVersion::new(line)
@@ -273,19 +399,35 @@ fn first_dated(payload: &Payload) -> Option<&Runtime> {
     payload
         .runtimes
         .iter()
-        .find(|runtime| is_dated(&runtime.version))
+        .find(|runtime| is_dated(&runtime.name, &runtime.version))
 }
 
-fn offers_floor(payload: &Payload) -> bool {
+fn first_new_runtime(payload: &Payload) -> Option<&Runtime> {
+    payload
+        .runtimes
+        .iter()
+        .find(|runtime| NEW_RUNTIMES.contains(&runtime.name.as_str()))
+}
+
+/// Whether `payload` offers an app at `floor` or newer.
+fn offers(payload: &Payload, floor: AppVersion) -> bool {
     payload
         .app
         .as_ref()
         .and_then(|app| parse_app_version(&app.version))
-        .is_some_and(|version| version >= DATED_APP_FLOOR)
+        .is_some_and(|version| version >= floor)
 }
 
-fn floor_text() -> String {
-    let (major, minor, patch) = DATED_APP_FLOOR;
+/// The payload's app entry for a refusal: its version, or "no app entry".
+fn app_text(payload: &Payload) -> String {
+    payload
+        .app
+        .as_ref()
+        .map_or_else(|| "no app entry".to_owned(), |app| app.version.clone())
+}
+
+fn floor_text(floor: AppVersion) -> String {
+    let (major, minor, patch) = floor;
     format!("{major}.{minor}.{patch}")
 }
 
@@ -295,6 +437,7 @@ mod tests {
     use time::Month;
 
     use super::*;
+    use crate::test_support::TempDir;
 
     fn name(text: &str) -> RuntimeName {
         RuntimeName::new(text).unwrap()
@@ -353,12 +496,15 @@ mod tests {
             }
             let fields: Vec<&str> = line.split('\t').collect();
             let [verdict, count, text] = fields[..] else {
-                panic!("{line:?} is not <ok|bad><TAB><3|4><TAB><version>");
+                panic!("{line:?} is not <ok|bad><TAB><2|3|4><TAB><version>");
             };
             let count: usize = count.parse().unwrap();
+            // Two numbers is PostgreSQL's shape; three or four every other
+            // runtime's.
+            let runtime = if count == 2 { "postgresql" } else { "nginx" };
             // "ok": a release version of ours, with `count` dotted numbers
             // and a build part.
-            let ours = PatchVersion::parse(text).is_some_and(|parsed| {
+            let ours = PatchVersion::parse_runtime(runtime, text).is_some_and(|parsed| {
                 parsed.build() != Build::None && parsed.upstream().split('.').count() == count
             });
             match verdict {
@@ -451,6 +597,14 @@ mod tests {
                 catalog(&[("mysql", "8.4.13.1-ck1")], None),
                 "8.4.13.1-20261227-01",
             ),
+            (
+                "two numbers",
+                &name("postgresql"),
+                "18.7",
+                None,
+                catalog(&[("postgresql", "18.7-20261227-01")], None),
+                "18.7-20261227-02",
+            ),
         ];
         for (case, runtime, upstream, current, payload, expected) in cases {
             let next = next(runtime, upstream, current.as_ref(), &payload, today)
@@ -487,6 +641,11 @@ mod tests {
                 upstream,
             );
         }
+        refused(
+            next(&name("postgresql"), "18.7.1", None, &empty, today),
+            "is not an upstream version (2 dotted numbers)",
+            "three numbers for PostgreSQL",
+        );
     }
 
     #[test]
@@ -497,6 +656,8 @@ mod tests {
                 ("php", "8.5.13-ck3"),
                 ("nginx", "1.30.8-ck1"),
                 ("nginx", "1.30.8-ck2"),
+                ("node", "26.15.1-20261230-01"),
+                ("postgresql", "18.7-20261230-01"),
             ],
             None,
         );
@@ -509,6 +670,11 @@ mod tests {
             ("nginx", "1.30.8-20261227-01"),
             ("nginx", "1.31.0-ck1"),
             ("valkey", "9.2.2-ck1"),
+            // Node and PostgreSQL compare within their major.
+            ("node", "16.20.2-20261230-01"),
+            ("node", "26.15.1-20261230-02"),
+            ("postgresql", "17.12-20261230-01"),
+            ("postgresql", "18.8-20261230-01"),
         ] {
             check_newer(&name(runtime), &version(text), &payload)
                 .unwrap_or_else(|error| panic!("{runtime} {text}: {error}"));
@@ -535,6 +701,23 @@ mod tests {
                 "nginx 1.30.8 is not a version the app can order",
             ),
             ("php", "8.5.13-x1", "is not a version the app can order"),
+            (
+                "node",
+                "26.15.0-20261230-01",
+                "node 26.15.0-20261230-01 is not newer than 26.15.1-20261230-01, the newest \
+                 node 26 version in the catalog, so no app would offer it; ck-release version \
+                 next node 26 prints the next one",
+            ),
+            (
+                "postgresql",
+                "18.7-20261229-01",
+                "the newest postgresql 18 version",
+            ),
+            (
+                "postgresql",
+                "18.7.1-20261230-01",
+                "is not a version the app can order (2 dotted numbers",
+            ),
         ];
         for (runtime, text, reason) in cases {
             refused(
@@ -629,6 +812,113 @@ mod tests {
             check_orderable(&catalog(&[("php", "8.5.13-ck3"), ("php", "8.5.13")], None)),
             "php 8.5.13 is not a version the app can order",
             "no build part",
+        );
+    }
+
+    #[test]
+    fn node_and_postgresql_wait_for_app_1_0_3() {
+        let node = [("node", "22.24.0-20261230-01")];
+        let postgresql = [("postgresql", "18.7-20261230-01")];
+        let passes = [
+            (
+                "no Node or PostgreSQL",
+                catalog(&[("php", "8.5.13-ck3")], None),
+                None,
+            ),
+            ("app 1.0.3", catalog(&node, Some("1.0.3")), None),
+            ("a newer app", catalog(&postgresql, Some("1.1.0")), None),
+            (
+                "the previous catalog lists one",
+                catalog(&node, None),
+                Some(catalog(&postgresql, Some("1.0.3"))),
+            ),
+        ];
+        for (case, new, previous) in passes {
+            check_new_runtimes_guard(&new, previous.as_ref())
+                .unwrap_or_else(|error| panic!("{case}: {error}"));
+        }
+        refused(
+            check_new_runtimes_guard(&catalog(&node, Some("1.0.2")), None),
+            "node 22.24.0-20261230-01 would be the first Node or PostgreSQL runtime in the \
+             catalog, and apps older than 1.0.3 cannot run it: the catalog must offer the app \
+             update first, an app entry of 1.0.3 or newer (this payload has 1.0.2); release the \
+             app first (./release.sh desktop --release <x.y.z>)",
+            "app 1.0.2",
+        );
+        refused(
+            check_new_runtimes_guard(
+                &catalog(&postgresql, None),
+                Some(&catalog(&[("php", "8.5.13-ck3")], Some("1.0.2"))),
+            ),
+            "(this payload has no app entry)",
+            "no app",
+        );
+    }
+
+    #[test]
+    fn the_release_version_of_a_node_major_comes_from_its_lines_file() {
+        let temp = TempDir::new();
+        let build = &temp.0;
+        for (path, text) in [
+            ("node/lines/16", "16.20.2-20261230-01\n"),
+            ("node/lines/18", "20.20.2-20261230-01\n"),
+            ("postgresql/version", "18.7-20261230-01\n"),
+            ("valkey/version", "9.2.2-ck1\n"),
+        ] {
+            let path = build.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        let node = name("node");
+        let postgresql = name("postgresql");
+        let valkey = name("valkey");
+        for (runtime, line, upstream, whole) in [
+            (&node, Some("16"), "16.20.2", "16.20.2-20261230-01"),
+            (&postgresql, None, "18.7", "18.7-20261230-01"),
+            (&postgresql, Some("18"), "18.7", "18.7-20261230-01"),
+            (&valkey, None, "9.2.2", "9.2.2-ck1"),
+        ] {
+            let (got_upstream, got) = release_version_in(build, runtime, line)
+                .unwrap_or_else(|error| panic!("{runtime} {line:?}: {error}"));
+            assert_eq!(
+                (got_upstream.as_str(), got.as_str()),
+                (upstream, whole),
+                "{runtime} {line:?}"
+            );
+        }
+        for (case, runtime, line, reason) in [
+            ("node without a major", &node, None, "needs its line"),
+            (
+                "a path as the major",
+                &node,
+                Some("../postgresql"),
+                "is not a major version",
+            ),
+            (
+                "a leading zero",
+                &node,
+                Some("016"),
+                "is not a major version",
+            ),
+            (
+                "a file of another major",
+                &node,
+                Some("18"),
+                "node 20.20.2-20261230-01 is not of major 18",
+            ),
+            (
+                "another PostgreSQL major",
+                &postgresql,
+                Some("17"),
+                "postgresql 18.7-20261230-01 is not of major 17",
+            ),
+            ("a line for valkey", &valkey, Some("9"), "takes no line"),
+        ] {
+            refused(release_version_in(build, runtime, line), reason, case);
+        }
+        assert!(
+            release_version_in(build, &node, Some("20")).is_err(),
+            "a major with no lines file"
         );
     }
 

@@ -1,0 +1,23 @@
+# Fingerprint allow-list for node: see README.md in this folder.
+#
+# Keyring: the keys below, exported from keys/<fingerprint>.asc in
+# https://github.com/nodejs/release-keys at commit
+# aa9c60e03ede6da1e133786ee621a6083b3a5e71 (downloaded 2026-12-30). That
+# commit's keys/ files, gpg/pubring.kbx and keys.list name the same 30 keys.
+# Cross-checked on 2026-12-30 against the "Release keys" section of
+# README.md in https://github.com/nodejs/node at commit
+# 403d5e95e69d66ced130459362f663c0a74cc4e2. They signed SHASUMS256.txt of
+# 16.20.2, 18.20.8, 20.20.2, 22.24.0, 24.24.0 and 26.15.1.
+
+# The active releasers, so future patch releases verify.
+5BE8 A3F6 C8A5 C01D 106C  0AD8 20B1 A390 B168 D356  # Antoine du Hamel (signed 22.24.0, 24.24.0)
+DD79 2F59 73C6 DE52 C432  CBDA C77A BFA0 0DDB F2B7  # Juan José Arboleda
+F97B 429D 4DB0 0B96 43F6  A4C6 45D2 65CD 0412 B8B5  # Marco Ippolito
+890C 08DB 8579 162F EE0D  F9DB 8BEA B4DF CF55 5EF4  # Rafael Gonzaga (signed 16.20.2, 26.15.1)
+C82F A3AE 1CBE DC6B E46B  9360 C43C EC45 C17A B93C  # Richard Lau (signed 18.20.8)
+108F 52B4 8DB5 7BB0 CC43  9B29 97B0 1419 BD92 F80A  # Ruy Adorno
+655F 3B5C 1FB3 FA8D 1A0C  A6BD E4A7 D232 B936 D2FD  # Stewart X Addison
+A363 A499 291C BBC9 40DD  62E4 1F10 027A F002 F8B0  # Ulises Gascón
+
+# A retired key that signed a pinned release.
+CC68 F5A3 106F F448 322E  48ED 27F5 E38D 5B0A 215F  # Marco Ippolito, retired (signed 20.20.2)

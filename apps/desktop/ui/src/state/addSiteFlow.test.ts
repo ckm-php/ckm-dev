@@ -24,6 +24,7 @@ function site(slug: string, root: string): SiteInfo {
     folder_missing: false,
     php_line: '8.4',
     php_installed: true,
+    node: null,
     rewrite: { preset: 'front_controller', rules: '' },
     https: true,
     certificate_expires: null,

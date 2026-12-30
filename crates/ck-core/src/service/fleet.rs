@@ -11,7 +11,7 @@ use crate::ports;
 use crate::service::spec::ServiceId;
 use crate::site::Site;
 
-/// The services to start for `sites`: MySQL, Valkey, Mailpit, the
+/// The services to start for `sites`: MySQL, PostgreSQL, Valkey, Mailpit, the
 /// `php-<line>` service of each site's line, and Nginx, kept only when
 /// `registered` has them (a runtime that is not installed registers no
 /// service). While `phpmyadmin` is installed, the newest registered PHP
@@ -34,7 +34,10 @@ pub fn needed(sites: &[Site], registered: &[ServiceId], phpmyadmin: bool) -> Vec
     registered
         .iter()
         .filter(|id| {
-            matches!(id.as_str(), "mysql" | "valkey" | "mailpit" | "nginx") || lines.contains(*id)
+            matches!(
+                id.as_str(),
+                "mysql" | "postgresql" | "valkey" | "mailpit" | "nginx"
+            ) || lines.contains(*id)
         })
         .cloned()
         .collect()
@@ -83,6 +86,7 @@ mod tests {
             rewrite: crate::site::Rewrite::CleanUrls,
             web_dir: String::new(),
             https: true,
+            node: None,
         }
     }
 
@@ -104,18 +108,32 @@ mod tests {
         assert_eq!(needed(&[], &registered, false), ids(&["mysql", "nginx"]));
         assert!(needed(&sites, &[], true).is_empty());
 
-        // Once installed, Valkey and Mailpit start with the database, whether
-        // or not a site uses them.
+        // Once installed, PostgreSQL, Valkey and Mailpit start with the
+        // database, whether or not a site uses them.
         let registered = ids(&[
-            "mysql", "valkey", "mailpit", "php-8-4", "php-8-5", "nginx", "dummy",
+            "mysql",
+            "postgresql",
+            "valkey",
+            "mailpit",
+            "php-8-4",
+            "php-8-5",
+            "nginx",
+            "dummy",
         ]);
         assert_eq!(
             needed(&sites, &registered, false),
-            ids(&["mysql", "valkey", "mailpit", "php-8-5", "nginx"])
+            ids(&[
+                "mysql",
+                "postgresql",
+                "valkey",
+                "mailpit",
+                "php-8-5",
+                "nginx"
+            ])
         );
         assert_eq!(
             needed(&[], &registered, false),
-            ids(&["mysql", "valkey", "mailpit", "nginx"])
+            ids(&["mysql", "postgresql", "valkey", "mailpit", "nginx"])
         );
     }
 

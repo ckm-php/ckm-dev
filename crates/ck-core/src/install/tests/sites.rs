@@ -81,6 +81,7 @@ async fn nginx_routes_each_site_to_its_own_line_by_host() {
             rewrite: site::Rewrite::FrontController,
             web_dir: String::new(),
             https: true,
+            node: None,
         },
         site::Site {
             slug: "zulu".to_owned(),
@@ -89,6 +90,7 @@ async fn nginx_routes_each_site_to_its_own_line_by_host() {
             rewrite: site::Rewrite::CleanUrls,
             web_dir: String::new(),
             https: true,
+            node: None,
         },
         site::Site {
             slug: "legacy".to_owned(),
@@ -97,6 +99,7 @@ async fn nginx_routes_each_site_to_its_own_line_by_host() {
             rewrite: site::Rewrite::CleanUrls,
             web_dir: String::new(),
             https: true,
+            node: None,
         },
         site::Site {
             slug: "custom".to_owned(),
@@ -107,6 +110,7 @@ async fn nginx_routes_each_site_to_its_own_line_by_host() {
             },
             web_dir: String::new(),
             https: true,
+            node: None,
         },
     ];
     site::save(paths, &sites).unwrap();

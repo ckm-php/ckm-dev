@@ -13,6 +13,8 @@
 
 The package holds exactly `/usr/bin/ck-desktop` (the window, which is also the engine's host and the root helpers), the desktop entry, the icons at 32, 128, 256 and 512, the metainfo, and the notices at `/usr/share/doc/ck-dev/copyright` (every crate of the app, plus Inter and lucide). It ships no CLI: `crates/ck-cli` is a development tool only (D48), and the packages published before it shipped `/usr/bin/ck`, which an upgrade removes. `build/notices/check-deb.sh` checks that contract on every build.
 
+Its `Depends` is pinned in `tauri.conf.json` and asserted by the same script: the app's own libraries, `libnss3-tools`, `libayatana-appindicator3-1` and `libatomic1`, which the Node 26 binary links from the host.
+
 The icon artwork is `apps/desktop/src-tauri/icons/source.svg`. To regenerate the PNGs, run `pnpm -C apps/desktop tauri icon src-tauri/icons/source.svg -o <scratch>` and `... --png 256,512 -o <scratch>`, then copy only `32x32.png`, `128x128.png`, `256x256.png`, `512x512.png`, `icon.icns` and `icon.ico` into `icons/`.
 
 ## The CI install test

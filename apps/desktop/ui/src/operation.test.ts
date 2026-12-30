@@ -1,5 +1,11 @@
 import { describe, expect, test } from 'vitest';
-import { catalogAgeText, compareVersions, formatElapsed, operationLabel } from './operation';
+import {
+  catalogAgeText,
+  compareVersions,
+  formatElapsed,
+  operationLabel,
+  parseVersion,
+} from './operation';
 
 describe('operationLabel', () => {
   test('names the action and its exact target', () => {
@@ -48,6 +54,15 @@ describe('compareVersions', () => {
       '8.5.14-ck1',
       '8.10.0-ck1',
     ];
+    expect([...ascending].reverse().sort(compareVersions)).toEqual(ascending);
+  });
+
+  test("reads PostgreSQL's two-number versions like the others", () => {
+    expect(parseVersion('18.7-20261230-01')).toEqual({
+      upstream: '18.7',
+      build: { kind: 'dated', date: '20261230', number: 1 },
+    });
+    const ascending = ['17.12-20261230-01', '18.7-20261230-01', '18.7-20261230-02', '18.10-ck1'];
     expect([...ascending].reverse().sort(compareVersions)).toEqual(ascending);
   });
 });

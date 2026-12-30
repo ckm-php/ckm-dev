@@ -8,7 +8,8 @@
 #   identity    Package ck-dev, a clean semver Version, amd64, and a file name
 #               that carries that version,
 #   depends     exactly the pinned runtime set (the tray adds
-#               libayatana-appindicator3-1),
+#               libayatana-appindicator3-1; Node 26 needs libatomic1, which
+#               its runtime archive does not bundle),
 #   binaries    exactly ck-desktop (the app) in usr/bin, executable; the
 #               development CLI is never shipped (D48),
 #   contents    the desktop entry, the icons at 32, 128, 256 and 512, the
@@ -35,7 +36,9 @@ deb=$1
 
 command -v dpkg-deb >/dev/null 2>&1 || fail "dpkg-deb is required"
 
+# libatomic1: Node 26's binary links libatomic.so.1 from the host.
 expected_depends='
+libatomic1
 libayatana-appindicator3-1
 libcairo2
 libdbus-1-3
