@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "sequence": 26,
+  "sequence": 27,
   "expires": 1806364800,
   "runtimes": [
     {
@@ -156,6 +156,22 @@
           "url": "https://github.com/ckm-php/ckm-dev/releases/download/node-22.24.0-20261230-01/node-22.24.0-20261230-01-linux-x86_64.tar.gz",
           "sha256": "ecb55ac2e2d606cd1baeb2c571c3e777a6e30ab91b42dc00e13e0174089fe9f5",
           "size": 57082653,
+          "format": "tar.gz"
+        }
+      ]
+    },
+    {
+      "name": "node",
+      "version": "24.24.0-20261230-01",
+      "license": "MIT",
+      "notes": "Node.js 24.24.0 LTS, supported by the Node.js project until 2028-04-30: the official Linux x64 build from nodejs.org, unchanged. A project picks it with .nvmrc or .node-version (24), or with its site's Node version. Updates stay within 24.x.",
+      "artifacts": [
+        {
+          "os": "linux",
+          "arch": "x86_64",
+          "url": "https://github.com/ckm-php/ckm-dev/releases/download/node-24.24.0-20261230-01/node-24.24.0-20261230-01-linux-x86_64.tar.gz",
+          "sha256": "f54733aff600e990bad6b2011a72586a510f8febcd899f584778f0ae00b5cf93",
+          "size": 58707199,
           "format": "tar.gz"
         }
       ]
