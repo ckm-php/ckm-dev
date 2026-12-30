@@ -2,7 +2,7 @@
 
 Every published release of CK Dev and its runtimes. `release.sh` rewrites this file in each catalog commit; do not edit it.
 
-Catalog sequence 28.
+Catalog sequence 29.
 
 ## CK Dev
 
@@ -85,4 +85,4 @@ Catalog sequence 28.
 
 | Version | Released | Status | Release |
 |---|---|---|---|
-| 18.7-20261230-01 | 2026-12-30 | not in the catalog | [postgresql-18.7-20261230-01](https://github.com/ckm-php/ckm-dev/releases/tag/postgresql-18.7-20261230-01) |
+| 18.7-20261230-01 | 2026-12-30 | in the catalog | [postgresql-18.7-20261230-01](https://github.com/ckm-php/ckm-dev/releases/tag/postgresql-18.7-20261230-01) |

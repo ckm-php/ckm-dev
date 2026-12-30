@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "sequence": 28,
+  "sequence": 29,
   "expires": 1806364800,
   "runtimes": [
     {
@@ -363,6 +363,22 @@
           "url": "https://github.com/ckm-php/ckm-dev/releases/download/phpmyadmin-5.2.3-ck1/phpmyadmin-5.2.3-ck1-linux-x86_64.tar.gz",
           "sha256": "3baa9a59203d686d74fc1b2a71899d8f702bd3cc3931afda55a2923adafa3889",
           "size": 14408055,
+          "format": "tar.gz"
+        }
+      ]
+    },
+    {
+      "name": "postgresql",
+      "version": "18.7-20261230-01",
+      "license": "PostgreSQL AND BSD-3-Clause AND BSD-2-Clause AND ISC AND MIT AND Beerware AND LicenseRef-Public-Domain",
+      "notes": "PostgreSQL 18.7, built by CK Dev's CI from postgresql.org's source, on 127.0.0.1:15432 and a local socket. Superuser postgres, with no password: on this computer any local program can log in, and this version has no password option. The data is kept when you uninstall it and across 18.x updates. psql, pg_dump, pg_dumpall, pg_restore, createdb, dropdb, createuser, dropuser and pg_isready work in the terminal. PHP's pgsql and pdo_pgsql extensions come with the new PHP builds.",
+      "artifacts": [
+        {
+          "os": "linux",
+          "arch": "x86_64",
+          "url": "https://github.com/ckm-php/ckm-dev/releases/download/postgresql-18.7-20261230-01/postgresql-18.7-20261230-01-linux-x86_64.tar.gz",
+          "sha256": "e0495f43a7b9d6b56bd92fc6c6a7ca039077d8590654211fa583850cec3b60eb",
+          "size": 9308987,
           "format": "tar.gz"
         }
       ]
