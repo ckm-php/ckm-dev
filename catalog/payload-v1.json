@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "sequence": 29,
+  "sequence": 30,
   "expires": 1806364800,
   "runtimes": [
     {
@@ -204,6 +204,22 @@
           "url": "https://github.com/ckm-php/ckm-dev/releases/download/php-8.0.30-20261228-01/php-8.0.30-20261228-01-linux-x86_64.tar.gz",
           "sha256": "a3d53455ae94e1b3c0748667cadb161d8aab0732159b0314460303817af65232",
           "size": 29986743,
+          "format": "tar.gz"
+        }
+      ]
+    },
+    {
+      "name": "php",
+      "version": "8.0.30-20261230-01",
+      "license": "PHP-3.01",
+      "notes": "PHP 8.0.30, end of life since 2023: built from php.net's source plus the security fixes Remi Collet backports to 8.0 (php-src-security) and AlmaLinux's fix for CVE-2026-129474. Adds the PostgreSQL extensions pgsql and pdo_pgsql (on by default). For old projects only; move to a supported line when you can.",
+      "artifacts": [
+        {
+          "os": "linux",
+          "arch": "x86_64",
+          "url": "https://github.com/ckm-php/ckm-dev/releases/download/php-8.0.30-20261230-01/php-8.0.30-20261230-01-linux-x86_64.tar.gz",
+          "sha256": "82b8de1f005dcb7baa37c5c05c6cb0aaacadd6f4fe3ebd24b697ad953b3c46cb",
+          "size": 30242188,
           "format": "tar.gz"
         }
       ]
