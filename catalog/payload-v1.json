@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "sequence": 31,
+  "sequence": 32,
   "expires": 1806364800,
   "runtimes": [
     {
@@ -268,6 +268,22 @@
           "url": "https://github.com/ckm-php/ckm-dev/releases/download/php-8.2.37-20261228-01/php-8.2.37-20261228-01-linux-x86_64.tar.gz",
           "sha256": "0c968341263af120fea3e04ab27618dc6c912b39239f3af36fa9fc750e92a0b0",
           "size": 32963355,
+          "format": "tar.gz"
+        }
+      ]
+    },
+    {
+      "name": "php",
+      "version": "8.2.37-20261230-01",
+      "license": "PHP-3.01",
+      "notes": "PHP 8.2.37 from php.net, plus AlmaLinux's fixes for CVE-2026-129474 and CVE-2026-129481, which php.net has not released for 8.2. Adds the PostgreSQL extensions pgsql and pdo_pgsql (on by default).",
+      "artifacts": [
+        {
+          "os": "linux",
+          "arch": "x86_64",
+          "url": "https://github.com/ckm-php/ckm-dev/releases/download/php-8.2.37-20261230-01/php-8.2.37-20261230-01-linux-x86_64.tar.gz",
+          "sha256": "eee53960984408a6a0a03955ed437af9e0f8afb2169f842d4a2dce0d128e5993",
+          "size": 33208303,
           "format": "tar.gz"
         }
       ]
