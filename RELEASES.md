@@ -2,7 +2,7 @@
 
 Every published release of CK Dev and its runtimes. `release.sh` rewrites this file in each catalog commit; do not edit it.
 
-Catalog sequence 27.
+Catalog sequence 28.
 
 ## CK Dev
 
@@ -74,7 +74,7 @@ Catalog sequence 27.
 
 | Version | Released | Status | Release |
 |---|---|---|---|
-| 26.15.1-20261230-01 | 2026-12-30 | not in the catalog | [node-26.15.1-20261230-01](https://github.com/ckm-php/ckm-dev/releases/tag/node-26.15.1-20261230-01) |
+| 26.15.1-20261230-01 | 2026-12-30 | in the catalog | [node-26.15.1-20261230-01](https://github.com/ckm-php/ckm-dev/releases/tag/node-26.15.1-20261230-01) |
 | 24.24.0-20261230-01 | 2026-12-30 | in the catalog | [node-24.24.0-20261230-01](https://github.com/ckm-php/ckm-dev/releases/tag/node-24.24.0-20261230-01) |
 | 22.24.0-20261230-01 | 2026-12-30 | in the catalog | [node-22.24.0-20261230-01](https://github.com/ckm-php/ckm-dev/releases/tag/node-22.24.0-20261230-01) |
 | 20.20.2-20261230-01 | 2026-12-30 | in the catalog | [node-20.20.2-20261230-01](https://github.com/ckm-php/ckm-dev/releases/tag/node-20.20.2-20261230-01) |

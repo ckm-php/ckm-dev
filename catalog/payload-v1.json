@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "sequence": 27,
+  "sequence": 28,
   "expires": 1806364800,
   "runtimes": [
     {
@@ -172,6 +172,22 @@
           "url": "https://github.com/ckm-php/ckm-dev/releases/download/node-24.24.0-20261230-01/node-24.24.0-20261230-01-linux-x86_64.tar.gz",
           "sha256": "f54733aff600e990bad6b2011a72586a510f8febcd899f584778f0ae00b5cf93",
           "size": 58707199,
+          "format": "tar.gz"
+        }
+      ]
+    },
+    {
+      "name": "node",
+      "version": "26.15.1-20261230-01",
+      "license": "MIT",
+      "notes": "Node.js 26.15.1 LTS, supported by the Node.js project until 2029-04-30: the official Linux x64 build from nodejs.org, unchanged. It ships no corepack command. It needs the system's libatomic1 library, which the CK Dev package depends on. A project picks it with .nvmrc or .node-version (26), or with its site's Node version. Updates stay within 26.x.",
+      "artifacts": [
+        {
+          "os": "linux",
+          "arch": "x86_64",
+          "url": "https://github.com/ckm-php/ckm-dev/releases/download/node-26.15.1-20261230-01/node-26.15.1-20261230-01-linux-x86_64.tar.gz",
+          "sha256": "8b610af3aef41f13b1d3ea7c44eb561d6bce337c8c34d337633c9d8b8ae027cf",
+          "size": 64358240,
           "format": "tar.gz"
         }
       ]
