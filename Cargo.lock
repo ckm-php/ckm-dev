@@ -596,7 +596,7 @@ dependencies = [
 
 [[package]]
 name = "ck-certs"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "ck-core",
  "rcgen",
@@ -606,7 +606,7 @@ dependencies = [
 
 [[package]]
 name = "ck-cli"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "ck-certs",
  "ck-core",
@@ -620,7 +620,7 @@ dependencies = [
 
 [[package]]
 name = "ck-core"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "base64 0.23.1",
  "ck-sys",
@@ -641,7 +641,7 @@ dependencies = [
 
 [[package]]
 name = "ck-desktop"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "ck-certs",
  "ck-core",
@@ -657,7 +657,7 @@ dependencies = [
 
 [[package]]
 name = "ck-net"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "base64 0.23.1",
  "ck-certs",
@@ -676,7 +676,7 @@ dependencies = [
 
 [[package]]
 name = "ck-release"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "base64 0.23.1",
  "ck-core",
@@ -697,7 +697,7 @@ dependencies = [
 
 [[package]]
 name = "ck-sys"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "libc",
  "tokio",
