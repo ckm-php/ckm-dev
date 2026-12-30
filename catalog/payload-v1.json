@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "sequence": 24,
+  "sequence": 25,
   "expires": 1806364800,
   "runtimes": [
     {
@@ -124,6 +124,22 @@
           "url": "https://github.com/ckm-php/ckm-dev/releases/download/node-18.20.8-20261230-01/node-18.20.8-20261230-01-linux-x86_64.tar.gz",
           "sha256": "65b8e216f4f8a8351ae7b5e773fb7d8add82990a333ae2b9b7fa9326c557beee",
           "size": 44501321,
+          "format": "tar.gz"
+        }
+      ]
+    },
+    {
+      "name": "node",
+      "version": "20.20.2-20261230-01",
+      "license": "MIT",
+      "notes": "Node.js 20.20.2, the official Linux x64 build from nodejs.org, unchanged. Node.js 20 reached its end of life on 2026-04-30 and gets no security fixes from the Node.js project: for old projects only; move to a supported major when you can. A project picks it with .nvmrc or .node-version (20), or with its site's Node version. Updates stay within 20.x.",
+      "artifacts": [
+        {
+          "os": "linux",
+          "arch": "x86_64",
+          "url": "https://github.com/ckm-php/ckm-dev/releases/download/node-20.20.2-20261230-01/node-20.20.2-20261230-01-linux-x86_64.tar.gz",
+          "sha256": "2efe3811aa41bd98039c35e492c899095ec1b46092a2dbecf5f383a67e751dec",
+          "size": 47323970,
           "format": "tar.gz"
         }
       ]
