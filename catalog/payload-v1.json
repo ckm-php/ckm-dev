@@ -1,7 +1,7 @@
 {
   "schema": 1,
-  "sequence": 21,
-  "expires": 1806278400,
+  "sequence": 22,
+  "expires": 1806364800,
   "runtimes": [
     {
       "name": "composer",
@@ -289,15 +289,15 @@
     }
   ],
   "app": {
-    "version": "1.0.2",
-    "notes": "CK Dev 1.0.2: each site has a URL rewrite tab: Clean URLs (the default), Front controller (Laravel, Symfony, WordPress), None, or your own Nginx rules. A save is checked by Nginx first, then only Nginx restarts. The PHP page lists every version in one list, and a slow download is tried once more.\nNote: once you save a site in 1.0.2, going back to 1.0.1 needs your sites added again.",
+    "version": "1.0.3",
+    "notes": "CK Dev 1.0.3: Node 16, 18, 20, 22, 24 and 26 side by side, with node, npm and npx picking each project's version from .nvmrc, .node-version or the site's Node version. PostgreSQL 18 on the Database page (127.0.0.1:15432, user postgres, no password), with psql and pg_dump in the terminal. PHP gains the pgsql and pdo_pgsql extensions with its next builds.\nNote: once a site has a Node version, going back to 1.0.2 needs your sites added again.",
     "artifacts": [
       {
         "os": "linux",
         "arch": "x86_64",
-        "url": "https://github.com/ckm-php/ckm-dev/releases/download/v1.0.2/ck-dev_1.0.2_amd64.deb",
-        "sha256": "0f3b42d22f9438c589af7a6cf37d3af6d6357654b7234802b310b4c1d99b3557",
-        "size": 8486668,
+        "url": "https://github.com/ckm-php/ckm-dev/releases/download/v1.0.3/ck-dev_1.0.3_amd64.deb",
+        "sha256": "6b7fa49bda25384bed12ed1e87738322ccd558654621f518e7a3b1857a671dc6",
+        "size": 8622830,
         "kind": "deb"
       }
     ]

@@ -166,8 +166,12 @@ check('sodium', function () {
 });
 
 check('pgsql', function () {
-    // pgsql and pdo_pgsql are built from 8.0 on (catalog/php-lines.json).
-    if (PHP_VERSION_ID < 80000) {
+    // pgsql and pdo_pgsql are built from 8.0 on (catalog/php-lines.json),
+    // in builds from 20261230 on. relocate.sh fails a build whose ext/ is not
+    // the line's list, so a missing pgsql.so here is an older published
+    // build, which the published-catalog check still runs.
+    $shared = rtrim((string) ini_get('extension_dir'), '/') . '/pgsql.so';
+    if (PHP_VERSION_ID < 80000 || !is_file($shared)) {
         return true;
     }
     need('pgsql');
