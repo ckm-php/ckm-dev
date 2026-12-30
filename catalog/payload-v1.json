@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "sequence": 33,
+  "sequence": 34,
   "expires": 1806364800,
   "runtimes": [
     {
@@ -332,6 +332,22 @@
           "url": "https://github.com/ckm-php/ckm-dev/releases/download/php-8.4.29-20261228-01/php-8.4.29-20261228-01-linux-x86_64.tar.gz",
           "sha256": "8bbd5265ef348d3c7a59d12c73d52dba7dd026e3a41dde95158b6c4e04676825",
           "size": 35910226,
+          "format": "tar.gz"
+        }
+      ]
+    },
+    {
+      "name": "php",
+      "version": "8.4.29-20261230-01",
+      "license": "PHP-3.01",
+      "notes": "PHP 8.4.29 from php.net, plus AlmaLinux's fix for CVE-2026-129474, which php.net has not released for 8.4. Adds the PostgreSQL extensions pgsql and pdo_pgsql (on by default).",
+      "artifacts": [
+        {
+          "os": "linux",
+          "arch": "x86_64",
+          "url": "https://github.com/ckm-php/ckm-dev/releases/download/php-8.4.29-20261230-01/php-8.4.29-20261230-01-linux-x86_64.tar.gz",
+          "sha256": "1a250fec6d264143149777c4f0f531a66141054284c0ccf946e7dec5ec9e7308",
+          "size": 36183654,
           "format": "tar.gz"
         }
       ]
