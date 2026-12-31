@@ -1,8 +1,24 @@
 {
   "schema": 1,
-  "sequence": 36,
+  "sequence": 37,
   "expires": 1806451200,
   "runtimes": [
+    {
+      "name": "adminer",
+      "version": "6.3.4-20261231-01",
+      "license": "Apache-2.0 OR GPL-2.0-only",
+      "notes": "Adminer 6.3.4, the web admin for CK Dev's PostgreSQL and Redis (Valkey), at http://adminer.localhost:8900/. Open it from the Database page and click Login; with a PostgreSQL password set it asks for that password. It runs on your newest installed PHP, which must be 8.0 or newer. MySQL stays with phpMyAdmin.",
+      "artifacts": [
+        {
+          "os": "linux",
+          "arch": "x86_64",
+          "url": "https://github.com/ckm-php/ckm-dev/releases/download/adminer-6.3.4-20261231-01/adminer-6.3.4-20261231-01-linux-x86_64.tar.gz",
+          "sha256": "4c6a5bdaae1142b9faf709e23818fd4e51559212be7834fc2a4c0af089b5dedf",
+          "size": 482990,
+          "format": "tar.gz"
+        }
+      ]
+    },
     {
       "name": "composer",
       "version": "2.11.4-ck1",

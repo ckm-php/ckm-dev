@@ -2,7 +2,7 @@
 
 Every published release of CK Dev and its runtimes. `release.sh` rewrites this file in each catalog commit; do not edit it.
 
-Catalog sequence 36.
+Catalog sequence 37.
 
 ## CK Dev
 
@@ -76,6 +76,12 @@ Catalog sequence 36.
 | Version | Released | Status | Release |
 |---|---|---|---|
 | 5.2.3-ck1 | 2026-12-26 | in the catalog | [phpmyadmin-5.2.3-ck1](https://github.com/ckm-php/ckm-dev/releases/tag/phpmyadmin-5.2.3-ck1) |
+
+## Adminer
+
+| Version | Released | Status | Release |
+|---|---|---|---|
+| 6.3.4-20261231-01 | 2026-12-31 | in the catalog | [adminer-6.3.4-20261231-01](https://github.com/ckm-php/ckm-dev/releases/tag/adminer-6.3.4-20261231-01) |
 
 ## Node
 
