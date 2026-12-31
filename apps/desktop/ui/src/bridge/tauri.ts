@@ -15,6 +15,7 @@ import type {
   PathsInfo,
   PhpSettingsInfo,
   PortInfo,
+  PostgresqlPasswordStatus,
   RewritePreset,
   RewriteSaved,
   RuntimeChange,
@@ -25,6 +26,8 @@ import type {
   SetupResult,
   SiteDetect,
   SiteInfo,
+  SiteRemoved,
+  StartupSaved,
   StatusInfo,
   SyncInfo,
   TerminalChoices,
@@ -67,8 +70,10 @@ export const tauriBridge: Bridge = {
   siteRewritePresets: () => invoke<RewritePreset[]>('site_rewrite_presets'),
   siteSetRewrite: (slug, preset, rules) =>
     invoke<RewriteSaved>('site_set_rewrite', { slug, preset, rules }),
+  siteSetStartup: (slug, script, port) =>
+    invoke<StartupSaved>('site_set_startup', { slug, script, port }),
   siteDetect: (root) => invoke<SiteDetect>('site_detect', { root }),
-  siteRemove: (slug) => invoke<SyncInfo>('site_remove', { slug }),
+  siteRemove: (slug) => invoke<SiteRemoved>('site_remove', { slug }),
   pickFolder: async () => {
     const picked = await open({
       directory: true,
@@ -101,6 +106,12 @@ export const tauriBridge: Bridge = {
   checkPorts: () => invoke<PortInfo[]>('ports_check'),
   openMailInbox: () => invoke<void>('open_mail_inbox'),
   openPhpMyAdmin: () => invoke<void>('open_phpmyadmin'),
+  openAdminer: (target) => invoke<void>('open_adminer', { target }),
+  postgresqlPasswordStatus: () => invoke<PostgresqlPasswordStatus>('postgresql_password_status'),
+  postgresqlPasswordSet: (password) =>
+    invoke<PostgresqlPasswordStatus>('postgresql_password_set', { password }),
+  postgresqlPasswordClear: () => invoke<PostgresqlPasswordStatus>('postgresql_password_clear'),
+  postgresqlPasswordGenerate: () => invoke<string>('postgresql_password_generate'),
   openDataFolder: () => invoke<void>('data_open_folder'),
   openNotices: () => invoke<void>('notices_open'),
   appUpdate: () => invoke<AppUpdate | null>('app_update_notice'),

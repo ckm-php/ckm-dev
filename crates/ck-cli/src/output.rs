@@ -212,6 +212,9 @@ pub struct SiteBody {
     /// none is set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub node: Option<String>,
+    /// Its start-up command, without the script; absent when it has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub startup: Option<StartupBody>,
     /// The URL rewrite preset's id, `custom` for the user's own rules.
     pub rewrite: &'static str,
     /// Whether the site answers over HTTPS too.
@@ -220,6 +223,15 @@ pub struct SiteBody {
     /// rule it breaks; absent when it is served.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub folder_problem: Option<String>,
+}
+
+/// A site's start-up command as the site commands report it: the service
+/// `ck start`, `stop` and `status` name, and its port when it has one.
+#[derive(Serialize)]
+pub struct StartupBody {
+    pub service: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
 }
 
 /// Body of `ck site list --json`.
@@ -329,6 +341,17 @@ pub fn print_error(error: &Error, json: bool) {
     let _ = writeln!(io::stderr().lock(), "{}: {error}", branding::COMMAND);
 }
 
+/// Prints a warning about a command that otherwise succeeded on stderr, as
+/// `ck: warning: <text>`, so a `--json` document on stdout stays one line.
+pub fn print_warning(text: &str) {
+    // A warning that cannot be written has nowhere else to go.
+    let _ = writeln!(
+        io::stderr().lock(),
+        "{}: warning: {text}",
+        branding::COMMAND
+    );
+}
+
 /// The name `--json` uses for a build kind.
 pub const fn build_name(build: BuildKind) -> &'static str {
     match build {
@@ -380,9 +403,19 @@ pub fn state_text(service: &ServiceStatus) -> String {
 /// `mysql: running (pid 4242, port 13306)` or `php-8-5: stopped (port 19085)`.
 pub fn service_line(service: &ServiceStatus) -> String {
     let state = state_text(service);
+    let port = port_text(service.port);
     match service.pid {
-        Some(pid) => format!("{}: {state} (pid {pid}, port {})", service.id, service.port),
-        None => format!("{}: {state} (port {})", service.id, service.port),
+        Some(pid) => format!("{}: {state} (pid {pid}, {port})", service.id),
+        None => format!("{}: {state} ({port})", service.id),
+    }
+}
+
+/// `port 13306`, or `no port` for a service that declares none (0).
+fn port_text(port: u16) -> String {
+    if port == 0 {
+        "no port".to_owned()
+    } else {
+        format!("port {port}")
     }
 }
 
@@ -451,7 +484,11 @@ pub fn status_table(services: &[ServiceStatus]) -> String {
                 service
                     .pid
                     .map_or_else(|| EMPTY_CELL.to_owned(), |pid| pid.to_string()),
-                service.port.to_string(),
+                if service.port == 0 {
+                    EMPTY_CELL.to_owned()
+                } else {
+                    service.port.to_string()
+                },
                 service
                     .since
                     .clone()
@@ -640,6 +677,18 @@ mod status_tests {
         assert_eq!(
             service_line(&php),
             format!("php-8-5: stopped (port {php_port})")
+        );
+        // A site's start-up command may declare no port at all.
+        let command = service(
+            "site-myapp-0a1b2c3d",
+            ServiceState::Running,
+            Some(7),
+            0,
+            None,
+        );
+        assert_eq!(
+            service_line(&command),
+            "site-myapp-0a1b2c3d: running (pid 7, no port)"
         );
 
         // Every state renders by name; Nginx is the web front door.

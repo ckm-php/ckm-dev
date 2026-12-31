@@ -59,6 +59,12 @@ case "$rd_runtime" in
     rd_version_re=$(ck_release_version_re 3)
     rd_tags_re="^phpmyadmin-$rd_version_re$"
     ;;
+  adminer)
+    rd_title=Adminer
+    rd_signer=repack-publish.yml
+    rd_version_re=$(ck_release_version_re 3)
+    rd_tags_re="^adminer-$rd_version_re$"
+    ;;
   node)
     rd_title=Node.js
     rd_signer=repack-publish.yml

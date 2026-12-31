@@ -68,7 +68,7 @@ usage: refresh-pins.sh <name> <version> [--url <url>]
 names: php openssl icu curl libxml2 sqlite zlib oniguruma libsodium cacert
        pkgconf patchelf nginx mysql libaio valkey mailpit phpmyadmin
        composer phpredis node postgresql libedit2 libedit-dev libbsd0
-       libmd0
+       libmd0 adminer
 --url is required for sqlite and pkgconf, and replaces the known URL for
 any other name except node.
 
@@ -142,6 +142,8 @@ ck_refresh_url() {
     mailpit) echo "$gh/axllent/mailpit/releases/download/v$v/mailpit-linux-amd64.tar.gz" ;;
     phpmyadmin) echo "https://files.phpmyadmin.net/phpMyAdmin/$v/phpMyAdmin-$v-all-languages.tar.xz" ;;
     composer) echo "$gh/composer/composer/releases/download/$v/composer.phar" ;;
+    # The source release: the compiled adminer-<v>.php cannot load its Redis driver.
+    adminer) echo "$gh/vrana/adminer/releases/download/v$v/adminer-$v.zip" ;;
     # GitHub's tag archive, like valkey.
     phpredis) echo "$gh/phpredis/phpredis/archive/refs/tags/$v.tar.gz" ;;
     node) echo "$CK_NODE_DIST/v$v/node-v$v-linux-x64.tar.gz" ;;
@@ -183,6 +185,7 @@ ck_refresh_license() {
     mailpit) echo MIT ;;
     phpmyadmin) echo GPL-2.0-only ;;
     composer) echo MIT ;;
+    adminer) echo 'Apache-2.0 OR GPL-2.0-only' ;;
     phpredis) echo PHP-3.01 ;;
     node) echo MIT ;;
     postgresql) echo PostgreSQL ;;
@@ -1376,7 +1379,7 @@ ck_refresh_main() {
 
   # A signature.
   case "$name" in
-    php | openssl | curl | icu | zlib | phpmyadmin | composer)
+    php | openssl | curl | icu | zlib | phpmyadmin | composer | adminer)
       if [ -f "$CK_KEYS_DIR/$name.unsigned" ]; then
         local reason
         reason=$(ck_unsigned_reason "$CK_KEYS_DIR/$name.unsigned" "$CK_KEYS_DIR/$name.gpg") || exit 1

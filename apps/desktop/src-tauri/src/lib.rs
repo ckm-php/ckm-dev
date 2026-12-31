@@ -32,6 +32,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError};
 use std::time::SystemTime;
 
+use ck_core::adminer;
 use ck_core::autostart::BACKGROUND_ARG;
 use ck_core::branding::DISPLAY_NAME;
 use ck_core::catalog::listing::{self, Listing};
@@ -43,7 +44,7 @@ use ck_core::paths::{BuildKind, Paths, Profile};
 use ck_core::runtime::{self, RuntimeService};
 use ck_core::service::restart::{self, Around, Live, NginxCheck};
 use ck_core::service::{ServiceId, ServiceState, desired, fleet};
-use ck_core::site::Rewrite;
+use ck_core::site::{Rewrite, Startup, startup};
 use ck_core::upgrade::Upgrade;
 use ck_core::version::{self, PatchVersion};
 use ck_core::{Error, ErrorBody, ErrorCode, client, install::InstallOutcome, layout, supervisor};
@@ -248,7 +249,7 @@ async fn read_status(engine: &Engine) -> Result<StatusInfo, ErrorBody> {
 
 /// Start all: starts the engine when it is not running, then every service
 /// the sites need ([`fleet::needed`]: MySQL, Valkey, Mailpit, each site's
-/// PHP line and phpMyAdmin's, Nginx; each only when installed), in the
+/// PHP line and phpMyAdmin's and Adminer's, Nginx; each only when installed), in the
 /// registry's order. A service that fails is reported after the others were
 /// started. Nothing elevates.
 #[tauri::command]
@@ -316,7 +317,10 @@ async fn service_restart(
 /// Starts the engine when needed, then each of `listed` it registers, or
 /// what the sites need when `listed` is `None`, in the registry's order.
 /// A service already running is left alone. A failed start is recorded and
-/// the rest still start; the failures come back as one `start_failed`.
+/// the rest still start; the failures come back as one `start_failed`,
+/// except a site's start-up command's: the user's own program, whose
+/// failure shows on its site, never as the engine's (the launch's boot,
+/// Start all).
 async fn start_services(paths: &Paths, listed: Option<Vec<ServiceId>>) -> Result<(), Error> {
     let mut connection = client::ensure(paths).await?;
     let services = connection.status().await?.services;
@@ -329,7 +333,7 @@ async fn start_services(paths: &Paths, listed: Option<Vec<ServiceId>>) -> Result
         None => fleet::needed(
             &ck_core::site::load(paths)?,
             &registered,
-            fleet::phpmyadmin_installed(paths)?,
+            fleet::installed_tools(paths)?,
         ),
     };
     let mut failed = Vec::new();
@@ -343,6 +347,7 @@ async fn start_services(paths: &Paths, listed: Option<Vec<ServiceId>>) -> Result
         match connection.start(id.as_str()).await {
             Ok(_) => {}
             // The engine answered: the next start can still go ahead.
+            Err(Error::Remote { .. }) if startup::is_service(&id) => {}
             Err(error @ Error::Remote { .. }) => failed.push((id, error)),
             // The connection is gone; the rest would fail the same way.
             Err(error) => {
@@ -526,8 +531,9 @@ fn runtime_installed() -> Result<Vec<InstalledInfo>, ErrorBody> {
 
 /// Installs a version from the signed catalog (`ck install`): the compiled
 /// trust and catalog URL only, exactly like the CLI. With no version, Nginx,
-/// MySQL, PostgreSQL, Valkey, Mailpit, phpMyAdmin and Composer get the newest
-/// the catalog offers; PHP and Node need one. A second version of a service, or a
+/// MySQL, PostgreSQL, Valkey, Mailpit, phpMyAdmin, Adminer and Composer get
+/// the newest the catalog offers; PHP and Node need one. Adminer is refused
+/// while no PHP 8.0 or newer is installed (`runtime::check_install`). A second version of a service, or a
 /// second patch of a PHP line or a Node major, is refused ("update it
 /// instead"). An install that fills an empty slot stops the engine, installs
 /// and puts the engine back; anything else (Composer and Node included)
@@ -555,6 +561,8 @@ async fn runtime_install(
                 Ok((version.to_string(), outcome))
             }
         };
+        // Before the engine stops: a refused install leaves it running.
+        runtime::check_install(&paths, &task_name)?;
         let stop = runtime::install_changes_slot(&paths, &task_name, version.as_deref())?;
         let outcome = maintain(&paths, stop, work).await?;
         settle(outcome, |(version, _)| {
@@ -609,7 +617,7 @@ async fn runtime_update(
         if !runtime::has_version_slots(&task_name) {
             return Err(Error::Internal(
                 "updates are available only for PHP, Node, Nginx, MySQL, PostgreSQL, Valkey, \
-                 Mailpit, phpMyAdmin and Composer on Linux and macOS"
+                 Mailpit, phpMyAdmin, Adminer and Composer on Linux and macOS"
                     .to_owned(),
             ));
         }
@@ -914,7 +922,11 @@ async fn apply_restart(engine: tauri::State<'_, Engine>) -> Result<ApplyInfo, Er
     let report = ck_core::service::apply(&mut session)
         .await
         .map_err(|error| body(&error))?;
-    Ok(ApplyInfo {
+    Ok(apply_info(report))
+}
+
+fn apply_info(report: ck_core::service::RestartReport) -> ApplyInfo {
+    ApplyInfo {
         supervisor_was_running: report.supervisor_was_running,
         restarted: report.restarted,
         failed: report
@@ -926,7 +938,7 @@ async fn apply_restart(engine: tauri::State<'_, Engine>) -> Result<ApplyInfo, Er
             })
             .collect(),
         services: report.services,
-    })
+    }
 }
 
 /// One site as the window shows it (`ck site list`'s shape).
@@ -957,6 +969,20 @@ struct SiteInfo {
     /// The site certificate's expiry as Unix seconds; `None` with HTTPS
     /// off, and before the first engine start issues one.
     certificate_expires: Option<u64>,
+    /// The site's start-up command, when it has one.
+    startup: Option<StartupInfo>,
+}
+
+/// A site's start-up command as the window shows it. Its state and log are
+/// the engine's service `service` (`status`, `logs_tail("service:<id>")`),
+/// started, stopped and restarted by `service_start`, `service_stop` and
+/// `service_restart`.
+#[derive(Serialize)]
+struct StartupInfo {
+    script: String,
+    port: Option<u16>,
+    /// The service id: `site-<slug, 18 characters at most>-<8 hex>`.
+    service: String,
 }
 
 /// A site's URL rewrite: the preset's id and the rules its server block gets.
@@ -987,6 +1013,13 @@ fn site_info(paths: &Paths, site: &ck_core::site::Site) -> SiteInfo {
         },
         https: site.https,
         certificate_expires,
+        startup: site.startup.as_ref().and_then(|command| {
+            Some(StartupInfo {
+                script: command.script.clone(),
+                port: command.port,
+                service: startup::service_id(&site.slug).ok()?.to_string(),
+            })
+        }),
     }
 }
 
@@ -1078,6 +1111,7 @@ fn site_add(
             web_dir: web_dir.unwrap_or_default(),
             https: https.unwrap_or(true),
             node: None,
+            startup: None,
         },
     )
     .map_err(|error| body(&error))?;
@@ -1127,6 +1161,7 @@ fn site_scaffold(
             web_dir: web_dir.unwrap_or_default(),
             https: https.unwrap_or(true),
             node: None,
+            startup: None,
         },
     )
     .map_err(|error| body(&error))?;
@@ -1170,7 +1205,11 @@ fn phpmyadmin_url() -> String {
 /// order: MySQL, the newest PHP line (the one Nginx passes phpMyAdmin to,
 /// as `fleet::needed` names it) and Nginx.
 fn phpmyadmin_services(registered: &[ServiceId]) -> Vec<ServiceId> {
-    fleet::needed(&[], registered, true)
+    let tools = fleet::InstalledTools {
+        phpmyadmin: true,
+        adminer: false,
+    };
+    fleet::needed(&[], registered, tools)
         .into_iter()
         .filter(|id| matches!(id.as_str(), "mysql" | "nginx") || id.as_str().starts_with("php-"))
         .collect()
@@ -1213,7 +1252,7 @@ async fn open_phpmyadmin(
 /// starts when phpMyAdmin or one of the services it needs is not installed
 /// (the engine itself may have started, to list what it registers).
 async fn start_phpmyadmin(paths: &Paths) -> Result<(), Error> {
-    if !fleet::phpmyadmin_installed(paths)? {
+    if !fleet::installed_tools(paths)?.phpmyadmin {
         return Err(Error::Internal(
             "phpMyAdmin is not installed; install it first".to_owned(),
         ));
@@ -1232,6 +1271,58 @@ async fn start_phpmyadmin(paths: &Paths) -> Result<(), Error> {
         return Err(Error::Internal(format!(
             "phpMyAdmin needs {} installed",
             missing.join(", ")
+        )));
+    }
+    start_services(paths, Some(wanted)).await
+}
+
+/// Open Adminer on `target` (`postgresql` or `redis`): checks what Adminer
+/// needs before anything starts (`adminer::open_plan`: Adminer, the
+/// target's database, a PHP 8.0 or newer line, Nginx, and for PostgreSQL a
+/// line that loads `pgsql`), starts the engine when needed and whichever of
+/// those three services is stopped, then opens Adminer's fixed page for the
+/// target. The window names only the target, never an address. Nothing
+/// elevates.
+#[tauri::command]
+async fn open_adminer(
+    app: tauri::AppHandle,
+    engine: tauri::State<'_, Engine>,
+    target: String,
+) -> Result<(), ErrorBody> {
+    let target: adminer::Target = target.parse().map_err(|e| body(&e))?;
+    let _gate = engine.gate.lock().await;
+    let paths = current_paths()?;
+    let plan_paths = paths.clone();
+    let plan = run_blocking(move || adminer::open_plan(&plan_paths, target)).await?;
+    start_listed(&paths, plan.services, "Adminer")
+        .await
+        .map_err(|e| body(&e))?;
+    app.opener()
+        .open_url(&plan.url, None::<&str>)
+        .map_err(|error| {
+            body(&Error::Internal(format!(
+                "cannot open {}: {error}",
+                plan.url
+            )))
+        })
+}
+
+/// Starts the engine when needed, then `wanted` in the registry's order;
+/// refused before any service starts when the engine registers one of them
+/// not, naming `what` needs it.
+async fn start_listed(paths: &Paths, wanted: Vec<ServiceId>, what: &str) -> Result<(), Error> {
+    let registered: Vec<ServiceId> = client::ensure(paths)
+        .await?
+        .status()
+        .await?
+        .services
+        .into_iter()
+        .map(|status| status.id)
+        .collect();
+    if let Some(missing) = wanted.iter().find(|id| !registered.contains(id)) {
+        return Err(Error::Internal(format!(
+            "{what} needs {missing}, which the engine does not run; \
+             Apply changes & restart, then try again"
         )));
     }
     start_services(paths, Some(wanted)).await
@@ -1374,16 +1465,16 @@ struct RewriteSaved {
     applied: bool,
 }
 
-/// A rewrite save's error: [`ErrorBody`]'s fields, and whether it was refused
-/// before anything was written.
+/// A save's error (a rewrite, a start-up command): [`ErrorBody`]'s fields,
+/// and whether it was refused before anything was written.
 #[derive(Debug, Serialize)]
-struct RewriteFailure {
+struct SaveFailure {
     code: ErrorCode,
     message: String,
     unchanged: bool,
 }
 
-impl RewriteFailure {
+impl SaveFailure {
     fn new(body: ErrorBody, unchanged: bool) -> Self {
         Self {
             code: body.code,
@@ -1403,9 +1494,9 @@ async fn site_set_rewrite(
     slug: String,
     preset: String,
     rules: Option<String>,
-) -> Result<RewriteSaved, RewriteFailure> {
+) -> Result<RewriteSaved, SaveFailure> {
     let _gate = engine.gate.lock().await;
-    let refused = |body| RewriteFailure::new(body, true);
+    let refused = |body| SaveFailure::new(body, true);
     let paths = current_paths().map_err(refused)?;
     let rewrite = Rewrite::from_preset(&preset, rules).map_err(|error| refused(body(&error)))?;
     run_engine(move || async move {
@@ -1417,10 +1508,84 @@ async fn site_set_rewrite(
                 site: site_info(&paths, &saved.site),
                 applied: saved.applied,
             })
-            .map_err(|failed| RewriteFailure::new(body(&failed.error), failed.unchanged)))
+            .map_err(|failed| SaveFailure::new(body(&failed.error), failed.unchanged)))
     })
     .await
-    .map_err(|body| RewriteFailure::new(body, false))?
+    .map_err(|body| SaveFailure::new(body, false))?
+}
+
+/// What saving a start-up command did: the site, the engine restart that
+/// serves it (Apply's report, in which the command never counts as a
+/// failure), and, for a command that is set, its state after the explicit
+/// start, with the reason when that start failed (the command stays saved).
+#[derive(Serialize)]
+struct StartupSaved {
+    site: SiteInfo,
+    apply: ApplyInfo,
+    service: Option<ServiceStatus>,
+    start_error: Option<ErrorBody>,
+}
+
+/// Sets a site's start-up command (`script`, and the `port` it listens on,
+/// if any), or clears it with no `script` (`ck site startup`). The store is
+/// checked and written first, so a refusal stops nothing (`unchanged`);
+/// then the engine restarts, as Apply does, and a command that is set is
+/// started. Linux and macOS; Windows refuses.
+#[tauri::command]
+async fn site_set_startup(
+    engine: tauri::State<'_, Engine>,
+    slug: String,
+    script: Option<String>,
+    port: Option<u16>,
+) -> Result<StartupSaved, SaveFailure> {
+    let _gate = engine.gate.lock().await;
+    let refused = |body| SaveFailure::new(body, true);
+    let paths = current_paths().map_err(refused)?;
+    let command = script.map(|script| Startup { script, port });
+    let store = paths.clone();
+    let site = run_blocking(move || ck_core::site::set_startup(&store, &slug, command))
+        .await
+        .map_err(refused)?;
+    let saved = |error: &Error| SaveFailure::new(body(error), false);
+    let report = ck_core::service::apply(&mut live(&paths))
+        .await
+        .map_err(|error| saved(&error))?;
+    let (service, start_error) = match &site.startup {
+        None => (None, None),
+        Some(_) => {
+            let id = startup::service_id(&site.slug).map_err(|error| saved(&error))?;
+            start_startup(&paths, &id).await
+        }
+    };
+    Ok(StartupSaved {
+        site: site_info(&paths, &site),
+        apply: apply_info(report),
+        service,
+        start_error,
+    })
+}
+
+/// Starts a start-up command and returns its state, with the reason when
+/// the start failed.
+async fn start_startup(
+    paths: &Paths,
+    id: &ServiceId,
+) -> (Option<ServiceStatus>, Option<ErrorBody>) {
+    let mut connection = match client::ensure(paths).await {
+        Ok(connection) => connection,
+        Err(error) => return (None, Some(body(&error))),
+    };
+    match connection.start(id.as_str()).await {
+        Ok(status) => (Some(status), None),
+        Err(error) => {
+            let status = connection
+                .status()
+                .await
+                .ok()
+                .and_then(|reply| reply.services.into_iter().find(|status| &status.id == id));
+            (status, Some(body(&error)))
+        }
+    }
 }
 
 /// Suggests a picked folder's running directory and URL rewrite preset, and
@@ -1430,17 +1595,40 @@ async fn site_detect(root: String) -> Result<ck_core::site::Detect, ErrorBody> {
     run_blocking(move || ck_core::site::detect(Path::new(&root))).await
 }
 
-/// Removes a site from the list (`ck site remove`).
+/// A removed site: `removed`, with the reason when its start-up command
+/// could not be stopped (it then runs until Stop all).
+#[derive(Serialize)]
+struct SiteRemoved {
+    status: &'static str,
+    startup_error: Option<ErrorBody>,
+}
+
+/// Removes a site from the list (`ck site remove`), then stops its start-up
+/// command, if it had one, under the same hold of the gate. A failed stop
+/// never undoes the removal.
 #[tauri::command]
 async fn site_remove(
     engine: tauri::State<'_, Engine>,
     slug: String,
-) -> Result<SyncInfo, ErrorBody> {
-    site_write(&engine, move || {
-        ck_core::site::remove(&Paths::current()?, &slug)?;
-        Ok(SyncInfo { status: "removed" })
+) -> Result<SiteRemoved, ErrorBody> {
+    let _gate = engine.gate.lock().await;
+    let paths = current_paths()?;
+    let store = paths.clone();
+    let site = run_blocking(move || ck_core::site::remove(&store, &slug)).await?;
+    let startup_error = match &site.startup {
+        None => None,
+        Some(_) => {
+            let stopped = match startup::service_id(&site.slug) {
+                Ok(id) => restart::stop_removed(&mut live(&paths), &paths, &id).await,
+                Err(error) => Err(error),
+            };
+            stopped.err().map(|error| body(&error))
+        }
+    };
+    Ok(SiteRemoved {
+        status: "removed",
+        startup_error,
     })
-    .await
 }
 
 /// What the site setup did: each of `current` (already in place) or
@@ -2108,6 +2296,7 @@ pub fn run() -> tauri::Result<()> {
             terminal::set_terminal,
             open_mail_inbox,
             open_phpmyadmin,
+            open_adminer,
             site_line,
             site_set_dirs,
             site_set_https,
@@ -2115,6 +2304,7 @@ pub fn run() -> tauri::Result<()> {
             node_managers,
             site_rewrite_presets,
             site_set_rewrite,
+            site_set_startup,
             site_detect,
             site_remove,
             hosts_status,
@@ -2128,6 +2318,10 @@ pub fn run() -> tauri::Result<()> {
             runtime_settings::php_settings_save,
             runtime_settings::service_settings_get,
             runtime_settings::service_settings_save,
+            runtime_settings::postgresql_password_status,
+            runtime_settings::postgresql_password_set,
+            runtime_settings::postgresql_password_clear,
+            runtime_settings::postgresql_password_generate,
             runtime_settings::config_view,
             settings::settings_get,
             settings::settings_set,

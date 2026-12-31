@@ -8,6 +8,10 @@
 //! message ever carries what these functions build: a request names a
 //! registered service id only.
 //!
+//! Every runtime service here is ready once its ports accept a loopback
+//! connect, runs in the profile's data folder and inherits nothing beyond
+//! the manager's short allow-list.
+//!
 //! - **Nginx** stops with `SIGQUIT` on Unix, sent to the verified master.
 //!   Windows retains the `nginx -s quit` adapter for its future runtime.
 //! - **MySQL** stops through `mysqladmin shutdown` and is protected
@@ -22,7 +26,15 @@
 //! - **Mailpit** stops with `SIGTERM` and is not protected. It listens on
 //!   two ports: SMTP is the primary one, the web inbox an extra one. Unix
 //!   only.
+//! - **A site's start-up command** is the one service that is not a
+//!   runtime: `/bin/sh` runs the user's script in the site directory, with
+//!   the user's search path, locale and agent sockets, and stops with
+//!   `SIGTERM` (the group is killed after the timeout). It is ready by its
+//!   declared port, or, with none, once it stays alive two seconds. Unix
+//!   only.
 
+#[cfg(unix)]
+use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -34,9 +46,11 @@ use crate::error::Result;
 use crate::paths::Paths;
 use crate::ports;
 #[cfg(unix)]
-use crate::service::spec::StopSignal;
-use crate::service::spec::{ServiceId, ServiceSpec, StopMethod};
+use crate::service::spec::{DEFAULT_READY_TIMEOUT, StopSignal};
+use crate::service::spec::{ReadyCheck, ServiceId, ServiceSpec, StopMethod};
 use crate::service::supervise::RestartPolicy;
+#[cfg(unix)]
+use crate::site::{Site, Startup, startup};
 
 /// How long Nginx may take to accept connections, and to stop after
 /// `nginx -s quit`. The master answers and quits at once.
@@ -111,6 +125,9 @@ pub fn nginx(paths: &Paths, root: &Path) -> Result<ServiceSpec> {
         env: Vec::new(),
         port: ports::WEB,
         extra_ports: Vec::new(),
+        ready: ReadyCheck::Port,
+        working_dir: None,
+        inherit_env: Vec::new(),
         stop,
         protected: false,
         ready_timeout: NGINX_TIMEOUT,
@@ -140,6 +157,9 @@ pub fn mysql(paths: &Paths, root: &Path) -> Result<ServiceSpec> {
         env: Vec::new(),
         port: ports::MYSQL,
         extra_ports: Vec::new(),
+        ready: ReadyCheck::Port,
+        working_dir: None,
+        inherit_env: Vec::new(),
         stop: StopMethod::Command {
             program: bin(root, "mysqladmin"),
             args: vec![defaults, "-u".into(), "root".into(), "shutdown".into()],
@@ -181,6 +201,9 @@ pub fn php_fpm(paths: &Paths, line: &str, root: &Path) -> Result<ServiceSpec> {
         env: Vec::new(),
         port,
         extra_ports: Vec::new(),
+        ready: ReadyCheck::Port,
+        working_dir: None,
+        inherit_env: Vec::new(),
         stop: StopMethod::Signal(StopSignal::Quit),
         protected: false,
         ready_timeout: PHP_FPM_READY_TIMEOUT,
@@ -234,6 +257,9 @@ pub(crate) fn postgresql_on(
         env: Vec::new(),
         port,
         extra_ports: Vec::new(),
+        ready: ReadyCheck::Port,
+        working_dir: None,
+        inherit_env: Vec::new(),
         stop: StopMethod::Signal(StopSignal::Int),
         protected: true,
         ready_timeout: POSTGRESQL_TIMEOUT,
@@ -256,6 +282,9 @@ pub fn valkey(paths: &Paths, root: &Path) -> Result<ServiceSpec> {
         env: Vec::new(),
         port: ports::VALKEY,
         extra_ports: Vec::new(),
+        ready: ReadyCheck::Port,
+        working_dir: None,
+        inherit_env: Vec::new(),
         stop: StopMethod::Signal(StopSignal::Term),
         protected: true,
         ready_timeout: VALKEY_TIMEOUT,
@@ -297,12 +326,126 @@ pub(crate) fn mailpit_on(paths: &Paths, root: &Path, smtp: u16, ui: u16) -> Resu
         env: Vec::new(),
         port: smtp,
         extra_ports: vec![ui],
+        ready: ReadyCheck::Port,
+        working_dir: None,
+        inherit_env: Vec::new(),
         stop: StopMethod::Signal(StopSignal::Term),
         protected: false,
         ready_timeout: MAILPIT_TIMEOUT,
         stop_timeout: MAILPIT_TIMEOUT,
         restart: RestartPolicy::PRODUCTION,
     })
+}
+
+/// How long a start-up command that declares a port may take to listen.
+#[cfg(unix)]
+const SITE_COMMAND_PORT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long a start-up command with no port must stay alive to count as
+/// started.
+#[cfg(unix)]
+const SITE_COMMAND_ALIVE: Duration = Duration::from_secs(2);
+
+/// How long a start-up command may take to stop after `SIGTERM`; then its
+/// whole group is killed.
+#[cfg(unix)]
+const SITE_COMMAND_STOP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The shell every start-up script runs in: POSIX `sh`, at its fixed path.
+#[cfg(unix)]
+const SITE_COMMAND_SHELL: &str = "/bin/sh";
+
+/// What a start-up command takes from the engine's own environment, when
+/// set there: the user's name, the locale and the agent and runtime
+/// sockets a tunnel needs. `TMPDIR` comes with every service; `PATH` is
+/// set from the engine's ([`site_command_path_var`]).
+#[cfg(unix)]
+const SITE_COMMAND_INHERITED: [&str; 19] = [
+    "USER",
+    "LOGNAME",
+    "LANG",
+    "LANGUAGE",
+    "LC_ALL",
+    "LC_ADDRESS",
+    "LC_COLLATE",
+    "LC_CTYPE",
+    "LC_IDENTIFICATION",
+    "LC_MEASUREMENT",
+    "LC_MESSAGES",
+    "LC_MONETARY",
+    "LC_NAME",
+    "LC_NUMERIC",
+    "LC_PAPER",
+    "LC_TELEPHONE",
+    "LC_TIME",
+    "SSH_AUTH_SOCK",
+    "XDG_RUNTIME_DIR",
+];
+
+/// The start-up command of `site`, whose script the registry wrote at
+/// `script` (`config::write_site_command`): `/bin/sh <script>` as an
+/// argument list, in the site directory, with no input.
+///
+/// Its environment: the engine's `PATH` with CK Dev's terminal commands
+/// first (`engine_path`, the engine's own, passed in so this stays pure),
+/// the names in [`SITE_COMMAND_INHERITED`], and `SITE_NAME`,
+/// `SITE_DOMAIN`, `SITE_DIR` and `SITE_URL`. Never protected: it holds no
+/// data of CK Dev's, so a stop that times out kills its group.
+#[cfg(unix)]
+pub fn site_command(
+    paths: &Paths,
+    site: &Site,
+    startup: &Startup,
+    script: &Path,
+    engine_path: Option<&OsStr>,
+) -> Result<ServiceSpec> {
+    let (port, ready, ready_timeout) = match startup.port {
+        Some(port) => (port, ReadyCheck::Port, SITE_COMMAND_PORT_TIMEOUT),
+        None => (
+            0,
+            ReadyCheck::AliveFor(SITE_COMMAND_ALIVE),
+            DEFAULT_READY_TIMEOUT,
+        ),
+    };
+    let url = if site.https {
+        format!("https://{}:{}/", site.domain(), ports::HTTPS)
+    } else {
+        format!("http://{}:{}/", site.domain(), ports::WEB)
+    };
+    Ok(ServiceSpec {
+        id: startup::service_id(&site.slug)?,
+        program: PathBuf::from(SITE_COMMAND_SHELL),
+        args: vec![script.as_os_str().to_owned()],
+        env: vec![
+            ("PATH".into(), site_command_path_var(paths, engine_path)),
+            ("SITE_NAME".into(), site.slug.clone().into()),
+            ("SITE_DOMAIN".into(), site.domain().into()),
+            ("SITE_DIR".into(), site.root.clone().into_os_string()),
+            ("SITE_URL".into(), url.into()),
+        ],
+        port,
+        extra_ports: Vec::new(),
+        ready,
+        working_dir: Some(site.root.clone()),
+        inherit_env: SITE_COMMAND_INHERITED.iter().map(OsString::from).collect(),
+        stop: StopMethod::Signal(StopSignal::Term),
+        protected: false,
+        ready_timeout,
+        stop_timeout: SITE_COMMAND_STOP_TIMEOUT,
+        restart: RestartPolicy::PRODUCTION,
+    })
+}
+
+/// A start-up command's `PATH`: CK Dev's terminal commands
+/// (`launchers::commands_dir`), then the engine's own `PATH`, or the
+/// system folders when the engine has none. A data folder whose path
+/// cannot sit in a `PATH` (it holds a `:`) leaves the engine's as it is.
+#[cfg(unix)]
+fn site_command_path_var(paths: &Paths, engine_path: Option<&OsStr>) -> OsString {
+    let engine: OsString = engine_path.map_or_else(|| "/usr/bin:/bin".into(), OsStr::to_owned);
+    let ours = crate::launchers::commands_dir(paths);
+    std::env::join_paths(std::iter::once(ours).chain(std::env::split_paths(&engine)))
+        .unwrap_or(engine)
 }
 
 /// The shared prefix and config arguments for Nginx.
@@ -569,5 +712,91 @@ mod tests {
             matches!(result, Err(Error::Internal(ref message)) if message.contains("PHP 8.6")),
             "{result:?}"
         );
+    }
+
+    /// A start-up command runs `/bin/sh` on its script in the site
+    /// directory, with CK Dev's commands first on the engine's PATH, the
+    /// user's names, locale and sockets, and the site's own variables;
+    /// ready by its port when it declares one, else by staying alive.
+    #[cfg(unix)]
+    #[test]
+    fn a_site_command_runs_its_script_in_the_site_directory() {
+        use std::ffi::OsStr;
+
+        let paths = fixture();
+        let site = Site {
+            slug: "teamwear".to_owned(),
+            root: PathBuf::from("/srv/teamwear"),
+            php_line: "8.5".to_owned(),
+            rewrite: crate::site::Rewrite::CleanUrls,
+            web_dir: "public".to_owned(),
+            https: true,
+            node: None,
+            startup: None,
+        };
+        let script = paths.config_dir().join("site-commands").join("x.sh");
+        let tunnel = |port| Startup {
+            script: "exec ssh -N tunnel".to_owned(),
+            port,
+        };
+        let spec = site_command(
+            &paths,
+            &site,
+            &tunnel(None),
+            &script,
+            Some(OsStr::new("/usr/local/bin:/usr/bin")),
+        )
+        .unwrap();
+        assert_eq!(spec.id, startup::service_id("teamwear").unwrap());
+        assert_eq!(spec.program, PathBuf::from("/bin/sh"));
+        assert_eq!(spec.args, [script.as_os_str()]);
+        assert_eq!(spec.working_dir.as_deref(), Some(site.root.as_path()));
+        assert_eq!(
+            (spec.port, spec.ready),
+            (0, ReadyCheck::AliveFor(SITE_COMMAND_ALIVE))
+        );
+        assert!(!spec.protected);
+        assert_eq!(spec.stop, StopMethod::Signal(StopSignal::Term));
+        for name in [
+            "USER",
+            "LOGNAME",
+            "LANG",
+            "LC_ALL",
+            "LC_CTYPE",
+            "SSH_AUTH_SOCK",
+            "XDG_RUNTIME_DIR",
+        ] {
+            assert!(spec.inherit_env.iter().any(|kept| kept == name), "{name}");
+        }
+        let ours = crate::launchers::commands_dir(&paths);
+        assert_eq!(
+            env_of(&spec, "PATH"),
+            format!("{}:/usr/local/bin:/usr/bin", ours.display())
+        );
+        assert_eq!(env_of(&spec, "SITE_NAME"), "teamwear");
+        assert_eq!(env_of(&spec, "SITE_DOMAIN"), "teamwear.test");
+        assert_eq!(env_of(&spec, "SITE_DIR"), "/srv/teamwear");
+        assert_eq!(env_of(&spec, "SITE_URL"), "https://teamwear.test:8443/");
+        spec.validate().unwrap();
+
+        // A declared port is the readiness, with the longer wait; no PATH
+        // in the engine falls back to the system folders.
+        let spec = site_command(&paths, &site, &tunnel(Some(25432)), &script, None).unwrap();
+        assert_eq!((spec.port, spec.ready), (25432, ReadyCheck::Port));
+        assert_eq!(spec.ready_timeout, SITE_COMMAND_PORT_TIMEOUT);
+        assert_eq!(
+            env_of(&spec, "PATH"),
+            format!("{}:/usr/bin:/bin", ours.display())
+        );
+        spec.validate().unwrap();
+    }
+
+    #[cfg(unix)]
+    fn env_of(spec: &ServiceSpec, name: &str) -> String {
+        spec.env
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.to_string_lossy().into_owned())
+            .unwrap_or_default()
     }
 }

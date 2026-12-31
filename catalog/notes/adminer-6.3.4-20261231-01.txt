@@ -1,0 +1,1 @@
+Adminer 6.3.4, the web admin for CK Dev's PostgreSQL and Redis (Valkey), at http://adminer.localhost:8900/. Open it from the Database page and click Login; with a PostgreSQL password set it asks for that password. It runs on your newest installed PHP, which must be 8.0 or newer. MySQL stays with phpMyAdmin.

@@ -284,6 +284,24 @@
   background: var(--accent-subtle);
 }
 
+/* A dot after a list row's name for its service's state. */
+.list-row-title .slot-dot {
+  display: inline-flex;
+  vertical-align: middle;
+  margin-left: var(--space-2);
+  background: transparent;
+  color: var(--text-muted);
+}
+.list-row-title .slot-dot.status-running {
+  color: var(--success);
+}
+.list-row-title .slot-dot.status-starting {
+  color: var(--warning);
+}
+.list-row-title .slot-dot.status-failed {
+  color: var(--danger);
+}
+
 /* A runtime action's progress in place of a row's buttons. */
 .row-busy {
   display: flex;

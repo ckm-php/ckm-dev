@@ -84,6 +84,7 @@ fn nginx_serves_a_sites_https_block_under_its_own_ca() {
         web_dir: String::new(),
         https: true,
         node: None,
+        startup: None,
     }];
     site::save(&paths, &sites).unwrap();
 

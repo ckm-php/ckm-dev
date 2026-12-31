@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'vitest';
 import {
+  databaseHref,
   defaultRuntimeTab,
   movedHash,
   phpHref,
@@ -30,12 +31,10 @@ describe('routeFromHash', () => {
 
   test('the dialog tabs fit each remaining slot, and it opens on Settings when it has one', () => {
     expect(runtimeTabs('nginx')).toEqual(['service', 'settings', 'config', 'logs', 'about']);
-    expect(runtimeTabs('valkey')).toEqual(['service', 'config', 'logs', 'about']);
     expect(runtimeTabs('composer')).toEqual(['about']);
     // A runtime added later gets the plain service tabs.
     expect(runtimeTabs('later')).toEqual(['service', 'logs', 'about']);
     expect(defaultRuntimeTab('nginx')).toBe('settings');
-    expect(defaultRuntimeTab('valkey')).toBe('service');
     expect(defaultRuntimeTab('composer')).toBe('about');
   });
 
@@ -45,6 +44,7 @@ describe('routeFromHash', () => {
       phpLine: '8.5',
       phpTab: 'fpm',
       runtime: null,
+      database: null,
       databaseTab: null,
     });
     expect(routeFromHash('#/php')).toMatchObject({ page: 'php', phpLine: null, phpTab: null });
@@ -57,19 +57,30 @@ describe('routeFromHash', () => {
     expect(routeFromHash('#/php/8.5?tab=service').phpTab).toBeNull();
   });
 
-  test('the Database, Mail and About pages are routes of their own', () => {
-    expect(routeFromHash('#/database?tab=config')).toMatchObject({
+  test('the Database list, each database, Mail and About are routes of their own', () => {
+    expect(routeFromHash('#/database')).toMatchObject({
       page: 'database',
-      databaseTab: 'config',
+      database: null,
+      databaseTab: null,
+    });
+    expect(routeFromHash(databaseHref('postgresql', 'settings'))).toMatchObject({
+      page: 'database',
+      database: 'postgresql',
+      databaseTab: 'settings',
       phpTab: null,
     });
-    expect(routeFromHash('#/database?tab=fpm').databaseTab).toBeNull();
+    expect(routeFromHash('#/database/valkey?tab=settings')).toMatchObject({
+      database: 'valkey',
+      databaseTab: null,
+    });
+    expect(routeFromHash('#/database/sqlite').database).toBeNull();
     expect(routeFromHash('#/mail').page).toBe('mail');
     expect(routeFromHash('#/about').page).toBe('about');
     expect(routeFromHash('#/nowhere').page).toBe('dashboard');
   });
 
-  test('a site has Overview, URL rewrite and Logs; an old SSL link opens Overview', () => {
+  test('a site has Overview, URL rewrite, Start-up and Logs; an old SSL link opens Overview', () => {
+    expect(routeFromHash('#/sites/myapp?tab=startup').siteTab).toBe('startup');
     expect(routeFromHash('#/sites/myapp?tab=rewrite').siteTab).toBe('rewrite');
     expect(routeFromHash(siteHref('my-app', 'logs'))).toMatchObject({
       page: 'sites',
@@ -89,14 +100,15 @@ describe('slotHref', () => {
   test('sends each runtime to the page that holds it, keeping a tab that page has', () => {
     expect(slotHref(phpSlot('8.4'), 'logs')).toBe('#/php/8.4?tab=logs');
     expect(slotHref('php-8-5')).toBe('#/php/8.5');
-    expect(slotHref('mysql', 'settings')).toBe('#/database?tab=settings');
-    expect(slotHref('mysql', 'service')).toBe('#/database');
+    expect(slotHref('mysql', 'settings')).toBe('#/database/mysql?tab=settings');
+    expect(slotHref('mysql', 'service')).toBe('#/database/mysql');
     expect(slotHref('phpmyadmin', 'about')).toBe('#/database');
-    expect(slotHref('postgresql', 'logs')).toBe('#/database');
+    expect(slotHref('adminer', 'about')).toBe('#/database');
+    expect(slotHref('postgresql', 'logs')).toBe('#/database/postgresql?tab=logs');
     expect(slotHref('mailpit', 'logs')).toBe('#/mail');
     expect(slotHref('node-22', 'about')).toBe('#/node');
     expect(slotHref('nginx', 'settings')).toBe('#/runtimes/nginx?tab=settings');
-    expect(slotHref('valkey', 'settings')).toBe('#/runtimes/valkey');
+    expect(slotHref('valkey', 'settings')).toBe('#/database/valkey');
   });
 });
 
@@ -112,6 +124,10 @@ describe('movedHash', () => {
     '#/runtimes/phpmyadmin?tab=about',
     '#/runtimes/postgresql?tab=logs',
     '#/runtimes/mailpit?tab=logs',
+    '#/runtimes/valkey',
+    '#/runtimes/valkey?tab=logs',
+    '#/database?tab=settings',
+    '#/database?tab=fpm',
   ];
 
   test('the folded pages and the runtimes with their own page send old links on', () => {
@@ -121,18 +137,23 @@ describe('movedHash', () => {
       '#/php/8.5',
       '#/php/8.5?tab=fpm',
       '#/php/8.4',
-      '#/database?tab=config',
+      '#/database/mysql?tab=config',
+      '#/database/mysql',
       '#/database',
-      '#/database',
-      '#/database',
+      '#/database/postgresql?tab=logs',
       '#/mail',
+      '#/database/valkey',
+      '#/database/valkey?tab=logs',
+      '#/database/mysql?tab=settings',
+      '#/database/mysql',
     ]);
   });
 
   test('a link that still works stays, and a moved link never moves twice', () => {
     expect(movedHash('#/runtimes')).toBeNull();
     expect(movedHash('#/runtimes/nginx?tab=logs')).toBeNull();
-    expect(movedHash('#/runtimes/valkey')).toBeNull();
+    expect(movedHash('#/database')).toBeNull();
+    expect(movedHash('#/database/mysql?tab=logs')).toBeNull();
     expect(movedHash('#/php/8.5')).toBeNull();
     expect(movedHash('#/constructor')).toBeNull();
     for (const hash of moved) {

@@ -1,8 +1,8 @@
 //! Release-version rules on top of the app's own ordering
 //! (`ck_core::version`): which versions the app can order, the guards that
-//! keep dated builds (`X.Y.Z-YYYYMMDD-NN`) and the Node and PostgreSQL
-//! runtimes out of the catalog until it offers an app that reads them, and
-//! the next dated version of a runtime.
+//! keep dated builds (`X.Y.Z-YYYYMMDD-NN`) and the Node, PostgreSQL and
+//! Adminer runtimes out of the catalog until it offers an app that reads
+//! them, and the next dated version of a runtime.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -18,12 +18,30 @@ use crate::{Error, Result, lock};
 /// The first app version that reads dated builds.
 pub const DATED_APP_FLOOR: AppVersion = (1, 0, 0);
 
-/// The first app version that runs Node and PostgreSQL. An older app would
-/// list them as rows that install files nothing runs.
-pub const NEW_RUNTIMES_APP_FLOOR: AppVersion = (1, 0, 3);
+/// Runtimes that an app older than `floor` would list as rows that install
+/// files nothing runs.
+struct NewRuntimes {
+    names: &'static [&'static str],
+    /// How a refusal names the group.
+    title: &'static str,
+    /// The first app version that runs them.
+    floor: AppVersion,
+}
 
-/// The runtimes [`NEW_RUNTIMES_APP_FLOOR`] holds back.
-const NEW_RUNTIMES: [&str; 2] = ["node", "postgresql"];
+/// Each group is checked on its own: a catalog that lists Node already says
+/// nothing about whether its app runs Adminer.
+const NEW_RUNTIMES: [NewRuntimes; 2] = [
+    NewRuntimes {
+        names: &["node", "postgresql"],
+        title: "Node or PostgreSQL",
+        floor: (1, 0, 3),
+    },
+    NewRuntimes {
+        names: &["adminer"],
+        title: "Adminer",
+        floor: (1, 0, 4),
+    },
+];
 
 /// More builds than this on one day need another day.
 const MAX_BUILDS_PER_DAY: u8 = 99;
@@ -153,29 +171,34 @@ pub fn check_dated_guard(new: &Payload, previous: Option<&Payload>) -> Result<()
     )))
 }
 
-/// Passes when `new` lists no Node or PostgreSQL runtime, or `previous`
-/// lists one already, or `new` offers an app at [`NEW_RUNTIMES_APP_FLOOR`]
-/// or newer: the app that runs them must be on offer before the first one,
-/// and a later catalog may still drop the app entry (`withdraw app`).
+/// Passes when, for each group of [`NEW_RUNTIMES`], `new` lists none of
+/// it, or `previous` lists one of that group already, or `new` offers an
+/// app at the group's floor or newer: the app that runs them must be on
+/// offer before the first one, and a later catalog may still drop the app
+/// entry (`withdraw app`).
 pub fn check_new_runtimes_guard(new: &Payload, previous: Option<&Payload>) -> Result<()> {
-    let Some(first) = first_new_runtime(new) else {
-        return Ok(());
-    };
-    if previous.is_some_and(|previous| first_new_runtime(previous).is_some())
-        || offers(new, NEW_RUNTIMES_APP_FLOOR)
-    {
-        return Ok(());
+    for group in &NEW_RUNTIMES {
+        let Some(first) = first_of(new, group.names) else {
+            continue;
+        };
+        if previous.is_some_and(|previous| first_of(previous, group.names).is_some())
+            || offers(new, group.floor)
+        {
+            continue;
+        }
+        return Err(Error::Invalid(format!(
+            "{} {} would be the first {title} runtime in the catalog, and apps older than \
+             {floor} cannot run it: the catalog must offer the app update first, an app entry \
+             of {floor} or newer (this payload has {has}); release the app first (./release.sh \
+             desktop --release <x.y.z>)",
+            first.name,
+            first.version,
+            title = group.title,
+            floor = floor_text(group.floor),
+            has = app_text(new)
+        )));
     }
-    Err(Error::Invalid(format!(
-        "{} {} would be the first Node or PostgreSQL runtime in the catalog, and apps older \
-         than {floor} cannot run it: the catalog must offer the app update first, an app entry \
-         of {floor} or newer (this payload has {has}); release the app first (./release.sh \
-         desktop --release <x.y.z>)",
-        first.name,
-        first.version,
-        floor = floor_text(NEW_RUNTIMES_APP_FLOOR),
-        has = app_text(new)
-    )))
+    Ok(())
 }
 
 /// The preview of [`check_dated_guard`] before a release starts: passes
@@ -402,11 +425,11 @@ fn first_dated(payload: &Payload) -> Option<&Runtime> {
         .find(|runtime| is_dated(&runtime.name, &runtime.version))
 }
 
-fn first_new_runtime(payload: &Payload) -> Option<&Runtime> {
+fn first_of<'a>(payload: &'a Payload, names: &[&str]) -> Option<&'a Runtime> {
     payload
         .runtimes
         .iter()
-        .find(|runtime| NEW_RUNTIMES.contains(&runtime.name.as_str()))
+        .find(|runtime| names.contains(&runtime.name.as_str()))
 }
 
 /// Whether `payload` offers an app at `floor` or newer.
@@ -853,6 +876,34 @@ mod tests {
             "(this payload has no app entry)",
             "no app",
         );
+    }
+
+    #[test]
+    fn adminer_waits_for_app_1_0_4_even_after_node_and_postgresql() {
+        let listed = [
+            ("node", "22.24.0-20261230-01"),
+            ("postgresql", "18.7-20261230-01"),
+        ];
+        let with_adminer = [
+            ("node", "22.24.0-20261230-01"),
+            ("postgresql", "18.7-20261230-01"),
+            ("adminer", "6.3.4-20261231-01"),
+        ];
+        let previous = catalog(&listed, Some("1.0.3"));
+        for (case, app) in [("app 1.0.3", Some("1.0.3")), ("no app", None)] {
+            refused(
+                check_new_runtimes_guard(&catalog(&with_adminer, app), Some(&previous)),
+                "adminer 6.3.4-20261231-01 would be the first Adminer runtime in the catalog, and \
+                 apps older than 1.0.4 cannot run it",
+                case,
+            );
+        }
+        check_new_runtimes_guard(&catalog(&with_adminer, Some("1.0.4")), Some(&previous)).unwrap();
+        check_new_runtimes_guard(
+            &catalog(&with_adminer, None),
+            Some(&catalog(&with_adminer, Some("1.0.4"))),
+        )
+        .unwrap();
     }
 
     #[test]

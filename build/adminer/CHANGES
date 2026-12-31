@@ -1,0 +1,21 @@
+Adminer as packaged by CK Dev
+
+This archive is Adminer 6.3.4 (adminer-6.3.4.zip, the source release from
+https://github.com/vrana/adminer/releases/tag/v6.3.4), licensed under the
+Apache License 2.0 or the GNU General Public License version 2, at your
+option (LICENSE in this folder is upstream's). CK Dev changed it as follows
+on 2026-12-31:
+
+- Only these parts of the release are kept, with their bytes unchanged:
+  adminer/ (without adminer/designs.php and adminer/lang/README.md),
+  plugins/drivers/redis.php and LICENSE. File modes are set to 0644 for
+  files and 0755 for folders.
+- index.php at the archive root is CK Dev's own entry. It defines
+  adminer_object(), Adminer's extension hook, to offer only PostgreSQL and
+  Redis on CK Dev's own servers at 127.0.0.1, to turn off the version check
+  and permanent login, and to drop www.adminer.org from the Content Security
+  Policy; it then runs adminer/index.php.
+- This folder (licenses/adminer/) is added.
+
+No other file is changed. The unmodified source is the upstream release
+named above; CK Dev's index.php is build/adminer/ in CK Dev's repository.

@@ -987,7 +987,7 @@ php_sh 'CK_PHP_VERSION=$2; ck_php_version_check "$1"' "$PP/ver" 8.1.33
 t_expect_fail "the patched source names another version" "names PHP_VERSION '8.1.34', not 8.1.33"
 t_ok "the patches never change PHP_VERSION"
 
-# --- node, postgresql and Ubuntu package refreshes ------------------------
+# --- node, postgresql, adminer and Ubuntu package refreshes ---------------
 
 names_case() { # <name> <version> <url> <licence>
   t_sh "$REFRESH" 'ck_refresh_url "$1" "$2"' "$1" "$2"
@@ -1008,7 +1008,11 @@ names_case libbsd0 0.12.1-1build1.1 "$UBUNTU_POOL/libb/libbsd/libbsd0_0.12.1-1bu
   'BSD-3-Clause AND BSD-2-Clause AND ISC AND MIT AND Beerware AND LicenseRef-Public-Domain'
 names_case libmd0 1.1.0-2build1.1 "$UBUNTU_POOL/libm/libmd/libmd0_1.1.0-2build1.1_amd64.deb" \
   'BSD-3-Clause AND BSD-2-Clause AND ISC AND Beerware AND LicenseRef-Public-Domain'
-t_ok "node, postgresql and the Ubuntu packages have their upstream URL and licence"
+names_case adminer 6.3.4 https://github.com/vrana/adminer/releases/download/v6.3.4/adminer-6.3.4.zip \
+  'Apache-2.0 OR GPL-2.0-only'
+t_sh "$REFRESH" 'ck_unsigned_reason "$@"' "$PHP_DIR/keys/adminer.unsigned" "$PHP_DIR/keys/adminer.gpg"
+t_expect_ok "adminer's unsigned note"
+t_ok "node, postgresql, adminer and the Ubuntu packages have their upstream URL and licence"
 
 # refresh_run <args...>: the whole refresh-pins.sh with the stubs, the stub
 # git and the stub gpgv first on PATH; CI is unset for the child only.

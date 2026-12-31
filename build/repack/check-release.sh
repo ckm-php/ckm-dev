@@ -19,6 +19,7 @@ case "$name" in
   mailpit) title=Mailpit ;;
   composer) title=Composer ;;
   phpmyadmin) title=phpMyAdmin ;;
+  adminer) title=Adminer ;;
   node) title=Node.js ;;
   *) ck_die "not a repacked runtime: $name" ;;
 esac

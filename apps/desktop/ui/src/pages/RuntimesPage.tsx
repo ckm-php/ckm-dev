@@ -4,7 +4,6 @@ import {
   Boxes,
   Code,
   Database,
-  DatabaseZap,
   Globe,
   Hexagon,
   Mail,
@@ -30,7 +29,6 @@ import '../styles/runtimes.css';
 
 const ICONS: Record<string, IconType> = {
   nginx: Globe,
-  valkey: DatabaseZap,
   composer: Boxes,
 };
 
@@ -39,7 +37,7 @@ const closeDialog = () => {
 };
 
 /**
- * The runtimes without a page of their own (Nginx, Valkey, Composer and any later name): installed
+ * The runtimes without a page of their own (Nginx, Composer and any later name): installed
  * ones first, each row opening its dialog (`#/runtimes/<slot>`), then those the catalog offers to
  * install; a last card points at the PHP, Node, Database and Mail pages. The listing is the App's shared
  * catalog state (cached rows, then the one start-up refresh, D10); Refresh fetches it again, and
@@ -167,7 +165,7 @@ export function RuntimesPage({ bridge, catalog, statusState, actions }: RuntimeP
           <ListRow
             icon={Database}
             title="Database"
-            subtitle="MySQL, PostgreSQL and phpMyAdmin"
+            subtitle="MySQL, PostgreSQL, Redis (Valkey) and their tools"
             href={pageHref('database')}
           />
           <ListRow icon={Mail} title="Mail" subtitle="Mailpit" href={pageHref('mail')} />

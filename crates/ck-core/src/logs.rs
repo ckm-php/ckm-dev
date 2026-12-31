@@ -318,6 +318,9 @@ mod tests {
         let empty = tail(&paths, "site:myapp:access", MAX_READ_BYTES).unwrap();
         assert!(empty.lines.is_empty());
         assert_eq!(empty.offset, 0);
+        // A site's start-up command's log, by its service id.
+        let command = crate::site::startup::service_id("myapp").unwrap();
+        assert!(tail(&paths, &format!("service:{command}"), MAX_READ_BYTES).is_ok());
     }
 
     #[cfg(unix)]

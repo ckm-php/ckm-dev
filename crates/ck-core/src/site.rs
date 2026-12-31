@@ -30,8 +30,10 @@ use crate::paths::Paths;
 use crate::ports;
 
 pub mod rewrite;
+pub mod startup;
 
 pub use rewrite::Rewrite;
+pub use startup::Startup;
 
 /// One site: a slug, a site directory anywhere on disk, the running
 /// directory inside it that is served, the PHP minor line it is served on,
@@ -68,6 +70,10 @@ pub struct Site {
     /// versions before the field.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub node: Option<String>,
+    /// The site's start-up command, which the engine runs beside its
+    /// services. Left out of the store while unset, as `node` is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub startup: Option<Startup>,
 }
 
 /// A site as a store holds it, older forms included: `front_controller` is
@@ -86,6 +92,8 @@ struct StoredSite {
     https: bool,
     #[serde(default)]
     node: Option<String>,
+    #[serde(default)]
+    startup: Option<Startup>,
 }
 
 impl TryFrom<StoredSite> for Site {
@@ -106,6 +114,7 @@ impl TryFrom<StoredSite> for Site {
             web_dir: stored.web_dir,
             https: stored.https,
             node: stored.node,
+            startup: stored.startup,
         })
     }
 }
@@ -188,6 +197,9 @@ impl Site {
                     escape_untrusted(major)
                 ),
             ));
+        }
+        if let Some(reason) = self.startup.as_ref().and_then(Startup::problem) {
+            return Err(invalid(&self.slug, reason));
         }
         if ports::php_fpm(&self.php_line).is_none() {
             return Err(invalid(
@@ -704,6 +716,73 @@ pub fn set_node(paths: &Paths, slug: &str, node: Option<&str>) -> Result<Site> {
     Ok(changed)
 }
 
+/// Sets a site's start-up command, or clears it (`None`). Served from the
+/// next engine start. Beyond the shape rules every load checks, the
+/// command written here must not take a port of CK Dev's own services or
+/// another site's command, nor a service id another site's command has;
+/// those are checked only here, so a store a later release disagrees
+/// with still loads, and the engine's port check refuses the start.
+///
+/// Windows is refused: a command there would need `cmd.exe` in a Job, and
+/// its own decision.
+pub fn set_startup(paths: &Paths, slug: &str, startup: Option<Startup>) -> Result<Site> {
+    if cfg!(windows) && startup.is_some() {
+        return Err(invalid(
+            slug,
+            "a start-up command is not supported on Windows yet",
+        ));
+    }
+    let mut sites = load(paths)?;
+    if !sites.iter().any(|site| site.slug == slug) {
+        return Err(invalid(slug, "is not in the site list"));
+    }
+    if let Some(startup) = &startup {
+        if let Some(reason) = startup.problem() {
+            return Err(invalid(slug, reason));
+        }
+        let id = startup::service_id(slug)?;
+        for other in sites.iter().filter(|site| site.slug != slug) {
+            let Some(theirs) = &other.startup else {
+                continue;
+            };
+            if startup::service_id(&other.slug)? == id {
+                return Err(invalid(
+                    slug,
+                    format!(
+                        "its start-up command would have the same service id as {}'s ({id}); \
+                         rename one of the two sites",
+                        other.slug
+                    ),
+                ));
+            }
+            if let Some(port) = startup.port
+                && theirs.port == Some(port)
+            {
+                return Err(invalid(
+                    slug,
+                    format!("port {port} is already {}'s start-up port", other.slug),
+                ));
+            }
+        }
+        if let Some(port) = startup.port
+            && ports::fixed().any(|fixed| fixed == port)
+        {
+            return Err(invalid(
+                slug,
+                format!("port {port} is one of CK Dev's own ports; choose another"),
+            ));
+        }
+    }
+    let site = sites
+        .iter_mut()
+        .find(|site| site.slug == slug)
+        .ok_or_else(|| invalid(slug, "is not in the site list"))?;
+    site.startup = startup;
+    let changed = site.clone();
+    save(paths, &sites)?;
+    Ok(changed)
+}
+
 /// Whether `text` is a Node major as a site stores it: 1 to 3 ASCII
 /// digits with no leading zero, the shape the `node` launcher reads.
 fn is_node_major(text: &str) -> bool {
@@ -856,17 +935,18 @@ pub fn detect(root: &Path) -> Result<Detect> {
     })
 }
 
-/// Removes a site from the store. Its certificate pair stays on disk
-/// (harmless without the store entry) and is reissued for a later site of
-/// the same slug.
-pub fn remove(paths: &Paths, slug: &str) -> Result<()> {
+/// Removes a site from the store and returns it, so the caller can stop
+/// its start-up command ([`crate::service::restart::stop_removed`]). Its
+/// certificate pair stays on disk (harmless without the store entry) and
+/// is reissued for a later site of the same slug.
+pub fn remove(paths: &Paths, slug: &str) -> Result<Site> {
     let mut sites = load(paths)?;
-    let before = sites.len();
-    sites.retain(|site| site.slug != slug);
-    if sites.len() == before {
+    let Some(index) = sites.iter().position(|site| site.slug == slug) else {
         return Err(invalid(slug, "is not in the site list"));
-    }
-    save(paths, &sites)
+    };
+    let removed = sites.remove(index);
+    save(paths, &sites)?;
+    Ok(removed)
 }
 
 /// Whether the PHP line has an installed runtime, for the "needs PHP 8.x"
@@ -987,6 +1067,7 @@ mod tests {
             web_dir: String::new(),
             https: true,
             node: None,
+            startup: None,
         }
     }
 
@@ -1045,6 +1126,82 @@ mod tests {
         write_raw(&paths, serde_json::to_string(&[entry]).unwrap().as_bytes());
         let err = load(&paths).unwrap_err();
         assert!(matches!(err, Error::SiteStoreInvalid { .. }), "{err:?}");
+    }
+
+    /// A store that never had a start-up command is written back byte
+    /// for byte; a command is stored and cleared again; one that breaks a
+    /// shape rule is refused on save and on load; a port of CK Dev's own
+    /// or of another site's command, and a service id another site's
+    /// command has, are refused when the command is set.
+    #[test]
+    fn a_startup_command_is_stored_only_while_set_and_checked_when_set() {
+        let (_dir, paths) = profile();
+        let tunnel = |port| Startup {
+            script: "exec ssh -N tunnel\n".to_owned(),
+            port,
+        };
+        save(&paths, &[site(&paths, "myapp", "8.5")]).unwrap();
+        let before = fs::read(store_path(&paths)).unwrap();
+        assert!(!String::from_utf8_lossy(&before).contains("startup"));
+        save(&paths, &load(&paths).unwrap()).unwrap();
+        assert_eq!(fs::read(store_path(&paths)).unwrap(), before);
+
+        if cfg!(windows) {
+            let err = set_startup(&paths, "myapp", Some(tunnel(None))).unwrap_err();
+            assert!(
+                err.to_string().contains("not supported on Windows"),
+                "{err}"
+            );
+            return;
+        }
+        let changed = set_startup(&paths, "myapp", Some(tunnel(Some(25432)))).unwrap();
+        assert_eq!(changed.startup, Some(tunnel(Some(25432))));
+        assert_eq!(load(&paths).unwrap()[0].startup, Some(tunnel(Some(25432))));
+        set_startup(&paths, "myapp", None).unwrap();
+        assert_eq!(fs::read(store_path(&paths)).unwrap(), before);
+
+        let refused = |slug: &str, startup: Startup| {
+            set_startup(&paths, slug, Some(startup))
+                .unwrap_err()
+                .to_string()
+        };
+        let empty = Startup {
+            script: "  ".to_owned(),
+            port: None,
+        };
+        assert!(refused("myapp", empty).contains("is empty"));
+        for port in [ports::WEB, ports::MYSQL, ports::php_fpm("7.4").unwrap()] {
+            assert!(
+                refused("myapp", tunnel(Some(port))).contains("CK Dev's own ports"),
+                "{port}"
+            );
+        }
+        assert!(refused("nosuch", tunnel(None)).contains("not in the site list"));
+
+        // Another site's command keeps its port and its id.
+        let mut sites = load(&paths).unwrap();
+        for slug in ["a-very-long-site-name-16053", "a-very-long-site-name-32373"] {
+            sites.push(site(&paths, slug, "8.5"));
+        }
+        save(&paths, &sites).unwrap();
+        set_startup(&paths, "myapp", Some(tunnel(Some(25432)))).unwrap();
+        let err = refused("a-very-long-site-name-16053", tunnel(Some(25432)));
+        assert!(err.contains("already myapp's start-up port"), "{err}");
+        // These two slugs share 18 characters and the hash's 8 hex.
+        assert_eq!(
+            startup::service_id("a-very-long-site-name-16053").unwrap(),
+            startup::service_id("a-very-long-site-name-32373").unwrap()
+        );
+        set_startup(&paths, "a-very-long-site-name-16053", Some(tunnel(None))).unwrap();
+        let err = refused("a-very-long-site-name-32373", tunnel(None));
+        assert!(err.contains("same service id"), "{err}");
+
+        // A shape rule holds on load too.
+        let mut entry = serde_json::to_value(site(&paths, "myapp", "8.5")).unwrap();
+        entry["startup"] = serde_json::json!({"script": "run", "port": 80});
+        write_raw(&paths, serde_json::to_string(&[entry]).unwrap().as_bytes());
+        let err = load(&paths).unwrap_err();
+        assert!(err.to_string().contains("below 1024"), "{err}");
     }
 
     #[test]

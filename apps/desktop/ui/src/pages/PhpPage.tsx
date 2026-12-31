@@ -1,12 +1,11 @@
 import { useEffect, useState } from 'react';
-import type { SiteInfo, StatusInfo } from '../bridge';
+import type { SiteInfo } from '../bridge';
 import { Button, Card, EmptyState, ListRow, PageHeader } from '../components';
 import { ChevronLeft, Code, Settings } from '../components/icons';
 import { PHP_TABS, phpHref, slotHref, type PhpTab } from '../nav';
 import { phpLines, runtimeSlots, type PhpLineRow } from '../state/runtimeGroups';
-import { servicePill } from '../state/serviceStatus';
 import { versionText } from '../state/versionText';
-import { RuntimePanel, ServiceControls, SlotStatusPill } from './RuntimeDialog';
+import { RuntimePanel, ServiceControls, SlotStateDot, SlotStatusPill } from './RuntimeDialog';
 import { SlotActions } from './runtime/SlotActions';
 import type { RuntimePageProps } from './runtime/props';
 import '../styles/php.css';
@@ -34,22 +33,6 @@ function lineSubtitle(row: PhpLineRow, sitesKnown: boolean): string {
 // Outside the components, where the hooks lint does not read it as mutating a global.
 function go(hash: string): void {
   window.location.hash = hash;
-}
-
-/** A line's service state as a dot; an unknown state says nothing to a screen reader. */
-function LineState({ slot, status }: { slot: string; status: StatusInfo | null }) {
-  const pill =
-    status === null
-      ? { status: 'unknown' as const }
-      : servicePill(status.services.find((item) => item.id === slot));
-  return (
-    <span className={`php-line-state status-${pill.status}`}>
-      <span className="status-dot" aria-hidden="true" />
-      {pill.status !== 'unknown' && (
-        <span className="visually-hidden">, {pill.label ?? pill.status}</span>
-      )}
-    </span>
-  );
 }
 
 /**
@@ -111,7 +94,7 @@ export function PhpPage({ bridge, catalog, statusState, actions, line, tab }: Ph
                   <>
                     {row.slot.title}
                     {row.slot.current !== null && (
-                      <LineState slot={row.slot.slot} status={statusState.status} />
+                      <SlotStateDot slot={row.slot.slot} status={statusState.status} />
                     )}
                   </>
                 }

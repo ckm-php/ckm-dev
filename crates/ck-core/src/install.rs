@@ -523,6 +523,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     mod postgresql;
 
+    #[cfg(target_os = "linux")]
+    mod adminer;
+
     #[cfg(unix)]
     mod mailpit;
 
@@ -615,7 +618,22 @@ mod tests {
             Self::for_runtime_at(TempDir::new_short(), name, versions)
         }
 
+        /// [`Self::for_runtime_short`] for several runtimes: `(name,
+        /// version, archive)` each.
+        #[cfg(target_os = "linux")]
+        fn for_runtimes_short(runtimes: &[(&str, &str, Vec<u8>)]) -> Self {
+            Self::for_set_at(TempDir::new_short(), runtimes)
+        }
+
         fn for_runtime_at(root: TempDir, name: &str, versions: &[(&str, Vec<u8>)]) -> Self {
+            let runtimes: Vec<(&str, &str, Vec<u8>)> = versions
+                .iter()
+                .map(|(version, bytes)| (name, *version, bytes.clone()))
+                .collect();
+            Self::for_set_at(root, &runtimes)
+        }
+
+        fn for_set_at(root: TempDir, runtimes: &[(&str, &str, Vec<u8>)]) -> Self {
             let paths = Paths {
                 home: root.path().to_path_buf(),
                 data: root.path().join("data with spaces"),
@@ -625,9 +643,9 @@ mod tests {
             // The artifact must be for the computer the test runs on.
             let platform = Platform::current().expect("a v1 computer");
             let transport = FakeTransport::new();
-            let runtimes = versions
+            let runtimes = runtimes
                 .iter()
-                .map(|(version, bytes)| {
+                .map(|(name, version, bytes)| {
                     let url = artifact_url(name, version);
                     transport.reply(&url, FakeReply::ok(bytes.clone()));
                     test_signing::runtime(
@@ -1209,6 +1227,59 @@ mod tests {
             let name = RuntimeName::new(name).unwrap();
             assert!(is_gone(&setup.paths.runtime_dir(&name, &ver(old))));
         }
+    }
+
+    /// Adminer is a single slot that Nginx serves: refused before any
+    /// request while no PHP 8.0 or newer is installed, then one version,
+    /// a second refused, an update checked by Nginx, and an uninstall that
+    /// clears its selection.
+    #[cfg(unix)]
+    #[test]
+    fn adminer_needs_php_8_and_holds_one_version() {
+        use crate::runtime::{check_install, finish, uninstall};
+
+        let _spawns = test_support::spawn_guard();
+        let (old, next) = ("6.3.4-20261231-01", "6.4.0-20270115-01");
+        let setup = Setup::for_runtime("adminer", &[(old, archive(old)), (next, archive(next))]);
+        let service = setup.runtime_service();
+        let php_dir = |version: &str| setup.paths.runtime_dir(&php(), &ver(version));
+        fs::create_dir_all(php_dir("7.4.33-ck1")).unwrap();
+        for refused in [
+            check_install(&setup.paths, "adminer").unwrap_err(),
+            service.install_newest("adminer", || at(NOW)).unwrap_err(),
+            service.install("adminer", old, || at(NOW)).unwrap_err(),
+        ] {
+            assert_eq!(refused.to_string(), crate::adminer::NEEDS_PHP);
+        }
+        assert_eq!(setup.requests(), 0);
+
+        fs::create_dir_all(php_dir("8.5.14-20261230-01")).unwrap();
+        // `ck install adminer`: the newest; the update below then goes to
+        // that version, so this test starts from the older one.
+        let newest = service.install_newest("adminer", || at(NOW)).unwrap();
+        assert_eq!(newest.0, ver(next));
+        uninstall(&setup.paths, "adminer", next).unwrap();
+        service.install("adminer", old, || at(NOW)).unwrap();
+        let refused = service.install("adminer", next, || at(NOW)).unwrap_err();
+        assert!(
+            refused.to_string().contains(&format!(
+                "adminer {old} is already installed; update it instead"
+            )),
+            "{refused}"
+        );
+        let update = service
+            .begin_update("adminer", next, || at(NOW))
+            .unwrap()
+            .expect("a newer version is an update");
+        assert_eq!(update.service_id().unwrap().as_str(), "nginx");
+        finish(&setup.paths, &update).unwrap();
+        let adminer = RuntimeName::new("adminer").unwrap();
+        assert!(is_gone(&setup.paths.runtime_dir(&adminer, &ver(old))));
+        let selection = crate::supervisor::registry::selection_path(&setup.paths, "adminer");
+        assert_eq!(fs::read_to_string(&selection).unwrap(), format!("{next}\n"));
+        uninstall(&setup.paths, "adminer", next).unwrap();
+        assert!(!selection.exists());
+        assert!(is_gone(&setup.paths.runtime_dir(&adminer, &ver(next))));
     }
 
     /// A tool's update installs the newest catalog version and removes the

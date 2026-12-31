@@ -5,6 +5,7 @@ use std::time::Duration;
 use super::*;
 use crate::config;
 use crate::launchers;
+use crate::postgresql_auth::{self, Change, Password, Psql};
 use crate::runtime;
 use crate::service::adapters;
 use crate::service::{Manager, ServiceId, ServiceState, StopMethod, StopSignal};
@@ -17,8 +18,10 @@ use crate::supervisor::registry;
 /// generated configs, `SELECT 1` answers through the `psql` launcher (our
 /// private socket, port and user, nothing typed), loopback TCP answers too, a
 /// row survives the SIGINT stop and a restart, `ALTER SYSTEM` cannot move
-/// the server off loopback, a second start runs no `initdb`, and an
-/// uninstall keeps the data.
+/// the server off loopback, a password set through `postgresql_auth` is
+/// asked for on 127.0.0.1 only (also after a restart) and a clear takes it
+/// away, the service log holds neither the password nor its statement, a
+/// second start runs no `initdb`, and an uninstall keeps the data.
 ///
 /// `#[ignore]` unless `CK_POSTGRESQL_ARCHIVE` names the candidate the build
 /// packed (its descriptor beside it, or `CK_POSTGRESQL_DESCRIPTOR`).
@@ -178,6 +181,9 @@ fn postgresql_candidate_runs_through_the_service_manager() {
         sql("CREATE TABLE kept (v text)");
         sql("INSERT INTO kept VALUES ('survives')");
         sql("ALTER SYSTEM SET listen_addresses = '*'");
+        // Every statement is logged from the next start, so the password
+        // check below proves its own session keeps out of the log.
+        sql("ALTER SYSTEM SET log_statement = 'all'");
     });
     // The stop was SIGINT, PostgreSQL's fast shutdown, and clean: no pid
     // file is left.
@@ -206,6 +212,88 @@ fn postgresql_candidate_runs_through_the_service_manager() {
             "127.0.0.1"
         );
     });
+
+    // A password: 127.0.0.1 asks for it after a reload, the socket still
+    // needs none, a restart keeps it, and a clear takes it away.
+    let server = Psql::on(&standard, &dir, port).unwrap();
+    let password = "pencil-Pencil-42";
+    let set = || Change::Set(Password::new(password.to_owned()).unwrap());
+    let wait = Duration::from_secs(10);
+    let tcp = |password: Option<&str>| {
+        let mut command = Command::new(&client);
+        command
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &standard.home)
+            .args([
+                "-X",
+                "-w",
+                "-At",
+                "-h",
+                "127.0.0.1",
+                "-p",
+                &port.to_string(),
+            ])
+            .args(["-U", "postgres", "-c", "SELECT 1"]);
+        if let Some(password) = password {
+            command.env("PGPASSWORD", password);
+        }
+        command.output().unwrap()
+    };
+    let asked = |password: Option<&str>| {
+        let output = tcp(password);
+        if output.status.success() {
+            return false;
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("no password supplied")
+                || stderr.contains("password authentication failed"),
+            "{output:?}"
+        );
+        true
+    };
+    run(&|| {
+        assert_eq!(first("SELECT 1"), "1");
+        assert!(!asked(None));
+        postgresql_auth::apply(&standard, &server, &set(), wait)
+            .unwrap_or_else(|error| panic!("{error}\n{}", log_tail(&standard)));
+        assert!(asked(None));
+        assert!(asked(Some("wrong-password")));
+        assert!(!asked(Some(password)));
+        assert_eq!(
+            sql("SELECT current_user"),
+            "postgres",
+            "the socket asks nothing"
+        );
+    });
+    // The next start renders the same logins from the stored flag.
+    registry::load(&standard).unwrap();
+    assert_eq!(
+        fs::read_to_string(config::postgresql_hba_path(&standard)).unwrap(),
+        config::render_postgresql_hba(true)
+    );
+    run(&|| {
+        assert_eq!(first("SELECT 1"), "1");
+        assert!(asked(None));
+        assert!(!asked(Some(password)));
+        postgresql_auth::apply(&standard, &server, &Change::Clear, wait)
+            .unwrap_or_else(|error| panic!("{error}\n{}", log_tail(&standard)));
+        assert!(!asked(None));
+        assert_eq!(
+            sql("SELECT rolpassword IS NULL FROM pg_authid WHERE rolname = 'postgres'"),
+            "t"
+        );
+    });
+    let log =
+        fs::read_to_string(standard.service_log(&ServiceId::new("postgresql").unwrap())).unwrap();
+    assert!(
+        log.contains("SET log_statement = 'none'"),
+        "statements were not logged:\n{log}"
+    );
+    for secret in [password, "ALTER ROLE", "SCRAM-SHA-256"] {
+        assert!(!log.contains(secret), "the log holds {secret}:\n{log}");
+    }
 
     // A second start runs no initdb: one that cannot run changes nothing.
     let initdb = dir.join("bin").join("initdb");

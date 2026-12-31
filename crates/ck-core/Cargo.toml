@@ -14,9 +14,12 @@ dirs.workspace = true
 # ed25519-dalek as the app.
 ed25519-dalek.workspace = true
 flate2.workspace = true
-# OS randomness, for phpMyAdmin's cookie key (the config module) and the
-# throwaway test signing keys.
+# OS randomness, for phpMyAdmin's cookie key (the config module), the
+# PostgreSQL password verifier's salt and the throwaway test signing keys.
 getrandom.workspace = true
+# The PostgreSQL password verifier (SCRAM-SHA-256).
+hmac.workspace = true
+pbkdf2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

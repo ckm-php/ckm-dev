@@ -16,7 +16,7 @@ import {
 import { ExternalLink, Pause, Play, RotateCw, Square, Trash } from '../../components/icons';
 import { defaultRuntimeTab, runtimeTabs, type RuntimeTab } from '../../nav';
 import { mapError, type MappedError } from '../../state/errorMap';
-import { COMPOSER_EXAMPLE, connectionLines, type RuntimeSlot } from '../../state/runtimeGroups';
+import { COMPOSER_EXAMPLE, isSiteService, type RuntimeSlot } from '../../state/runtimeGroups';
 import { servicePill } from '../../state/serviceStatus';
 import { useLogFollow } from '../../state/useLogFollow';
 import type { StatusState } from '../../state/useStatus';
@@ -55,6 +55,8 @@ export interface RuntimePanelProps extends RuntimeViewProps {
   /** The tab to show; null, or one not in `tabs`, shows the first. */
   tab: RuntimeTab | null;
   onTab: (tab: RuntimeTab) => void;
+  /** The Settings tab of a slot whose form the page owns (PostgreSQL's password). */
+  settings?: ReactNode;
 }
 
 /**
@@ -71,6 +73,7 @@ export function RuntimePanel({
   run,
   busy,
   onUninstall,
+  settings,
 }: RuntimePanelProps) {
   const idPrefix = `runtime-${slot.slot}`;
   const current = tab !== null && tabs.includes(tab) ? tab : tabs[0];
@@ -99,6 +102,7 @@ export function RuntimePanel({
         {current === 'settings' && (slot.name === 'nginx' || slot.name === 'mysql') && (
           <ServiceSettingsTab bridge={bridge} name={slot.name} run={run} busy={busy} />
         )}
+        {current === 'settings' && settings}
         {current === 'config' && <ConfigTab bridge={bridge} name={slot.name} line={line} />}
         {current === 'service' && (
           <ServiceTab bridge={bridge} slot={slot} status={status} run={run} busy={busy} />
@@ -121,7 +125,7 @@ interface RuntimeDialogProps extends RuntimeViewProps {
   onClose: () => void;
 }
 
-/** The Runtimes page's dialog for a slot without a page of its own (Nginx, Valkey, Composer). */
+/** The Runtimes page's dialog for a slot without a page of its own (Nginx, Composer). */
 export function RuntimeDialog({ tab, onClose, ...view }: RuntimeDialogProps) {
   const { slot } = view;
   return (
@@ -142,28 +146,44 @@ export function SlotStatusPill({ slot, status }: { slot: RuntimeSlot; status: St
   return <StatusPill {...servicePill(status.services.find((item) => item.id === slot.slot))} />;
 }
 
+/**
+ * A service's state as a dot after its name in a list; an unknown state says nothing to a screen
+ * reader.
+ */
+export function SlotStateDot({ slot, status }: { slot: string; status: StatusInfo | null }) {
+  const pill =
+    status === null
+      ? { status: 'unknown' as const }
+      : servicePill(status.services.find((item) => item.id === slot));
+  return (
+    <span className={`slot-dot status-${pill.status}`}>
+      <span className="status-dot" aria-hidden="true" />
+      {pill.status !== 'unknown' && (
+        <span className="visually-hidden">, {pill.label ?? pill.status}</span>
+      )}
+    </span>
+  );
+}
+
 type ServiceProps = Pick<RuntimeViewProps, 'bridge' | 'slot' | 'status' | 'run' | 'busy'>;
 
 function ServiceTab(props: ServiceProps) {
-  const lines = connectionLines(props.slot.name);
   return (
     <>
       <ServiceFacts slot={props.slot} status={props.status} />
       <ServiceControls {...props} />
-      {lines.length > 0 && (
-        <CopyLines
-          lines={lines}
-          caption="For your app’s .env"
-          label="Connection lines, read-only"
-          copied="Copied the connection lines."
-        />
-      )}
     </>
   );
 }
 
-/** The service's state, PID and port. */
-export function ServiceFacts({ slot, status }: Pick<RuntimeViewProps, 'slot' | 'status'>) {
+/** The service's state, PID and port. A site's start-up command may listen on none. */
+export function ServiceFacts({
+  slot,
+  status,
+}: {
+  slot: Pick<RuntimeSlot, 'slot'>;
+  status: StatusInfo | null;
+}) {
   const service = status?.services.find((item) => item.id === slot.slot) ?? null;
   return (
     <dl className="runtime-facts">
@@ -178,18 +198,29 @@ export function ServiceFacts({ slot, status }: Pick<RuntimeViewProps, 'slot' | '
       <dt>PID</dt>
       <dd>{service?.pid ?? '—'}</dd>
       <dt>Port</dt>
-      <dd>{service?.port ?? '—'}</dd>
+      <dd>{service?.port || (service && isSiteService(service.id) ? 'no port' : '—')}</dd>
     </dl>
   );
 }
 
-interface ServiceControlsProps extends ServiceProps {
+interface ServiceControlsProps extends Omit<ServiceProps, 'slot'> {
+  slot: Pick<RuntimeSlot, 'slot' | 'title'>;
   /** The page's own buttons after Restart, such as Open inbox or Open phpMyAdmin. */
   extra?: ReactNode;
+  /** What Stop's confirmation says stops working. */
+  stopMessage?: string;
 }
 
 /** Start or Stop, Restart and the page's `extra` buttons, with any failure above them. Stop asks first. */
-export function ServiceControls({ bridge, slot, status, run, busy, extra }: ServiceControlsProps) {
+export function ServiceControls({
+  bridge,
+  slot,
+  status,
+  run,
+  busy,
+  extra,
+  stopMessage = 'Sites that use it stop answering until it starts again.',
+}: ServiceControlsProps) {
   const toast = useToast();
   const confirm = useConfirm();
   const [error, setError] = useState<MappedError | null>(null);
@@ -209,7 +240,7 @@ export function ServiceControls({ bridge, slot, status, run, busy, extra }: Serv
   const stop = async () => {
     const ok = await confirm({
       title: `Stop ${slot.title}?`,
-      message: 'Sites that use it stop answering until it starts again.',
+      message: stopMessage,
       confirmLabel: 'Stop',
       destructive: true,
     });

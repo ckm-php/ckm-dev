@@ -305,6 +305,7 @@ function renderPage(route: Route, context: PageContext) {
           key={route.site}
           bridge={bridge}
           slug={route.site}
+          statusState={state}
           onServicesChanged={servicesChanged}
         />
       ) : (
@@ -315,7 +316,7 @@ function renderPage(route: Route, context: PageContext) {
     case 'node':
       return <NodePage {...runtimeProps} />;
     case 'database':
-      return <DatabasePage {...runtimeProps} tab={route.databaseTab} />;
+      return <DatabasePage {...runtimeProps} database={route.database} tab={route.databaseTab} />;
     case 'mail':
       return <MailPage {...runtimeProps} />;
     case 'runtimes':

@@ -8,17 +8,18 @@ export type SlotAction =
 
 /**
  * One row of the Runtimes store: a slot holds one version (Nginx, MySQL, PostgreSQL, Valkey,
- * Mailpit, phpMyAdmin, each PHP line, each Node major), and Composer's row its newest installed
- * version. A service row's id is the id of the service it runs (`php-8-5`, `nginx`, `mysql`,
- * `postgresql`, `valkey`, `mailpit`), so the dialog's route, Service tab and log (`service:<slot>`) all use it as is; a
- * tool row's id is its name (`phpmyadmin`, `composer`), and `node-22` for a Node major.
+ * Mailpit, phpMyAdmin, Adminer, each PHP line, each Node major), and Composer's row its newest
+ * installed version. A service row's id is the id of the service it runs (`php-8-5`, `nginx`,
+ * `mysql`, `postgresql`, `valkey`, `mailpit`), so the dialog's route, Service tab and log
+ * (`service:<slot>`) all use it as is; a tool row's id is its name (`phpmyadmin`, `adminer`,
+ * `composer`), and `node-22` for a Node major.
  */
 export interface RuntimeSlot {
   slot: string;
   name: string;
   /**
-   * `tool`: no service of its own (phpMyAdmin is Nginx's, Composer and Node are commands), so no
-   * state.
+   * `tool`: no service of its own (phpMyAdmin and Adminer are Nginx's, Composer and Node are
+   * commands), so no state.
    */
   kind: 'service' | 'tool';
   /** `PHP 8.5`, `Nginx`, `MySQL`: the row and the dialog. */
@@ -44,6 +45,7 @@ const DESCRIPTIONS: Record<string, string> = {
   valkey: 'Redis-compatible cache and queue server.',
   mailpit: 'Catches the mail your sites send.',
   phpmyadmin: 'Manage your MySQL databases in the browser.',
+  adminer: 'Browse PostgreSQL and Redis in the browser.',
   composer: 'PHP’s dependency manager.',
 };
 
@@ -56,6 +58,7 @@ const NAME_ORDER = [
   'valkey',
   'mailpit',
   'phpmyadmin',
+  'adminer',
   'composer',
 ];
 
@@ -72,8 +75,12 @@ export function restartsServices(name: string): boolean {
 /** The Redis client an app should use: CK Dev's PHP builds load phpredis by default. */
 const REDIS_CLIENT = 'phpredis';
 
-/** The `.env` lines that point an app at a slot's service; empty when the slot has none. */
-export function connectionLines(name: string): readonly string[] {
+/**
+ * The `.env` lines that point an app at a slot's service; empty when the slot has none.
+ * `password`: PostgreSQL asks for one, which CK Dev does not keep, so the line holds a
+ * placeholder.
+ */
+export function connectionLines(name: string, password = false): readonly string[] {
   switch (name) {
     case 'valkey':
       return ['REDIS_HOST=127.0.0.1', 'REDIS_PORT=16379', `REDIS_CLIENT=${REDIS_CLIENT}`];
@@ -96,7 +103,7 @@ export function connectionLines(name: string): readonly string[] {
         'DB_PORT=15432',
         'DB_DATABASE=laravel',
         'DB_USERNAME=postgres',
-        'DB_PASSWORD=',
+        password ? 'DB_PASSWORD=<your password>' : 'DB_PASSWORD=',
       ];
     default:
       return [];
@@ -144,6 +151,8 @@ export function productOf(name: string): string {
       return 'Mailpit';
     case 'phpmyadmin':
       return 'phpMyAdmin';
+    case 'adminer':
+      return 'Adminer';
     case 'composer':
       return 'Composer';
     default:
@@ -171,7 +180,8 @@ function newestOf(rows: CatalogRow[]): CatalogRow {
 
 /**
  * The catalog's rows as one row per slot: PHP lines and then Node majors, newest first, then
- * Nginx, MySQL, PostgreSQL, Valkey, Mailpit, phpMyAdmin and Composer, then anything else in catalog order.
+ * Nginx, MySQL, PostgreSQL, Valkey, Mailpit, phpMyAdmin, Adminer and Composer, then anything
+ * else in catalog order.
  * The slot's version is its selected installed row
  * (else its newest installed one); an update comes only from the catalog's own update notice for
  * exactly that version, so the window never offers what `ck update` would refuse.
@@ -226,6 +236,16 @@ export function runtimeSlots(
   );
 }
 
+/** Whether `id` is a site's start-up command: its service belongs to the site, not to a list. */
+export function isSiteService(id: string): boolean {
+  return id.startsWith('site-');
+}
+
+/** The services of the runtimes, without the sites' start-up commands. */
+export function runtimeServices<T extends { id: string }>(services: readonly T[]): T[] {
+  return services.filter((service) => !isSiteService(service.id));
+}
+
 /** The sidebar item that holds a runtime: PHP, Node, Database, Mail, or Runtimes for the rest. */
 export type NavGroup = 'php' | 'node' | 'database' | 'mail' | 'runtimes';
 
@@ -237,7 +257,9 @@ export function navGroupOf(name: string): NavGroup {
       return 'node';
     case 'mysql':
     case 'postgresql':
+    case 'valkey':
     case 'phpmyadmin':
+    case 'adminer':
       return 'database';
     case 'mailpit':
       return 'mail';

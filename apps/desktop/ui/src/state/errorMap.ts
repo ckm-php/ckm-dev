@@ -34,6 +34,9 @@ function firstClause(message: string): string {
   return /[.…!?]$/.test(sentence) ? sentence : `${sentence}.`;
 }
 
+/** How the core's "needs a newer PHP" refusal of Adminer starts: it is shown whole. */
+const ADMINER_NEEDS_PHP = 'Adminer needs PHP ';
+
 /** Maps whatever a bridge call rejected with to a short text and the full details. */
 export function mapError(reason: unknown): MappedError {
   const details = plainWords(errorMessage(reason));
@@ -42,5 +45,6 @@ export function mapError(reason: unknown): MappedError {
       ? (reason as { code: unknown }).code
       : undefined;
   const known = typeof code === 'string' ? SHORT_TEXT[code] : undefined;
+  if (details.startsWith(ADMINER_NEEDS_PHP)) return { text: details, details };
   return { text: known ?? firstClause(details), details };
 }

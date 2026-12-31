@@ -1,5 +1,7 @@
 //! The Nginx and MySQL basics the runtime dialog edits:
-//! `<data>/state/nginx-settings.json` and `<data>/state/mysql-settings.json`.
+//! `<data>/state/nginx-settings.json` and `<data>/state/mysql-settings.json`,
+//! and PostgreSQL's login choice, `<data>/state/postgresql-settings.json`
+//! ([`PostgresqlSettings`], set only through `postgresql_auth`).
 //!
 //! ```json
 //! {"client_max_body_size_mb":256,"keepalive_timeout":30}
@@ -116,6 +118,35 @@ impl MysqlSettings {
             "MB",
         )
     }
+}
+
+/// Whether PostgreSQL asks for the `postgres` password on 127.0.0.1; the
+/// private socket never does. Only this flag is stored: the password itself
+/// never is, and PostgreSQL keeps only its verifier. `{}` (or no file) is
+/// no password.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PostgresqlSettings {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub password: bool,
+}
+
+/// `<data>/state/postgresql-settings.json`
+pub fn postgresql_store_path(paths: &Paths) -> PathBuf {
+    paths.state_dir().join("postgresql-settings.json")
+}
+
+/// The stored PostgreSQL login choice; no password when the file does not
+/// exist.
+pub fn load_postgresql(paths: &Paths) -> Result<PostgresqlSettings> {
+    read_store(&postgresql_store_path(paths))
+}
+
+/// Stores the PostgreSQL login choice atomically. Only `postgresql_auth`
+/// calls it, after the server took the matching verifier, and a fresh
+/// cluster, which has none.
+pub(crate) fn save_postgresql(paths: &Paths, settings: PostgresqlSettings) -> Result<()> {
+    write_store(paths, &postgresql_store_path(paths), &settings)
 }
 
 /// The services with a basics store.

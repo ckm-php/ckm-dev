@@ -24,7 +24,7 @@ import {
 import { ADD_SITE_HREF, pageHref, siteHref, slotHref } from '../nav';
 import { mapError, type MappedError } from '../state/errorMap';
 import { integrationState, siteLineText } from '../state/repairText';
-import { runtimeSlots, slotTitle } from '../state/runtimeGroups';
+import { runtimeServices, runtimeSlots, slotTitle } from '../state/runtimeGroups';
 import { servicePill } from '../state/serviceStatus';
 import { appUpdateView } from '../state/appUpdateView';
 import { versionText } from '../state/versionText';
@@ -112,6 +112,8 @@ export function DashboardPage({
   };
 
   const engine = status?.supervisor;
+  // A site's start-up command is shown on its site.
+  const services = runtimeServices(status?.services ?? []);
   const header = (
     <PageHeader
       title="Dashboard"
@@ -245,7 +247,7 @@ export function DashboardPage({
       <Card title="Services" aria-label="Services" flush>
         <ul className="list">
           {status === null && <ListRow title="Loading…" />}
-          {status && status.services.length === 0 && (
+          {status && services.length === 0 && (
             <ListRow
               icon={Power}
               title={engine ? 'No services yet' : 'Nothing is running'}
@@ -256,7 +258,7 @@ export function DashboardPage({
               }
             />
           )}
-          {status?.services.map((service) => (
+          {services.map((service) => (
             <ListRow
               key={service.id}
               icon={Server}

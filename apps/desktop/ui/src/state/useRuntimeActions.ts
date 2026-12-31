@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { Bridge, CatalogRow, CatalogUpdate } from '../bridge';
+import type { AdminerTarget, Bridge, CatalogRow, CatalogUpdate } from '../bridge';
 import { useConfirm, useToast } from '../components';
 import { operationLabel, type OperationVerb } from '../operation';
 import { mapError, type MappedError } from './errorMap';
@@ -45,6 +45,8 @@ export interface RuntimeActions {
   uninstall: (slot: RuntimeSlot, row: CatalogRow, onConfirmed?: () => void) => Promise<void>;
   /** Opens phpMyAdmin; it starts MySQL, PHP and Nginx when they are stopped. */
   openPhpMyAdmin: () => void;
+  /** Opens Adminer on `target`; it starts what it needs, then waits for one Login click. */
+  openAdminer: (target: AdminerTarget) => void;
   /** Opens Mailpit's inbox in the browser. */
   openMailInbox: () => void;
 }
@@ -160,6 +162,21 @@ export function useRuntimeActions(
     );
   }, [bridge, runService, toast]);
 
+  const openAdminer = useCallback(
+    (target: AdminerTarget) => {
+      setError(null);
+      runService(() => bridge.openAdminer(target)).then(
+        () =>
+          toast.show({
+            kind: 'success',
+            text: 'Adminer is open in your browser. Press Login to continue.',
+          }),
+        (reason: unknown) => setError(mapError(reason)),
+      );
+    },
+    [bridge, runService, toast],
+  );
+
   const openMailInbox = useCallback(() => {
     setError(null);
     bridge.openMailInbox().catch((reason: unknown) => setError(mapError(reason)));
@@ -180,6 +197,7 @@ export function useRuntimeActions(
     cancelUpdate,
     uninstall,
     openPhpMyAdmin,
+    openAdminer,
     openMailInbox,
   };
 }

@@ -240,6 +240,7 @@ mod tests {
             web_dir: String::new(),
             https: true,
             node: None,
+            startup: None,
         };
         site::save(&paths, std::slice::from_ref(&app)).unwrap();
         let block = render_block(&[app]);
@@ -339,6 +340,7 @@ mod tests {
             web_dir: String::new(),
             https: true,
             node: None,
+            startup: None,
         }]);
         let current = format!("{FOREIGN}{block}");
         let fixture = fixture(&current);
@@ -409,6 +411,7 @@ mod tests {
             web_dir: String::new(),
             https,
             node: None,
+            startup: None,
         }
     }
 

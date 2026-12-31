@@ -17,6 +17,8 @@
 //! - [`apply_site_rewrite`] puts a site's URL rewrite into Nginx's config:
 //!   `nginx -t` first, then a running Nginx alone restarts, and the previous
 //!   rules come back when it does not.
+//! - [`refresh_adminer`] puts a PostgreSQL login change into Adminer's
+//!   server block, restarting a running Nginx alone.
 //!
 //! Each is written against [`Session`], so tests drive it with an in-memory
 //! supervisor instead of processes. [`Live`] is the real session over the
@@ -59,7 +61,7 @@ use crate::service::process::INHERITED_VARS;
 use crate::service::spec::ServiceId;
 use crate::service::state::ServiceState;
 use crate::service_settings::{self, ServiceSettings};
-use crate::site::{self, Rewrite, Site};
+use crate::site::{self, Rewrite, Site, startup};
 use crate::supervisor::lock::InstanceLock;
 use crate::supervisor::registry::{self, CaValidator};
 use crate::{branding, client, client::Client, config, install, layout, logs};
@@ -280,6 +282,48 @@ where
                 Err(work) => format!("{work}; {problem}"),
             }))
         }
+    }
+}
+
+/// Takes a removed site's start-up command `id` out of the engine. A
+/// running supervisor still registers it until its next start, and restart
+/// on crash would keep it going, so it is stopped there; the supervisor
+/// then drops it from the services to bring back. With no engine, or a
+/// supervisor that no longer knows it, only that list's entry goes, so a
+/// later site of the same slug does not start it at launch. This never
+/// starts a supervisor. An error is the reason the command may still run
+/// until Stop all.
+pub async fn stop_removed<S>(session: &mut S, paths: &Paths, id: &ServiceId) -> Result<()>
+where
+    S: Session + ?Sized,
+{
+    let stopped = match session.status().await {
+        Ok(None) => Ok(()),
+        Ok(Some(_)) => match session.stop_service(id.as_str()).await {
+            // The supervisor recorded the stop itself.
+            Ok(_) => return Ok(()),
+            Err(error)
+                if matches!(
+                    error.code(),
+                    ErrorCode::UnknownService | ErrorCode::SupervisorUnavailable
+                ) =>
+            {
+                Ok(())
+            }
+            Err(error) => Err(error),
+        },
+        Err(error) => Err(error),
+    };
+    // Unlisted, as it was before the site had a command. A missing file
+    // stays missing: a first run is not "the user stopped everything".
+    let forgotten = desired::put_back(paths, id, Some(&[]));
+    match (stopped, forgotten) {
+        (Ok(()), forgotten) => forgotten,
+        (Err(error), Ok(())) => Err(error),
+        (Err(error), Err(problem)) => Err(Error::Internal(format!(
+            "{error}; the services to bring back at the next launch could not be updated: \
+             {problem}"
+        ))),
     }
 }
 
@@ -668,7 +712,9 @@ async fn leave<S: Session + ?Sized>(
 
 /// With the supervisor up: starts each remembered service and reports the
 /// new status. A failure is reported and the others still start; a service
-/// the supervisor no longer registers is left out.
+/// the supervisor no longer registers is left out, and so is a site's
+/// start-up command that fails: it is the user's own program, whose
+/// failure shows on its site (its status), never as the engine's.
 async fn bring_back<S: Session + ?Sized>(
     session: &mut S,
     running: Vec<String>,
@@ -680,6 +726,8 @@ async fn bring_back<S: Session + ?Sized>(
         match session.start_service(service).await {
             Ok(_) => restarted.push(service.clone()),
             Err(error) if error.code() == ErrorCode::UnknownService => {}
+            Err(_) if ServiceId::new(service.as_str()).is_ok_and(|id| startup::is_service(&id)) => {
+            }
             Err(error) => {
                 restarted.push(service.clone());
                 failed.push(ServiceFailure {
@@ -1203,7 +1251,7 @@ async fn undo_settings<S: Session + ?Sized>(
 
 /// The last [`LOG_TAIL_LINES`] lines of `id`'s log, headed by its name;
 /// `None` when it has none or cannot be read.
-fn log_tail(paths: &Paths, id: &ServiceId) -> Option<String> {
+pub(crate) fn log_tail(paths: &Paths, id: &ServiceId) -> Option<String> {
     let chunk = logs::tail(paths, &format!("service:{id}"), LOG_TAIL_BYTES).ok()?;
     let skip = chunk.lines.len().saturating_sub(LOG_TAIL_LINES);
     let lines: Vec<&str> = chunk.lines[skip..]
@@ -1604,6 +1652,41 @@ async fn save_rewrite<S: Session + ?Sized>(
     Err(Error::Internal(message))
 }
 
+/// Writes `nginx.conf` again while Adminer is served, so its server block
+/// carries PostgreSQL's login mode as stored now, and restarts a running
+/// Nginx alone. Nothing is written or restarted when Adminer is not
+/// installed, or when the file already says what the stores say. The
+/// password change calls it after its own check passed; the next engine
+/// start writes the same bytes anyway.
+pub async fn refresh_adminer<S: Session + ?Sized>(session: &mut S, paths: &Paths) -> Result<()> {
+    let installed = install::installed(paths)?;
+    if !installed
+        .iter()
+        .any(|runtime| runtime.name.as_str() == "adminer")
+    {
+        return Ok(());
+    }
+    let conf = config::render_nginx_conf(paths, &installed, &site::load(paths)?)?;
+    let path = config::nginx_conf_path(paths);
+    match fs::read(&path) {
+        Ok(current) if current == conf.as_bytes() => return Ok(()),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(Error::io("read", path, e)),
+    }
+    config::write_nginx_conf(paths, &conf)?;
+    let running = session
+        .status()
+        .await?
+        .unwrap_or_default()
+        .iter()
+        .any(|status| status.id.as_str() == "nginx" && status.state == ServiceState::Running);
+    if running {
+        restart_nginx(session, paths).await?;
+    }
+    Ok(())
+}
+
 /// Restarts Nginx alone and checks that it stayed up.
 async fn restart_nginx<S: Session + ?Sized>(session: &mut S, paths: &Paths) -> Result<()> {
     restart_service(session, paths, "nginx").await?;
@@ -1796,6 +1879,8 @@ mod tests {
         /// start, as a store change would.
         next_registry: Option<Vec<String>>,
         failing: HashSet<String>,
+        /// A stop of these services fails with the process still running.
+        stuck: HashSet<String>,
         /// The stores are broken: the preflight refuses.
         refuse_preflight: bool,
         /// The shutdown stops these services, then fails with the supervisor
@@ -1839,6 +1924,7 @@ mod tests {
                 running: HashSet::new(),
                 next_registry: None,
                 failing: HashSet::new(),
+                stuck: HashSet::new(),
                 refuse_preflight: false,
                 stop_fails_after: None,
                 refuse_once: None,
@@ -2041,6 +2127,15 @@ mod tests {
                     detail: "it is not running".to_owned(),
                 });
             }
+            if self.stuck.contains(service) {
+                return Err(Error::StopFailed {
+                    service: service.to_owned(),
+                    reason: "it is still running".to_owned(),
+                });
+            }
+            if !self.registry.iter().any(|known| known == service) {
+                return Err(Error::UnknownService(service.to_owned()));
+            }
             self.running.remove(service);
             self.remember(service, false);
             if let Some(other) = self.meanwhile.take() {
@@ -2113,6 +2208,23 @@ mod tests {
                 ("php-8-5", ServiceState::Stopped),
             ]
         );
+    }
+
+    /// A site's start-up command that does not come back is its site's
+    /// news (its status says so), never a failure of the engine's.
+    #[tokio::test]
+    async fn a_failed_site_command_is_not_an_engine_failure() {
+        let command = startup::service_id("teamwear").unwrap().to_string();
+        let mut fake = Fake::new(&["nginx", &command])
+            .running(&["nginx", &command])
+            .failing(&[&command]);
+
+        let report = apply(&mut fake).await.unwrap();
+
+        assert_eq!(report.restarted, ["nginx"]);
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        assert!(report.problem().is_none());
+        assert!(fake.calls.contains(&format!("start {command}")));
     }
 
     #[tokio::test]
@@ -2791,6 +2903,66 @@ mod tests {
         });
     }
 
+    /// A removed site's start-up command: stopped on a running engine, which
+    /// drops it from the list to bring back; with no engine nothing starts
+    /// one and only a listed entry goes (no list stays no list); a failed
+    /// stop is reported and the entry still goes.
+    #[cfg(unix)]
+    #[test]
+    fn a_removed_sites_command_is_stopped_and_forgotten() {
+        block_on(async {
+            let profile = Profile::new();
+            crate::layout::ensure(&profile.paths).unwrap();
+            let command = "site-teamwear-0badc0de";
+            let id = ServiceId::new(command).unwrap();
+            let file = profile.paths.desired_services_file();
+            let listed = |ids: &[&str]| {
+                let running: Vec<String> = ids.iter().map(|id| format!("\"{id}\"")).collect();
+                std::fs::write(
+                    &file,
+                    format!("{{\"version\":1,\"running\":[{}]}}\n", running.join(",")),
+                )
+                .unwrap();
+            };
+            let left = || desired::load(&profile.paths).unwrap().unwrap();
+
+            listed(&["nginx", command]);
+            let mut fake = Fake::new(&["nginx", command])
+                .running(&["nginx", command])
+                .recording(&profile.paths);
+            stop_removed(&mut fake, &profile.paths, &id).await.unwrap();
+            assert_eq!(fake.calls, ["status", &format!("stop {command}")]);
+            assert_eq!(fake.running, set(&["nginx"]));
+            assert_eq!(left(), [ServiceId::new("nginx").unwrap()]);
+
+            // The supervisor started after the removal: it never knew it.
+            listed(&["nginx", command]);
+            let mut fake = Fake::new(&["nginx"]).recording(&profile.paths);
+            stop_removed(&mut fake, &profile.paths, &id).await.unwrap();
+            assert_eq!(left(), [ServiceId::new("nginx").unwrap()]);
+
+            listed(&[command]);
+            let mut fake = Fake::new(&["nginx", command]);
+            fake.supervisor = false;
+            stop_removed(&mut fake, &profile.paths, &id).await.unwrap();
+            assert_eq!(fake.calls, ["status"]);
+            assert!(left().is_empty());
+
+            std::fs::remove_file(&file).unwrap();
+            stop_removed(&mut fake, &profile.paths, &id).await.unwrap();
+            assert!(!file.exists(), "a first run stays a first run");
+
+            listed(&["nginx", command]);
+            let mut fake = Fake::new(&["nginx", command]).running(&[command]);
+            fake.stuck.insert(command.to_owned());
+            let err = stop_removed(&mut fake, &profile.paths, &id)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, Error::StopFailed { .. }), "{err:?}");
+            assert_eq!(left(), [ServiceId::new("nginx").unwrap()]);
+        });
+    }
+
     /// At launch: no marker touches nothing; a marker whose service runs
     /// the new version is finished in place; one whose service does not
     /// run is rolled back with the supervisor stopped.
@@ -3384,6 +3556,84 @@ mod tests {
 
             // Nginx ran but was not listed: its start is not the user's.
             assert_eq!(desired::load(paths).unwrap().unwrap(), [id("php-8-5")]);
+        });
+    }
+
+    /// A PostgreSQL login change reaches Adminer's server block: the file
+    /// is the one the start writes, with only the mode changed, and a
+    /// running Nginx alone restarts. With no Adminer, or nothing to change,
+    /// nothing is written or restarted; a stopped Nginx is not started.
+    #[cfg(unix)]
+    #[test]
+    fn a_login_change_reaches_adminers_block_and_restarts_nginx_alone() {
+        block_on(async {
+            let profile = Profile::new();
+            let paths = &profile.paths;
+            rewrite_site(&profile);
+            site::set_rewrite(paths, "myapp", ping()).unwrap();
+            let plant = |name: &str, version: &str| {
+                std::fs::create_dir_all(paths.runtime_dir(
+                    &crate::catalog::schema::RuntimeName::new(name).unwrap(),
+                    &crate::catalog::schema::RuntimeVersion::new(version).unwrap(),
+                ))
+                .unwrap();
+            };
+            plant("postgresql", "18.7-20261230-01");
+            let conf = config::nginx_conf_path(paths);
+            let changes = |fake: &Fake| -> Vec<String> {
+                fake.calls
+                    .iter()
+                    .filter(|call| call.starts_with("start ") || call.starts_with("stop "))
+                    .cloned()
+                    .collect()
+            };
+            let services = ["postgresql", "php-8-5", "nginx"];
+
+            let mut fake = Fake::new(&services).running(&services);
+            refresh_adminer(&mut fake, paths).await.unwrap();
+            assert!(!conf.exists());
+            assert!(fake.calls.is_empty(), "{:?}", fake.calls);
+
+            plant("adminer", "6.3.4-20261231-01");
+            let save = |password: bool| {
+                service_settings::save_postgresql(
+                    paths,
+                    service_settings::PostgresqlSettings { password },
+                )
+                .unwrap();
+            };
+            let sites = site::load(paths).unwrap();
+            config::generate(paths, &install::installed(paths).unwrap(), &sites).unwrap();
+            let started = std::fs::read_to_string(&conf).unwrap();
+            assert!(started.contains("location = /ping"), "{started}");
+            for (password, mode) in [(true, "on"), (false, "off")] {
+                save(password);
+                let mut fake = Fake::new(&services).running(&services);
+                refresh_adminer(&mut fake, paths).await.unwrap();
+                assert_eq!(
+                    std::fs::read_to_string(&conf).unwrap(),
+                    started.replace(
+                        "CK_ADMINER_PG_PASSWORD off;",
+                        &format!("CK_ADMINER_PG_PASSWORD {mode};")
+                    )
+                );
+                assert_eq!(changes(&fake), ["stop nginx", "start nginx"]);
+                // Again: the file already says it.
+                let mut fake = Fake::new(&services).running(&services);
+                refresh_adminer(&mut fake, paths).await.unwrap();
+                assert!(changes(&fake).is_empty(), "{:?}", fake.calls);
+            }
+
+            // A stopped Nginx gets the file and stays stopped.
+            save(true);
+            let mut fake = Fake::new(&services).running(&["postgresql"]);
+            refresh_adminer(&mut fake, paths).await.unwrap();
+            assert!(
+                std::fs::read_to_string(&conf)
+                    .unwrap()
+                    .contains("CK_ADMINER_PG_PASSWORD on;")
+            );
+            assert!(changes(&fake).is_empty(), "{:?}", fake.calls);
         });
     }
 

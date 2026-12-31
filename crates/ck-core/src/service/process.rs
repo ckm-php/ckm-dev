@@ -39,7 +39,7 @@ use crate::service::identity;
 #[cfg(unix)]
 use crate::service::manager::Adopted;
 use crate::service::manager::{KILL_WAIT, READY_POLL_INTERVAL};
-use crate::service::spec::{ServiceSpec, StopMethod, StopSignal};
+use crate::service::spec::{ReadyCheck, ServiceSpec, StopMethod, StopSignal};
 
 /// How long one loopback connect may take, in the port check and readiness.
 /// A connect to a closed port can take seconds on Windows.
@@ -50,9 +50,10 @@ const CONNECT_TIMEOUT: Duration = Duration::from_millis(200);
 #[cfg(unix)]
 const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
-/// The variables a service inherits from the supervisor; everything else is
-/// cleared. `PATH` is deliberately absent: programs are absolute, and an
-/// adapter that needs a search path sets it in its own spec.
+/// The variables every service inherits from the supervisor; everything
+/// else is cleared, except the names a spec adds (`inherit_env`). `PATH` is
+/// deliberately absent: programs are absolute, and an adapter that needs a
+/// search path sets it in its own spec.
 #[cfg(unix)]
 pub(super) const INHERITED_VARS: [&str; 1] = ["TMPDIR"];
 #[cfg(windows)]
@@ -61,13 +62,13 @@ pub(super) const INHERITED_VARS: [&str; 3] = ["TEMP", "TMP", "SystemRoot"];
 /// Set to the profile's home folder, so the services of a test profile stay
 /// inside it.
 #[cfg(unix)]
-const OS_HOME_VAR: &str = "HOME";
+pub(super) const OS_HOME_VAR: &str = "HOME";
 #[cfg(windows)]
-const OS_HOME_VAR: &str = "USERPROFILE";
+pub(super) const OS_HOME_VAR: &str = "USERPROFILE";
 
 /// Fails with `port_in_use`, naming the port, when something already holds
-/// `127.0.0.1` on the spec's port or any of its extra ports. A port is never
-/// changed.
+/// `127.0.0.1` on a port the spec declares (none for a service whose port is
+/// 0). A port is never changed.
 pub(super) async fn check_ports(spec: &ServiceSpec) -> Result<()> {
     for port in spec.ports() {
         check_port(spec, port).await?;
@@ -117,8 +118,13 @@ async fn connects(address: SocketAddr) -> bool {
     )
 }
 
-/// Gives `command` the service environment, the profile's data folder as its
-/// working directory, no input, and the service's log as its output.
+/// Gives `command` the service environment, its working folder (the
+/// profile's data folder unless the spec names one), no input, and the
+/// service's log as its output.
+///
+/// The environment is cleared, then gets [`INHERITED_VARS`], the profile's
+/// home, the spec's inherited names that the supervisor has, and last the
+/// spec's own variables.
 fn prepare(command: &mut Command, spec: &ServiceSpec, paths: &Paths) -> Result<()> {
     let log_path = paths.service_log(&spec.id);
     let log = layout::open_log(&log_path)?;
@@ -134,15 +140,38 @@ fn prepare(command: &mut Command, spec: &ServiceSpec, paths: &Paths) -> Result<(
         )
         .env(OS_HOME_VAR, &paths.home)
         .envs(
+            spec.inherit_env
+                .iter()
+                .filter_map(|name| std::env::var_os(name).map(|value| (name, value))),
+        )
+        .envs(
             spec.env
                 .iter()
                 .map(|(name, value)| (name.as_os_str(), value.as_os_str())),
         )
-        .current_dir(&paths.data)
+        .current_dir(spec.working_dir.as_deref().unwrap_or(&paths.data))
         .stdin(Stdio::null())
         .stdout(log)
         .stderr(log_for_errors);
     Ok(())
+}
+
+/// Why the spec's working folder cannot be used, if it cannot. Checked
+/// before a spawn, which would otherwise fail as if the program were
+/// missing.
+fn working_dir_problem(spec: &ServiceSpec) -> Option<String> {
+    let dir = spec.working_dir.as_ref()?;
+    match std::fs::metadata(dir) {
+        Ok(metadata) if metadata.is_dir() => None,
+        Ok(_) => Some(format!(
+            "its working folder {} is not a folder",
+            dir.display()
+        )),
+        Err(error) => Some(format!(
+            "cannot use its working folder {}: {error}",
+            dir.display()
+        )),
+    }
 }
 
 /// A service child that no task watches yet. Until one does, nothing can
@@ -186,6 +215,9 @@ pub(super) async fn spawn(
         service: spec.id.to_string(),
         reason,
     };
+    if let Some(reason) = working_dir_problem(spec) {
+        return Err(failed(reason).into());
+    }
     #[cfg(windows)]
     let job = if spec.protected {
         Job::protected()
@@ -722,7 +754,7 @@ impl Handle {
     }
 }
 
-/// The result of waiting for a new child to accept connections.
+/// The result of waiting for a new child to be ready.
 #[derive(Debug)]
 pub(super) enum Readiness {
     Ready,
@@ -732,10 +764,30 @@ pub(super) enum Readiness {
     TimedOut(u16),
 }
 
+/// Waits until the new child is ready by the spec's [`ReadyCheck`].
+pub(super) async fn wait_ready(spec: &ServiceSpec, link: &ChildLink) -> Readiness {
+    match spec.ready {
+        ReadyCheck::Port => wait_for_ports(spec, link).await,
+        ReadyCheck::AliveFor(window) => wait_alive(window, link).await,
+    }
+}
+
+/// Ready once the child is still alive after `window`. The watcher publishes
+/// an exit only after reaping, a poll later; one it publishes after the
+/// window fails the promotion, or ends the running service like any exit.
+async fn wait_alive(window: Duration, link: &ChildLink) -> Readiness {
+    let mut exit = link.exit.clone();
+    match time::timeout(window, exit.wait_for(Option::is_some)).await {
+        Err(_) => Readiness::Ready,
+        Ok(Ok(exited)) => Readiness::Exited(exited.as_deref().unwrap_or_default().to_owned()),
+        Ok(Err(_)) => Readiness::Exited("its watcher has stopped".to_owned()),
+    }
+}
+
 /// Tries a loopback connect to each port not yet ready every
 /// [`READY_POLL_INTERVAL`] while the child is alive, up to the spec's
 /// `ready_timeout`. Ready once the port and every extra port have accepted.
-pub(super) async fn wait_ready(spec: &ServiceSpec, link: &ChildLink) -> Readiness {
+async fn wait_for_ports(spec: &ServiceSpec, link: &ChildLink) -> Readiness {
     let mut exit = link.exit.clone();
     let deadline = Instant::now().checked_add(spec.ready_timeout);
     let mut waiting: Vec<u16> = spec.ports().collect();
@@ -882,6 +934,12 @@ fn run_stop_command(
     program: &Path,
     args: &[OsString],
 ) -> std::result::Result<(), String> {
+    if let Some(reason) = working_dir_problem(spec) {
+        return Err(format!(
+            "cannot run the stop command {}: {reason}",
+            program.display()
+        ));
+    }
     let mut command = Command::new(program);
     command.args(args).kill_on_drop(true);
     prepare(&mut command, spec, paths).map_err(|error| error.to_string())?;
@@ -901,8 +959,10 @@ fn run_stop_command(
 #[cfg(all(test, unix))]
 mod tests {
     use std::cell::Cell;
+    use std::collections::BTreeSet;
     use std::net::TcpListener;
     use std::os::unix::process::ExitStatusExt;
+    use std::path::PathBuf;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -982,6 +1042,9 @@ mod tests {
             env: vec![],
             port: listener.local_addr().unwrap().port(),
             extra_ports: vec![],
+            ready: ReadyCheck::Port,
+            working_dir: None,
+            inherit_env: vec![],
             stop: StopMethod::Command {
                 program: "/usr/bin/true".into(),
                 args: vec![],
@@ -1069,6 +1132,9 @@ mod tests {
             env: vec![],
             port: primary.local_addr().unwrap().port(),
             extra_ports,
+            ready: ReadyCheck::Port,
+            working_dir: None,
+            inherit_env: vec![],
             stop: StopMethod::Signal(StopSignal::Term),
             protected: false,
             ready_timeout: Duration::from_millis(300),
@@ -1086,6 +1152,89 @@ mod tests {
 
         assert_eq!(link.act(Action::Kill).await.unwrap(), Reached::Sent);
         assert!(link.wait_exit(KILL_WAIT).await);
+    }
+
+    /// A spec's working folder and inherited names reach a real child: the
+    /// names come after the profile's home and before the spec's own
+    /// variables, and nothing else of the supervisor's environment does.
+    #[test]
+    fn a_child_gets_its_working_folder_and_only_the_variables_it_names() {
+        let root = TempDir::new("spawn-env");
+        let paths = Paths {
+            home: root.path().to_path_buf(),
+            data: root.path().join("data"),
+            profile: Profile::Isolated,
+        };
+        layout::ensure(&paths).unwrap();
+        let site = root.path().join("site folder");
+        std::fs::create_dir(&site).unwrap();
+        let spec = |id: &str, program: &str, working_dir: PathBuf| ServiceSpec {
+            id: ServiceId::new(id).unwrap(),
+            program: program.into(),
+            args: vec![],
+            env: vec![("CK_TEST_SPEC".into(), "from-spec".into())],
+            port: 0,
+            extra_ports: vec![],
+            ready: ReadyCheck::AliveFor(Duration::from_secs(2)),
+            working_dir: Some(working_dir),
+            inherit_env: vec!["PATH".into()],
+            stop: StopMethod::Signal(StopSignal::Term),
+            protected: false,
+            ready_timeout: DEFAULT_READY_TIMEOUT,
+            stop_timeout: Duration::from_secs(1),
+            restart: crate::service::supervise::RestartPolicy::PRODUCTION,
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let run = |spec: &ServiceSpec| {
+            let _spawns = crate::test_support::spawn_guard();
+            rt.block_on(async {
+                let mut spawned = spawn(spec, &paths).await.unwrap();
+                assert!(spawned.child.wait().await.unwrap().success());
+            });
+            std::fs::read_to_string(paths.service_log(&spec.id)).unwrap()
+        };
+
+        let path = std::env::var_os("PATH").expect("the test runs with PATH set");
+        let env = run(&spec("env", "/usr/bin/env", site.clone()));
+        let names: BTreeSet<&str> = env
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .map(|(name, _)| name)
+            .collect();
+        let mut expected = BTreeSet::from(["CK_TEST_SPEC", "HOME", "PATH"]);
+        if std::env::var_os("TMPDIR").is_some() {
+            expected.insert("TMPDIR");
+        }
+        assert_eq!(names, expected, "{env}");
+        for line in [
+            format!("PATH={}", path.to_string_lossy()),
+            format!("HOME={}", paths.home.display()),
+        ] {
+            assert!(env.lines().any(|seen| seen == line), "{line} in {env}");
+        }
+
+        let pwd = run(&spec("pwd", "/bin/pwd", site.clone()));
+        assert_eq!(
+            pwd.trim_end(),
+            std::fs::canonicalize(&site).unwrap().to_string_lossy()
+        );
+
+        // A missing folder is named as such, before any log or process.
+        let gone = root.path().join("gone");
+        let missing = spec("missing", "/bin/pwd", gone.clone());
+        let failure = rt.block_on(spawn(&missing, &paths)).unwrap_err();
+        assert!(
+            matches!(
+                &failure,
+                LaunchFailure::Clean(Error::StartFailed { reason, .. })
+                    if reason.contains(&gone.display().to_string())
+            ),
+            "{failure:?}"
+        );
+        assert!(!paths.service_log(&missing.id).exists());
     }
 
     #[tokio::test]

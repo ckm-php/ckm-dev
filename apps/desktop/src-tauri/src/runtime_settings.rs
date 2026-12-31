@@ -1,17 +1,24 @@
 //! The runtime dialog's settings commands: each PHP line's form, the Nginx
-//! and MySQL basics, and the read-only config viewer. The window sends a
-//! line, a service name or a config id, never a path.
+//! and MySQL basics, PostgreSQL's password, and the read-only config viewer.
+//! The window sends a line, a service name or a config id, never a path.
 //!
 //! A save goes through `restart::apply_settings` under the engine's gate:
 //! the store is written, the engine restarts, and the settings are kept
 //! only when their check passes; otherwise the previous ones come back and
 //! the error says why.
 //!
+//! PostgreSQL's password applies by a reload instead
+//! (`postgresql_auth::apply_running`), also under the gate, and is never
+//! stored or logged: the window gets it once from Generate, or sends the
+//! one the user typed.
+//!
 //! PHP-FPM is Linux only so far (D26), so on another OS the PHP commands
-//! and the PHP configs answer "not supported on this OS yet".
+//! and the PHP configs answer "not supported on this OS yet"; PostgreSQL's
+//! password answers the same on Windows, which has no PostgreSQL.
 
 use ck_core::config_view::{self, ConfigId, ConfigText};
 use ck_core::php_settings::PhpCheckTarget;
+use ck_core::postgresql_auth::{self, Change, Password, PasswordStatus};
 use ck_core::service::RestartReport;
 use ck_core::service::restart::{self, SettingsChange};
 use ck_core::service_settings::{self, Service, ServiceSettings, ServiceSettingsInfo};
@@ -115,6 +122,55 @@ async fn apply(paths: &Paths, change: &SettingsChange) -> Result<(), Error> {
             "The settings are applied, but the engine did not fully come back: {problem}"
         ))),
     }
+}
+
+/// Whether 127.0.0.1 asks for PostgreSQL's password, and why it cannot be
+/// changed here when it cannot.
+#[tauri::command]
+pub async fn postgresql_password_status() -> Result<PasswordStatus, ErrorBody> {
+    let paths = current_paths()?;
+    run_blocking(move || postgresql_auth::status(&paths)).await
+}
+
+/// Sets PostgreSQL's password on 127.0.0.1 while PostgreSQL runs; the
+/// previous login comes back when the check fails.
+#[tauri::command]
+pub async fn postgresql_password_set(
+    engine: tauri::State<'_, Engine>,
+    password: String,
+) -> Result<PasswordStatus, ErrorBody> {
+    let password = Password::new(password).map_err(|invalid| body(&Error::from(invalid)))?;
+    change_postgresql_password(engine, Change::Set(password)).await
+}
+
+/// Asks for no password on 127.0.0.1 again, and removes it.
+#[tauri::command]
+pub async fn postgresql_password_clear(
+    engine: tauri::State<'_, Engine>,
+) -> Result<PasswordStatus, ErrorBody> {
+    change_postgresql_password(engine, Change::Clear).await
+}
+
+/// A new random password for the form to show once; nothing is changed or
+/// kept.
+#[tauri::command]
+pub fn postgresql_password_generate() -> Result<String, ErrorBody> {
+    Password::generate()
+        .map(|password| password.as_str().to_owned())
+        .map_err(|error| body(&error))
+}
+
+async fn change_postgresql_password(
+    engine: tauri::State<'_, Engine>,
+    change: Change,
+) -> Result<PasswordStatus, ErrorBody> {
+    let _gate = engine.gate.lock().await;
+    let paths = current_paths()?;
+    run_engine(move || async move {
+        postgresql_auth::apply_running(&mut live(&paths), &paths, &change).await?;
+        postgresql_auth::status(&paths)
+    })
+    .await
 }
 
 /// One generated config, read-only, by id.

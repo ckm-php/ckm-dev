@@ -212,6 +212,19 @@ const STATES: State[] = [
     }),
   },
   {
+    name: 'site-startup',
+    main: true,
+    scrolled: true,
+    setup: siteTab(
+      'startup',
+      async (page) => {
+        await expect(page.getByRole('textbox', { name: /^Script/ })).toHaveValue(/ssh/);
+        await expect(page.getByRole('region', { name: 'Command', exact: true })).toBeVisible();
+      },
+      `?mock-startup=${LONG_SITE}`,
+    ),
+  },
+  {
     name: 'site-logs',
     setup: siteTab('logs', async (page) => {
       await expect(page.getByRole('log', { name: `${LONG_SITE}.test requests` })).toContainText(
@@ -305,43 +318,39 @@ const STATES: State[] = [
       await startEngine(page, ALL_INSTALLED);
       await dismissToasts(page);
       await page.goto(`/${ALL_INSTALLED}#/database`);
-      await expect(page.getByRole('region', { name: 'MySQL', exact: true })).toContainText(
-        'Running',
-      );
+      await expect(page.getByRole('button', { name: 'Settings for MySQL' })).toBeVisible();
       await expect(
-        page.getByRole('region', { name: 'phpMyAdmin', exact: true }).getByRole('button', {
-          name: 'Open',
-          exact: true,
-        }),
+        page
+          .getByRole('region', { name: 'Tools', exact: true })
+          .getByRole('button', { name: 'Open for PostgreSQL' }),
       ).toBeVisible();
     },
   },
   {
+    // The password form and the .env lines, with the tabs below.
     name: 'database-postgresql',
+    main: true,
     scrolled: true,
     setup: async (page) => {
       await startEngine(page, ALL_INSTALLED);
       await dismissToasts(page);
-      await page.goto(`/${ALL_INSTALLED}#/database`);
-      await expect(page.getByRole('region', { name: 'PostgreSQL', exact: true })).toContainText(
-        'DB_CONNECTION=pgsql',
-      );
-      await expect(page.getByRole('region', { name: 'PostgreSQL config and logs' })).toContainText(
-        'listen_addresses',
-      );
+      await page.goto(`/${ALL_INSTALLED}#/database/postgresql`);
+      const card = page.getByRole('region', { name: 'PostgreSQL', exact: true });
+      await expect(card).toContainText('DB_CONNECTION=pgsql');
+      await expect(card.getByRole('form', { name: 'PostgreSQL password' })).toBeVisible();
     },
   },
   {
     name: 'database-empty',
     setup: async (page) => {
-      await page.goto('/#/database');
+      await page.goto('/#/database/mysql');
       await expect(page.getByText('MySQL is not installed')).toBeVisible();
     },
   },
   {
     name: 'database-mysql-settings',
     setup: async (page) => {
-      await page.goto(`/${ALL_INSTALLED}#/database?tab=settings`);
+      await page.goto(`/${ALL_INSTALLED}#/database/mysql?tab=settings`);
       await expect(
         page.getByRole('form', { name: 'MySQL settings' }).getByRole('textbox', { name: /^Port/ }),
       ).toHaveValue(/^\d+$/);
@@ -366,7 +375,7 @@ const STATES: State[] = [
       await page.goto('/#/runtimes');
       await expect(page.getByRole('region', { name: 'Installed runtimes' })).toContainText('Nginx');
       await expect(page.getByRole('region', { name: 'Available runtimes' })).toContainText(
-        'Redis (Valkey)',
+        'Composer',
       );
     },
   },

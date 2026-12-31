@@ -2,6 +2,15 @@
   "schema": 1,
   "entries": [
     {
+      "name": "adminer",
+      "version": "6.3.4",
+      "url": "https://github.com/vrana/adminer/releases/download/v6.3.4/adminer-6.3.4.zip",
+      "sha256": "a8f6f85f82c86d682711d89754647a6c2c6c31b8596d70a7bb2d18e27bb72e2f",
+      "size": 1232907,
+      "license": "Apache-2.0 OR GPL-2.0-only",
+      "signature": "none"
+    },
+    {
       "name": "cacert",
       "version": "2026-11-05",
       "url": "https://curl.se/ca/cacert-2026-11-05.pem",

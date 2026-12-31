@@ -11,7 +11,7 @@
 #                                            release an end-of-life line whose
 #                                            pin no longer matches Remi's branch
 #   ./release.sh nginx | mysql | valkey | mailpit | composer | phpmyadmin
-#                | postgresql [--build-only]
+#                | adminer | postgresql [--build-only]
 #   ./release.sh node <major> [--build-only] one Node major (such as 22)
 #   ./release.sh <runtime job> <runtime job>...   several at once, such as
 #                                            valkey mailpit, php 8.5 nginx or
@@ -100,7 +100,7 @@ WAIT_CHECK=60
 PUBLISH_RESTART_WINDOW=600
 
 # The runtime jobs: each builds, publishes and catalogs one runtime release.
-RUNTIME_KIND_RE='^(php|nginx|mysql|valkey|mailpit|composer|phpmyadmin|node|postgresql)$'
+RUNTIME_KIND_RE='^(php|nginx|mysql|valkey|mailpit|composer|phpmyadmin|adminer|node|postgresql)$'
 
 RUNTIME_PHASES='new ready build-dispatched build-failed candidate-ready publish-dispatched publish-failed published catalog-pinned catalog-prepared catalog-signed catalog-uploaded check-dispatched check-failed checked committed done'
 CATALOG_PHASES='new catalog-pinned catalog-prepared catalog-signed catalog-uploaded check-dispatched check-failed checked committed done'
@@ -233,11 +233,11 @@ job_command() {
 runtime_version_re() { # <name>
   local re
   case $1 in
-    php | nginx | valkey | mailpit | composer | phpmyadmin | node) re=$(ck_release_version_re 3) ;;
+    php | nginx | valkey | mailpit | composer | phpmyadmin | adminer | node) re=$(ck_release_version_re 3) ;;
     # MySQL's versions have four numbers, PostgreSQL's two.
     mysql) re=$(ck_release_version_re 4) ;;
     postgresql) re=$(ck_release_version_re 2) ;;
-    *) die "not a runtime name: ${1:-none} (php, nginx, mysql, valkey, mailpit, composer, phpmyadmin, node or postgresql)" ;;
+    *) die "not a runtime name: ${1:-none} (php, nginx, mysql, valkey, mailpit, composer, phpmyadmin, adminer, node or postgresql)" ;;
   esac
   printf '^%s$\n' "$re"
 }
@@ -303,6 +303,12 @@ configure_job() {
       REPACK_NAME=phpmyadmin
       BUILD_BUDGET=$WAIT_RUNTIME_BUILD
       VERSION_RE=$(runtime_version_re phpmyadmin)
+      ;;
+    adminer)
+      TITLE=Adminer BUILD_WORKFLOW=repack-build.yml PUBLISH_WORKFLOW=repack-publish.yml
+      REPACK_NAME=adminer
+      BUILD_BUDGET=$WAIT_RUNTIME_BUILD
+      VERSION_RE=$(runtime_version_re adminer)
       ;;
     # Each Node major is its own job and release, through the repack pair's
     # `line` input. TITLE is the release title release-drafts.sh gives it.
@@ -512,7 +518,7 @@ acquire_marker() {
     owner=$(cat -- "$MARKER") || die "cannot read $MARKER"
   fi
   if [[ -n $owner && $owner != "$JOB" ]]; then
-    [[ $owner =~ ^(php-[0-9]+\.[0-9]+|node-[0-9]+|nginx|mysql|valkey|mailpit|composer|phpmyadmin|postgresql|catalog-op|desktop)$ ]] || die "$MARKER names no known job: $owner"
+    [[ $owner =~ ^(php-[0-9]+\.[0-9]+|node-[0-9]+|nginx|mysql|valkey|mailpit|composer|phpmyadmin|adminer|postgresql|catalog-op|desktop)$ ]] || die "$MARKER names no known job: $owner"
     phase=$(phase_of "$owner")
     case $phase in
       catalog-pinned | catalog-prepared | catalog-signed)
@@ -1021,7 +1027,7 @@ fetch_releases() { # <new tag or ''> <tag>...
       valkey-*) signer='valkey-publish.yml' ;;
       postgresql-*) signer='postgresql-publish.yml' ;;
       # The shared repack pair publishes every repacked runtime.
-      mailpit-* | composer-* | phpmyadmin-* | node-*) signer='repack-publish.yml' ;;
+      mailpit-* | composer-* | phpmyadmin-* | adminer-* | node-*) signer='repack-publish.yml' ;;
       *) die "unknown runtime in the catalog: $t" ;;
     esac
     gh release download "$t" -R "$REPO" -D "$dir/$t" >&2 || die "cannot download release $t"
@@ -1321,7 +1327,7 @@ check_restore() {
   for file in "$JOBS_DIR"/*.json; do
     [[ -f $file ]] || continue
     owner=$(jq -r --arg tag "$tag" \
-      'if (.kind | IN("php", "nginx", "mysql", "valkey", "mailpit", "composer", "phpmyadmin", "node", "postgresql")) and .tag == $tag and .phase != "done" then .job else "" end' \
+      'if (.kind | IN("php", "nginx", "mysql", "valkey", "mailpit", "composer", "phpmyadmin", "adminer", "node", "postgresql")) and .tag == $tag and .phase != "done" then .job else "" end' \
       "$file") || die "cannot read $file"
     [[ -z $owner ]] || die "job $owner is still releasing $tag; finish it with its own command instead of a restore"
   done
@@ -1897,7 +1903,7 @@ write_releases_md() {
                      elif ($offered | index($v)) != null and ($app == null or ($v | parts) > ($app | parts))
                      then "withdrawn" else "" end)} ] as $apps
     | [ $published[]
-        | (.tag | capture("\\A(?<name>php|nginx|mysql|valkey|mailpit|composer|phpmyadmin|node|postgresql)-(?<version>.+)\\z")) as $t
+        | (.tag | capture("\\A(?<name>php|nginx|mysql|valkey|mailpit|composer|phpmyadmin|adminer|node|postgresql)-(?<version>.+)\\z")) as $t
         | select($t.version | test("\\A" + ({mysql: $re4, postgresql: $re2}[$t.name] // $re3) + "\\z"))
         | .tag as $tag
         | . + {section: $t.name, version: $t.version,
@@ -1910,7 +1916,7 @@ write_releases_md() {
        "", "Catalog sequence \($p.sequence)."]
       + ([["app", "CK Dev"], ["php", "PHP"], ["nginx", "Nginx"], ["mysql", "MySQL"], ["valkey", "Valkey"],
           ["mailpit", "Mailpit"], ["composer", "Composer"], ["phpmyadmin", "phpMyAdmin"],
-          ["node", "Node"], ["postgresql", "PostgreSQL"]]
+          ["adminer", "Adminer"], ["node", "Node"], ["postgresql", "PostgreSQL"]]
          | map(.[0] as $s | .[1] as $title
              | [$rows[] | select(.section == $s)] | sort_by([.at, .tag]) | reverse
              | select(length > 0)
@@ -3218,7 +3224,7 @@ jobs:
   php <line>      build, publish and catalog one PHP line (such as 8.5)
   node <major>    build, publish and catalog one Node major (such as 22): the
                   version in build/node/lines/<major>
-  nginx | mysql | valkey | mailpit | composer | phpmyadmin | postgresql
+  nginx | mysql | valkey | mailpit | composer | phpmyadmin | adminer | postgresql
                   build, publish and catalog the version in build/<name>/version
   <runtime job> <runtime job>...
                   several at once, such as valkey mailpit composer phpmyadmin,
@@ -3490,12 +3496,12 @@ batch_main() { # <command words>...
         word="node-$1"
         shift
         ;;
-      nginx | mysql | valkey | mailpit | composer | phpmyadmin | postgresql) ;;
+      nginx | mysql | valkey | mailpit | composer | phpmyadmin | adminer | postgresql) ;;
       --build-only | --retry | --restart | --full | --allow-stale-backports)
         die "$word goes with one job at a time: ./release.sh <job> $word"
         ;;
       --*) die "not an option of a several-job command: $word" ;;
-      *) die "not a runtime job: $word (php <line>, node <major>, nginx, mysql, valkey, mailpit, composer, phpmyadmin or postgresql)" ;;
+      *) die "not a runtime job: $word (php <line>, node <major>, nginx, mysql, valkey, mailpit, composer, phpmyadmin, adminer or postgresql)" ;;
     esac
     for job in "${jobs[@]}"; do
       [[ $job != "$word" ]] || die "job $word is named twice"
@@ -3540,7 +3546,7 @@ main() {
       [[ $LINE =~ ^[1-9][0-9]*$ ]] || die "not a Node major: $LINE (such as 22)"
       KIND=node JOB="node-$LINE"
       ;;
-    nginx | mysql | valkey | mailpit | composer | phpmyadmin | postgresql) KIND=$command JOB=$command ;;
+    nginx | mysql | valkey | mailpit | composer | phpmyadmin | adminer | postgresql) KIND=$command JOB=$command ;;
     desktop)
       KIND=desktop JOB=desktop
       if (($# > 0)) && [[ $1 == --release ]]; then

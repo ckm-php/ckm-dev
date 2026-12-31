@@ -66,7 +66,7 @@ test('the shell shows the brand, the nav, the mock label, and old links land on 
   await page.goto('/#/runtimes/php-8-5?tab=fpm');
   await expect(page).toHaveURL(/#\/php\/8\.5\?tab=fpm$/);
   await page.goto('/#/runtimes/mysql');
-  await expect(page).toHaveURL(/#\/database$/);
+  await expect(page).toHaveURL(/#\/database\/mysql$/);
 });
 
 test('the engine switch starts services, and the Nginx dialog stops, starts and restarts it', async ({
@@ -110,24 +110,21 @@ test('the engine switch starts services, and the Nginx dialog stops, starts and 
 test('a runtime installs from its row and uninstalls from its dialog', async ({ page }) => {
   await page.goto('/#/runtimes');
 
-  await runtimeRow(page, 'Available', 'Redis (Valkey)')
-    .getByRole('button', { name: 'Install' })
-    .click();
-  const row = runtimeRow(page, 'Installed', 'Redis (Valkey)');
-  await expect(row.getByRole('link', { name: 'Redis (Valkey)' })).toBeVisible();
+  await runtimeRow(page, 'Available', 'Composer').getByRole('button', { name: 'Install' }).click();
+  const row = runtimeRow(page, 'Installed', 'Composer');
+  await expect(row.getByRole('link', { name: 'Composer' })).toBeVisible();
   // The window hides our build tag.
-  await expect(row).toContainText('9.2.2');
+  await expect(row).toContainText('2.11.4');
   await expect(row).not.toContainText('-ck1');
 
-  await row.getByRole('link', { name: 'Redis (Valkey)' }).click();
-  const dialog = page.getByRole('dialog', { name: 'Redis (Valkey)' });
-  await dialog.getByRole('tab', { name: 'About' }).click();
+  await row.getByRole('link', { name: 'Composer' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Composer' });
   await dialog.getByRole('button', { name: 'Uninstall' }).click();
-  const confirm = page.getByRole('dialog', { name: /^Uninstall Redis \(Valkey\)/ });
+  const confirm = page.getByRole('dialog', { name: /^Uninstall Composer/ });
   await confirm.getByRole('button', { name: 'Uninstall' }).click();
   await expect(page).toHaveURL(/#\/runtimes$/);
   await expect(
-    runtimeRow(page, 'Available', 'Redis (Valkey)').getByRole('button', { name: 'Install' }),
+    runtimeRow(page, 'Available', 'Composer').getByRole('button', { name: 'Install' }),
   ).toBeVisible();
 });
 
@@ -183,12 +180,21 @@ test('a php.ini value saves on the PHP page in two clicks', async ({ page }) => 
 
 test('the Database page installs MySQL and phpMyAdmin, then opens phpMyAdmin', async ({ page }) => {
   await page.goto('/#/database');
-  const pma = page.getByRole('region', { name: 'phpMyAdmin', exact: true });
+  const pma = page
+    .getByRole('region', { name: 'Tools', exact: true })
+    .getByRole('listitem')
+    .filter({ hasText: 'phpMyAdmin' });
   await pma.getByRole('button', { name: 'Install' }).click();
   await expect(pma.getByRole('button', { name: 'Open', exact: true })).toBeVisible();
 
-  // MySQL's empty state comes before PostgreSQL's.
-  await page.getByRole('button', { name: 'Install', exact: true }).first().click();
+  const server = page
+    .getByRole('region', { name: 'Databases', exact: true })
+    .getByRole('listitem')
+    .filter({ hasText: 'MySQL' });
+  await server.getByRole('button', { name: 'Install' }).click();
+  await server.getByRole('link', { name: /^MySQL/ }).click();
+  await expect(page).toHaveURL(/#\/database\/mysql$/);
+
   const mysql = page.getByRole('region', { name: 'MySQL', exact: true });
   await expect(mysql).toContainText('127.0.0.1:13306');
   await expect(mysql.getByLabel('MySQL connection lines, read-only')).toContainText(

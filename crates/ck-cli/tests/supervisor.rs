@@ -841,6 +841,9 @@ fn an_early_exit_and_a_clean_exit_are_not_restarted() {
             "{service:?}"
         );
     }
+    let clean = status.service("clean");
+    let reason = clean.last_error.as_deref().unwrap_or_default();
+    assert!(reason.contains("ended on its own"), "{clean:?}");
 }
 
 /// `ck use` changes a PHP selection while the engine runs: it stops the

@@ -41,6 +41,15 @@ const PHP_FPM_PORTS: &[(&str, u16)] = &[
     ("7.4", 19_074),
 ];
 
+/// Every fixed port CK Dev's own services listen on: the D15 ports, then
+/// each PHP line's FPM port. A port a user chooses for their own program
+/// (a site's start-up command) must be none of these.
+pub fn fixed() -> impl Iterator<Item = u16> {
+    [WEB, HTTPS, MYSQL, POSTGRESQL, VALKEY, MAIL_SMTP, MAIL_UI]
+        .into_iter()
+        .chain(PHP_FPM_PORTS.iter().map(|(_, port)| *port))
+}
+
 /// The fixed PHP-FPM loopback port of one PHP minor line, such as `"8.5"`.
 ///
 /// `None` for a line the map does not hold: a version (`"8.5.13"`) is not a
@@ -60,8 +69,7 @@ mod tests {
 
     #[test]
     fn the_fixed_ports_are_distinct_and_non_zero() {
-        let mut ports = vec![WEB, HTTPS, MYSQL, POSTGRESQL, VALKEY, MAIL_SMTP, MAIL_UI];
-        ports.extend(PHP_FPM_PORTS.iter().map(|(_, port)| *port));
+        let ports: Vec<u16> = fixed().collect();
         assert!(ports.iter().all(|port| *port != 0), "{ports:?}");
         let unique: HashSet<_> = ports.iter().collect();
         assert_eq!(

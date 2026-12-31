@@ -3,6 +3,7 @@
 //! ```text
 //! <data>/run/supervisor.lock       empty; locked for the supervisor's life
 //! <data>/run/ck.sock               Unix socket (see ipc::endpoint)
+//! <data>/run/php-adminer.sock      Adminer's private FPM pool (see the config module)
 //! <data>/run/app.lock              empty; locked by the one open window (app_instance)
 //! <data>/run/services/<id>.json    identity record of each running service
 //! <data>/logs/supervisor.log
@@ -16,7 +17,7 @@
 //! <data>/state/desired-services.json  the services the user last left running (service::desired)
 //! <data>/state/settings.json       the window's settings (the settings module)
 //! <data>/state/<slot>.active       the selected version of a slot: nginx, mysql, postgresql,
-//!                                  valkey, mailpit or php-<line>
+//!                                  valkey, mailpit, phpmyadmin, adminer or php-<line>
 //! <data>/state/postgresql-<major>.initialized  the one-time PostgreSQL initialization completed
 //! <data>/state/<slot>.pending      an update between its install and its check (runtime)
 //! <data>/state/app-update.json     the app update the window started: from and to versions
@@ -29,6 +30,7 @@
 //! <data>/runtimes/.staging/<name>-<version>.<pid>.<n>/   an unpack or removal in progress
 //! <data>/config/                   generated service configs (the config module)
 //! <data>/web/phpmyadmin/           served while phpMyAdmin is not installed; its TempDir
+//! <data>/web/adminer/              Adminer's private sessions and temporary files
 //! <data>/db/mysql/                 MySQL's datadir, outside `runtimes/` so upgrades and
 //!                                  uninstalls never touch the databases
 //! <data>/db/postgresql/<major>/    PostgreSQL's data folder for one major, kept the same way

@@ -28,6 +28,7 @@ function site(slug: string, root: string): SiteInfo {
     rewrite: { preset: 'front_controller', rules: '' },
     https: true,
     certificate_expires: null,
+    startup: null,
   };
 }
 

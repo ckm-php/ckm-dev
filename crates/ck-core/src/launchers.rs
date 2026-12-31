@@ -223,6 +223,13 @@ pub fn reconcile(paths: &Paths) -> Result<Status> {
     imp::reconcile(paths)
 }
 
+/// `<data>/launchers/bin`, the generated scripts by the commands' own
+/// names: what a terminal and a site's start-up command put first on PATH.
+/// On every OS; only Linux writes it.
+pub fn commands_dir(paths: &Paths) -> PathBuf {
+    paths.launchers_dir().join("bin")
+}
+
 /// Rewrites the scripts in `<data>/launchers` from the installed runtimes
 /// and the site list. Nothing when the data folder does not exist yet.
 pub fn refresh(paths: &Paths) -> Result<()> {
@@ -297,7 +304,6 @@ mod imp {
     const LOCAL_MODE: u32 = 0o700;
 
     /// `<data>/launchers/bin`, the generated scripts.
-    const SCRIPTS_DIR: &str = "bin";
     const ENTER: &str = "enter";
     const MYSQL_CNF: &str = "mysql-client.cnf";
 
@@ -359,7 +365,7 @@ mod imp {
     }
 
     fn scripts_dir(paths: &Paths) -> PathBuf {
-        paths.launchers_dir().join(SCRIPTS_DIR)
+        super::commands_dir(paths)
     }
 
     pub(super) fn status(paths: &Paths) -> Result<Status> {
@@ -536,7 +542,7 @@ mod imp {
 
         let dir = paths.launchers_dir();
         layout::ensure_private_dir(&dir)?;
-        let scripts = dir.join(SCRIPTS_DIR);
+        let scripts = scripts_dir(paths);
         layout::ensure_private_dir(&scripts)?;
         let cnf = dir.join(MYSQL_CNF);
 
@@ -2413,6 +2419,7 @@ mod tests {
             web_dir: String::new(),
             https: false,
             node: None,
+            startup: None,
         }
     }
 

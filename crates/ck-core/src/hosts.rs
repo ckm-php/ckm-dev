@@ -608,6 +608,7 @@ mod tests {
             web_dir: String::new(),
             https: true,
             node: None,
+            startup: None,
         }
     }
 

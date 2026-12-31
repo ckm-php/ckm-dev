@@ -28,6 +28,8 @@ export interface ServiceInfo {
   port: number;
   since: string | null;
   protected: boolean;
+  /** The most recent failure, cleared by the next successful start. */
+  last_error?: string | null;
   /** How often restart on crash started it again since the user last started or stopped it. */
   restarts?: number;
   /** When the restart on crash that waits is due (RFC 3339), or null when none waits. */
@@ -92,6 +94,40 @@ export interface SiteInfo {
   https: boolean;
   /** Unix seconds; null with HTTPS off, or before the first engine start issues it. */
   certificate_expires: number | null;
+  /** The site's start-up command; null when it has none. */
+  startup: SiteStartup | null;
+}
+
+/**
+ * A site's start-up command. Its state and log are the engine's service `service`
+ * (`status`, `logTail('service:<service>')`), started, stopped and restarted like any other.
+ */
+export interface SiteStartup {
+  script: string;
+  /** The port the command listens on; null when it declares none. */
+  port: number | null;
+  service: string;
+}
+
+/**
+ * What saving a start-up command did. `apply` is the engine restart that serves it, where the
+ * command never counts as a failure; `service` is the command after its explicit start, and
+ * `start_error` why that start failed (the command stays saved). Both are null once removed.
+ */
+export interface StartupSaved {
+  site: SiteInfo;
+  apply: ApplyResult;
+  service: ServiceInfo | null;
+  start_error: { code: string; message: string } | null;
+}
+
+/**
+ * A removed site. `startup_error` is why its start-up command could not be stopped (it then runs
+ * until Stop all); null when it stopped or the site had none.
+ */
+export interface SiteRemoved {
+  status: 'removed';
+  startup_error: { code: string; message: string } | null;
 }
 
 /** The URL rewrite presets (the core's `Rewrite` ids). */
@@ -480,6 +516,16 @@ export interface MysqlSettings {
 /** A service with a basics form. */
 export type ServiceSettingsName = 'nginx' | 'mysql';
 
+/** Whether 127.0.0.1 asks for PostgreSQL's password. */
+export interface PostgresqlPasswordStatus {
+  password: boolean;
+  /** Why a password cannot be set or removed on this computer; null when it can. */
+  unavailable: string | null;
+}
+
+/** What Adminer opens on. */
+export type AdminerTarget = 'postgresql' | 'redis';
+
 /** One service's settings, as saved. */
 export type ServiceSettings =
   { name: 'nginx'; settings: NginxSettings } | { name: 'mysql'; settings: MysqlSettings };
@@ -520,7 +566,7 @@ export interface Bridge {
   status(): Promise<StatusInfo>;
   /**
    * Starts the engine if needed, then what the sites need (MySQL, PostgreSQL, Valkey, Mailpit, their
-   * PHP lines, Nginx; each only when installed).
+   * PHP lines, Nginx, each only when installed, and their start-up commands).
    */
   startAll(): Promise<StatusInfo>;
   /** Stops every running service, Nginx first; the engine itself keeps running. */
@@ -536,9 +582,10 @@ export interface Bridge {
   refreshCatalog(): Promise<CatalogListing>;
   /**
    * Installs a version; null installs the newest Nginx, MySQL, PostgreSQL, Valkey, Mailpit,
-   * phpMyAdmin or Composer. A second version of a service, or a second patch of a PHP line or a Node major, is
-   * refused ("update it instead"). The engine is restored after; Composer's and Node's installs
-   * leave it alone.
+   * phpMyAdmin, Adminer or Composer. A second version of a service, or a second patch of a PHP
+   * line or a Node major, is refused ("update it instead"), and Adminer while no PHP 8.0 or
+   * newer is installed. The engine is restored after; Composer's and Node's installs leave it
+   * alone.
    */
   installRuntime(name: string, version: string | null): Promise<InstallResult>;
   /**
@@ -584,6 +631,12 @@ export interface Bridge {
   siteSetNode(slug: string, major: string | null): Promise<SiteInfo>;
   /** The other Node version managers in the home folder; only their folders' existence is read. */
   nodeManagers(): Promise<NodeManager[]>;
+  /**
+   * Sets a site's start-up command, or removes it with a null `script`. A refusal rejects with
+   * `unchanged` and changes nothing; otherwise the engine restarts and the command is started.
+   * Linux and macOS.
+   */
+  siteSetStartup(slug: string, script: string | null, port: number | null): Promise<StartupSaved>;
   /** The URL rewrite presets and their rules. */
   siteRewritePresets(): Promise<RewritePreset[]>;
   /**
@@ -593,7 +646,8 @@ export interface Bridge {
   siteSetRewrite(slug: string, preset: RewriteId, rules: string | null): Promise<RewriteSaved>;
   /** Reads a picked folder: its subfolders and the suggested running directory. Read-only. */
   siteDetect(root: string): Promise<SiteDetect>;
-  siteRemove(slug: string): Promise<SyncInfo>;
+  /** Removes a site and stops its start-up command. */
+  siteRemove(slug: string): Promise<SiteRemoved>;
   /** The GTK folder picker; null when the user cancels. */
   pickFolder(): Promise<string | null>;
   hostsStatus(): Promise<SyncInfo>;
@@ -640,6 +694,22 @@ export interface Bridge {
    * when phpMyAdmin or one of those is not installed. The window sends no address.
    */
   openPhpMyAdmin(): Promise<void>;
+  /**
+   * Starts the engine and whatever Adminer needs for `target` (the database, a PHP 8.0 or newer
+   * line and Nginx), then opens Adminer in the default browser, where one Login click signs in.
+   * Refused, naming what is missing. The window sends no address.
+   */
+  openAdminer(target: AdminerTarget): Promise<void>;
+  postgresqlPasswordStatus(): Promise<PostgresqlPasswordStatus>;
+  /**
+   * Sets the password 127.0.0.1 asks for (8 to 128 printable ASCII characters, no spaces), while
+   * PostgreSQL runs. It is never stored, and a failed check brings the previous login back.
+   */
+  postgresqlPasswordSet(password: string): Promise<PostgresqlPasswordStatus>;
+  /** Makes 127.0.0.1 ask for no password again. */
+  postgresqlPasswordClear(): Promise<PostgresqlPasswordStatus>;
+  /** A new random password for the form to show once; nothing changes. */
+  postgresqlPasswordGenerate(): Promise<string>;
   /** Opens the data folder in the file manager. */
   openDataFolder(): Promise<void>;
   /**

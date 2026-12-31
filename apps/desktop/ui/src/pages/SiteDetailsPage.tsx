@@ -54,11 +54,16 @@ import {
   webDirProblem,
 } from '../state/siteForm';
 import { useLogFollow } from '../state/useLogFollow';
+import type { StatusState } from '../state/useStatus';
 import { RunningDirField } from './RunningDirField';
+import { StartupTab } from './StartupTab';
+import '../styles/topic.css';
 
 interface SiteDetailsPageProps {
   bridge: Bridge;
   slug: string;
+  /** The one status poller: the start-up command's state and controls. */
+  statusState: StatusState;
   /** Called after a change that restarts services, so the sidebar can catch up. */
   onServicesChanged: () => void;
 }
@@ -66,6 +71,7 @@ interface SiteDetailsPageProps {
 const TABS: { value: SiteTab; label: string }[] = [
   { value: 'overview', label: 'Overview' },
   { value: 'rewrite', label: 'URL rewrite' },
+  { value: 'startup', label: 'Start-up' },
   { value: 'logs', label: 'Logs' },
 ];
 
@@ -73,10 +79,15 @@ const TABS: { value: SiteTab; label: string }[] = [
 type SaveAndRestart = (save: () => Promise<unknown>, done: string) => void;
 
 /**
- * One site: the header's Open, Copy URL, Open folder and Open terminal, then three tabs: Overview
- * (PHP and Node, directories, SSL and Remove in one scroll), URL rewrite and Logs.
+ * One site: the header's Open, Copy URL, Open folder and Open terminal, then four tabs: Overview
+ * (PHP and Node, directories, SSL and Remove in one scroll), URL rewrite, Start-up and Logs.
  */
-export function SiteDetailsPage({ bridge, slug, onServicesChanged }: SiteDetailsPageProps) {
+export function SiteDetailsPage({
+  bridge,
+  slug,
+  statusState,
+  onServicesChanged,
+}: SiteDetailsPageProps) {
   const toast = useToast();
   const confirm = useConfirm();
   const route = useRoute();
@@ -226,14 +237,23 @@ export function SiteDetailsPage({ bridge, slug, onServicesChanged }: SiteDetails
   const remove = async () => {
     const ok = await confirm({
       title: `Remove ${site.domain}?`,
-      message: `CK Dev stops serving it. The folder ${site.root} and its files are kept.`,
+      message: `CK Dev stops serving it${
+        site.startup ? ' and stops its start-up command' : ''
+      }. The folder ${site.root} and its files are kept.`,
       confirmLabel: 'Remove site',
       destructive: true,
     });
     if (!ok) return;
     await run(async () => {
-      await bridge.siteRemove(site.slug);
+      const removed = await bridge.siteRemove(site.slug);
       window.location.hash = pageHref('sites');
+      if (removed.startup_error !== null) {
+        toast.show({
+          kind: 'warning',
+          text: `${site.domain} removed, but its start-up command is still running until Stop all: ${removed.startup_error.message}`,
+        });
+        return null;
+      }
       return `${site.domain} removed.`;
     });
   };
@@ -422,6 +442,17 @@ export function SiteDetailsPage({ bridge, slug, onServicesChanged }: SiteDetails
             bridge={bridge}
             site={site}
             presets={presets}
+            busy={busy}
+            onRun={run}
+            onServicesChanged={onServicesChanged}
+          />
+        )}
+        {tab === 'startup' && (
+          <StartupTab
+            key={site.slug}
+            bridge={bridge}
+            site={site}
+            statusState={statusState}
             busy={busy}
             onRun={run}
             onServicesChanged={onServicesChanged}

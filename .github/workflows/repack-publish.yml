@@ -16,6 +16,7 @@ on:
           - mailpit
           - composer
           - phpmyadmin
+          - adminer
           - node
       line:
         description: Node major (node only, such as 22)
@@ -68,7 +69,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          [[ $NAME =~ ^(mailpit|composer|phpmyadmin|node)$ ]] || { echo "not a repacked runtime: $NAME" >&2; exit 1; }
+          [[ $NAME =~ ^(mailpit|composer|phpmyadmin|adminer|node)$ ]] || { echo "not a repacked runtime: $NAME" >&2; exit 1; }
           if [[ $NAME == node ]]; then
             [[ $LINE =~ ^(16|18|20|22|24|26)$ ]] || { echo "not a Node major: $LINE" >&2; exit 1; }
           else
@@ -155,7 +156,7 @@ jobs:
           RELEASE_GATE: ${{ vars.RELEASE_GATE }}
           VERIFIED_ARTIFACT: ${{ needs.prepare.outputs.artifact }}
         run: |
-          [[ $NAME =~ ^(mailpit|composer|phpmyadmin|node)$ ]] || { echo "not a repacked runtime: $NAME" >&2; exit 1; }
+          [[ $NAME =~ ^(mailpit|composer|phpmyadmin|adminer|node)$ ]] || { echo "not a repacked runtime: $NAME" >&2; exit 1; }
           if [[ $NAME == node ]]; then
             [[ $LINE =~ ^(16|18|20|22|24|26)$ ]] || { echo "not a Node major: $LINE" >&2; exit 1; }
           else

@@ -1,26 +1,5 @@
 /* The PHP page. */
 
-/* A dot after each installed line's name for its service's state. */
-.list-row-title .php-line-state {
-  display: inline-flex;
-  vertical-align: middle;
-  margin-left: var(--space-2);
-  background: transparent;
-  color: var(--text-muted);
-}
-
-.list-row-title .php-line-state.status-running {
-  color: var(--success);
-}
-
-.list-row-title .php-line-state.status-starting {
-  color: var(--warning);
-}
-
-.list-row-title .php-line-state.status-failed {
-  color: var(--danger);
-}
-
 /* The chosen line: its controls, then its tabs. */
 .php-line .card-body {
   display: flex;

@@ -1,5 +1,6 @@
 //! Core library shared by the `ck` command and the desktop app.
 
+pub mod adminer;
 pub mod app_instance;
 pub mod app_update;
 pub mod autostart;
@@ -23,6 +24,7 @@ mod php_manifest;
 pub mod php_settings;
 pub mod portcheck;
 pub mod ports;
+pub mod postgresql_auth;
 pub mod runtime;
 pub mod service;
 pub mod service_settings;

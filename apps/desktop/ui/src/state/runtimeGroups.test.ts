@@ -6,6 +6,7 @@ import {
   navGroupOf,
   phpLines,
   restartsServices,
+  runtimeServices,
   runtimeSlots,
   slotTitle,
   splitInstalled,
@@ -162,6 +163,16 @@ describe('runtimeSlots', () => {
     expect(connectionLines('nginx')).toEqual([]);
   });
 
+  it('leaves a placeholder for PostgreSQL’s password once it asks for one', () => {
+    expect(connectionLines('postgresql', true).at(-1)).toBe('DB_PASSWORD=<your password>');
+    expect(connectionLines('mysql', true).at(-1)).toBe('DB_PASSWORD=');
+  });
+
+  it('keeps the sites’ start-up commands out of the service lists', () => {
+    const services = [{ id: 'nginx' }, { id: 'site-teamwear-0a1b2c3d' }, { id: 'mysql' }];
+    expect(runtimeServices(services).map((service) => service.id)).toEqual(['nginx', 'mysql']);
+  });
+
   it('gives PostgreSQL, with its two-number version, a service row after MySQL', () => {
     const all = runtimeSlots([row('postgresql', '18.7-20261230-01', true, true), ...rows], updates);
     expect(all.slice(-2).map((item) => [item.slot, item.kind, item.title])).toEqual([
@@ -187,8 +198,9 @@ describe('sidebar groups', () => {
       ['postgresql', 'database'],
       ['phpmyadmin', 'database'],
       ['mailpit', 'mail'],
+      ['valkey', 'database'],
+      ['adminer', 'database'],
       ['nginx', 'runtimes'],
-      ['valkey', 'runtimes'],
       ['composer', 'runtimes'],
     ];
     expect(groups.map(([name]) => navGroupOf(name))).toEqual(groups.map(([, group]) => group));

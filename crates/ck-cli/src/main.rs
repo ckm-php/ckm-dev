@@ -100,6 +100,12 @@ enum Command {
         #[command(subcommand)]
         command: PhpCommand,
     },
+    /// PostgreSQL's password for `postgres` on 127.0.0.1 (Unix). The private
+    /// socket never asks for it, and the password itself is never stored.
+    Postgresql {
+        #[command(subcommand)]
+        command: PostgresqlCommand,
+    },
     /// Sync the sites' hosts lines into the system hosts file (Linux
     /// only, D26).
     #[cfg(target_os = "linux")]
@@ -115,8 +121,9 @@ enum Command {
         command: TrustCommand,
     },
     /// Install a runtime version from the signed catalog. Nginx, MySQL,
-    /// PostgreSQL, Valkey, Mailpit, phpMyAdmin and Composer default to the
-    /// newest version for this computer; PHP and Node need one. One version of each
+    /// PostgreSQL, Valkey, Mailpit, phpMyAdmin, Adminer and Composer default
+    /// to the newest version for this computer; PHP and Node need one.
+    /// Adminer needs a PHP 8.0 or newer installed first. One version of each
     /// service and one patch per PHP line or Node major (Linux and macOS): a
     /// second is refused, so update it instead. The running services are
     /// restarted around it; Composer's and Node's installs leave them alone.
@@ -128,7 +135,7 @@ enum Command {
         flag: JsonFlag,
     },
     /// Install and select a newer PHP patch, or a newer Nginx, MySQL,
-    /// PostgreSQL, Valkey, Mailpit or phpMyAdmin version, keeping it only when its
+    /// PostgreSQL, Valkey, Mailpit, phpMyAdmin or Adminer version, keeping it only when its
     /// service starts on it (Linux and macOS). The running services are
     /// restarted around it. `ck update composer` takes no version: it
     /// installs the newest Composer and removes the older ones, with no
@@ -140,8 +147,8 @@ enum Command {
         #[command(flatten)]
         flag: JsonFlag,
     },
-    /// Select an installed PHP, Nginx, MySQL, PostgreSQL, Valkey, Mailpit or
-    /// phpMyAdmin version, including a rollback (Linux and macOS). The running
+    /// Select an installed PHP, Nginx, MySQL, PostgreSQL, Valkey, Mailpit,
+    /// phpMyAdmin or Adminer version, including a rollback (Linux and macOS). The running
     /// services are restarted around it.
     #[cfg(feature = "net")]
     Use {
@@ -151,7 +158,7 @@ enum Command {
         flag: JsonFlag,
     },
     /// Remove an installed PHP, Node, Nginx, MySQL, PostgreSQL, Valkey,
-    /// Mailpit, phpMyAdmin or Composer version (Linux and macOS). The running
+    /// Mailpit, phpMyAdmin, Adminer or Composer version (Linux and macOS). The running
     /// services are restarted around it, except for Composer and Node. The
     /// databases' data folders are kept. With `--all`, take CK
     /// Dev off this computer for you instead (Linux): stop the engine, take
@@ -277,6 +284,28 @@ enum SiteCommand {
         #[command(flatten)]
         flag: JsonFlag,
     },
+    /// Set a site's start-up command from a script file, run by /bin/sh
+    /// in the site directory with the services, or `none`. Applies at the
+    /// next supervisor start (ck apply). Not on Windows yet.
+    Startup {
+        slug: String,
+        /// `none` takes the command away.
+        #[arg(
+            required_unless_present = "file",
+            conflicts_with_all = ["file", "port"],
+            value_parser = ["none"]
+        )]
+        none: Option<String>,
+        /// The script (at most 4 KiB).
+        #[arg(long)]
+        file: Option<PathBuf>,
+        /// The loopback port the command listens on, awaited at its start;
+        /// without one it is started once it stays alive 2 seconds.
+        #[arg(long, requires = "file")]
+        port: Option<u16>,
+        #[command(flatten)]
+        flag: JsonFlag,
+    },
     /// Remove a site from the list.
     Remove {
         slug: String,
@@ -308,6 +337,25 @@ enum PhpCommand {
         #[command(flatten)]
         flag: JsonFlag,
     },
+}
+
+#[derive(Subcommand)]
+enum PostgresqlCommand {
+    /// Ask for a password on 127.0.0.1, or ask for none again. Applied by a
+    /// reload while PostgreSQL runs, and kept only when the logins check out.
+    Password {
+        #[command(subcommand)]
+        command: PasswordCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum PasswordCommand {
+    /// Set the password, read as one line from stdin: 8 to 128 printable
+    /// ASCII characters, no spaces.
+    Set(JsonFlag),
+    /// Ask for no password on 127.0.0.1 again, and remove the password.
+    Clear(JsonFlag),
 }
 
 #[derive(Subcommand)]
@@ -398,6 +446,7 @@ impl Command {
                 | SiteCommand::Rewrite { flag, .. }
                 | SiteCommand::Line { flag, .. }
                 | SiteCommand::Node { flag, .. }
+                | SiteCommand::Startup { flag, .. }
                 | SiteCommand::Remove { flag, .. } => flag.json,
             },
             Self::Php { command } => match command {
@@ -408,6 +457,12 @@ impl Command {
                     | ExtCommand::Disable { flag, .. } => flag.json,
                 },
             },
+            Self::Postgresql {
+                command:
+                    PostgresqlCommand::Password {
+                        command: PasswordCommand::Set(flag) | PasswordCommand::Clear(flag),
+                    },
+            } => flag.json,
             #[cfg(target_os = "linux")]
             Self::Hosts { command } => match command {
                 HostsCommand::Status(flag) | HostsCommand::Sync(flag) => flag.json,
@@ -543,7 +598,16 @@ async fn dispatch(command: Command, paths: Paths) -> Result<()> {
                 let major = (major != "none").then_some(major.as_str());
                 commands::site_node(paths, &slug, major, flag.json)
             }
-            SiteCommand::Remove { slug, flag } => commands::site_remove(paths, &slug, flag.json),
+            SiteCommand::Startup {
+                slug,
+                file,
+                port,
+                flag,
+                ..
+            } => commands::site_startup(paths, &slug, file.as_deref(), port, flag.json),
+            SiteCommand::Remove { slug, flag } => {
+                commands::site_remove(paths, &slug, flag.json).await
+            }
         },
         Command::Php { command } => match command {
             PhpCommand::Set {
@@ -561,6 +625,16 @@ async fn dispatch(command: Command, paths: Paths) -> Result<()> {
                     commands::php_ext(&paths, &line, &name, false, flag.json).await
                 }
             },
+        },
+        Command::Postgresql {
+            command: PostgresqlCommand::Password { command },
+        } => match command {
+            PasswordCommand::Set(flag) => {
+                commands::postgresql_password(&paths, true, flag.json).await
+            }
+            PasswordCommand::Clear(flag) => {
+                commands::postgresql_password(&paths, false, flag.json).await
+            }
         },
         #[cfg(target_os = "linux")]
         Command::Hosts { command } => match command {
@@ -632,7 +706,10 @@ async fn dispatch(command: Command, paths: Paths) -> Result<()> {
 mod tests {
     use clap::Parser as _;
 
-    use super::{Cli, Command, ExtCommand, PhpCommand, SiteCommand, Switch};
+    use super::{
+        Cli, Command, ExtCommand, PasswordCommand, PhpCommand, PostgresqlCommand, SiteCommand,
+        Switch,
+    };
     use crate::commands::{Confirm, confirmation};
 
     #[test]
@@ -655,6 +732,7 @@ mod tests {
             "valkey",
             "mailpit",
             "phpmyadmin",
+            "adminer",
             "composer",
         ] {
             let cli = Cli::try_parse_from(["ck", "install", runtime]).expect("parse install");
@@ -795,6 +873,30 @@ mod tests {
         ));
         assert!(Cli::try_parse_from(["ck", "site", "node", "myapp"]).is_err());
 
+        let cli = Cli::try_parse_from([
+            "ck", "site", "startup", "myapp", "--file", "up.sh", "--port", "25432",
+        ])
+        .expect("parse site startup");
+        assert!(matches!(
+            cli.command,
+            Command::Site {
+                command: SiteCommand::Startup {
+                    file: Some(_),
+                    port: Some(25432),
+                    ..
+                }
+            }
+        ));
+        assert!(Cli::try_parse_from(["ck", "site", "startup", "myapp", "none"]).is_ok());
+        for refused in [
+            &["ck", "site", "startup", "myapp"][..],
+            &["ck", "site", "startup", "myapp", "other"],
+            &["ck", "site", "startup", "myapp", "none", "--file", "up.sh"],
+            &["ck", "site", "startup", "myapp", "none", "--port", "25432"],
+        ] {
+            assert!(Cli::try_parse_from(refused).is_err(), "{refused:?}");
+        }
+
         let cli = Cli::try_parse_from(["ck", "restart", "nginx"]).expect("parse restart");
         assert!(matches!(cli.command, Command::Restart { .. }));
     }
@@ -838,6 +940,42 @@ mod tests {
             &["ck", "php", "set", "8.5", "memory_limit"][..],
             &["ck", "php", "ext", "enable", "8.5"][..],
             &["ck", "php", "ext", "toggle", "8.5", "xsl"][..],
+        ] {
+            assert!(
+                Cli::try_parse_from(args.iter().copied()).is_err(),
+                "{args:?} must be refused"
+            );
+        }
+    }
+
+    /// The password is read from stdin only: no argument takes it.
+    #[test]
+    fn the_postgresql_password_never_comes_from_an_argument() {
+        let cli = Cli::try_parse_from(["ck", "postgresql", "password", "set", "--json"])
+            .expect("parse postgresql password set");
+        assert!(cli.command.json());
+        assert!(matches!(
+            cli.command,
+            Command::Postgresql {
+                command: PostgresqlCommand::Password {
+                    command: PasswordCommand::Set(_)
+                }
+            }
+        ));
+        let cli = Cli::try_parse_from(["ck", "postgresql", "password", "clear"])
+            .expect("parse postgresql password clear");
+        assert!(!cli.command.json());
+        for args in [
+            &["ck", "postgresql", "password", "set", "pencil-pencil"][..],
+            &[
+                "ck",
+                "postgresql",
+                "password",
+                "set",
+                "--password",
+                "pencil-pencil",
+            ][..],
+            &["ck", "postgresql", "password"][..],
         ] {
             assert!(
                 Cli::try_parse_from(args.iter().copied()).is_err(),

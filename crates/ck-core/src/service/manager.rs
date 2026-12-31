@@ -1,16 +1,22 @@
 //! Starts, stops and watches service processes.
 //!
 //! **Start:**
-//! 1. Port check: bind `127.0.0.1:port` and drop it; on macOS and Windows also
-//!    try a connect. Busy gives `port_in_use`; the port is never changed.
+//! 1. Port check: bind `127.0.0.1:port` and drop it, for each port the spec
+//!    declares; on macOS and Windows also try a connect. Busy gives
+//!    `port_in_use`; the port is never changed. A service whose port is 0
+//!    declares none.
 //! 2. Spawn with an argument list and a cleared environment plus a short
-//!    allow-list, in its own process group (Unix) or a Job (Windows). An
-//!    unprotected service gets a kill-on-close Job; a protected one a Job
-//!    with no such limit. If Job setup fails, no restart is allowed until
-//!    the child is confirmed gone. Output goes to the service's log.
+//!    allow-list and the spec's inherited names, in the spec's working folder
+//!    (the data folder by default), in its own process group (Unix) or a Job
+//!    (Windows). An unprotected service gets a kill-on-close Job; a protected
+//!    one a Job with no such limit. If Job setup fails, no restart is allowed
+//!    until the child is confirmed gone. Output goes to the service's log.
 //! 3. Write the identity record.
-//! 4. Readiness: a TCP connect every [`READY_POLL_INTERVAL`] while the child is
-//!    alive, up to the spec's `ready_timeout`.
+//! 4. Readiness, by the spec's `ready`: a TCP connect every
+//!    [`READY_POLL_INTERVAL`] while the child is alive, up to the spec's
+//!    `ready_timeout`; or, for a service with no port, the child still alive
+//!    after the spec's window. A port-less service's failed start carries the
+//!    last lines of its log, the only account of what went wrong.
 //!
 //! **Stop:**
 //! 1. The graceful step from the spec.
@@ -70,7 +76,8 @@ use crate::service::process::{self, Exit, Handle, LaunchFailure, Readiness, Spaw
 #[cfg(unix)]
 use crate::service::record::ScannedRecord;
 use crate::service::record::{self, RECORD_SCHEMA, ServiceRecord};
-use crate::service::spec::{ServiceId, ServiceSpec};
+use crate::service::restart;
+use crate::service::spec::{ReadyCheck, ServiceId, ServiceSpec};
 use crate::service::state::ServiceState;
 use crate::service::supervise::{self, Decision};
 
@@ -123,6 +130,9 @@ mod windows_tests {
             env: vec![],
             port: listener.local_addr().unwrap().port(),
             extra_ports: Vec::new(),
+            ready: ReadyCheck::Port,
+            working_dir: None,
+            inherit_env: Vec::new(),
             stop: StopMethod::Command {
                 program,
                 args: vec![],
@@ -418,10 +428,13 @@ impl Manager {
         else {
             return Err("its service is not registered".to_owned());
         };
+        // A port-less service records 0, so it still matches only a record
+        // with no port.
         if record.port != service.spec.port {
             return Err(format!(
-                "it was recorded with port {}, but the service now uses port {}",
-                record.port, service.spec.port
+                "it was recorded with {}, but the service now uses {}",
+                port_words(record.port),
+                port_words(service.spec.port)
             ));
         }
         let Some(identity) = record.identity.as_ref() else {
@@ -497,6 +510,16 @@ struct AdoptionClaim<'a> {
 struct PidClaims {
     admissible: usize,
     unverifiable: Option<String>,
+}
+
+/// A port as records and status carry it, where 0 means none.
+#[cfg(unix)]
+fn port_words(port: u16) -> String {
+    if port == 0 {
+        "no port".to_owned()
+    } else {
+        format!("port {port}")
+    }
 }
 
 /// Deletes a record file that was not adopted. Nothing is signalled.
@@ -712,7 +735,15 @@ impl Service {
             && inner
                 .running_since
                 .is_some_and(|since| since.elapsed() >= self.spec.restart.min_uptime);
-        let what = format!("exited unexpectedly ({})", exit.description);
+        // A clean exit is never restarted, so it reads as the end it was.
+        let what = if exit.success {
+            format!(
+                "ended on its own ({}) and is not restarted",
+                exit.description
+            )
+        } else {
+            format!("exited unexpectedly ({})", exit.description)
+        };
         inner.process_gone(paths, format!("it {what}"));
         if crashed {
             let line = self.after_crash(&mut inner, paths, &what);
@@ -1183,6 +1214,18 @@ fn exited_while_starting(spec: &ServiceSpec, paths: &Paths, description: &str) -
     )
 }
 
+/// `reason`, followed for a service with no port by the last lines of its
+/// log: no port refused it, so the log is all that tells why it failed.
+fn with_log_tail(spec: &ServiceSpec, paths: &Paths, reason: String) -> String {
+    match spec.ready {
+        ReadyCheck::Port => reason,
+        ReadyCheck::AliveFor(_) => match restart::log_tail(paths, &spec.id) {
+            Some(tail) => format!("{reason}\n{tail}"),
+            None => reason,
+        },
+    }
+}
+
 /// Readiness passed: `running`, unless the child exited meanwhile.
 fn promote(service: &Service, paths: &Paths) -> Result<ServiceStatus> {
     let mut inner = service.lock();
@@ -1198,7 +1241,11 @@ fn promote(service: &Service, paths: &Paths) -> Result<ServiceStatus> {
             Ok(inner.status.clone())
         }
         Some(description) => {
-            let reason = exited_while_starting(&service.spec, paths, &description);
+            let reason = with_log_tail(
+                &service.spec,
+                paths,
+                exited_while_starting(&service.spec, paths, &description),
+            );
             inner.finish(paths, ServiceState::Failed, Some(reason.clone()));
             Err(start_failed(&service.spec, reason))
         }
@@ -1207,6 +1254,7 @@ fn promote(service: &Service, paths: &Paths) -> Result<ServiceStatus> {
 
 /// The start failed and no process of it is left: `failed`.
 fn fail_start(service: &Service, paths: &Paths, reason: String) -> Result<ServiceStatus> {
+    let reason = with_log_tail(&service.spec, paths, reason);
     service
         .lock()
         .finish(paths, ServiceState::Failed, Some(reason.clone()));
@@ -1230,12 +1278,13 @@ async fn abort_start(
         .is_some_and(|process| process.exited.is_none());
     match halted {
         Err(still_running) if alive => {
-            let reason = format!("{reason}; {still_running}");
+            let reason = with_log_tail(&service.spec, paths, format!("{reason}; {still_running}"));
             inner.status.last_error = Some(reason.clone());
             inner.enter(ServiceState::Stopping);
             Err(start_failed(&service.spec, reason))
         }
         _ => {
+            let reason = with_log_tail(&service.spec, paths, reason);
             inner.finish(paths, ServiceState::Failed, Some(reason.clone()));
             Err(start_failed(&service.spec, reason))
         }
@@ -1394,6 +1443,9 @@ mod tests {
                 env: Vec::new(),
                 port,
                 extra_ports: Vec::new(),
+                ready: ReadyCheck::Port,
+                working_dir: None,
+                inherit_env: Vec::new(),
                 stop: StopMethod::Signal(StopSignal::Term),
                 protected: name.ends_with("protected"),
                 ready_timeout: DEFAULT_READY_TIMEOUT,
@@ -1514,6 +1566,9 @@ mod tests {
             env: vec![],
             port: free,
             extra_ports: vec![busy_port],
+            ready: ReadyCheck::Port,
+            working_dir: None,
+            inherit_env: Vec::new(),
             stop: StopMethod::Signal(StopSignal::Term),
             protected: false,
             ready_timeout: DEFAULT_READY_TIMEOUT,
@@ -1534,6 +1589,100 @@ mod tests {
         assert_eq!(status[0].state, ServiceState::Stopped);
         assert_eq!(status[0].pid, None);
         assert!(!paths.record_file(&ServiceId::new("mail").unwrap()).exists());
+    }
+
+    /// A service with no port runs once it has stayed alive for its window
+    /// and records port 0. One that exits first is a failed start quoting its
+    /// log. A clean exit 0 later is not restarted, although the user wants it
+    /// running and its policy asks for no minimum uptime.
+    #[test]
+    fn a_port_less_service_is_ready_once_it_stays_alive() {
+        let root = TempDir::new("alive-for");
+        let paths = Paths {
+            home: root.path().to_path_buf(),
+            data: root.path().join("data"),
+            profile: Profile::Isolated,
+        };
+        crate::layout::ensure(&paths).unwrap();
+        let spec = |id: &str, arg: &str, window: Duration| ServiceSpec {
+            id: ServiceId::new(id).unwrap(),
+            program: PathBuf::from("/bin/sleep"),
+            args: vec![arg.into()],
+            env: Vec::new(),
+            port: 0,
+            extra_ports: Vec::new(),
+            ready: ReadyCheck::AliveFor(window),
+            working_dir: None,
+            inherit_env: Vec::new(),
+            stop: StopMethod::Signal(StopSignal::Term),
+            protected: false,
+            ready_timeout: DEFAULT_READY_TIMEOUT,
+            stop_timeout: DEFAULT_STOP_TIMEOUT,
+            restart: RestartPolicy {
+                min_uptime: Duration::ZERO,
+                ..RestartPolicy::PRODUCTION
+            },
+        };
+        let window = Duration::from_millis(300);
+        // An exit ends the wait at once, so a long window costs nothing and
+        // leaves no doubt that `broken` exits within it.
+        let specs = vec![
+            spec("alive", "30", window),
+            spec("brief", "2", window),
+            spec("broken", "--ck-not-an-option", Duration::from_secs(5)),
+        ];
+        desired::add(&paths, &ServiceId::new("brief").unwrap()).unwrap();
+        let manager = Manager::new(paths.clone(), specs).unwrap();
+        let status = |id: &str| {
+            manager
+                .status()
+                .into_iter()
+                .find(|entry| entry.id.as_str() == id)
+                .unwrap()
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _spawns = crate::test_support::spawn_guard();
+        rt.block_on(async {
+            let alive = manager.start("alive").await.unwrap();
+            assert_eq!((alive.state, alive.port), (ServiceState::Running, 0));
+            let records = record::scan(&paths).unwrap();
+            assert!(
+                matches!(
+                    records.as_slice(),
+                    [ScannedRecord { record: Some(found), .. }]
+                        if found.port == 0 && Some(found.pid) == alive.pid
+                ),
+                "{records:?}"
+            );
+
+            let broken = manager.start("broken").await.unwrap_err().to_string();
+            let log = broken
+                .split_once("The last lines of the broken log")
+                .map(|(_, log)| log);
+            assert!(log.is_some_and(|log| log.contains("sleep")), "{broken}");
+            let failed = status("broken");
+            assert_eq!((failed.state, failed.pid), (ServiceState::Failed, None));
+
+            let brief = manager.start("brief").await.unwrap();
+            assert_eq!(brief.state, ServiceState::Running);
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while status("brief").state == ServiceState::Running {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let exited = status("brief");
+            assert_eq!(exited.state, ServiceState::Failed);
+            assert_eq!((exited.restarts, exited.restart_at), (0, None));
+
+            let stopped = manager.stop("alive").await.unwrap();
+            assert_eq!(stopped.state, ServiceState::Stopped);
+            assert!(record::scan(&paths).unwrap().is_empty());
+        });
     }
 
     #[tokio::test]
@@ -1569,6 +1718,9 @@ mod tests {
             env: vec![],
             port: listener.local_addr().unwrap().port(),
             extra_ports: Vec::new(),
+            ready: ReadyCheck::Port,
+            working_dir: None,
+            inherit_env: Vec::new(),
             stop: StopMethod::Command {
                 program: PathBuf::from("/usr/bin/true"),
                 args: vec![],
@@ -1653,6 +1805,9 @@ mod tests {
             env: Vec::new(),
             port,
             extra_ports: Vec::new(),
+            ready: ReadyCheck::Port,
+            working_dir: None,
+            inherit_env: Vec::new(),
             stop: StopMethod::Signal(StopSignal::Term),
             protected: false,
             ready_timeout: DEFAULT_READY_TIMEOUT,

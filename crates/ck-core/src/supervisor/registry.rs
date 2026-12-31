@@ -4,9 +4,10 @@
 //! `nginx`, the installed `mysql`, and on Unix the installed `postgresql`,
 //! `valkey` and `mailpit` and one `php-<line>` service per installed PHP
 //! line — PHP-FPM, PostgreSQL, Valkey and Mailpit are not built for
-//! Windows. The specs come from the service adapters and the installed
-//! layout alone: no catalog, no network, and the IPC still carries
-//! service ids only.
+//! Windows — and on Unix each site's start-up command, last. The specs
+//! come from the service adapters, the installed layout and the site list
+//! alone: no catalog, no network, and the IPC still carries service ids
+//! only.
 //!
 //! A debug build's isolated test profile keeps `state/dev-services.json`
 //! instead, so tests can run the dummy service. A release binary cannot
@@ -111,7 +112,7 @@ pub fn load(paths: &Paths) -> Result<Vec<ServiceSpec>> {
 
 /// Reads every store a supervisor start reads — the site list, the
 /// installed runtimes and their selections, the PHP settings with each
-/// line's build manifest, the Nginx and MySQL settings, or a debug
+/// line's build manifest, the Nginx, MySQL and PostgreSQL settings, or a debug
 /// build's dev services — and writes nothing. Apply & restart calls it before it stops
 /// anything, so a store the new supervisor would refuse is refused while
 /// every service still runs.
@@ -139,7 +140,7 @@ pub fn preflight_with_ca(paths: &Paths, validate_ca: Option<CaValidator>) -> Res
                 selected(paths, &installed, name)?;
             }
             // The PHP lines with their settings store and extension
-            // choices, and the Nginx and MySQL settings, as
+            // choices, and the Nginx, MySQL and PostgreSQL settings, as
             // `config::generate` reads them on every OS.
             config::php_lines_configured(paths, &installed)?;
             config::service_stores(paths)?;
@@ -190,10 +191,13 @@ fn check_ca(paths: &Paths, validate: Option<CaValidator>) -> Result<()> {
 ///    none of those is built for Windows, so none is registered there.
 ///
 /// The specs are registered in reverse stop order: the manager's
-/// `stop_all` walks them backwards, so the front door (nginx) stops first
-/// and the database goes down last. A runtime that is not installed
-/// produces no service, and every spec is validated before it is
-/// returned.
+/// `stop_all` walks them backwards, so the sites' start-up commands stop
+/// first, then the front door (nginx), and the database goes down last.
+/// Starts run one at a time, so a command waiting on its port never holds
+/// up the web stack. A runtime that is not installed produces no service,
+/// and every spec is validated before it is returned; a site's start-up
+/// command that cannot be registered is logged and left out
+/// ([`site_commands`]), never refusing the start.
 fn real(paths: &Paths) -> Result<Vec<ServiceSpec>> {
     let installed = install::installed(paths)?;
     // A corrupt or invalid site store refuses the start (fail closed), the
@@ -276,7 +280,68 @@ fn real(paths: &Paths) -> Result<Vec<ServiceSpec>> {
     for spec in &specs {
         spec.validate()?;
     }
+    #[cfg(unix)]
+    specs.extend(site_commands(
+        paths,
+        &sites,
+        std::env::var_os("PATH").as_deref(),
+    ));
     Ok(specs)
+}
+
+/// The start-up commands of `sites` (Unix): each script written to its
+/// private file, then its spec. One site's problem — a script that cannot
+/// be written, an id another site's command already has — is logged with
+/// its slug, never its script, and leaves that command out, so the rest
+/// of the engine still starts. Then the scripts of commands that are gone
+/// are removed. `engine_path` is the engine's own `PATH`.
+#[cfg(unix)]
+fn site_commands(
+    paths: &Paths,
+    sites: &[site::Site],
+    engine_path: Option<&std::ffi::OsStr>,
+) -> Vec<ServiceSpec> {
+    let mut specs: Vec<ServiceSpec> = Vec::new();
+    for site in sites {
+        let Some(startup) = &site.startup else {
+            continue;
+        };
+        match site_command(paths, site, startup, engine_path, &specs) {
+            Ok(spec) => specs.push(spec),
+            Err(error) => super::log::warn(format!(
+                "site {}'s start-up command is not registered: {error}",
+                site.slug
+            )),
+        }
+    }
+    let kept: Vec<ServiceId> = specs.iter().map(|spec| spec.id.clone()).collect();
+    for problem in config::prune_site_commands(paths, &kept) {
+        super::log::warn(format!("an old start-up script stays: {problem}"));
+    }
+    specs
+}
+
+/// One site's start-up command, refused when `taken` already holds its id.
+#[cfg(unix)]
+fn site_command(
+    paths: &Paths,
+    site: &site::Site,
+    startup: &site::Startup,
+    engine_path: Option<&std::ffi::OsStr>,
+    taken: &[ServiceSpec],
+) -> Result<ServiceSpec> {
+    let id = site::startup::service_id(&site.slug)?;
+    if let Some(other) = taken.iter().find(|spec| spec.id == id) {
+        return Err(Error::Internal(format!(
+            "another site's start-up command already has its service id {}; rename one \
+             of the two sites",
+            other.id
+        )));
+    }
+    let script = config::write_site_command(paths, &id, &startup.script)?;
+    let spec = adapters::site_command(paths, site, startup, &script, engine_path)?;
+    spec.validate()?;
+    Ok(spec)
 }
 
 pub(crate) fn selection_path(paths: &Paths, name: &str) -> PathBuf {
@@ -284,7 +349,7 @@ pub(crate) fn selection_path(paths: &Paths, name: &str) -> PathBuf {
 }
 
 /// The installed version of a single slot `name` (`nginx`, `mysql`,
-/// `postgresql`, `valkey`, `mailpit` or `phpmyadmin`) to register or serve: the recorded selection when one
+/// `postgresql`, `valkey`, `mailpit`, `phpmyadmin` or `adminer`) to register or serve: the recorded selection when one
 /// exists, else the newest. The selection file
 /// is a Linux/macOS convention (D26 keeps Windows as it stands), so on
 /// Windows this is just the newest.
@@ -366,7 +431,7 @@ mod dev {
     use super::{DevService, DevServicesFile, DevStop};
     use crate::error::{Error, Result};
     use crate::paths::{Paths, Profile};
-    use crate::service::spec::{ServiceSpec, StopMethod};
+    use crate::service::spec::{ReadyCheck, ServiceSpec, StopMethod};
     use crate::service::supervise::RestartPolicy;
 
     pub(super) fn load(paths: &Paths) -> Result<Vec<ServiceSpec>> {
@@ -391,6 +456,8 @@ mod dev {
             .collect()
     }
 
+    /// A test service is ready by its port, runs in the data folder and
+    /// inherits nothing, like every runtime service.
     fn into_spec(service: DevService) -> ServiceSpec {
         let stop = match service.stop {
             DevStop::Signal(signal) => StopMethod::Signal(signal),
@@ -410,6 +477,9 @@ mod dev {
                 .collect(),
             port: service.port,
             extra_ports: Vec::new(),
+            ready: ReadyCheck::Port,
+            working_dir: None,
+            inherit_env: Vec::new(),
             stop,
             protected: service.protected,
             ready_timeout: Duration::from_millis(service.ready_timeout_ms),
@@ -837,5 +907,223 @@ mod tests {
                 "{text}: {error}"
             );
         }
+    }
+
+    /// A profile with one site, `myapp` in a folder with a space, whose
+    /// start-up command is `script` (and `port`), and that command's spec
+    /// as the registry registers it.
+    #[cfg(target_os = "linux")]
+    fn with_command(tag: &str, script: &str, port: Option<u16>) -> (TempDir, Paths, ServiceSpec) {
+        let (root, paths) = standard(tag);
+        let project = root.path().join("my project");
+        fs::create_dir(&project).unwrap();
+        let site = site::Site {
+            slug: "myapp".to_owned(),
+            root: project,
+            php_line: "8.5".to_owned(),
+            rewrite: site::Rewrite::CleanUrls,
+            web_dir: String::new(),
+            https: false,
+            node: None,
+            startup: Some(site::Startup {
+                script: script.to_owned(),
+                port,
+            }),
+        };
+        site::save(&paths, &[site]).unwrap();
+        let spec = load(&paths)
+            .unwrap()
+            .into_iter()
+            .find(|spec| site::startup::is_service(&spec.id))
+            .expect("the start-up command registers");
+        (root, paths, spec)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn block_on<T>(work: impl std::future::Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(work)
+    }
+
+    /// Whether `pid` is a live process, a zombie counting as gone.
+    #[cfg(target_os = "linux")]
+    fn alive(pid: &str) -> bool {
+        fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| !stat.contains(") Z "))
+    }
+
+    /// The real `/bin/sh` runs the script from its private file in the
+    /// site directory, with CK Dev's commands first on PATH and the site's
+    /// variables; its output lands in its log; a stop leaves no process of
+    /// its group behind; and taking the command away removes the file.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_start_up_command_runs_logs_and_stops_with_its_whole_group() {
+        let _spawns = crate::test_support::spawn_guard();
+        let script = "echo \"hello $SITE_NAME in $(pwd)\"\necho \"path=$PATH\"\n\
+                      sleep 300 &\necho $! > child.pid\nwait\n";
+        let (root, paths, spec) = with_command("registry-command", script, None);
+        let file = config::site_command_path(&paths, &spec.id);
+        assert_eq!(fs::read_to_string(&file).unwrap(), script);
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let project = root.path().join("my project");
+        let id = spec.id.to_string();
+        block_on(async {
+            let manager = crate::service::Manager::new(paths.clone(), vec![spec]).unwrap();
+            let status = manager.start(&id).await.unwrap();
+            assert_eq!(status.state, crate::service::ServiceState::Running);
+            let log = fs::read_to_string(paths.service_log(&ServiceId::new(id.as_str()).unwrap()))
+                .unwrap();
+            assert!(
+                log.contains(&format!("hello myapp in {}", project.display())),
+                "{log}"
+            );
+            let ours = crate::launchers::commands_dir(&paths);
+            assert!(log.contains(&format!("path={}:", ours.display())), "{log}");
+            let child = fs::read_to_string(project.join("child.pid")).unwrap();
+            let child = child.trim().to_owned();
+            assert!(alive(&child));
+
+            let stopped = manager.stop(&id).await.unwrap();
+            assert_eq!(stopped.state, crate::service::ServiceState::Stopped);
+            for _ in 0..50 {
+                if !alive(&child) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            assert!(!alive(&child), "the script's child outlived the stop");
+        });
+
+        site::set_startup(&paths, "myapp", None).unwrap();
+        assert!(load(&paths).unwrap().is_empty());
+        assert!(!file.exists(), "a command taken away leaves no script");
+    }
+
+    /// A script that exits at once fails its start, and the reason carries
+    /// the end of its log.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_start_up_command_that_exits_at_once_fails_with_its_log() {
+        let _spawns = crate::test_support::spawn_guard();
+        let script = "echo 'cannot reach the tunnel host' >&2\nexit 3\n";
+        let (_root, paths, spec) = with_command("registry-command-exit", script, None);
+        let id = spec.id.to_string();
+        block_on(async {
+            let manager = crate::service::Manager::new(paths.clone(), vec![spec]).unwrap();
+            let error = manager.start(&id).await.unwrap_err().to_string();
+            assert!(error.contains("cannot reach the tunnel host"), "{error}");
+            assert_eq!(
+                manager.status()[0].state,
+                crate::service::ServiceState::Failed
+            );
+        });
+    }
+
+    /// A command that crashes after its minimum uptime is started again
+    /// (D39), as any service is.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_crashed_start_up_command_is_restarted() {
+        use std::time::Duration;
+
+        let _spawns = crate::test_support::spawn_guard();
+        let script = "echo run >> runs.log\nsleep 3\nexit 7\n";
+        let (root, paths, spec) = with_command("registry-command-crash", script, None);
+        let spec = ServiceSpec {
+            restart: crate::service::RestartPolicy {
+                min_uptime: Duration::from_millis(100),
+                first_delay: Duration::from_millis(100),
+                max_in_window: 5,
+                window: Duration::from_secs(60),
+            },
+            ..spec
+        };
+        crate::service::desired::add(&paths, &spec.id).unwrap();
+        let runs = root.path().join("my project").join("runs.log");
+        let id = spec.id.to_string();
+        block_on(async {
+            let manager = crate::service::Manager::new(paths.clone(), vec![spec]).unwrap();
+            manager.start(&id).await.unwrap();
+            let mut count = 0;
+            for _ in 0..150 {
+                count = fs::read_to_string(&runs).map_or(0, |text| text.lines().count());
+                if count >= 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            assert!(count >= 2, "the crashed command was not started again");
+            assert!(manager.status()[0].restarts >= 1);
+            manager.stop_all().await.unwrap();
+        });
+    }
+
+    /// A declared port another program holds refuses the start, naming the
+    /// port, which is never changed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_busy_start_up_port_refuses_the_start() {
+        let _spawns = crate::test_support::spawn_guard();
+        let holder = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = holder.local_addr().unwrap().port();
+        let (_root, paths, spec) =
+            with_command("registry-command-port", "exec sleep 300\n", Some(port));
+        assert_eq!(spec.port, port);
+        let id = spec.id.to_string();
+        block_on(async {
+            let manager = crate::service::Manager::new(paths.clone(), vec![spec]).unwrap();
+            let error = manager.start(&id).await.unwrap_err();
+            assert!(
+                matches!(&error, Error::PortInUse { port: busy, .. } if *busy == port),
+                "{error:?}"
+            );
+            assert!(error.to_string().contains(&port.to_string()), "{error}");
+        });
+        drop(holder);
+    }
+
+    /// Two stored sites whose commands would share an id (only a hand-edited
+    /// store can hold them): the first registers, the second is left out,
+    /// and the engine still starts.
+    #[cfg(unix)]
+    #[test]
+    fn a_start_up_id_collision_leaves_one_command_out_without_refusing_the_start() {
+        let (root, paths) = standard("registry-command-collision");
+        let sites: Vec<site::Site> = ["a-very-long-site-name-16053", "a-very-long-site-name-32373"]
+            .into_iter()
+            .map(|slug| site::Site {
+                slug: slug.to_owned(),
+                root: root.path().to_path_buf(),
+                php_line: "8.5".to_owned(),
+                rewrite: site::Rewrite::CleanUrls,
+                web_dir: String::new(),
+                https: false,
+                node: None,
+                startup: Some(site::Startup {
+                    script: "exec sleep 300".to_owned(),
+                    port: None,
+                }),
+            })
+            .collect();
+        site::save(&paths, &sites).unwrap();
+        let commands: Vec<String> = load(&paths)
+            .unwrap()
+            .iter()
+            .filter(|spec| site::startup::is_service(&spec.id))
+            .map(|spec| spec.id.to_string())
+            .collect();
+        assert_eq!(
+            commands,
+            [site::startup::service_id("a-very-long-site-name-16053")
+                .unwrap()
+                .to_string()]
+        );
     }
 }

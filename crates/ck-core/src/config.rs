@@ -2,20 +2,24 @@
 //!
 //! ```text
 //! <data>/config/php-<line>.ini             one ini per installed PHP line
-//! <data>/config/php-fpm.d/<line>.conf      one FPM pool per installed PHP line
+//! <data>/config/php-fpm.d/<line>.conf      one FPM pool per installed PHP line; Adminer's
+//!                                           line adds Adminer's own pool
 //! <data>/config/nginx.conf                  Nginx on the web port, loopback only,
 //!                                           with one server block per site (D11)
 //! <data>/config/mysql.cnf                   MySQL on its fixed port, loopback only
 //! <data>/config/postgresql.conf            PostgreSQL on its fixed port, loopback
 //!                                           and a private socket only; only while
 //!                                           PostgreSQL is installed (Unix)
-//! <data>/config/pg_hba.conf                 PostgreSQL's logins: trust on that socket
-//!                                           and on 127.0.0.1 only
+//! <data>/config/pg_hba.conf                 PostgreSQL's logins: trust on that socket,
+//!                                           trust or a password on 127.0.0.1 only
 //! <data>/config/valkey.conf                 Valkey on its fixed port, loopback only;
 //!                                           only while Valkey is installed
 //! <data>/config/phpmyadmin/config.inc.php   phpMyAdmin pointing at MySQL; our
 //!                                           phpMyAdmin build reads it from the
 //!                                           CK_PMA_CONFIG FastCGI parameter
+//! <data>/config/site-commands/<id>.sh       each site's start-up script, as the
+//!                                           user wrote it (Unix; the registry
+//!                                           writes these, not [`generate`])
 //! ```
 //!
 //! The renderer is pure: the same data folder, the same installed runtimes,
@@ -39,7 +43,9 @@
 //!   location is baked into any file; every path is this profile's own,
 //!   spelled absolutely.
 //! - PHP-FPM listens on loopback TCP, not a Unix socket, so the manager's
-//!   readiness probe can connect to it.
+//!   readiness probe can connect to it. The one exception is Adminer's own
+//!   pool beside it, on a private socket (0600) in `<data>/run`: only Nginx
+//!   reaches it, and no new port is taken.
 //! - Paths inside the files are forward-slashed on every OS: the ini, cnf
 //!   and conf formats treat a backslash as an escape, and PHP, Nginx and
 //!   MySQL all accept forward slashes on Windows.
@@ -95,7 +101,9 @@ use crate::php_manifest;
 use crate::php_settings::{self, ErrorReporting, PhpIni, PhpSettings, PmMode};
 use crate::ports;
 use crate::service::spec::ServiceId;
-use crate::service_settings::{self, MysqlSettings, NginxSettings, Service, invalid_store};
+use crate::service_settings::{
+    self, MysqlSettings, NginxSettings, PostgresqlSettings, Service, invalid_store,
+};
 use crate::site::{Rewrite, Site};
 use crate::supervisor::registry;
 use crate::version::PatchVersion;
@@ -113,10 +121,14 @@ use crate::version::PatchVersion;
 /// config.
 ///
 /// `valkey.conf` is written only while Valkey is installed, and
-/// `postgresql.conf` and `pg_hba.conf` only while PostgreSQL is (Unix).
+/// `postgresql.conf` and `pg_hba.conf` only while PostgreSQL is (Unix),
+/// the logins following the stored password choice
+/// ([`render_postgresql_hba`]).
 /// Every PHP line's ini sends mail to the selected Mailpit while one is
 /// installed (Unix; [`sendmail_command`]). While phpMyAdmin is installed, Nginx's
-/// localhost server serves its selected version ([`render_nginx`]).
+/// localhost server serves its selected version ([`render_nginx`]); while
+/// Adminer is, and can run ([`web_tools`]), Nginx serves it on its own name
+/// and its PHP line's FPM file adds Adminer's pool.
 ///
 /// Returns one note for each default PHP extension that is not loaded and
 /// why, and one when Mailpit's path cannot be put in `sendmail_path`, for
@@ -151,16 +163,8 @@ pub fn generate(
     let services = service_stores(paths)?;
     let secret = phpmyadmin_secret(paths)?;
     let missing = unready_sites(paths, sites);
-    let phpmyadmin = phpmyadmin_root(paths, installed)?;
-    let mut files = render(
-        paths,
-        &php,
-        &services,
-        &secret,
-        phpmyadmin.as_deref(),
-        sites,
-        &missing,
-    )?;
+    let tools = web_tools(paths, installed, &php, &services.postgresql)?;
+    let mut files = render(paths, &php, &services, &secret, &tools, sites, &missing)?;
     if registry::selected(paths, installed, "valkey")?.is_some() {
         files.push((
             valkey_conf_path(paths),
@@ -172,7 +176,10 @@ pub fn generate(
             postgresql_conf_path(paths),
             render_postgresql(paths, ports::POSTGRESQL)?,
         ));
-        files.push((postgresql_hba_path(paths), render_postgresql_hba()));
+        files.push((
+            postgresql_hba_path(paths),
+            render_postgresql_hba(services.postgresql.password),
+        ));
     }
     // The folders the files land in. Their parents exist ([`layout::ensure`]);
     // a folder that already exists is checked, never repaired.
@@ -183,6 +190,13 @@ pub fn generate(
     // names it, so it is created the same private way.
     layout::ensure_private_dir(&phpmyadmin_web_dir(paths))?;
     layout::ensure_private_dir(&phpmyadmin_tmp_dir(paths))?;
+    // Adminer's pool keeps its sessions and its failed-login counter here,
+    // never in a /tmp other users share.
+    if tools.adminer.is_some() {
+        layout::ensure_private_dir(&adminer_web_dir(paths))?;
+        layout::ensure_private_dir(&adminer_sessions_dir(paths))?;
+        layout::ensure_private_dir(&adminer_tmp_dir(paths))?;
+    }
     // Each site's server block names its own logs. Nginx refuses a whole
     // config whose log folder is missing, which would stop every site, so
     // the folder is made here, before the file that names it. A log at the
@@ -224,11 +238,18 @@ pub(crate) fn render_nginx_marked(
     installed: &[InstalledRuntime],
     sites: &[Site],
 ) -> Result<NginxConf> {
+    let php = php_lines_configured(paths, installed)?;
+    let tools = web_tools(
+        paths,
+        installed,
+        &php,
+        &service_settings::load_postgresql(paths)?,
+    )?;
     render_nginx_parts(
         paths,
-        &php_lines_configured(paths, installed)?,
+        &php,
         &service_settings::load_nginx(paths)?,
-        phpmyadmin_root(paths, installed)?.as_deref(),
+        &tools,
         sites,
         &unready_sites(paths, sites),
     )
@@ -253,10 +274,63 @@ fn unready_sites<'a>(paths: &Paths, sites: &'a [Site]) -> Vec<&'a str> {
         .collect()
 }
 
-/// The selected phpMyAdmin's folder, when one is installed.
-fn phpmyadmin_root(paths: &Paths, installed: &[InstalledRuntime]) -> Result<Option<PathBuf>> {
-    Ok(registry::selected(paths, installed, "phpmyadmin")?
-        .map(|selected| paths.runtime_dir(&selected.name, &selected.version)))
+/// The web tools Nginx serves, beside the sites.
+#[derive(Debug, Default)]
+pub(crate) struct WebTools {
+    /// The selected phpMyAdmin's folder, when one is installed.
+    pub(crate) phpmyadmin: Option<PathBuf>,
+    /// Adminer, when it is installed and can run.
+    pub(crate) adminer: Option<AdminerServe>,
+}
+
+/// How Nginx and PHP-FPM serve Adminer (`build/adminer/README.md`).
+#[derive(Debug)]
+pub(crate) struct AdminerServe {
+    /// The selected Adminer's folder: CK Dev's `index.php` entry and
+    /// upstream's `adminer/`.
+    pub(crate) root: PathBuf,
+    /// The PHP line whose FPM master runs Adminer's pool.
+    pub(crate) line: String,
+    /// The pool's private socket ([`adminer_socket`]).
+    pub(crate) socket: PathBuf,
+    /// Whether PostgreSQL asks for its password on 127.0.0.1, while
+    /// PostgreSQL is installed; `None` offers no PostgreSQL.
+    pub(crate) postgresql: Option<bool>,
+    /// Whether Valkey is installed, so Redis is offered.
+    pub(crate) redis: bool,
+}
+
+/// The web tools for the installed runtimes. Adminer is served only on
+/// Unix, on the newest PHP line of 8.0 or newer (`adminer::php_line`),
+/// and only while its socket path fits; otherwise it is not served at all
+/// and its Open names why (`adminer::open_plan`).
+pub(crate) fn web_tools(
+    paths: &Paths,
+    installed: &[InstalledRuntime],
+    php: &[PhpLine],
+    postgresql: &PostgresqlSettings,
+) -> Result<WebTools> {
+    let phpmyadmin = registry::selected(paths, installed, "phpmyadmin")?
+        .map(|selected| paths.runtime_dir(&selected.name, &selected.version));
+    let mut adminer = None;
+    if cfg!(unix)
+        && let Some(selected) = registry::selected(paths, installed, "adminer")?
+        && let Some(line) = crate::adminer::php_line(php)
+        && let Some(socket) = adminer_socket(paths)?
+    {
+        adminer = Some(AdminerServe {
+            root: paths.runtime_dir(&selected.name, &selected.version),
+            line: line.line.clone(),
+            socket,
+            postgresql: registry::selected(paths, installed, "postgresql")?
+                .map(|_| postgresql.password),
+            redis: registry::selected(paths, installed, "valkey")?.is_some(),
+        });
+    }
+    Ok(WebTools {
+        phpmyadmin,
+        adminer,
+    })
 }
 
 /// One installed PHP line to serve: its selected installed patch and the
@@ -308,20 +382,23 @@ pub(crate) fn php_lines_configured(
     Ok(php)
 }
 
-/// The Nginx and MySQL settings stores, as one start renders them.
+/// The Nginx, MySQL and PostgreSQL settings stores, as one start renders
+/// them.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ServiceStores {
     pub(crate) nginx: NginxSettings,
     pub(crate) mysql: MysqlSettings,
+    pub(crate) postgresql: PostgresqlSettings,
 }
 
-/// Reads and checks both service settings stores. Reads only, so the
+/// Reads and checks the service settings stores. Reads only, so the
 /// preflight runs it too: a store that does not parse or breaks a rule is
 /// an error naming the file, before anything stops.
 pub(crate) fn service_stores(paths: &Paths) -> Result<ServiceStores> {
     Ok(ServiceStores {
         nginx: service_settings::load_nginx(paths)?,
         mysql: service_settings::load_mysql(paths)?,
+        postgresql: service_settings::load_postgresql(paths)?,
     })
 }
 
@@ -440,7 +517,7 @@ pub(crate) fn check_php_port(line: &str) -> Result<()> {
 /// Every generated file, in write order: (path, contents), except
 /// `valkey.conf`, which [`generate`] adds while Valkey is installed. Pure:
 /// builds strings only, so the same inputs give the same bytes on every OS.
-/// `phpmyadmin` is the selected phpMyAdmin's folder, when one is installed.
+/// `tools` are the web tools Nginx serves ([`web_tools`]).
 ///
 /// The service adapters start each service with these exact files, so every
 /// path is built by the helper that also names it for them. A path that is
@@ -451,7 +528,7 @@ fn render(
     php: &[PhpLine],
     services: &ServiceStores,
     secret: &[u8; 32],
-    phpmyadmin: Option<&Path>,
+    tools: &WebTools,
     sites: &[Site],
     missing: &[&str],
 ) -> Result<Vec<(PathBuf, String)>> {
@@ -461,14 +538,18 @@ fn render(
             php_ini_path(paths, &line.line),
             render_php_ini(paths, line)?,
         ));
+        let adminer = tools
+            .adminer
+            .as_ref()
+            .filter(|adminer| adminer.line == line.line);
         files.push((
             php_fpm_conf_path(paths, &line.line),
-            render_php_fpm(paths, line)?,
+            render_php_fpm(paths, line, adminer)?,
         ));
     }
     files.push((
         nginx_conf_path(paths),
-        render_nginx(paths, php, &services.nginx, phpmyadmin, sites, missing)?,
+        render_nginx(paths, php, &services.nginx, tools, sites, missing)?,
     ));
     files.push((mysql_cnf_path(paths), render_mysql(paths, &services.mysql)?));
     files.push((
@@ -529,6 +610,58 @@ pub(crate) fn postgresql_conf_path(paths: &Paths) -> PathBuf {
 /// `<data>/config/pg_hba.conf`: PostgreSQL's logins (`hba_file`).
 pub(crate) fn postgresql_hba_path(paths: &Paths) -> PathBuf {
     paths.config_dir().join("pg_hba.conf")
+}
+
+/// `<data>/config/site-commands`: the sites' start-up scripts.
+#[cfg(unix)]
+pub(crate) fn site_commands_dir(paths: &Paths) -> PathBuf {
+    paths.config_dir().join("site-commands")
+}
+
+/// `<data>/config/site-commands/<id>.sh`: the file `/bin/sh` runs for the
+/// start-up command `id`.
+#[cfg(unix)]
+pub(crate) fn site_command_path(paths: &Paths, id: &ServiceId) -> PathBuf {
+    site_commands_dir(paths).join(format!("{id}.sh"))
+}
+
+/// Writes one start-up script, private (0600 in a 0700 folder), as the
+/// user wrote it: never built, interpolated or logged here.
+#[cfg(unix)]
+pub(crate) fn write_site_command(paths: &Paths, id: &ServiceId, script: &str) -> Result<PathBuf> {
+    layout::ensure_private_dir(&site_commands_dir(paths))?;
+    let path = site_command_path(paths, id);
+    layout::write_atomic(&path, script.as_bytes())?;
+    Ok(path)
+}
+
+/// Removes every start-up script but `keep`'s, so a command the user took
+/// away leaves no copy of its script behind. Only `*.sh` entries are
+/// touched (a link is removed, never followed); a missing folder has
+/// nothing to remove. Returns what could not be removed, in words.
+#[cfg(unix)]
+pub(crate) fn prune_site_commands(paths: &Paths, keep: &[ServiceId]) -> Vec<String> {
+    let dir = site_commands_dir(paths);
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Vec::new(),
+        Err(e) => return vec![Error::io("read", &dir, e).to_string()],
+    };
+    let mut problems = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(stem) = name.to_str().and_then(|name| name.strip_suffix(".sh")) else {
+            continue;
+        };
+        if keep.iter().any(|id| id.as_str() == stem) {
+            continue;
+        }
+        let path = entry.path();
+        if let Err(e) = fs::remove_file(&path) {
+            problems.push(Error::io("remove", &path, e).to_string());
+        }
+    }
+    problems
 }
 
 /// `<root>/bin/mailpit` of the Mailpit runtime at `root`: the program the
@@ -843,15 +976,48 @@ fn run_bounded(command: Command, what: &'static str, root: &Path) -> Result<std:
 /// dropped. On the deadline the readers are left to end with the pipes:
 /// a grandchild that still holds one must not hold this up.
 pub(crate) fn run_bounded_within(
-    mut command: Command,
+    command: Command,
     what: &'static str,
     root: &Path,
     timeout: std::time::Duration,
 ) -> Result<std::process::Output> {
+    run_bounded_feeding(command, None, what, root, timeout)
+}
+
+/// [`run_bounded_within`], with `input` written to the child's stdin on its
+/// own thread and the pipe closed after it, so a secret never needs an
+/// argument. A child that exits without reading it all is not an error
+/// here: its exit status says what happened.
+pub(crate) fn run_bounded_with_input(
+    command: Command,
+    input: Vec<u8>,
+    what: &'static str,
+    root: &Path,
+    timeout: std::time::Duration,
+) -> Result<std::process::Output> {
+    run_bounded_feeding(command, Some(input), what, root, timeout)
+}
+
+fn run_bounded_feeding(
+    mut command: Command,
+    input: Option<Vec<u8>>,
+    what: &'static str,
+    root: &Path,
+    timeout: std::time::Duration,
+) -> Result<std::process::Output> {
+    use std::io::Write as _;
     use std::process::Stdio;
 
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    if input.is_some() {
+        command.stdin(Stdio::piped());
+    }
     let mut child = command.spawn().map_err(|e| Error::io(what, root, e))?;
+    if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&input);
+        });
+    }
     let stdout = child.stdout.take().map(drain_capped);
     let stderr = child.stderr.take().map(drain_capped);
     let deadline = std::time::Instant::now() + timeout;
@@ -970,7 +1136,9 @@ pub(crate) fn postgresql_major(runtime: &InstalledRuntime) -> Result<String> {
 /// One-time PostgreSQL initialization of the major `postgresql` runs, with
 /// MySQL's three states ([`DataInit`]): done (the marker and a data
 /// folder that holds data), ours to build (no data), or foreign data,
-/// which is refused and never built over.
+/// which is refused and never built over. A build clears the stored
+/// password choice and rewrites `pg_hba.conf` without it, because the new
+/// cluster's `postgres` has no password.
 ///
 /// The build runs `initdb` (superuser `postgres`, no password, UTF-8, the
 /// built-in `C.UTF-8` locale and libc's `C`, so no host locale is needed)
@@ -1004,6 +1172,12 @@ pub(crate) fn ensure_postgresql_initialized(
             }
         }
         DataInit::Foreign => return Err(postgresql_foreign(&datadir)),
+    }
+    // The cluster about to be built has no password, so 127.0.0.1 goes
+    // back to no password too; this start already wrote its logins.
+    if service_settings::load_postgresql(paths)?.password {
+        service_settings::save_postgresql(paths, PostgresqlSettings::default())?;
+        write_postgresql_hba(paths, false)?;
     }
     layout::ensure_private_dir(&paths.postgresql_dir())?;
     let staging = paths.postgresql_dir().join(format!(".{major}.initdb"));
@@ -1264,7 +1438,7 @@ fn php_ini_fields(ini: &PhpIni) -> String {
 /// The pool's `pm` keys are the user's or the defaults
 /// (`php_settings::FpmPool::effective`); only the keys the mode reads are
 /// written, so nothing depends on how FPM treats an unused one.
-fn render_php_fpm(paths: &Paths, line: &PhpLine) -> Result<String> {
+fn render_php_fpm(paths: &Paths, line: &PhpLine, adminer: Option<&AdminerServe>) -> Result<String> {
     let fpm = &line.settings.fpm;
     fpm.validate().map_err(|invalid| {
         invalid_store(
@@ -1291,6 +1465,10 @@ fn render_php_fpm(paths: &Paths, line: &PhpLine) -> Result<String> {
     let id = fpm_service_id(&line.line);
     let pid = ConfigPath::new(&paths.run_dir().join(format!("{id}.pid")))?.php();
     let log = ConfigPath::new(&paths.service_log(&id))?.php();
+    let adminer = match adminer {
+        Some(adminer) => render_adminer_pool(paths, adminer)?,
+        None => String::new(),
+    };
     Ok(format!(
         r#"; Generated by CK Dev for PHP {line} ({version}). Do not edit: this
 ; file is regenerated from the installed runtimes at every start.
@@ -1309,13 +1487,43 @@ listen = 127.0.0.1:{port}
 listen.allowed_clients = 127.0.0.1
 {pm}; Worker stderr reaches the service log instead of /dev/null.
 catch_workers_output = yes
-"#,
+{adminer}"#,
         line = line.line,
         version = line.version,
         pid = pid,
         log = log,
         port = port,
         pm = pm,
+        adminer = adminer,
+    ))
+}
+
+/// Adminer's own pool, in the FPM file of the line that runs it: its
+/// private socket, and session and temporary folders of its own (0700).
+/// A pool of its own, because PHP-FPM keeps the values a FastCGI request
+/// sets (`PHP_ADMIN_VALUE`) in the worker for the requests after it, which
+/// would move the sites' sessions too. Adminer keeps its failed-login
+/// counter in the temporary folder and unserializes what it finds there,
+/// so a shared `/tmp` is never used. Workers start on demand and leave
+/// when idle, so the pool costs nothing until Adminer is opened.
+fn render_adminer_pool(paths: &Paths, adminer: &AdminerServe) -> Result<String> {
+    let socket = ConfigPath::new(&adminer.socket)?.php();
+    let sessions = ConfigPath::new(&adminer_sessions_dir(paths))?.php();
+    let tmp = ConfigPath::new(&adminer_tmp_dir(paths))?.php();
+    Ok(format!(
+        r#"
+[adminer]
+; Adminer alone (build/adminer): only Nginx reaches this private socket.
+listen = {socket}
+listen.mode = 0600
+pm = ondemand
+pm.max_children = 4
+pm.process_idle_timeout = 60s
+php_admin_value[session.save_path] = {sessions}
+php_admin_value[upload_tmp_dir] = {tmp}
+php_admin_value[sys_temp_dir] = {tmp}
+catch_workers_output = yes
+"#
     ))
 }
 
@@ -1332,6 +1540,10 @@ catch_workers_output = yes
 /// `<data>/web/phpmyadmin`, and the file is what it was before phpMyAdmin
 /// could be installed.
 ///
+/// While Adminer is served ([`web_tools`]), its own server block follows
+/// ([`render_adminer_server`]); without it the file is what it was before
+/// Adminer could be installed.
+///
 /// `settings` are checked again here, so nothing unchecked is rendered.
 /// They are numbers only and reach the http block alone: no listen, name,
 /// root or log line depends on them.
@@ -1339,11 +1551,11 @@ fn render_nginx(
     paths: &Paths,
     php: &[PhpLine],
     settings: &NginxSettings,
-    phpmyadmin: Option<&Path>,
+    tools: &WebTools,
     sites: &[Site],
     missing: &[&str],
 ) -> Result<String> {
-    Ok(render_nginx_parts(paths, php, settings, phpmyadmin, sites, missing)?.text)
+    Ok(render_nginx_parts(paths, php, settings, tools, sites, missing)?.text)
 }
 
 /// [`render_nginx`], with the lines of the sites' custom rules.
@@ -1351,7 +1563,7 @@ fn render_nginx_parts(
     paths: &Paths,
     php: &[PhpLine],
     settings: &NginxSettings,
-    phpmyadmin: Option<&Path>,
+    tools: &WebTools,
     sites: &[Site],
     missing: &[&str],
 ) -> Result<NginxConf> {
@@ -1415,7 +1627,7 @@ fn render_nginx_parts(
             tls = ports::HTTPS,
         ));
     }
-    let (root, extra_params, denied) = match phpmyadmin {
+    let (root, extra_params, denied) = match &tools.phpmyadmin {
         Some(folder) => (
             ConfigPath::new(folder)?.nginx()?,
             format!(
@@ -1441,6 +1653,10 @@ fn render_nginx_parts(
         }
 "#
         .to_owned(),
+    };
+    let adminer = match &tools.adminer {
+        Some(adminer) => render_adminer_server(adminer)?,
+        None => String::new(),
     };
     let id = ServiceId::new("nginx").expect("\"nginx\" is a valid service id");
     let pid = ConfigPath::new(&paths.run_dir().join(format!("{id}.pid")))?.nginx()?;
@@ -1525,7 +1741,7 @@ http {{
             try_files $uri =404;
         }}
     }}
-{site_servers}}}
+{adminer}{site_servers}}}
 "#,
         pid = pid,
         log = log,
@@ -1534,6 +1750,7 @@ http {{
         php_location = php_location,
         root = root,
         denied = denied,
+        adminer = adminer,
         site_servers = site_servers,
         http_limits = http_limits,
         read_timeout = FASTCGI_READ_TIMEOUT,
@@ -1787,12 +2004,25 @@ fn php_fastcgi_location(upstream: &str, extra: &str) -> String {
         r#"location ~* \.php(?:/|$) {{
             try_files $uri =404;
             fastcgi_pass {upstream};
-            fastcgi_param SCRIPT_FILENAME $request_filename;
+{params}{extra}        }}
+"#,
+        upstream = upstream,
+        params = fastcgi_params("$request_filename", "$fastcgi_script_name"),
+        extra = extra,
+    )
+}
+
+/// The FastCGI parameters every PHP location passes, with the script's
+/// file and name: one list, so the sites, phpMyAdmin and Adminer never
+/// drift apart.
+fn fastcgi_params(script_filename: &str, script_name: &str) -> String {
+    format!(
+        r#"            fastcgi_param SCRIPT_FILENAME {script_filename};
             fastcgi_param QUERY_STRING $query_string;
             fastcgi_param REQUEST_METHOD $request_method;
             fastcgi_param CONTENT_TYPE $content_type;
             fastcgi_param CONTENT_LENGTH $content_length;
-            fastcgi_param SCRIPT_NAME $fastcgi_script_name;
+            fastcgi_param SCRIPT_NAME {script_name};
             fastcgi_param REQUEST_URI $request_uri;
             fastcgi_param DOCUMENT_URI $document_uri;
             fastcgi_param DOCUMENT_ROOT $document_root;
@@ -1807,11 +2037,62 @@ fn php_fastcgi_location(upstream: &str, extra: &str) -> String {
             fastcgi_param SERVER_PORT $server_port;
             fastcgi_param SERVER_NAME $server_name;
             fastcgi_param REDIRECT_STATUS 200;
-{extra}        }}
-"#,
-        upstream = upstream,
-        extra = extra,
+"#
     )
+}
+
+/// Adminer's server block on the web port (`build/adminer/README.md`):
+///
+/// - only its own name, [`crate::adminer::HOST`], and never the default
+///   server, so a page that points another name at 127.0.0.1 cannot reach
+///   it;
+/// - `/static/` from upstream's `adminer/static/`, and every other request
+///   to CK Dev's `index.php` entry by its fixed path, never one built from
+///   the URI, on the line's private Adminer pool;
+/// - the settings the entry reads as FastCGI parameters: PostgreSQL's port
+///   and login mode while PostgreSQL is installed, Valkey's port while
+///   Valkey is. They are settings, not secrets; the host is always
+///   127.0.0.1 (D20).
+fn render_adminer_server(adminer: &AdminerServe) -> Result<String> {
+    let static_root = ConfigPath::new(&adminer.root.join("adminer"))?.nginx()?;
+    let entry = ConfigPath::new(&adminer.root.join("index.php"))?.nginx()?;
+    let socket = ConfigPath::new(&adminer.socket)?.nginx_unix()?;
+    let mut settings = String::new();
+    if let Some(password) = adminer.postgresql {
+        settings.push_str(&format!(
+            "            fastcgi_param CK_ADMINER_PG_PORT {};\n            \
+             fastcgi_param CK_ADMINER_PG_PASSWORD {};\n",
+            ports::POSTGRESQL,
+            if password { "on" } else { "off" }
+        ));
+    }
+    if adminer.redis {
+        settings.push_str(&format!(
+            "            fastcgi_param CK_ADMINER_REDIS_PORT {};\n",
+            ports::VALKEY
+        ));
+    }
+    Ok(format!(
+        r#"    # Adminer, on PHP {line}: its own name only, never the default server.
+    server {{
+        listen 127.0.0.1:{web};
+        server_name {host};
+        root {static_root};
+
+        location ^~ /static/ {{
+            try_files $uri =404;
+        }}
+        # Every other request runs CK Dev's entry, whatever the URI names.
+        location / {{
+            fastcgi_pass {socket};
+{params}{settings}        }}
+    }}
+"#,
+        line = adminer.line,
+        web = ports::WEB,
+        host = crate::adminer::HOST,
+        params = fastcgi_params(&entry, "/index.php"),
+    ))
 }
 
 /// `<data>/config/mysql.cnf`: MySQL on its fixed loopback port, with its
@@ -2020,19 +2301,42 @@ default_text_search_config = 'pg_catalog.english'
     ))
 }
 
-/// `<data>/config/pg_hba.conf`: no password (trust) for every user on the
-/// private socket and on 127.0.0.1, the only places the server listens
-/// (D20), as MySQL's empty root. Nothing else may log in.
-pub(crate) fn render_postgresql_hba() -> String {
+/// `<data>/config/pg_hba.conf`, for the private socket and 127.0.0.1, the
+/// only places the server listens (D20); nothing else may log in. The
+/// socket never asks for a password, so the app, the terminal commands
+/// and the stop need none. 127.0.0.1 asks for one (`scram-sha-256`) when
+/// `password` is set, and otherwise is `trust` too, as MySQL's empty root.
+pub(crate) fn render_postgresql_hba(password: bool) -> String {
+    if password {
+        return r#"# Generated by CK Dev. Do not edit: this file is regenerated at every start.
+# No password on the private socket; 127.0.0.1 asks for the password set in
+# CK Dev. The server listens nowhere else.
+
+# TYPE  DATABASE  USER  ADDRESS       METHOD
+local   all       all                 trust
+host    all       all   127.0.0.1/32  scram-sha-256
+"#
+        .to_owned();
+    }
     r#"# Generated by CK Dev. Do not edit: this file is regenerated at every start.
 # No password on the private socket and on 127.0.0.1, the only places the
-# server listens. A password you set yourself is not asked for here.
+# server listens. Set a password in CK Dev to have 127.0.0.1 ask for one.
 
 # TYPE  DATABASE  USER  ADDRESS       METHOD
 local   all       all                 trust
 host    all       all   127.0.0.1/32  trust
 "#
     .to_owned()
+}
+
+/// Writes `pg_hba.conf` for `password` while the engine runs; the server
+/// reads it at its next reload.
+pub(crate) fn write_postgresql_hba(paths: &Paths, password: bool) -> Result<()> {
+    layout::ensure_private_dir(&paths.config_dir())?;
+    layout::write_atomic(
+        &postgresql_hba_path(paths),
+        render_postgresql_hba(password).as_bytes(),
+    )
 }
 
 /// `value` as a single-quoted postgresql.conf string: `\` and `'` escaped,
@@ -2135,6 +2439,32 @@ fn phpmyadmin_tmp_dir(paths: &Paths) -> PathBuf {
     phpmyadmin_web_dir(paths).join("tmp")
 }
 
+/// `<data>/web/adminer`: the parent of Adminer's private folders. Nginx
+/// serves nothing from it.
+fn adminer_web_dir(paths: &Paths) -> PathBuf {
+    paths.web_dir().join("adminer")
+}
+
+/// `<data>/web/adminer/sessions`: the session folder of Adminer's pool.
+fn adminer_sessions_dir(paths: &Paths) -> PathBuf {
+    adminer_web_dir(paths).join("sessions")
+}
+
+/// `<data>/web/adminer/tmp`: the temporary folder of Adminer's pool.
+fn adminer_tmp_dir(paths: &Paths) -> PathBuf {
+    adminer_web_dir(paths).join("tmp")
+}
+
+/// `<data>/run/php-adminer.sock`, the private socket of Adminer's pool, or
+/// `None` when the path is longer than the kernel's socket address holds:
+/// PHP-FPM could not bind it and would stop the whole line, so Adminer is
+/// then not served.
+pub(crate) fn adminer_socket(paths: &Paths) -> Result<Option<PathBuf>> {
+    let socket = paths.run_dir().join("php-adminer.sock");
+    let fits = ConfigPath::new(&socket)?.0.len() <= UNIX_SOCKET_PATH_MAX;
+    Ok(fits.then_some(socket))
+}
+
 /// A path the generated configs will spell, validated and normalized, ready
 /// to be quoted for one config format.
 ///
@@ -2197,6 +2527,12 @@ impl ConfigPath {
             )));
         }
         Ok(self.double_quoted(&[]))
+    }
+
+    /// [`nginx`](Self::nginx) for a Unix socket address: `"unix:<path>"`.
+    fn nginx_unix(&self) -> Result<String> {
+        let quoted = self.nginx()?;
+        Ok(format!("\"unix:{}", &quoted[1..]))
     }
 
     /// Double-quoted for a MySQL option file, which does not expand
@@ -2455,14 +2791,26 @@ default_text_search_config = 'pg_catalog.english'
         );
         assert_eq!(conf, expected);
         assert_eq!(
-            render_postgresql_hba(),
+            render_postgresql_hba(false),
             "# Generated by CK Dev. Do not edit: this file is regenerated at every start.
 # No password on the private socket and on 127.0.0.1, the only places the
-# server listens. A password you set yourself is not asked for here.
+# server listens. Set a password in CK Dev to have 127.0.0.1 ask for one.
 
 # TYPE  DATABASE  USER  ADDRESS       METHOD
 local   all       all                 trust
 host    all       all   127.0.0.1/32  trust
+"
+        );
+        // With a password, only 127.0.0.1 asks for it.
+        assert_eq!(
+            render_postgresql_hba(true),
+            "# Generated by CK Dev. Do not edit: this file is regenerated at every start.
+# No password on the private socket; 127.0.0.1 asks for the password set in
+# CK Dev. The server listens nowhere else.
+
+# TYPE  DATABASE  USER  ADDRESS       METHOD
+local   all       all                 trust
+host    all       all   127.0.0.1/32  scram-sha-256
 "
         );
 
@@ -2551,10 +2899,20 @@ host    all       all   127.0.0.1/32  trust
         let marker = postgresql_initialized_path(&paths, "18");
         let staging = paths.postgresql_dir().join(".18.initdb");
 
-        // Ours to build: nothing there yet.
+        // Ours to build: nothing there yet. A password choice left from an
+        // earlier cluster is cleared, and 127.0.0.1 asks for none again.
+        let password = PostgresqlSettings { password: true };
+        service_settings::save_postgresql(&paths, password).unwrap();
+        write_postgresql_hba(&paths, true).unwrap();
         ensure_postgresql_initialized(&paths, None).unwrap();
         assert!(!runs.exists(), "no PostgreSQL, nothing to build");
+        assert!(service_settings::load_postgresql(&paths).unwrap().password);
         ensure_postgresql_initialized(&paths, Some(runtime)).unwrap();
+        assert!(!service_settings::load_postgresql(&paths).unwrap().password);
+        assert_eq!(
+            fs::read_to_string(postgresql_hba_path(&paths)).unwrap(),
+            render_postgresql_hba(false)
+        );
         assert_eq!(
             fs::read_to_string(&runs).unwrap(),
             format!(
@@ -2567,9 +2925,11 @@ host    all       all   127.0.0.1/32  trust
         assert!(marker.is_file());
         assert!(!staging.exists());
 
-        // Done: a second start runs nothing.
+        // Done: a second start runs nothing, and keeps the choice.
+        service_settings::save_postgresql(&paths, password).unwrap();
         ensure_postgresql_initialized(&paths, Some(runtime)).unwrap();
         assert_eq!(fs::read_to_string(&runs).unwrap().lines().count(), 1);
+        assert!(service_settings::load_postgresql(&paths).unwrap().password);
 
         // Foreign: data without the marker is refused and kept.
         fs::remove_file(&marker).unwrap();
@@ -2772,7 +3132,7 @@ esac
             &php,
             &ServiceStores::default(),
             &test_secret(),
-            None,
+            &WebTools::default(),
             &[],
             &[],
         )
@@ -3055,7 +3415,7 @@ $cfg['PmaNoRelation_DisableWarning'] = true;
             &php,
             &ServiceStores::default(),
             &test_secret(),
-            None,
+            &WebTools::default(),
             &[],
             &[],
         )
@@ -3099,7 +3459,7 @@ $cfg['PmaNoRelation_DisableWarning'] = true;
             &php,
             &ServiceStores::default(),
             &test_secret(),
-            None,
+            &WebTools::default(),
             &[],
             &[],
         )
@@ -3168,7 +3528,7 @@ $cfg['PmaNoRelation_DisableWarning'] = true;
             &php,
             &ServiceStores::default(),
             &test_secret(),
-            None,
+            &WebTools::default(),
             &[],
             &[],
         )
@@ -3209,7 +3569,7 @@ $cfg['PmaNoRelation_DisableWarning'] = true;
             &php,
             &ServiceStores::default(),
             &test_secret(),
-            None,
+            &WebTools::default(),
             &sites,
             &[],
         )
@@ -3323,8 +3683,15 @@ $cfg['PmaNoRelation_DisableWarning'] = true;
         // The folders do not exist, so both would be stubs on disk; `render`
         // is told they are there.
         let php = php_lines(&paths, &installed).unwrap();
-        let nginx =
-            render_nginx(&paths, &php, &NginxSettings::default(), None, &sites, &[]).unwrap();
+        let nginx = render_nginx(
+            &paths,
+            &php,
+            &NginxSettings::default(),
+            &WebTools::default(),
+            &sites,
+            &[],
+        )
+        .unwrap();
 
         assert!(
             nginx.contains(
@@ -3350,8 +3717,15 @@ $cfg['PmaNoRelation_DisableWarning'] = true;
         sites[0].rewrite = Rewrite::Custom {
             rules: "add_header X-Note \"one\ntwo\n  three\";\nreturn 204;\n".to_owned(),
         };
-        let conf =
-            render_nginx_parts(&paths, &php, &NginxSettings::default(), None, &sites, &[]).unwrap();
+        let conf = render_nginx_parts(
+            &paths,
+            &php,
+            &NginxSettings::default(),
+            &WebTools::default(),
+            &sites,
+            &[],
+        )
+        .unwrap();
         assert!(
             conf.text.contains(
                 "        add_header X-Note \"one\ntwo\n  three\";\n        return 204;\n    }\n"
@@ -3433,7 +3807,7 @@ $cfg['PmaNoRelation_DisableWarning'] = true;
             &php,
             &ServiceStores::default(),
             &test_secret(),
-            None,
+            &WebTools::default(),
             &sites,
             &[],
         )
@@ -3568,7 +3942,7 @@ $cfg['PmaNoRelation_DisableWarning'] = true;
             &php,
             &ServiceStores::default(),
             &test_secret(),
-            None,
+            &WebTools::default(),
             &[],
             &[],
         )
@@ -3609,6 +3983,7 @@ $cfg['PmaNoRelation_DisableWarning'] = true;
             web_dir: String::new(),
             https: true,
             node: None,
+            startup: None,
         }
     }
 
@@ -3650,7 +4025,7 @@ $cfg['PmaNoRelation_DisableWarning'] = true;
             &php,
             &ServiceStores::default(),
             &test_secret(),
-            None,
+            &WebTools::default(),
             &sites,
             &[],
         )
@@ -3756,6 +4131,142 @@ $cfg['PmaNoRelation_DisableWarning'] = true;
             )
             .replacen(last_param, &format!("{last_param}{param}"), 1);
         assert_eq!(served, expected);
+    }
+
+    /// While Adminer is installed on a PHP 8.0 or newer line, Nginx gains
+    /// exactly its own server block, before the sites, with PostgreSQL's
+    /// and Valkey's settings while they are installed and the login mode as
+    /// stored; that line's FPM file gains exactly Adminer's pool, on a
+    /// private socket with private folders; nothing else changes. With PHP
+    /// 7.4 alone, nothing is served and the files stay as they were.
+    #[cfg(unix)]
+    #[test]
+    fn an_installed_adminer_gets_its_own_server_block_and_pool() {
+        let root = TempDir::new_short();
+        let paths = Paths {
+            home: root.path().to_path_buf(),
+            data: root.path().join("data"),
+            profile: Profile::Isolated,
+        };
+        layout::ensure(&paths).unwrap();
+        let alpha = root.path().join("alpha");
+        fs::create_dir_all(&alpha).unwrap();
+        let sites = [site("alpha", alpha.to_str().unwrap(), "7.4", false)];
+        let read = |path: PathBuf| fs::read_to_string(path).unwrap();
+        let files = |installed: &[InstalledRuntime]| {
+            generate(&paths, installed, &sites).unwrap();
+            (
+                read(nginx_conf_path(&paths)),
+                read(php_fpm_conf_path(&paths, "8.5")),
+                read(php_fpm_conf_path(&paths, "7.4")),
+            )
+        };
+        let stack = [
+            installed("php", &["7.4.33-ck1", "8.5.14-20261230-01"]),
+            installed("postgresql", &["18.7-20261230-01"]),
+            installed("valkey", &["9.2.2-ck1"]),
+        ]
+        .concat();
+        let adminer = installed("adminer", &["6.3.4-20261231-01"]);
+        let (plain_nginx, plain_85, plain_74) = files(&stack);
+        let (nginx, fpm_85, fpm_74) = files(&[stack.clone(), adminer.clone()].concat());
+
+        let folder = paths.runtime_dir(
+            &RuntimeName::new("adminer").unwrap(),
+            &RuntimeVersion::new("6.3.4-20261231-01").unwrap(),
+        );
+        let data = paths.data.to_str().unwrap();
+        let folder = folder.to_str().unwrap();
+        let block = format!(
+            r#"    # Adminer, on PHP 8.5: its own name only, never the default server.
+    server {{
+        listen 127.0.0.1:8900;
+        server_name adminer.localhost;
+        root "{folder}/adminer";
+
+        location ^~ /static/ {{
+            try_files $uri =404;
+        }}
+        # Every other request runs CK Dev's entry, whatever the URI names.
+        location / {{
+            fastcgi_pass "unix:{data}/run/php-adminer.sock";
+            fastcgi_param SCRIPT_FILENAME "{folder}/index.php";
+            fastcgi_param QUERY_STRING $query_string;
+            fastcgi_param REQUEST_METHOD $request_method;
+            fastcgi_param CONTENT_TYPE $content_type;
+            fastcgi_param CONTENT_LENGTH $content_length;
+            fastcgi_param SCRIPT_NAME /index.php;
+            fastcgi_param REQUEST_URI $request_uri;
+            fastcgi_param DOCUMENT_URI $document_uri;
+            fastcgi_param DOCUMENT_ROOT $document_root;
+            fastcgi_param SERVER_PROTOCOL $server_protocol;
+            fastcgi_param REQUEST_SCHEME $scheme;
+            fastcgi_param HTTPS $https if_not_empty;
+            fastcgi_param GATEWAY_INTERFACE CGI/1.1;
+            fastcgi_param SERVER_SOFTWARE nginx/$nginx_version;
+            fastcgi_param REMOTE_ADDR $remote_addr;
+            fastcgi_param REMOTE_PORT $remote_port;
+            fastcgi_param SERVER_ADDR $server_addr;
+            fastcgi_param SERVER_PORT $server_port;
+            fastcgi_param SERVER_NAME $server_name;
+            fastcgi_param REDIRECT_STATUS 200;
+            fastcgi_param CK_ADMINER_PG_PORT 15432;
+            fastcgi_param CK_ADMINER_PG_PASSWORD off;
+            fastcgi_param CK_ADMINER_REDIS_PORT 16379;
+        }}
+    }}
+"#
+        );
+        let first_site = "    # Site alpha: served on PHP 7.4.\n";
+        assert!(plain_nginx.contains(first_site), "{plain_nginx}");
+        assert_eq!(
+            nginx,
+            plain_nginx.replacen(first_site, &format!("{block}{first_site}"), 1)
+        );
+        let pool = format!(
+            r#"
+[adminer]
+; Adminer alone (build/adminer): only Nginx reaches this private socket.
+listen = "{data}/run/php-adminer.sock"
+listen.mode = 0600
+pm = ondemand
+pm.max_children = 4
+pm.process_idle_timeout = 60s
+php_admin_value[session.save_path] = "{data}/web/adminer/sessions"
+php_admin_value[upload_tmp_dir] = "{data}/web/adminer/tmp"
+php_admin_value[sys_temp_dir] = "{data}/web/adminer/tmp"
+catch_workers_output = yes
+"#
+        );
+        assert_eq!(fpm_85, format!("{plain_85}{pool}"));
+        assert_eq!(fpm_74, plain_74);
+        for dir in [
+            adminer_web_dir(&paths),
+            adminer_sessions_dir(&paths),
+            adminer_tmp_dir(&paths),
+        ] {
+            layout::check_private_dir(&dir).unwrap();
+        }
+
+        // A stored password turns the mode on; without PostgreSQL or Valkey
+        // their settings are left out, so the entry does not offer them.
+        crate::service_settings::save_postgresql(&paths, PostgresqlSettings { password: true })
+            .unwrap();
+        let (with_password, ..) = files(&[stack.clone(), adminer.clone()].concat());
+        assert_eq!(
+            with_password,
+            nginx.replace("CK_ADMINER_PG_PASSWORD off;", "CK_ADMINER_PG_PASSWORD on;")
+        );
+        let php = installed("php", &["7.4.33-ck1", "8.5.14-20261230-01"]);
+        let (alone, ..) = files(&[php.clone(), adminer.clone()].concat());
+        assert!(alone.contains("server_name adminer.localhost;"), "{alone}");
+        assert!(!alone.contains("CK_ADMINER_"), "{alone}");
+
+        // PHP 7.4 alone cannot run Adminer: nothing is served.
+        let old = installed("php", &["7.4.33-ck1"]);
+        let (plain_nginx, _, plain_74) = files(&old);
+        let (nginx, _, fpm_74) = files(&[old, adminer].concat());
+        assert_eq!((nginx, fpm_74), (plain_nginx, plain_74));
     }
 
     #[test]
@@ -4119,7 +4630,7 @@ extension=soap
         let paths = fixture_paths();
         let mut php = php_lines(&paths, &installed("php", &["8.5.13-ck1"])).unwrap();
         let pool = |line: &PhpLine| {
-            let conf = render_php_fpm(&paths, line).unwrap();
+            let conf = render_php_fpm(&paths, line, None).unwrap();
             let start = conf.find("pm = ").unwrap();
             let end = conf.find("; Worker stderr").unwrap();
             conf[start..end].to_owned()
@@ -4156,7 +4667,7 @@ extension=soap
             max_children: Some(2),
             ..php_settings::FpmPool::default()
         };
-        assert!(render_php_fpm(&paths, &php[0]).is_err());
+        assert!(render_php_fpm(&paths, &php[0], None).is_err());
     }
 
     /// (default ∪ enable) − disable, and every choice the build cannot
@@ -4306,8 +4817,15 @@ extension=soap
             site("zulu", "/ck-fixture/projects/zulu", "8.5", false),
         ];
         let block = |php: &[PhpLine], slug: &str| {
-            let nginx =
-                render_nginx(&paths, php, &NginxSettings::default(), None, &sites, &[]).unwrap();
+            let nginx = render_nginx(
+                &paths,
+                php,
+                &NginxSettings::default(),
+                &WebTools::default(),
+                &sites,
+                &[],
+            )
+            .unwrap();
             let start = nginx.find(&format!("server_name {slug}.test;")).unwrap();
             let end = start + nginx[start..].find("location ~ /\\.").unwrap();
             nginx[start..end].to_owned()
@@ -4374,9 +4892,17 @@ extension=soap
             client_max_body_size_mb: Some(512),
             keepalive_timeout: Some(15),
         };
-        let nginx = render_nginx(&paths, &php, &settings, None, &sites, &[]).unwrap();
-        let unset =
-            render_nginx(&paths, &php, &NginxSettings::default(), None, &sites, &[]).unwrap();
+        let nginx =
+            render_nginx(&paths, &php, &settings, &WebTools::default(), &sites, &[]).unwrap();
+        let unset = render_nginx(
+            &paths,
+            &php,
+            &NginxSettings::default(),
+            &WebTools::default(),
+            &sites,
+            &[],
+        )
+        .unwrap();
 
         let http = "    access_log off;\n    client_max_body_size 512m;\n    keepalive_timeout 15s;\n    # phpMyAdmin's imports run long.\n";
         assert!(nginx.contains(http), "{nginx}");
@@ -4410,7 +4936,7 @@ extension=soap
                 keepalive_timeout: Some(99_999),
                 ..NginxSettings::default()
             },
-            None,
+            &WebTools::default(),
             &sites,
             &[],
         )
@@ -4510,7 +5036,7 @@ extension=soap
             &php,
             &ServiceStores::default(),
             &test_secret(),
-            None,
+            &WebTools::default(),
             &[],
             &[],
         )

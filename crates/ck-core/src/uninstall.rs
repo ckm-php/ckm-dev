@@ -552,6 +552,7 @@ mod imp {
                 web_dir: "public".to_owned(),
                 https: false,
                 node: None,
+                startup: None,
             };
             fs::write(
                 crate::site::store_path(&paths),

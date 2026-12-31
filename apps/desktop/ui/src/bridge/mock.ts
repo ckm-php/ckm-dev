@@ -18,6 +18,7 @@ import type {
   PhpSettings,
   PhpSettingsInfo,
   PortInfo,
+  PostgresqlPasswordStatus,
   RewritePreset,
   RewritePresetId,
   RewriteId,
@@ -37,6 +38,7 @@ import type {
   Upgrade,
 } from './index';
 import { compareVersions, parseVersion } from '../operation';
+import { isSiteService } from '../state/runtimeGroups';
 
 /**
  * The mock bridge behind the "Mock data" label: a tiny in-memory app core
@@ -44,8 +46,8 @@ import { compareVersions, parseVersion } from '../operation';
  * commands' shape and rules: no engine means no service rows
  * until something starts it; Start all starts what the sites need and Stop
  * all leaves the engine running; runtime actions work while it runs; one
- * version per slot (Nginx, MySQL, PostgreSQL, Valkey, Mailpit, phpMyAdmin, each PHP line, each
- * Node major),
+ * version per slot (Nginx, MySQL, PostgreSQL, Valkey, Mailpit, phpMyAdmin, Adminer, each PHP
+ * line, each Node major),
  * so a second install is refused and an update replaces the old version; and the site setup
  * simulates success. Runtime settings saves are kept in memory after a
  * light check (post ≥ upload); the real saves also restart the engine and
@@ -59,7 +61,9 @@ import { compareVersions, parseVersion } from '../operation';
  * banners), `?mock-app-update=available` (or `=1`: the app's update offer; `downloading`,
  * `password`, `installing`, `installed` or `failed` pin that phase, see `mockAppUpdatePhase`),
  * `?mock-installed=all` (every catalog runtime already installed: MySQL, PostgreSQL, phpMyAdmin,
- * Mailpit, Valkey and Composer beside PHP and Nginx, with their services),
+ * Adminer, Mailpit, Valkey and Composer beside PHP and Nginx, with their services),
+ * `?mock-postgresql-password=1` (PostgreSQL already asks for a password),
+ * `?mock-startup=<slug>` (that site has a start-up command when it is added),
  * `?mock-port-conflict=1` (another program on MySQL's port),
  * `?mock-slow=<ms>` (each runtime install and the site setup take that long,
  * at most 10 s, so a journey can leave the Add site flow mid-way),
@@ -174,6 +178,12 @@ const catalogVersions: CatalogVersion[] = [
   { name: 'valkey', version: '9.2.2-ck1', license: 'BSD-3-Clause', notes: null },
   { name: 'mailpit', version: '1.35.1-ck1', license: 'MIT', notes: null },
   { name: 'phpmyadmin', version: '5.2.3-ck1', license: 'GPL-2.0-only', notes: null },
+  {
+    name: 'adminer',
+    version: '6.3.4-20261231-01',
+    license: 'Apache-2.0 OR GPL-2.0-only',
+    notes: null,
+  },
   { name: 'composer', version: '2.11.4-ck1', license: 'MIT', notes: null },
   { name: 'node', version: '26.15.1-20261230-01', license: 'MIT', notes: null },
   { name: 'node', version: '24.24.0-20261230-01', license: 'MIT', notes: null },
@@ -194,6 +204,7 @@ const NEWEST_BY_DEFAULT = [
   'valkey',
   'mailpit',
   'phpmyadmin',
+  'adminer',
   'composer',
 ];
 
@@ -216,6 +227,10 @@ const sites: SiteInfo[] = [];
 let hostsCurrent = true;
 let trustInstalled = false;
 let supervisorRunning = false;
+/** PostgreSQL's password choice; null until changed, then the query switch no longer counts. */
+let postgresqlPassword: boolean | null = null;
+
+const ADMINER_NEEDS_PHP = 'Adminer needs PHP 8.0 or newer. Install one from the PHP page first.';
 
 /** Stand-ins for the core's rewrite presets. */
 const REWRITE_PRESETS: RewritePreset[] = [
@@ -468,6 +483,10 @@ const SERVICE_LOGS: Record<string, LogLine[]> = {
   ],
 };
 
+const STARTUP_LOG: LogLine[] = [
+  { text: 'Forwarding 127.0.0.1:15433 to the database server', level: null },
+];
+
 function accessLine(domain: string, n: number): LogLine {
   const paths = ['/', '/login', '/assets/app.css', '/api/users?page=2', '/favicon.ico'];
   const status = n % 5 === 4 ? 404 : 200;
@@ -495,7 +514,8 @@ function logLines(id: string): LogLine[] | null {
   if (id === 'engine') return ENGINE_LOG;
   if (id.startsWith('service:')) {
     const service = services.find((entry) => `service:${entry.id}` === id);
-    return service ? (SERVICE_LOGS[service.id] ?? []) : null;
+    if (!service) return null;
+    return SERVICE_LOGS[service.id] ?? (isSiteService(service.id) ? STARTUP_LOG : []);
   }
   const site = sites.find(
     (entry) => id === `site:${entry.slug}:access` || id === `site:${entry.slug}:error`,
@@ -679,11 +699,17 @@ function slotOf(name: string, version: string): string {
   return name === 'node' ? `node-${version.split('.')[0]}` : name;
 }
 
-/** What the sites need, in registry order: MySQL, PostgreSQL, each site's PHP line, Nginx. */
+/**
+ * What the sites need, in registry order: MySQL, PostgreSQL, each site's PHP line, Nginx and
+ * each site's start-up command.
+ */
 function neededServices(): MockService[] {
   const lines = new Set(sites.map((site) => `php-${site.php_line.replace('.', '-')}`));
   return services.filter(
-    (entry) => ['mysql', 'postgresql', 'nginx'].includes(entry.id) || lines.has(entry.id),
+    (entry) =>
+      ['mysql', 'postgresql', 'nginx'].includes(entry.id) ||
+      lines.has(entry.id) ||
+      isSiteService(entry.id),
   );
 }
 
@@ -761,10 +787,66 @@ function addSite(
     rewrite: mockRewrite(slug, rewrite, null),
     https,
     certificate_expires: https ? MOCK_CERTIFICATE_EXPIRES : null,
+    startup: null,
   };
+  if (mockSwitch('mock-startup') === slug) {
+    setStartup(site, 'exec ssh -N -L 15433:db.internal:5432 tunnel', 15433);
+  }
   sites.push(site);
   hostsCurrent = false;
   return { ...site };
+}
+
+/** Sets or clears a site's start-up command and registers its service, stopped. */
+function setStartup(site: SiteInfo, script: string | null, port: number | null): void {
+  dropStartupService(site);
+  if (script === null) {
+    site.startup = null;
+    return;
+  }
+  const id = `site-${site.slug.slice(0, 18)}-00000000`;
+  site.startup = { script, port, service: id };
+  services.push({
+    id,
+    state: 'stopped',
+    pid: null,
+    port: port ?? 0,
+    since: null,
+    protected: false,
+    last_error: null,
+    restarts: 0,
+    restart_at: null,
+  });
+}
+
+function dropStartupService(site: SiteInfo): void {
+  const index = services.findIndex((entry) => entry.id === site.startup?.service);
+  if (index !== -1) services.splice(index, 1);
+}
+
+/** The core's rules for a start-up command, in short. */
+function startupProblem(script: string, port: number | null): string | null {
+  if (script.trim() === '') return 'the start-up script is empty';
+  if (new TextEncoder().encode(script).length > 4096) return 'the start-up script is too long';
+  if (port !== null && (port < 1024 || port > 65535)) {
+    return `the start-up port ${port} is not from 1024 to 65535`;
+  }
+  return null;
+}
+
+function passwordStatus(): PostgresqlPasswordStatus {
+  const password = postgresqlPassword ?? mockSwitch('mock-postgresql-password') === '1';
+  return { password, unavailable: null };
+}
+
+/** A password change goes to the running server, as in the core. */
+function changePassword(password: boolean): Promise<PostgresqlPasswordStatus> {
+  const running = services.some((entry) => entry.id === 'postgresql' && entry.state === 'running');
+  if (!supervisorRunning || !running) {
+    return Promise.reject(new Error('PostgreSQL is not running; start it, then try again'));
+  }
+  postgresqlPassword = password;
+  return Promise.resolve(passwordStatus());
 }
 
 function terminalChoices(): TerminalChoices {
@@ -855,6 +937,9 @@ export const mockBridge: Bridge = {
       if (version === null) {
         throw new Error(`the catalog offers no ${name} for this computer`);
       }
+    }
+    if (name === 'adminer' && !hasPhp8()) {
+      throw new Error(ADMINER_NEEDS_PHP);
     }
     if (installed.some((row) => row.name === name && row.version === version)) {
       return installResult(name, version, 'already-present');
@@ -996,6 +1081,20 @@ export const mockBridge: Bridge = {
       services.some((entry) => entry.id === 'nginx' && entry.state === 'running');
     return { site: { ...found }, applied };
   },
+  siteSetStartup: async (slug, script, port) => {
+    const found = findSite(slug);
+    const problem = script === null ? null : startupProblem(script, port);
+    if (problem !== null) {
+      throw Object.assign(new Error(`site ${slug}: ${problem}`), {
+        code: 'internal',
+        unchanged: true,
+      });
+    }
+    setStartup(found, script, port);
+    const apply = await mockBridge.applyRestart();
+    const started = found.startup ? await mockBridge.startService(found.startup.service) : null;
+    return { site: { ...found }, apply, service: started, start_error: null };
+  },
   siteDetect: async (root): Promise<SiteDetect> =>
     // A folder named `empty` has nothing to suggest; any other looks like a Laravel project.
     root.replace(/\/+$/, '').endsWith('/empty')
@@ -1010,9 +1109,10 @@ export const mockBridge: Bridge = {
     if (index === -1) {
       throw new Error(`site ${slug}: is not in the site list`);
     }
+    dropStartupService(sites[index]);
     sites.splice(index, 1);
     hostsCurrent = false;
-    return { status: 'removed' };
+    return { status: 'removed', startup_error: null };
   },
   pickFolder: () => Promise.resolve('/mock-home/code/myapp'),
   hostsStatus: () =>
@@ -1161,6 +1261,34 @@ export const mockBridge: Bridge = {
     }
     return Promise.resolve();
   },
+  openAdminer: (target) => {
+    const database = target === 'redis' ? 'valkey' : 'postgresql';
+    const refusal = !installed.some((row) => row.name === 'adminer')
+      ? 'Adminer is not installed; install it first'
+      : !hasPhp8()
+        ? ADMINER_NEEDS_PHP
+        : !installed.some((row) => row.name === database)
+          ? `${database === 'valkey' ? 'Redis (Valkey)' : 'PostgreSQL'} is not installed; install it from the Database page first`
+          : null;
+    if (refusal !== null) {
+      return Promise.reject(new Error(refusal));
+    }
+    const php = `php-${newestInstalledLine()?.replace('.', '-')}`;
+    ensureSupervisor();
+    for (const entry of services) {
+      if (entry.id === database || entry.id === 'nginx' || entry.id === php) {
+        setRunning(entry, true);
+      }
+    }
+    return Promise.resolve();
+  },
+  postgresqlPasswordStatus: () => Promise.resolve(passwordStatus()),
+  postgresqlPasswordSet: (password) =>
+    /^[!-~]{8,128}$/.test(password)
+      ? changePassword(true)
+      : Promise.reject(new Error('password: it must be 8 to 128 characters with no spaces')),
+  postgresqlPasswordClear: () => changePassword(false),
+  postgresqlPasswordGenerate: () => Promise.resolve('Mk7rQ2xVb9TnLp4sWd8hFj3c'),
   openDataFolder: () => Promise.resolve(),
   openNotices: () => Promise.resolve(),
   appUpdate: () => Promise.resolve(mockAppUpdate()),
@@ -1223,6 +1351,11 @@ export const mockBridge: Bridge = {
   },
   quitApp: () => Promise.resolve(),
 };
+
+/** Whether a PHP line Adminer runs on is installed. */
+function hasPhp8(): boolean {
+  return Number(newestInstalledLine() ?? 0) >= 8;
+}
 
 /** The newest installed PHP line, the add form's default. */
 function newestInstalledLine(): string | null {

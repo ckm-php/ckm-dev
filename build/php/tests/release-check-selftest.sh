@@ -500,6 +500,7 @@ t_signer valkey Valkey valkey-publish.yml
 t_signer mailpit Mailpit repack-publish.yml
 t_signer composer Composer repack-publish.yml
 t_signer phpmyadmin phpMyAdmin repack-publish.yml
+t_signer adminer Adminer repack-publish.yml
 t_signer node Node.js repack-publish.yml "$PHP_DIR/../node/lines/22"
 t_signer postgresql PostgreSQL postgresql-publish.yml
 unset RELEASE_RUNTIME T_TITLE
@@ -513,13 +514,14 @@ T_VALKEY_TAG="valkey-$(cat "$PHP_DIR/../valkey/version")"
 T_MAILPIT_TAG="mailpit-$(cat "$PHP_DIR/../mailpit/version")"
 T_COMPOSER_TAG="composer-$(cat "$PHP_DIR/../composer/version")"
 T_PHPMYADMIN_TAG="phpmyadmin-$(cat "$PHP_DIR/../phpmyadmin/version")"
+T_ADMINER_TAG="adminer-$(cat "$PHP_DIR/../adminer/version")"
 T_NODE22_TAG="node-$(cat "$PHP_DIR/../node/lines/22")"
 T_POSTGRESQL_TAG="postgresql-$(cat "$PHP_DIR/../postgresql/version")"
 
 # t_nginx_tree <dir> <switch file contents>: a copy holding every check.
 t_nginx_tree() {
   mkdir -p "$1/build/nginx" "$1/build/mysql" "$1/build/valkey" "$1/build/mailpit" "$1/build/composer" \
-    "$1/build/phpmyadmin" "$1/build/repack" "$1/build/node" "$1/build/postgresql" \
+    "$1/build/phpmyadmin" "$1/build/adminer" "$1/build/repack" "$1/build/node" "$1/build/postgresql" \
     "$1/build/php" "$1/catalog"
   cp "$PHP_DIR/../nginx/check-release.sh" "$PHP_DIR/../nginx/version" "$1/build/nginx/"
   cp "$PHP_DIR/../mysql/check-release.sh" "$PHP_DIR/../mysql/version" "$1/build/mysql/"
@@ -527,6 +529,7 @@ t_nginx_tree() {
   cp "$PHP_DIR/../mailpit/version" "$1/build/mailpit/"
   cp "$PHP_DIR/../composer/version" "$1/build/composer/"
   cp "$PHP_DIR/../phpmyadmin/version" "$1/build/phpmyadmin/"
+  cp "$PHP_DIR/../adminer/version" "$1/build/adminer/"
   cp "$PHP_DIR/../repack/check-release.sh" "$1/build/repack/"
   cp -R "$PHP_DIR/../node/lines" "$1/build/node/lines"
   cp "$PHP_DIR/../postgresql/check-release.sh" "$PHP_DIR/../postgresql/version" "$1/build/postgresql/"
@@ -635,6 +638,13 @@ if [ "$(uname -s)" = Linux ]; then
     "$T_ROOT/nginx-macos" "$T_ROOT/phpmyadmin-set" "cannot read the active phpMyAdmin platforms" repack/phpmyadmin
   t_nginx "the repack check refuses Composer's set under phpMyAdmin's name" \
     "$T_ROOT/nginx-linux" "$T_ROOT/composer-set" "unexpected phpMyAdmin release set" repack/phpmyadmin
+  t_one_set "$T_ROOT/adminer-set" "$T_ADMINER_TAG"
+  t_nginx "the Adminer set passes the repack check under a Linux-only switch" \
+    "$T_ROOT/nginx-linux" "$T_ROOT/adminer-set" "" repack/adminer
+  t_nginx "a switch without Linux refuses the Adminer set" \
+    "$T_ROOT/nginx-macos" "$T_ROOT/adminer-set" "cannot read the active Adminer platforms" repack/adminer
+  t_nginx "the repack check refuses phpMyAdmin's set under Adminer's name" \
+    "$T_ROOT/nginx-linux" "$T_ROOT/phpmyadmin-set" "unexpected Adminer release set" repack/adminer
   t_one_set "$T_ROOT/node-set" "$T_NODE22_TAG"
   t_nginx "the Node 22 set passes the repack check under a Linux-only switch" \
     "$T_ROOT/nginx-linux" "$T_ROOT/node-set" "" repack/node/22

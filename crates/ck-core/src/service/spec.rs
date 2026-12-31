@@ -8,6 +8,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
+use crate::paths::{DATA_VAR, HOME_VAR};
+use crate::service::process::OS_HOME_VAR;
 use crate::service::supervise::RestartPolicy;
 
 /// How long a start waits for the port to accept connections, by default.
@@ -97,19 +99,32 @@ pub struct ServiceSpec {
     pub program: PathBuf,
     /// Passed as a list, never through a shell.
     pub args: Vec<OsString>,
-    /// Added after the cleared environment's short allow-list.
+    /// Added last, after the inherited variables.
     pub env: Vec<(OsString, OsString)>,
-    /// The loopback port the service listens on. Checked free before each
-    /// start, never changed. Records, adoption and status keep only this one.
+    /// The loopback port the service listens on, or 0 for a service with
+    /// none, which only [`ReadyCheck::AliveFor`] allows. Checked free before
+    /// each start, never changed. Records, adoption and status keep only this
+    /// one, 0 meaning none.
     pub port: u16,
     /// Further loopback ports the service listens on, such as a web UI beside
     /// a mail port. Each is checked free before a start and awaited by
     /// readiness, like `port`. Empty for most services.
     pub extra_ports: Vec<u16>,
+    /// When a new process counts as started: [`ReadyCheck::Port`] for every
+    /// runtime service.
+    pub ready: ReadyCheck,
+    /// Absolute; the service and its stop command run there. `None` runs
+    /// them in the profile's data folder, as every runtime service does.
+    pub working_dir: Option<PathBuf>,
+    /// Variables copied from the supervisor's own environment, when set
+    /// there, after the profile's home and before `env`. Empty for every
+    /// runtime service, whose environment stays the cleared one.
+    pub inherit_env: Vec<OsString>,
     pub stop: StopMethod,
     /// A protected service is never force-killed: a stop that times out
     /// returns `stop_failed` and leaves it running.
     pub protected: bool,
+    /// How long [`ReadyCheck::Port`] waits for the ports.
     pub ready_timeout: Duration,
     pub stop_timeout: Duration,
     /// Restart on crash (D39); [`RestartPolicy::PRODUCTION`] for every real
@@ -117,17 +132,36 @@ pub struct ServiceSpec {
     pub restart: RestartPolicy,
 }
 
+/// When a new service process counts as started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadyCheck {
+    /// Every port the spec declares accepts a loopback connection within its
+    /// `ready_timeout`.
+    Port,
+    /// The process is still alive after this long, for a service that
+    /// declares no port. An exit before then is a failed start.
+    AliveFor(Duration),
+}
+
 impl ServiceSpec {
-    /// The primary port, then every extra port.
+    /// The ports the service declares: the primary port, then every extra
+    /// port; none for a service whose port is 0.
     pub fn ports(&self) -> impl Iterator<Item = u16> {
-        std::iter::once(self.port).chain(self.extra_ports.iter().copied())
+        (self.port != 0)
+            .then_some(self.port)
+            .into_iter()
+            .chain(self.extra_ports.iter().copied())
     }
 
     /// Checks the rules a spec must meet before the manager accepts it.
     ///
-    /// The programs (service and stop command) are absolute, no port is 0, the
-    /// extra ports differ from each other and from the port, and on Windows
-    /// the stop method is a command, because Windows has no signals. Both
+    /// The programs (service and stop command) and the working folder are
+    /// absolute. A service ready by its ports has a port that is not 0, and
+    /// extra ports that differ from each other and from the port; one ready
+    /// by staying alive has a window above 0 and no port at all. Each
+    /// inherited name is one variable name, and never the home folder or the
+    /// test-profile variables, which the profile decides. On Windows the
+    /// stop method is a command, because Windows has no signals. Both
     /// timeouts are above 0, and so are the restart policy's first delay and
     /// window. A broken rule gives [`Error::InvalidSpec`].
     pub fn validate(&self) -> Result<()> {
@@ -136,9 +170,14 @@ impl ServiceSpec {
                 "the program {} is not an absolute path",
                 self.program.display()
             )
-        } else if self.port == 0 {
-            "the port is 0".to_owned()
-        } else if let Some(reason) = extra_port_problem(self.port, &self.extra_ports) {
+        } else if let Some(reason) = self.port_problem() {
+            reason
+        } else if let Some(dir) = self.working_dir.as_ref().filter(|dir| !dir.is_absolute()) {
+            format!(
+                "the working folder {} is not an absolute path",
+                dir.display()
+            )
+        } else if let Some(reason) = inherit_problem(&self.inherit_env) {
             reason
         } else if self.ready_timeout.is_zero() {
             "the ready timeout is 0".to_owned()
@@ -163,6 +202,43 @@ impl ServiceSpec {
             reason,
         })
     }
+
+    /// Why the ports do not fit the readiness, if they do not.
+    fn port_problem(&self) -> Option<String> {
+        match self.ready {
+            ReadyCheck::Port if self.port == 0 => Some("the port is 0".to_owned()),
+            ReadyCheck::Port => extra_port_problem(self.port, &self.extra_ports),
+            ReadyCheck::AliveFor(window) if window.is_zero() => {
+                Some("the alive window is 0".to_owned())
+            }
+            ReadyCheck::AliveFor(_) if self.port != 0 || !self.extra_ports.is_empty() => {
+                Some("a service that is ready once it stays alive declares no port".to_owned())
+            }
+            ReadyCheck::AliveFor(_) => None,
+        }
+    }
+}
+
+/// Why a name cannot be inherited, if one cannot. It must be one variable
+/// name. The profile sets the home folder, and a service never sees the
+/// test-profile variables (D21), so none of those may come from the
+/// supervisor. Windows names ignore case, so the comparison does too.
+fn inherit_problem(names: &[OsString]) -> Option<String> {
+    names.iter().find_map(|name| {
+        let text = name.to_string_lossy();
+        if text.is_empty() || text.contains(['=', '\0']) {
+            Some(format!("{text:?} is not a variable name to inherit"))
+        } else if [OS_HOME_VAR, HOME_VAR, DATA_VAR]
+            .iter()
+            .any(|reserved| text.eq_ignore_ascii_case(reserved))
+        {
+            Some(format!(
+                "{text} is set by the profile, so it is never inherited"
+            ))
+        } else {
+            None
+        }
+    })
 }
 
 /// Why `extra` cannot sit beside `port`, if it cannot.
@@ -287,6 +363,9 @@ mod tests {
             env: vec![],
             port: 40001,
             extra_ports,
+            ready: ReadyCheck::Port,
+            working_dir: None,
+            inherit_env: vec![],
             stop: StopMethod::Command {
                 program: program.clone(),
                 args: vec![],
@@ -312,6 +391,86 @@ mod tests {
                     Err(Error::InvalidSpec { reason, .. }) if reason.contains(expected)
                 ),
                 "{extra:?}"
+            );
+        }
+    }
+
+    /// A spec `validate` accepts on every OS, for a test to change.
+    fn valid(port: u16, ready: ReadyCheck) -> ServiceSpec {
+        let program = std::env::current_exe().unwrap();
+        ServiceSpec {
+            id: ServiceId::new("startup").unwrap(),
+            program: program.clone(),
+            args: vec![],
+            env: vec![],
+            port,
+            extra_ports: vec![],
+            ready,
+            working_dir: None,
+            inherit_env: vec![],
+            stop: StopMethod::Command {
+                program,
+                args: vec![],
+            },
+            protected: false,
+            ready_timeout: DEFAULT_READY_TIMEOUT,
+            stop_timeout: DEFAULT_STOP_TIMEOUT,
+            restart: RestartPolicy::PRODUCTION,
+        }
+    }
+
+    fn refusal(spec: &ServiceSpec) -> String {
+        match spec.validate() {
+            Err(Error::InvalidSpec { reason, .. }) => reason,
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn port_0_is_legal_only_for_a_service_ready_by_staying_alive() {
+        let alive = ReadyCheck::AliveFor(Duration::from_secs(2));
+        let portless = valid(0, alive);
+        portless.validate().unwrap();
+        assert_eq!(portless.ports().count(), 0);
+
+        // Every other service keeps its old refusal.
+        assert_eq!(refusal(&valid(0, ReadyCheck::Port)), "the port is 0");
+        assert!(refusal(&valid(40001, alive)).contains("declares no port"));
+        let with_extra = ServiceSpec {
+            extra_ports: vec![40002],
+            ..valid(0, alive)
+        };
+        assert!(refusal(&with_extra).contains("declares no port"));
+        assert_eq!(
+            refusal(&valid(0, ReadyCheck::AliveFor(Duration::ZERO))),
+            "the alive window is 0"
+        );
+    }
+
+    #[test]
+    fn the_working_folder_is_absolute_and_the_profile_keeps_its_variables() {
+        let with = |working_dir: Option<PathBuf>, inherit: &[&str]| ServiceSpec {
+            working_dir,
+            inherit_env: inherit.iter().map(|name| OsString::from(*name)).collect(),
+            ..valid(0, ReadyCheck::AliveFor(Duration::from_secs(2)))
+        };
+        with(Some(std::env::temp_dir()), &["SSH_AUTH_SOCK", "LANG"])
+            .validate()
+            .unwrap();
+        assert!(
+            refusal(&with(Some(PathBuf::from("relative")), &[])).contains("not an absolute path")
+        );
+        // Inheriting any of these would let a test profile's service out.
+        for name in [OS_HOME_VAR, HOME_VAR, DATA_VAR, "ck_dev_home"] {
+            assert!(
+                refusal(&with(None, &[name])).contains("set by the profile"),
+                "{name}"
+            );
+        }
+        for name in ["", "A=B", "A\0B"] {
+            assert!(
+                refusal(&with(None, &[name])).contains("not a variable name"),
+                "{name:?}"
             );
         }
     }

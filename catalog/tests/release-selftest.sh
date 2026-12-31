@@ -54,6 +54,7 @@ VALKEY_TAG='valkey-9.2.3-ck1'
 MAILPIT_TAG='mailpit-1.35.2-ck1'
 COMPOSER_TAG='composer-2.11.5-ck1'
 PHPMYADMIN_TAG='phpmyadmin-5.2.4-ck1'
+ADMINER_TAG='adminer-6.3.4-20261231-01'
 NODE16_TAG='node-16.20.3-20261231-01'
 NODE22_TAG='node-22.24.1-20261231-01'
 POSTGRESQL_TAG='postgresql-18.8-20261231-01'
@@ -67,7 +68,7 @@ FAKE_REPO=$repo
 # whole run at the end.
 FORBIDDEN_LOG="$work/forbidden.log"
 : >"$FORBIDDEN_LOG"
-export FAKE FAKE_REPO FORBIDDEN_LOG PHP_TAG NGINX_TAG MYSQL_TAG VALKEY_TAG MAILPIT_TAG COMPOSER_TAG PHPMYADMIN_TAG \
+export FAKE FAKE_REPO FORBIDDEN_LOG PHP_TAG NGINX_TAG MYSQL_TAG VALKEY_TAG MAILPIT_TAG COMPOSER_TAG PHPMYADMIN_TAG ADMINER_TAG \
   NODE16_TAG NODE22_TAG POSTGRESQL_TAG FAKE_APP_VERSION APP_TITLE
 
 ok_count=0
@@ -295,6 +296,7 @@ release_title() { # <tag>
     mailpit) echo Mailpit ;;
     composer) echo Composer ;;
     phpmyadmin) echo phpMyAdmin ;;
+    adminer) echo Adminer ;;
     node) echo Node.js ;;
     postgresql) echo PostgreSQL ;;
     *) fail "no release title for $1" ;;
@@ -327,7 +329,7 @@ node_version() { # <major>
 tag_platforms() { # <tag>
   if [[ -f $FAKE/platforms/$1 ]]; then
     cat "$FAKE/platforms/$1"
-  elif [[ $1 =~ ^(mysql|valkey|mailpit|composer|phpmyadmin|node|postgresql)- ]]; then
+  elif [[ $1 =~ ^(mysql|valkey|mailpit|composer|phpmyadmin|adminer|node|postgresql)- ]]; then
     echo linux-x86_64
   else
     echo "${FAKE_NEW_PLATFORMS:-linux-x86_64}"
@@ -629,6 +631,7 @@ case $1 in
           mailpit) tag=$MAILPIT_TAG ;;
           composer) tag=$COMPOSER_TAG ;;
           phpmyadmin) tag=$PHPMYADMIN_TAG ;;
+          adminer) tag=$ADMINER_TAG ;;
           node) tag="node-$(node_version "$line")" ;;
           *) fail "repack-build.yml has no name $name" ;;
         esac
@@ -1324,7 +1327,7 @@ STUB
 tag_platforms() { # <tag>
   if [[ -f $FAKE/platforms/$1 ]]; then
     cat "$FAKE/platforms/$1"
-  elif [[ $1 =~ ^(mysql|valkey|mailpit|composer|phpmyadmin|node|postgresql)- ]]; then
+  elif [[ $1 =~ ^(mysql|valkey|mailpit|composer|phpmyadmin|adminer|node|postgresql)- ]]; then
     echo linux-x86_64
   else
     echo "${FAKE_NEW_PLATFORMS:-linux-x86_64}"
@@ -1456,7 +1459,7 @@ reset() {
     "$FAKE/tree/crates/ck-core/src/catalog" \
     "$repo/catalog/notes" \
     "$repo/build/php" "$repo/build/nginx" "$repo/build/mysql" "$repo/build/valkey" "$repo/build/mailpit" \
-    "$repo/build/composer" "$repo/build/phpmyadmin" "$repo/build/node/lines" "$repo/build/postgresql" \
+    "$repo/build/composer" "$repo/build/phpmyadmin" "$repo/build/adminer" "$repo/build/node/lines" "$repo/build/postgresql" \
     "$repo/target/debug" "$repo/crates/ck-core/src/catalog"
   cp "$REPO_ROOT/release.sh" "$repo/release.sh"
   # The tracked placeholder, committed as it is in the repository.
@@ -1479,7 +1482,7 @@ reset() {
   cp "$REPO_ROOT/catalog/php-lines.json" "$REPO_ROOT/catalog/sources.lock.json" "$repo/catalog/"
   cp "$REPO_ROOT/catalog/notes/README.md" "$repo/catalog/notes/"
   for tag in "$PHP_TAG" "$PHP84_TAG" "$PHP82_TAG" "$NGINX_TAG" "$MYSQL_TAG" "$VALKEY_TAG" "$MAILPIT_TAG" "$COMPOSER_TAG" \
-    "$PHPMYADMIN_TAG" "$NODE16_TAG" "$NODE22_TAG" "$POSTGRESQL_TAG"; do
+    "$PHPMYADMIN_TAG" "$ADMINER_TAG" "$NODE16_TAG" "$NODE22_TAG" "$POSTGRESQL_TAG"; do
     printf 'Test notes for %s.\n' "$tag" >"$repo/catalog/notes/$tag.txt"
   done
   printf '%s\n' "${NGINX_TAG#nginx-}" >"$repo/build/nginx/version"
@@ -1488,6 +1491,7 @@ reset() {
   printf '%s\n' "${MAILPIT_TAG#mailpit-}" >"$repo/build/mailpit/version"
   printf '%s\n' "${COMPOSER_TAG#composer-}" >"$repo/build/composer/version"
   printf '%s\n' "${PHPMYADMIN_TAG#phpmyadmin-}" >"$repo/build/phpmyadmin/version"
+  printf '%s\n' "${ADMINER_TAG#adminer-}" >"$repo/build/adminer/version"
   printf '%s\n' "${NODE16_TAG#node-}" >"$repo/build/node/lines/16"
   printf '%s\n' "${NODE22_TAG#node-}" >"$repo/build/node/lines/22"
   printf '%s\n' "${POSTGRESQL_TAG#postgresql-}" >"$repo/build/postgresql/version"
@@ -1821,15 +1825,17 @@ must_refuse "a mailpit release attested by another workflow is refused" \
   "the attestation of $MAILPIT_TAG-linux-x86_64.tar.gz does not verify against repack-publish.yml" re-sign
 assert_equals "nothing more is uploaded" "$(log_count 'release upload')" 2
 
-# --- Composer and phpMyAdmin: the same repack pair under their own names;
-# each catalog entry is one Linux archive attested against repack-publish.
-for name in composer phpmyadmin; do
+# --- Composer, phpMyAdmin and Adminer: the same repack pair under their own
+# names; each catalog entry is one Linux archive attested against
+# repack-publish.
+for name in composer phpmyadmin adminer; do
   reset
   plant_key
   # Read after reset, which loops over the tags in its own `tag`.
   case $name in
     composer) repack_tag=$COMPOSER_TAG ;;
     phpmyadmin) repack_tag=$PHPMYADMIN_TAG ;;
+    adminer) repack_tag=$ADMINER_TAG ;;
   esac
   must_pass "$name runs to the checked catalog" "$name"
   nonce=$(jstate "$name" .build_nonce)
@@ -1956,6 +1962,7 @@ must_pass "with macOS active, mailpit still builds Linux only" mailpit --build-o
 must_pass "and valkey too" valkey --build-only
 must_pass "and composer too" composer --build-only
 must_pass "and phpmyadmin too" phpmyadmin --build-only
+must_pass "and adminer too" adminer --build-only
 must_pass "and a Node major too" node 22 --build-only
 must_pass "and postgresql too" postgresql --build-only
 

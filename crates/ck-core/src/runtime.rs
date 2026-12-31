@@ -8,7 +8,7 @@
 //! expired or no longer lists them.
 //!
 //! **One version per slot (D32).** A slot is Nginx, MySQL, PostgreSQL,
-//! Valkey, Mailpit, phpMyAdmin or one PHP line. On Linux and macOS a slot holds one version: a second
+//! Valkey, Mailpit, phpMyAdmin, Adminer or one PHP line. On Linux and macOS a slot holds one version: a second
 //! install is refused ("update it instead"), and an update replaces the old
 //! version in two steps around a check the caller runs:
 //!
@@ -88,7 +88,8 @@ pub struct PendingUpdate {
 
 impl PendingUpdate {
     /// The service that checks this slot: `nginx`, `mysql`, `valkey`,
-    /// `mailpit` or `php-<line>`; `nginx` for phpMyAdmin, which it serves.
+    /// `mailpit` or `php-<line>`; `nginx` for phpMyAdmin and Adminer, which
+    /// it serves.
     pub fn service_id(&self) -> Result<ServiceId> {
         self.slot()?.service_id()
     }
@@ -158,6 +159,9 @@ impl<'a> RuntimeService<'a> {
 
     /// Installs `name` `version` after refreshing the signed catalog.
     ///
+    /// Adminer is refused before any request while no PHP 8.0 or newer is
+    /// installed ([`check_install`]).
+    ///
     /// A version already on disk returns [`InstallOutcome::AlreadyPresent`]
     /// without fetching the catalog. On Linux and macOS a slot that already
     /// holds another version (a single slot, or the same PHP line) is refused
@@ -192,6 +196,7 @@ impl<'a> RuntimeService<'a> {
         F: Fn() -> SystemTime,
     {
         let name = RuntimeName::new(name)?;
+        check_install(self.paths, name.as_str())?;
         let unnamed_allowed = SINGLE_SLOTS.contains(&name.as_str())
             || (is_tool(name.as_str()) && !version::major_lined(name.as_str()));
         if !unnamed_allowed {
@@ -223,6 +228,7 @@ impl<'a> RuntimeService<'a> {
         if let Some(path) = install::installed_path(self.paths, name, version)? {
             return Ok(InstallOutcome::AlreadyPresent(path));
         }
+        check_install(self.paths, name.as_str())?;
         if is_tool(name.as_str()) && version::major_lined(name.as_str()) {
             refuse_line_taken(self.paths, name, version)?;
         }
@@ -265,7 +271,7 @@ impl<'a> RuntimeService<'a> {
     /// Refused unless `version` is newer than the selected version of its
     /// slot. PHP, MySQL, PostgreSQL and Valkey stay within their line
     /// (MySQL 8.4 moves only to a newer 8.4, PostgreSQL 18 to a newer 18);
-    /// Nginx, Mailpit and phpMyAdmin move to any newer version. An update already
+    /// Nginx, Mailpit, phpMyAdmin and Adminer move to any newer version. An update already
     /// pending for the slot is refused until it is finished or rolled back.
     ///
     /// Order: the old selection is pinned, the marker is written, the new
@@ -663,7 +669,7 @@ pub fn prune_extras(paths: &Paths, active: &[ServiceId]) -> Result<Vec<Installed
 
 /// The launch's switches: for each single slot, the newest installed
 /// version the update rule allows from the selected one, when it is newer
-/// (any newer Nginx, Mailpit or phpMyAdmin; MySQL and Valkey within their line),
+/// (any newer Nginx, Mailpit, phpMyAdmin or Adminer; MySQL and Valkey within their line),
 /// compared as numbers.
 /// A slot whose service is in `skip` (it is up, so the Update action does
 /// this on request) or that has an unfinished update has none. Reads only;
@@ -875,14 +881,26 @@ fn selected_versions(paths: &Paths, installed: &[InstalledRuntime]) -> Result<Se
 /// The runtimes that hold one version in one slot, beside the PHP lines, in
 /// the order the launch handles them. Each installs its newest catalog
 /// version when none is named, and selects it in `state/<name>.active`.
-pub(crate) const SINGLE_SLOTS: [&str; 6] = [
+pub(crate) const SINGLE_SLOTS: [&str; 7] = [
     "nginx",
     "mysql",
     "postgresql",
     "valkey",
     "mailpit",
     "phpmyadmin",
+    "adminer",
 ];
+
+/// Refuses, before anything stops or is fetched, an install whose
+/// requirement is missing: Adminer needs a PHP 8.0 or newer installed
+/// (`adminer::check_install`). Every other runtime passes. The CLI and the
+/// window call it before they stop the engine for an install.
+pub fn check_install(paths: &Paths, name: &str) -> Result<()> {
+    match name {
+        "adminer" => crate::adminer::check_install(paths),
+        _ => Ok(()),
+    }
+}
 
 /// The runtimes that are tools: no slot, no service, no selection file.
 /// The newest installed version is the one in use; for a tool with lines
@@ -950,6 +968,7 @@ enum VersionSlot {
     Valkey,
     Mailpit,
     Phpmyadmin,
+    Adminer,
 }
 
 impl VersionSlot {
@@ -958,7 +977,7 @@ impl VersionSlot {
         if !cfg!(unix) || (name.as_str() != "php" && single.is_none()) {
             return Err(Error::Internal(
                 "this operation is available only for PHP, Nginx, MySQL, PostgreSQL, Valkey, \
-                 Mailpit and phpMyAdmin on Linux and macOS"
+                 Mailpit, phpMyAdmin and Adminer on Linux and macOS"
                     .to_owned(),
             ));
         }
@@ -983,6 +1002,7 @@ impl VersionSlot {
             "valkey" => Some(Self::Valkey),
             "mailpit" => Some(Self::Mailpit),
             "phpmyadmin" => Some(Self::Phpmyadmin),
+            "adminer" => Some(Self::Adminer),
             _ => None,
         }
     }
@@ -1002,6 +1022,7 @@ impl VersionSlot {
             Self::Valkey => "valkey",
             Self::Mailpit => "mailpit",
             Self::Phpmyadmin => "phpmyadmin",
+            Self::Adminer => "adminer",
         }
     }
 
@@ -1050,11 +1071,12 @@ impl VersionSlot {
 
     /// The service that runs the slot, whose record the maintenance lock
     /// checks and whose start an update checks: a single slot's service id
-    /// is its runtime name, except phpMyAdmin's, which Nginx serves.
+    /// is its runtime name, except phpMyAdmin's and Adminer's, which Nginx
+    /// serves.
     fn service_id(&self) -> Result<ServiceId> {
         match self {
             Self::Php(line) => ServiceId::new(format!("php-{}", line.replace('.', "-"))),
-            Self::Phpmyadmin => ServiceId::new("nginx"),
+            Self::Phpmyadmin | Self::Adminer => ServiceId::new("nginx"),
             _ => ServiceId::new(self.name()),
         }
     }
@@ -1123,11 +1145,11 @@ fn has_slots(name: &RuntimeName) -> bool {
 /// PHP, MySQL, Valkey, Node and PostgreSQL (MySQL 8.4 moves only to a newer
 /// 8.4, Node 22 and PostgreSQL 18 only within their major; a newer Valkey
 /// may write a snapshot the older one cannot read, which would break a
-/// rollback), any newer version for Nginx, Mailpit, phpMyAdmin and the
-/// other tools.
+/// rollback), any newer version for Nginx, Mailpit, phpMyAdmin, Adminer and
+/// the other tools.
 pub(crate) fn update_allowed(name: &str, current: &PatchVersion, candidate: &PatchVersion) -> bool {
     let any_line = !version::major_lined(name)
-        && (matches!(name, "nginx" | "mailpit" | "phpmyadmin") || is_tool(name));
+        && (matches!(name, "nginx" | "mailpit" | "phpmyadmin" | "adminer") || is_tool(name));
     candidate > current
         && (any_line || version::line_of(name, candidate) == version::line_of(name, current))
 }

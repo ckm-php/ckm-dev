@@ -69,7 +69,7 @@ tree "$tmp/all" '["windows", "macos", "linux"]'
 [ "$(platforms "$tmp/both" runtime php)" = $'linux-x86_64\nmacos-aarch64' ]
 [ "$(platforms "$tmp/both" runtime nginx)" = $'linux-x86_64\nmacos-aarch64' ]
 [ "$(platforms "$tmp/both" runtime mysql)" = linux-x86_64 ]
-for name in valkey mailpit composer phpmyadmin node postgresql; do
+for name in valkey mailpit composer phpmyadmin adminer node postgresql; do
   [ "$(platforms "$tmp/linux" runtime "$name")" = linux-x86_64 ]
   [ "$(platforms "$tmp/both" runtime "$name")" = linux-x86_64 ]
 done
@@ -84,6 +84,7 @@ done
 [ "$(platforms "$tmp/linux" known mailpit)" = linux-x86_64 ]
 [ "$(platforms "$tmp/linux" known composer)" = linux-x86_64 ]
 [ "$(platforms "$tmp/linux" known phpmyadmin)" = linux-x86_64 ]
+[ "$(platforms "$tmp/linux" known adminer)" = linux-x86_64 ]
 [ "$(platforms "$tmp/linux" known node)" = linux-x86_64 ]
 [ "$(platforms "$tmp/linux" known postgresql)" = linux-x86_64 ]
 # The PHP lines build no platform the helper does not know for PHP.
@@ -143,7 +144,7 @@ if platforms "$tmp/linux" known php nginx 2>/dev/null; then ck_die "plan self-te
 if platforms "$tmp/linux" gate-matrix --bogus 2>/dev/null; then ck_die "plan self-test: gate-matrix took an unknown flag"; fi
 if platforms "$tmp/linux" gate-matrix --all extra 2>/dev/null; then ck_die "plan self-test: gate-matrix took an extra argument"; fi
 tree "$tmp/macos" '["macos"]'
-for name in mysql valkey mailpit composer phpmyadmin node postgresql; do
+for name in mysql valkey mailpit composer phpmyadmin adminer node postgresql; do
   if platforms "$tmp/macos" runtime "$name" 2>/dev/null; then
     ck_die "plan self-test: $name had an active platform on macOS"
   fi

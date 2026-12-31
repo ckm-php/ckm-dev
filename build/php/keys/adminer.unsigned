@@ -1,0 +1,10 @@
+# Adminer's release is not signature-checked: see README.md in this folder.
+#
+# Adminer's GitHub releases carry no signature and no checksum file, and
+# upstream publishes no signing key. GitHub does not mark the release
+# immutable. The pin is cross-checked by hand instead against the SHA-256
+# digest GitHub records for the release asset, read from
+# https://api.github.com/repos/vrana/adminer/releases/tags/v<version>.
+# Replace this file with adminer.gpg and adminer.fingerprints if upstream
+# starts signing releases and the owner approves the key's source.
+Adminer publishes no signature, checksum file or signing key.

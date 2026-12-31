@@ -1,0 +1,2 @@
+CK Dev 1.0.4: the Database page lists MySQL, PostgreSQL and Redis (Valkey), each with its own page. PostgreSQL can have a password on 127.0.0.1. Adminer, under Tools, browses PostgreSQL and Redis in the browser and needs PHP 8.0 or newer. Each site can have a start-up command, such as a database tunnel, that runs with the services.
+Note: once a site has a start-up command, an older CK Dev cannot read your sites. In an older CK Dev, PostgreSQL also stops asking for the password.

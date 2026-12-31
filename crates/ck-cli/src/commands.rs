@@ -14,6 +14,7 @@ use ck_core::paths::BuildKind;
 use ck_core::{ErrorCode, Paths, Result, client, supervisor};
 
 use ck_core::php_settings::{self, PhpCheckTarget, PhpSettings};
+use ck_core::postgresql_auth::{self, Change, Password};
 use ck_core::service::RestartReport;
 use ck_core::service::restart::{SettingsChange, apply_settings};
 
@@ -191,6 +192,47 @@ pub async fn php_set(paths: &Paths, line: &str, key: &str, value: &str, json: bo
     apply_php(paths, line, settings, json, &done).await
 }
 
+/// `ck postgresql password set|clear [--json]`: `set` reads the password as
+/// one line from stdin, so it never reaches an argument;
+/// `postgresql_auth::apply_running` applies it by a reload and puts the
+/// previous login back when the check fails.
+pub async fn postgresql_password(paths: &Paths, set: bool, json: bool) -> Result<()> {
+    let change = if set {
+        Change::Set(read_password()?)
+    } else {
+        Change::Clear
+    };
+    postgresql_auth::apply_running(&mut live(paths), paths, &change).await?;
+    let status = postgresql_auth::status(paths)?;
+    if json {
+        return output::print_ok(status);
+    }
+    output::print_line(if status.password {
+        "PostgreSQL: 127.0.0.1 asks for the password; the private socket does not"
+    } else {
+        "PostgreSQL: no password on 127.0.0.1"
+    })
+}
+
+/// One line from stdin, without its line break, as a checked password.
+fn read_password() -> Result<Password> {
+    use std::io::Read as _;
+
+    let mut bytes = Vec::new();
+    std::io::stdin()
+        .take(4096)
+        .read_to_end(&mut bytes)
+        .map_err(|e| ck_core::Error::os("read the password from stdin", e))?;
+    let line = bytes
+        .split(|byte| *byte == b'\n')
+        .next()
+        .unwrap_or_default();
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    let text = String::from_utf8(line.to_vec())
+        .map_err(|_| ck_core::Error::Internal("the password is not valid UTF-8 text".to_owned()))?;
+    Ok(Password::new(text)?)
+}
+
 /// Saves `settings` for `line` through `restart::apply_settings`: the
 /// engine restarts, and the settings are kept only when PHP and the
 /// services that ran accept them. A service that did not come back
@@ -346,6 +388,14 @@ fn site_body(paths: &Paths, site: &ck_core::site::Site) -> output::SiteBody {
         php_line: site.php_line.clone(),
         php_installed: ck_core::site::line_installed(paths, &site.php_line),
         node: site.node.clone(),
+        startup: site.startup.as_ref().and_then(|command| {
+            Some(output::StartupBody {
+                service: ck_core::site::startup::service_id(&site.slug)
+                    .ok()?
+                    .to_string(),
+                port: command.port,
+            })
+        }),
         rewrite: site.rewrite.preset_id(),
         https: site.https,
         folder_problem: site.folder_problem(paths).map(str::to_owned),
@@ -390,14 +440,22 @@ pub fn site_list(paths: Paths, json: bool) -> Result<()> {
                 .as_ref()
                 .map(|major| format!("  node {major}"))
                 .unwrap_or_default();
+            let startup = site
+                .startup
+                .as_ref()
+                .map(|command| match command.port {
+                    Some(port) => format!("  start-up {} (port {port})", command.service),
+                    None => format!("  start-up {}", command.service),
+                })
+                .unwrap_or_default();
             let problem = site
                 .folder_problem
                 .as_ref()
                 .map(|reason| format!("  not served (503): {reason}"))
                 .unwrap_or_default();
             format!(
-                "{}  {}{}  {}{}{}{}{}",
-                site.domain, line, node, site.root, web_dir, rewrite, https, problem
+                "{}  {}{}  {}{}{}{}{}{}",
+                site.domain, line, node, site.root, web_dir, rewrite, https, startup, problem
             )
         })
         .collect();
@@ -438,6 +496,7 @@ pub fn site_add(paths: Paths, new: NewSite<'_>, json: bool) -> Result<()> {
             web_dir: new.web_dir,
             https: new.https,
             node: None,
+            startup: None,
         },
     )?;
     if json {
@@ -542,10 +601,54 @@ pub fn site_node(paths: Paths, slug: &str, major: Option<&str>, json: bool) -> R
     output::print_line(&format!("{} {now}", site.domain()))
 }
 
-/// `ck site remove`: take a site out of the list; its config and hosts
-/// line disappear at the next supervisor start and sync.
-pub fn site_remove(paths: Paths, slug: &str, json: bool) -> Result<()> {
-    ck_core::site::remove(&paths, slug)?;
+/// `ck site startup`: the site's start-up command from the script in
+/// `file`, with the port it listens on, or none without a file. It runs
+/// from the next supervisor start.
+pub fn site_startup(
+    paths: Paths,
+    slug: &str,
+    file: Option<&std::path::Path>,
+    port: Option<u16>,
+    json: bool,
+) -> Result<()> {
+    let startup = file
+        .map(|file| {
+            std::fs::read_to_string(file)
+                .map_err(|e| ck_core::Error::io("read", file, e))
+                .map(|script| ck_core::site::Startup { script, port })
+        })
+        .transpose()?;
+    let site = ck_core::site::set_startup(&paths, slug, startup)?;
+    if json {
+        return output::print_ok(site_body(&paths, &site));
+    }
+    let now = match &site.startup {
+        Some(_) => "runs its start-up command",
+        None => "runs no start-up command",
+    };
+    output::print_line(&format!(
+        "{} {now} from the next supervisor start (ck apply)",
+        site.domain()
+    ))
+}
+
+/// `ck site remove`: take a site out of the list and stop its start-up
+/// command when the engine runs one; its config and hosts line disappear
+/// at the next supervisor start and sync. A command that cannot be stopped
+/// is reported on stderr and never undoes the removal.
+pub async fn site_remove(paths: Paths, slug: &str, json: bool) -> Result<()> {
+    let site = ck_core::site::remove(&paths, slug)?;
+    if site.startup.is_some() {
+        let id = ck_core::site::startup::service_id(&site.slug)?;
+        if let Err(error) =
+            ck_core::service::restart::stop_removed(&mut Live::new(&paths), &paths, &id).await
+        {
+            output::print_warning(&format!(
+                "{slug}'s start-up command is still running ({error}); `{} stop {id}` stops it",
+                ck_core::branding::COMMAND
+            ));
+        }
+    }
     if json {
         return output::print_ok(output::SyncBody {
             status: "removed".to_owned(),
@@ -689,9 +792,10 @@ pub fn trust_remove(paths: Paths, json: bool) -> Result<()> {
 }
 
 /// `ck install`: the compiled trust and catalog URL only. With no version,
-/// Nginx, MySQL, PostgreSQL, Valkey, Mailpit, phpMyAdmin and Composer install
-/// the newest the catalog offers this computer; PHP and the rest are refused in
-/// `ck_core::runtime`, which names the fix.
+/// Nginx, MySQL, PostgreSQL, Valkey, Mailpit, phpMyAdmin, Adminer and
+/// Composer install the newest the catalog offers this computer; PHP and the
+/// rest are refused in `ck_core::runtime`, which names the fix. Adminer is
+/// refused while no PHP 8.0 or newer is installed, before the engine stops.
 /// An install that fills an empty slot runs with the engine stopped and
 /// puts it back; a version already present, a refused second one or a
 /// tool (Composer) leaves the engine alone.
@@ -716,6 +820,7 @@ pub async fn install(
             Ok((version.to_string(), outcome))
         }
     };
+    runtime::check_install(paths, name)?;
     let stop = runtime::install_changes_slot(paths, name, version)?;
     let outcome = maintain(paths, stop, work).await?;
     report_change(outcome, json, |(version, outcome)| {
@@ -770,7 +875,7 @@ pub async fn update(
         (false, Some(_)) if !runtime::has_version_slots(name) => {
             return Err(ck_core::Error::Internal(
                 "updates are available only for PHP, Node, Nginx, MySQL, PostgreSQL, Valkey, \
-                 Mailpit, phpMyAdmin and Composer on Linux and macOS"
+                 Mailpit, phpMyAdmin, Adminer and Composer on Linux and macOS"
                     .to_owned(),
             ));
         }
