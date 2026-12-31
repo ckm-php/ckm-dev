@@ -1604,8 +1604,9 @@ struct SiteRemoved {
 }
 
 /// Removes a site from the list (`ck site remove`), then stops its start-up
-/// command, if it had one, under the same hold of the gate. A failed stop
-/// never undoes the removal.
+/// command under the same hold of the gate. On Unix this runs even when the
+/// saved site has none: a command cleared but not yet applied still runs.
+/// A failed stop never undoes the removal.
 #[tauri::command]
 async fn site_remove(
     engine: tauri::State<'_, Engine>,
@@ -1615,15 +1616,14 @@ async fn site_remove(
     let paths = current_paths()?;
     let store = paths.clone();
     let site = run_blocking(move || ck_core::site::remove(&store, &slug)).await?;
-    let startup_error = match &site.startup {
-        None => None,
-        Some(_) => {
-            let stopped = match startup::service_id(&site.slug) {
-                Ok(id) => restart::stop_removed(&mut live(&paths), &paths, &id).await,
-                Err(error) => Err(error),
-            };
-            stopped.err().map(|error| body(&error))
-        }
+    let startup_error = if cfg!(unix) || site.startup.is_some() {
+        let stopped = match startup::service_id(&site.slug) {
+            Ok(id) => restart::stop_removed(&mut live(&paths), &paths, &id).await,
+            Err(error) => Err(error),
+        };
+        stopped.err().map(|error| body(&error))
+    } else {
+        None
     };
     Ok(SiteRemoved {
         status: "removed",

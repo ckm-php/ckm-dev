@@ -300,8 +300,9 @@ where
     let stopped = match session.status().await {
         Ok(None) => Ok(()),
         Ok(Some(_)) => match session.stop_service(id.as_str()).await {
-            // The supervisor recorded the stop itself.
-            Ok(_) => return Ok(()),
+            // The supervisor records the stop itself; the entry is still
+            // taken out here, so a failed write there cannot bring it back.
+            Ok(_) => Ok(()),
             Err(error)
                 if matches!(
                     error.code(),
@@ -2959,6 +2960,13 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(matches!(err, Error::StopFailed { .. }), "{err:?}");
+            assert_eq!(left(), [ServiceId::new("nginx").unwrap()]);
+
+            // The supervisor stopped it but kept the entry: it still goes.
+            listed(&["nginx", command]);
+            let mut fake = Fake::new(&["nginx", command]).running(&["nginx", command]);
+            stop_removed(&mut fake, &profile.paths, &id).await.unwrap();
+            assert_eq!(fake.calls, ["status", &format!("stop {command}")]);
             assert_eq!(left(), [ServiceId::new("nginx").unwrap()]);
         });
     }

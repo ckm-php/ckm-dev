@@ -633,12 +633,13 @@ pub fn site_startup(
 }
 
 /// `ck site remove`: take a site out of the list and stop its start-up
-/// command when the engine runs one; its config and hosts line disappear
+/// command when the engine runs one (on Unix also one cleared but not yet
+/// applied); its config and hosts line disappear
 /// at the next supervisor start and sync. A command that cannot be stopped
 /// is reported on stderr and never undoes the removal.
 pub async fn site_remove(paths: Paths, slug: &str, json: bool) -> Result<()> {
     let site = ck_core::site::remove(&paths, slug)?;
-    if site.startup.is_some() {
+    if cfg!(unix) || site.startup.is_some() {
         let id = ck_core::site::startup::service_id(&site.slug)?;
         if let Err(error) =
             ck_core::service::restart::stop_removed(&mut Live::new(&paths), &paths, &id).await
