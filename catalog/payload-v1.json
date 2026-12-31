@@ -1,7 +1,7 @@
 {
   "schema": 1,
-  "sequence": 35,
-  "expires": 1806364800,
+  "sequence": 36,
+  "expires": 1806451200,
   "runtimes": [
     {
       "name": "composer",
@@ -497,15 +497,15 @@
     }
   ],
   "app": {
-    "version": "1.0.3",
-    "notes": "CK Dev 1.0.3: Node 16, 18, 20, 22, 24 and 26 side by side, with node, npm and npx picking each project's version from .nvmrc, .node-version or the site's Node version. PostgreSQL 18 on the Database page (127.0.0.1:15432, user postgres, no password), with psql and pg_dump in the terminal. PHP gains the pgsql and pdo_pgsql extensions with its next builds.\nNote: once a site has a Node version, going back to 1.0.2 needs your sites added again.",
+    "version": "1.0.4",
+    "notes": "CK Dev 1.0.4: the Database page lists MySQL, PostgreSQL and Redis (Valkey), each with its own page. PostgreSQL can have a password on 127.0.0.1. Adminer, under Tools, browses PostgreSQL and Redis in the browser and needs PHP 8.0 or newer. Each site can have a start-up command, such as a database tunnel, that runs with the services.\nNote: once a site has a start-up command, an older CK Dev cannot read your sites. In an older CK Dev, PostgreSQL also stops asking for the password.",
     "artifacts": [
       {
         "os": "linux",
         "arch": "x86_64",
-        "url": "https://github.com/ckm-php/ckm-dev/releases/download/v1.0.3/ck-dev_1.0.3_amd64.deb",
-        "sha256": "6b7fa49bda25384bed12ed1e87738322ccd558654621f518e7a3b1857a671dc6",
-        "size": 8622830,
+        "url": "https://github.com/ckm-php/ckm-dev/releases/download/v1.0.4/ck-dev_1.0.4_amd64.deb",
+        "sha256": "430e1b7eeb2545e35c92a197ccd2736c7875df6a075ba9247f4b95a1074b284c",
+        "size": 8766690,
         "kind": "deb"
       }
     ]

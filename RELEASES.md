@@ -2,13 +2,14 @@
 
 Every published release of CK Dev and its runtimes. `release.sh` rewrites this file in each catalog commit; do not edit it.
 
-Catalog sequence 35.
+Catalog sequence 36.
 
 ## CK Dev
 
 | Version | Released | Status | Release |
 |---|---|---|---|
-| 1.0.3 | 2026-12-30 | offered in the app | [v1.0.3](https://github.com/ckm-php/ckm-dev/releases/tag/v1.0.3) |
+| 1.0.4 | 2026-12-31 | offered in the app | [v1.0.4](https://github.com/ckm-php/ckm-dev/releases/tag/v1.0.4) |
+| 1.0.3 | 2026-12-30 | | [v1.0.3](https://github.com/ckm-php/ckm-dev/releases/tag/v1.0.3) |
 | 1.0.2 | 2026-12-29 | | [v1.0.2](https://github.com/ckm-php/ckm-dev/releases/tag/v1.0.2) |
 | 1.0.1 | 2026-12-29 | | [v1.0.1](https://github.com/ckm-php/ckm-dev/releases/tag/v1.0.1) |
 | 1.0.0 | 2026-12-28 | | [v1.0.0](https://github.com/ckm-php/ckm-dev/releases/tag/v1.0.0) |
