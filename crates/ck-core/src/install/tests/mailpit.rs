@@ -12,8 +12,9 @@ use crate::supervisor::registry;
 /// registry and manager, in an isolated profile whose data folder has a
 /// space in it, on two free loopback ports: both ports come up, the exact
 /// shell command PHP's `sendmail_path` runs delivers a message the HTTP API
-/// lists, the SIGTERM stop ends it, and the message is still there after a
-/// restart.
+/// lists, the inbox answers 403 to a foreign `Host` name and 200 to
+/// `localhost`, the SIGTERM stop ends it, and the message is still there
+/// after a restart.
 ///
 /// `#[ignore]` unless `CK_MAILPIT_ARCHIVE` names the candidate the build
 /// packed (its descriptor beside it, or `CK_MAILPIT_DESCRIPTOR`).
@@ -73,6 +74,11 @@ fn mailpit_candidate_runs_through_the_service_manager() {
 
     run(&|| {
         assert_eq!(messages(ui), 0);
+        // A name, not an address: Mailpit always admits an IP literal.
+        let foreign = get(ui, &format!("evil.example:{ui}"));
+        assert!(foreign.starts_with("HTTP/1.0 403 "), "{foreign}");
+        let named = get(ui, &format!("localhost:{ui}"));
+        assert!(named.starts_with("HTTP/1.0 200 "), "{named}");
         // What PHP's mail() does: the sendmail_path value through /bin/sh,
         // the recipients only in the headers, the message on stdin, and the
         // cleared environment PHP-FPM's workers have.
@@ -108,15 +114,24 @@ fn mailpit_candidate_runs_through_the_service_manager() {
     assert!(standard.mailpit_data_dir().join("mailpit.db").is_file());
 }
 
-/// `total` from `GET /api/v1/messages` on the inbox port. HTTP/1.0, so the
-/// reply is never chunked and the server closes the connection.
-fn messages(ui: u16) -> u64 {
+/// The reply to `GET /api/v1/messages` on the inbox port with this `Host`.
+/// HTTP/1.0, so the reply is never chunked and the server closes the
+/// connection.
+fn get(ui: u16, host: &str) -> String {
     let mut stream = TcpStream::connect(("127.0.0.1", ui)).unwrap();
-    stream
-        .write_all(b"GET /api/v1/messages HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n")
-        .unwrap();
+    write!(
+        stream,
+        "GET /api/v1/messages HTTP/1.0\r\nHost: {host}\r\n\r\n"
+    )
+    .unwrap();
     let mut reply = String::new();
     stream.read_to_string(&mut reply).unwrap();
+    reply
+}
+
+/// `total` from the inbox's message list.
+fn messages(ui: u16) -> u64 {
+    let reply = get(ui, &format!("127.0.0.1:{ui}"));
     assert!(reply.starts_with("HTTP/1.0 200 "), "{reply}");
     let (_, body) = reply.split_once("\r\n\r\n").unwrap();
     let body: Value = serde_json::from_str(body).unwrap_or_else(|e| panic!("{e}: {body}"));

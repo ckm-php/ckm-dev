@@ -38,8 +38,10 @@ pub const SUPPORTED: bool = cfg!(target_os = "linux");
 pub const REMOVE_PACKAGE_COMMAND: &str = "sudo apt remove ck-dev";
 
 /// The one wait, in total, for every signalled supervisor to stop its
-/// services and exit. A supervisor still running after it is left running.
-pub const SUPERVISOR_STOP_WAIT: Duration = Duration::from_secs(60);
+/// services and exit; they stop at the same time, so one shutdown's
+/// budget covers them all. A supervisor still running after it is left
+/// running.
+pub const SUPERVISOR_STOP_WAIT: Duration = crate::service::adapters::SHUTDOWN_BUDGET;
 
 /// The suffix the kernel adds to `/proc/<pid>/exe` when the file the
 /// process started from was replaced or removed (an upgrade).

@@ -208,16 +208,15 @@ test('the Database page installs MySQL and phpMyAdmin, then opens phpMyAdmin', a
   await expect(mysql).toContainText('Running');
 });
 
-test('the Mail page starts Mailpit and opens its inbox', async ({ page }) => {
+test('Open inbox starts Mailpit and opens its inbox', async ({ page }) => {
   await page.goto('/?mock-installed=all#/mail');
   const mailpit = page.getByRole('region', { name: 'Mailpit', exact: true });
-  const inbox = mailpit.getByRole('button', { name: 'Open inbox' });
-  await expect(inbox).toBeDisabled();
 
-  await mailpit.getByRole('button', { name: 'Start', exact: true }).click();
-  await expect(page.getByRole('status').filter({ hasText: 'Mailpit started.' })).toBeVisible();
-  await expect(inbox).toBeEnabled();
-  await inbox.click();
+  await mailpit.getByRole('button', { name: 'Open inbox' }).click();
+  await expect(
+    page.getByRole('status').filter({ hasText: 'The mail inbox is open in your browser.' }),
+  ).toBeVisible();
+  await expect(mailpit).toContainText('Running');
   await expect(page.getByRole('alert')).toHaveCount(0);
   await expect(mailpit).toContainText('mail()');
 });

@@ -187,9 +187,10 @@ tree="$work/runtime"
 mv -- "$stage$PG_PREFIX" "$tree"
 
 # The tree holds what runs: no headers, no PGXS (its Makefile.global names
-# the build folders), no static or pkg-config files, no contrib examples.
+# the build folders), no static or pkg-config files, no contrib examples, and
+# no ECPG, which is useless without the headers.
 rm -rf -- "$tree/include" "$tree/lib/pgxs" "$tree/lib/pkgconfig" "$tree/share/doc"
-rm -f -- "$tree"/lib/*.a
+rm -f -- "$tree"/lib/*.a "$tree/bin/ecpg" "$tree"/lib/libecpg* "$tree"/lib/libpgtypes*
 
 # lib/<soname> as a real file, as in the PHP archive: libpq.so.5.18 becomes
 # libpq.so.5, and the development links go.

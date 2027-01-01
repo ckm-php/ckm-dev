@@ -59,11 +59,11 @@ export function MailPage({ bridge, catalog, statusState, actions }: RuntimePageP
                 run={statusState.run}
                 busy={busy}
                 extra={
-                  // The inbox needs Mailpit running; until then Start is the main button.
+                  // Open inbox starts Mailpit when stopped; Start stays the main button until then.
                   <Button
                     variant={running ? 'primary' : 'secondary'}
                     icon={ExternalLink}
-                    disabled={!running}
+                    disabled={busy}
                     onClick={actions.openMailInbox}
                   >
                     Open inbox

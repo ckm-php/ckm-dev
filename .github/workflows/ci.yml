@@ -162,6 +162,11 @@ jobs:
       - name: Rust tests
         run: cargo test --workspace --locked
 
+      # The workspace run skips the desktop app's unit tests (`test = false`).
+      - name: Desktop unit tests
+        if: runner.os == 'Linux'
+        run: cargo test -p ck-desktop --lib --locked
+
       # A release `ck` must ignore the test-profile variables (D21).
       - name: Release-build test
         run: cargo test -p ck-cli --release --locked --test release_build

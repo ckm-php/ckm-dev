@@ -81,7 +81,6 @@ readonly CK_AUDIT_BAD_PATHS='/home/[A-Za-z0-9._-]+|/Users/[A-Za-z0-9._-]+|/tmp/[
 readonly CK_AUDIT_BAKED_DEPS='/opt/ck-dev-build/deps/(legacy|current)'
 readonly CK_AUDIT_BAKED_PHP='/opt/ck-dev-build/php/[0-9]+\.[0-9]+/prefix'
 readonly CK_AUDIT_BAKED="^(/opt/ck-dev-build/\
-|$CK_AUDIT_BAKED_DEPS\
 |$CK_AUDIT_BAKED_DEPS/lib/engines-[0-9.]+\
 |$CK_AUDIT_BAKED_DEPS/lib/ossl-modules\
 |$CK_AUDIT_BAKED_DEPS/etc/xml/catalog\
@@ -250,9 +249,11 @@ ck_audit_tokens() {
 }
 
 # ck_audit_strings <file>: records a violation for each build path in the
-# file. Under /opt only the strings CK_AUDIT_BAKED names are allowed: they
-# sit under /opt/ck-dev-build, which only root can create on a user's
-# machine, and none is read at every start.
+# file. Under /opt only the strings CK_AUDIT_BAKED names are allowed, and in
+# PHP's own programs the stack's prefix, from the configure line that phpinfo
+# prints (--with-pgsql=shared,<prefix>). They sit under /opt/ck-dev-build,
+# which only root can create on a user's machine, and none is read at every
+# start.
 ck_audit_strings() {
   local file=$1 hits status opt line old
   status=0
@@ -266,13 +267,18 @@ ck_audit_strings() {
     */ext/fileinfo.so)
       # libmagic's built-in database describes these paths as text to
       # match; they are data, not where anything was built.
-      hits=$(printf '%s\n' "$hits" | LC_ALL=C grep -v -x -E '/nix/store/|/usr/local') || true
+      hits=$(printf '%s\n' "$hits" | LC_ALL=C grep -v -x -E '/nix/store/|/usr/local') || { [ "$?" -eq 1 ] || ck_die "grep failed on $file"; }
       ;;
   esac
   if [ -n "$hits" ]; then
     ck_audit_fail "$file holds build paths: ${hits//"$CK_AUDIT_NL"/ }"
   fi
   opt=$(ck_audit_tokens "$file" /opt/) || exit 1
+  case "$file" in
+    */bin/php | */bin/php-cgi | */bin/php-fpm)
+      opt=$(printf '%s\n' "$opt" | LC_ALL=C grep -v -x -E "$CK_AUDIT_BAKED_DEPS") || { [ "$?" -eq 1 ] || ck_die "grep failed on $file"; }
+      ;;
+  esac
   hits=
   old=
   while IFS= read -r line; do

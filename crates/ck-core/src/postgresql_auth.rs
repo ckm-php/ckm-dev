@@ -5,17 +5,18 @@
 //!   app, the terminal commands and the stop need no password
 //!   ([`config::render_postgresql_hba`]).
 //! - **The password is never stored.** `state/postgresql-settings.json`
-//!   holds only the flag; PostgreSQL holds only the `SCRAM-SHA-256`
+//!   holds only the flag and the major whose cluster it was set on;
+//!   PostgreSQL holds only the `SCRAM-SHA-256`
 //!   verifier, which is computed here ([`scram_verifier`]) and sent as SQL
 //!   on stdin to the runtime's own `psql` over the private socket, with a
 //!   cleared environment and a time bound. The password itself reaches no
 //!   argument, log, error or server: it is used only by the login check,
 //!   as `PGPASSWORD` in that one child's environment.
 //! - **A change applies by a reload, with a check and rollback**
-//!   ([`apply`]); a fresh cluster clears the flag
-//!   (`config::ensure_postgresql_initialized`).
+//!   ([`apply`]). The flag counts only for its own major's built cluster
+//!   (`config::postgresql_password`), and a fresh cluster of that major
+//!   clears it (`config::ensure_postgresql_initialized`).
 
-use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -23,7 +24,6 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use hmac::{KeyInit as _, Mac as _};
-use serde::Serialize;
 use sha2::{Digest as _, Sha256};
 
 use crate::branding;
@@ -31,19 +31,14 @@ use crate::config;
 use crate::error::{Error, Result, escape_untrusted};
 use crate::install;
 use crate::ipc::protocol::ServiceStatus;
+use crate::password::{Change, Login, Password, PasswordStatus};
 use crate::paths::Paths;
 use crate::ports;
 use crate::service::restart::{self, Session};
 use crate::service::{ServiceId, ServiceState};
-use crate::service_settings::{self, Invalid, PostgresqlSettings};
+use crate::service_settings::{self, PostgresqlSettings};
 use crate::supervisor::registry;
 
-/// The shortest password taken.
-pub const MIN_LEN: usize = 8;
-/// The longest password taken.
-pub const MAX_LEN: usize = 128;
-/// The length of a generated password: about 143 bits.
-const GENERATED_LEN: usize = 24;
 /// PostgreSQL's own default (`scram_iterations`).
 const ITERATIONS: u32 = 4096;
 /// PostgreSQL's own salt length (`SCRAM_DEFAULT_SALT_LEN`).
@@ -56,85 +51,14 @@ const RELOAD_WAIT: Duration = Duration::from_secs(10);
 /// How often the check tries a login while it waits for the reload.
 const RELOAD_POLL: Duration = Duration::from_millis(100);
 
-/// A password that follows the rule: 8 to 128 printable ASCII characters,
-/// no space. Printable ASCII is what SCRAM's SASLprep leaves unchanged, so
-/// the verifier computed here matches the one every client computes. It
-/// never prints itself.
-pub struct Password(String);
-
-impl Password {
-    pub fn new(text: String) -> std::result::Result<Self, Invalid> {
-        let len = text.chars().count();
-        if !(MIN_LEN..=MAX_LEN).contains(&len) {
-            return Err(Invalid::new(
-                "password",
-                format!("it must be {MIN_LEN} to {MAX_LEN} characters long"),
-            ));
-        }
-        if !text.bytes().all(|byte| byte.is_ascii_graphic()) {
-            return Err(Invalid::new(
-                "password",
-                "it may hold only letters, digits and printable ASCII symbols, with no spaces",
-            ));
-        }
-        Ok(Self(text))
-    }
-
-    /// A new random password of letters and digits, which every `.env`
-    /// file and connection URL takes as it is.
-    pub fn generate() -> Result<Self> {
-        const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-        // The largest multiple of the alphabet's size below 256: a byte at
-        // or above it is skipped, so every character is equally likely.
-        const LIMIT: u8 = (256 / ALPHABET.len() * ALPHABET.len()) as u8;
-        let mut text = String::with_capacity(GENERATED_LEN);
-        while text.len() < GENERATED_LEN {
-            let mut bytes = [0; 32];
-            getrandom::fill(&mut bytes)
-                .map_err(|e| Error::Internal(format!("no OS randomness for a password: {e}")))?;
-            for byte in bytes.into_iter().filter(|byte| *byte < LIMIT) {
-                if text.len() == GENERATED_LEN {
-                    break;
-                }
-                text.push(char::from(ALPHABET[usize::from(byte) % ALPHABET.len()]));
-            }
-        }
-        Ok(Self(text))
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Debug for Password {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Password(..)")
-    }
-}
-
-/// What a change asks for.
-#[derive(Debug)]
-pub enum Change {
-    /// 127.0.0.1 asks for this password.
-    Set(Password),
-    /// 127.0.0.1 asks for none, and `postgres` has none.
-    Clear,
-}
-
-/// The password choice, as the window shows it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct PasswordStatus {
-    /// Whether 127.0.0.1 asks for a password.
-    pub password: bool,
-    /// Why a password cannot be set or removed on this computer; `None`
-    /// when it can.
-    pub unavailable: Option<String>,
-}
-
-/// The stored choice, and whether a change can be made here.
+/// The stored choice as it applies to the selected PostgreSQL's cluster,
+/// and whether a change can be made here.
 pub fn status(paths: &Paths) -> Result<PasswordStatus> {
-    let password = service_settings::load_postgresql(paths)?.password;
+    let password = config::postgresql_password(
+        paths,
+        &install::installed(paths)?,
+        &service_settings::load_postgresql(paths)?,
+    )?;
     let unavailable = if cfg!(unix) {
         socket_host(paths, ports::POSTGRESQL)?.err()
     } else {
@@ -212,14 +136,6 @@ fn restorable(verifier: &str) -> bool {
         && verifier
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"+/=$:-".contains(&byte))
-}
-
-/// What a login on 127.0.0.1 did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Login {
-    Accepted,
-    /// Refused for its password: none given, or a wrong one.
-    Refused,
 }
 
 /// The server operations a change needs. [`Psql`] is the real one; tests
@@ -447,6 +363,7 @@ pub async fn apply_running<S: Session + ?Sized>(
     change: &Change,
 ) -> Result<()> {
     let server = Psql::for_profile(paths)?;
+    let major = selected_major(paths)?;
     let running =
         session
             .status()
@@ -461,10 +378,10 @@ pub async fn apply_running<S: Session + ?Sized>(
             "PostgreSQL is not running: start it, then change the password again".to_owned(),
         ));
     }
-    apply(paths, &server, change, RELOAD_WAIT)?;
+    apply(paths, &server, &major, change, RELOAD_WAIT)?;
     // Adminer's server block carries the login mode, so it asks for the
     // password exactly while PostgreSQL does.
-    restart::refresh_adminer(session, paths)
+    restart::refresh_adminer(session, paths, restart::NginxCheck::run)
         .await
         .map_err(|error| {
             Error::Internal(format!(
@@ -474,7 +391,16 @@ pub async fn apply_running<S: Session + ?Sized>(
         })
 }
 
-/// Changes the password and keeps the change only when its check passes.
+/// The selected PostgreSQL's major: the cluster a password change is on.
+fn selected_major(paths: &Paths) -> Result<String> {
+    let installed = install::installed(paths)?;
+    let postgresql = registry::selected(paths, &installed, "postgresql")?
+        .ok_or_else(|| Error::Internal("PostgreSQL is not installed".to_owned()))?;
+    config::postgresql_major(postgresql)
+}
+
+/// Changes the password on `major`'s cluster and keeps the change only
+/// when its check passes.
 ///
 /// 1. Snapshots the store's exact bytes and keeps the role's verifier.
 /// 2. Set: stores the new verifier, so it is in place before 127.0.0.1
@@ -494,6 +420,7 @@ pub async fn apply_running<S: Session + ?Sized>(
 pub(crate) fn apply(
     paths: &Paths,
     server: &impl Server,
+    major: &str,
     change: &Change,
     wait: Duration,
 ) -> Result<()> {
@@ -505,11 +432,27 @@ pub(crate) fn apply(
         Change::Clear => None,
     };
     let mut written = None;
-    let outcome = change_and_check(paths, server, change, new.as_deref(), wait, &mut written);
+    let outcome = change_and_check(
+        paths,
+        server,
+        major,
+        change,
+        new.as_deref(),
+        wait,
+        &mut written,
+    );
     let Err(reason) = outcome else {
         return Ok(());
     };
-    let problems = roll_back(paths, server, &store, before, written, old.as_deref());
+    let problems = roll_back(
+        paths,
+        server,
+        major,
+        &store,
+        before,
+        written,
+        old.as_deref(),
+    );
     let mut message = if problems.is_empty() {
         format!("The PostgreSQL password was not changed, so the previous login is back: {reason}")
     } else {
@@ -531,6 +474,7 @@ pub(crate) fn apply(
 fn change_and_check(
     paths: &Paths,
     server: &impl Server,
+    major: &str,
     change: &Change,
     verifier: Option<&str>,
     wait: Duration,
@@ -544,7 +488,11 @@ fn change_and_check(
     // Recorded before the write, so a write that failed halfway is still
     // put back.
     *written = Some(None);
-    service_settings::save_postgresql(paths, PostgresqlSettings { password })?;
+    let settings = PostgresqlSettings {
+        password,
+        major: password.then(|| major.to_owned()),
+    };
+    service_settings::save_postgresql(paths, settings)?;
     *written = Some(service_settings::snapshot_store(&store)?);
     config::write_postgresql_hba(paths, password)?;
     server.reload()?;
@@ -587,26 +535,17 @@ fn change_and_check(
 fn roll_back(
     paths: &Paths,
     server: &impl Server,
+    major: &str,
     store: &Path,
     before: Option<Vec<u8>>,
     written: Option<Option<Vec<u8>>>,
     old: Option<&str>,
 ) -> Vec<String> {
-    let mut problems = Vec::new();
-    if let Some(written) = written {
-        let now = service_settings::snapshot_store(store);
-        match now {
-            Ok(now) if written.is_none() || now == written => {
-                if let Err(error) = service_settings::restore_store(store, before) {
-                    problems.push(format!("the settings could not be put back: {error}"));
-                }
-            }
-            Ok(_) => problems.push("the settings were changed meanwhile; not restored".to_owned()),
-            Err(error) => problems.push(format!("the settings could not be read: {error}")),
-        }
-    }
+    let mut problems: Vec<String> = service_settings::restore_own_store(store, before, written)
+        .into_iter()
+        .collect();
     let hba = service_settings::load_postgresql(paths)
-        .and_then(|settings| config::write_postgresql_hba(paths, settings.password));
+        .and_then(|settings| config::write_postgresql_hba(paths, settings.password_for(major)));
     if let Err(error) = hba {
         problems.push(format!("pg_hba.conf could not be put back: {error}"));
     }
@@ -629,42 +568,6 @@ mod tests {
     use super::*;
     use crate::paths::Profile;
     use crate::test_support::TempDir;
-
-    #[test]
-    fn the_password_rule_takes_printable_ascii_without_spaces() {
-        let refused = |text: &str| Password::new(text.to_owned()).is_err();
-        assert!(!refused("12345678"));
-        assert!(!refused(&"x".repeat(MAX_LEN)));
-        assert!(!refused("p@ss'w\"o;r\\d$`{}~"));
-        for text in [
-            "1234567",
-            &"x".repeat(MAX_LEN + 1),
-            "with space",
-            "tab\there1",
-            "line\nbreak",
-            "naïve-pass",
-            "",
-        ] {
-            assert!(refused(text), "{text:?} was taken");
-        }
-        // The reason never quotes the password.
-        let error = Password::new("secret value".to_owned()).err().unwrap();
-        assert!(!error.to_string().contains("secret"), "{error}");
-        assert_eq!(
-            format!("{:?}", Password::new("12345678".to_owned()).unwrap()),
-            "Password(..)"
-        );
-
-        let generated = Password::generate().unwrap();
-        assert_eq!(generated.as_str().len(), GENERATED_LEN);
-        assert!(
-            generated
-                .as_str()
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric())
-        );
-        assert!(Password::new(generated.as_str().to_owned()).is_ok());
-    }
 
     /// RFC 7677's example: user `user`, password `pencil`, salt
     /// `W22ZaJ0SNY7soEsUEjb6gQ==`, 4096 iterations. The expected verifier
@@ -732,12 +635,26 @@ mod tests {
     }
 
     #[test]
-    fn the_store_holds_only_the_flag_and_refuses_unknown_fields() {
+    fn the_store_holds_only_the_flag_and_its_major_and_refuses_unknown_fields() {
         let (_root, paths) = profile("pg-store");
         assert!(!service_settings::load_postgresql(&paths).unwrap().password);
         let path = service_settings::postgresql_store_path(&paths);
-        service_settings::save_postgresql(&paths, PostgresqlSettings { password: true }).unwrap();
-        assert_eq!(fs::read_to_string(&path).unwrap(), "{\"password\":true}\n");
+        let set = PostgresqlSettings {
+            password: true,
+            major: Some("18".to_owned()),
+        };
+        service_settings::save_postgresql(&paths, set.clone()).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "{\"password\":true,\"major\":\"18\"}\n"
+        );
+        assert_eq!(service_settings::load_postgresql(&paths).unwrap(), set);
+        // The flag counts for its own major only; one stored before the
+        // major was recorded counts for any.
+        assert!(set.password_for("18") && !set.password_for("19"));
+        fs::write(&path, "{\"password\":true}\n").unwrap();
+        let legacy = service_settings::load_postgresql(&paths).unwrap();
+        assert!(legacy.password_for("18") && legacy.password_for("19"));
         service_settings::save_postgresql(&paths, PostgresqlSettings::default()).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "{}\n");
         for text in [
@@ -825,7 +742,7 @@ mod tests {
                 hba_error: true,
                 hba: hba.clone(),
             };
-            let error = apply(&paths, &fake, &change, Duration::ZERO).unwrap_err();
+            let error = apply(&paths, &fake, "18", &change, Duration::ZERO).unwrap_err();
             let text = error.to_string();
             assert!(
                 text.contains("the previous login is back")
@@ -859,14 +776,17 @@ mod tests {
             hba_error: false,
             hba: hba.clone(),
         };
-        apply(&paths, &fake, &set(), Duration::ZERO).unwrap();
-        assert_eq!(fs::read_to_string(&store).unwrap(), "{\"password\":true}\n");
+        apply(&paths, &fake, "18", &set(), Duration::ZERO).unwrap();
+        assert_eq!(
+            fs::read_to_string(&store).unwrap(),
+            "{\"password\":true,\"major\":\"18\"}\n"
+        );
         assert_eq!(
             fs::read_to_string(&hba).unwrap(),
             config::render_postgresql_hba(true)
         );
         assert!(fake.verifier.borrow().is_some());
-        apply(&paths, &fake, &Change::Clear, Duration::ZERO).unwrap();
+        apply(&paths, &fake, "18", &Change::Clear, Duration::ZERO).unwrap();
         assert_eq!(fs::read_to_string(&store).unwrap(), "{}\n");
         assert!(fake.verifier.borrow().is_none());
     }

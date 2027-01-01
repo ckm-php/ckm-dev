@@ -1104,8 +1104,8 @@ mod tests {
     }
 
     /// Nginx, MySQL, Valkey, Mailpit, phpMyAdmin and Composer install their
-    /// newest catalog version when none is named; PHP needs a version,
-    /// refused before any request.
+    /// newest catalog version when none is named, PostgreSQL the newest of
+    /// its held major; PHP needs a version, refused before any request.
     #[cfg(unix)]
     #[test]
     fn a_version_less_install_takes_the_newest_single_slot_and_refuses_php() {
@@ -1147,6 +1147,22 @@ mod tests {
                 "{name}: {outcome:?}"
             );
         }
+
+        // A published 19 waits: a fresh install takes the newest 18.
+        let versions = ["18.6-20261201-01", "18.7-20261230-01", "19.0-20261230-01"];
+        let setup = Setup::for_runtime(
+            "postgresql",
+            &versions.map(|version| (version, archive(version))),
+        );
+        let (version, outcome) = setup
+            .runtime_service()
+            .install_newest("postgresql", || at(NOW))
+            .unwrap();
+        assert_eq!(version.as_str(), "18.7-20261230-01");
+        assert!(
+            matches!(outcome, InstallOutcome::Installed(_)),
+            "{outcome:?}"
+        );
     }
 
     /// MySQL and Valkey updates stay within their line, so a newer server
@@ -1332,7 +1348,8 @@ mod tests {
     /// installed major is refused before any request, another major
     /// installs, both with the engine's lock held. A major's update
     /// installs its newest catalog patch and removes only its own older
-    /// one; the version-less forms that would pick a major are refused.
+    /// one, and corepack's links in the major's npm `bin` follow it (Linux);
+    /// the version-less forms that would pick a major are refused.
     #[cfg(unix)]
     #[test]
     fn node_majors_install_side_by_side_and_update_within_themselves() {
@@ -1348,7 +1365,10 @@ mod tests {
             "node",
             &[
                 (old22, archive(old22)),
-                (new22, archive(new22)),
+                (
+                    new22,
+                    wrapped_archive("lib/node_modules/corepack/dist/yarn.js", "yarn"),
+                ),
                 (only16, archive(only16)),
             ],
         );
@@ -1371,8 +1391,42 @@ mod tests {
         assert!(service.update_tool("node", || at(NOW)).is_err());
         assert!(service.update_line("node", "18", || at(NOW)).is_err());
 
+        // Links as `corepack enable` writes them (relative to the folder),
+        // one into the old patch whose file the new one has, one whose file
+        // it lacks, and one of the user's elsewhere.
+        #[cfg(target_os = "linux")]
+        let (bin, yarn) = {
+            use std::os::unix::fs::symlink;
+
+            let node = RuntimeName::new("node").unwrap();
+            let bin = setup.paths.node_prefix_dir("22").join("bin");
+            fs::create_dir_all(&bin).unwrap();
+            let dist = |version: &str, file: &str| {
+                let path = setup
+                    .paths
+                    .runtime_dir(&node, &ver(version))
+                    .join("lib/node_modules/corepack/dist")
+                    .join(file);
+                std::path::Path::new("../../..").join(path.strip_prefix(&setup.paths.data).unwrap())
+            };
+            symlink(dist(old22, "yarn.js"), bin.join("yarn")).unwrap();
+            symlink(dist(old22, "pnpm.js"), bin.join("pnpm")).unwrap();
+            symlink("/usr/bin/env", bin.join("other")).unwrap();
+            (bin, dist(new22, "yarn.js"))
+        };
+
         let (version, removed) = service.update_line("node", "22", || at(NOW)).unwrap();
         assert_eq!(version.as_str(), new22);
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(fs::read_link(bin.join("yarn")).unwrap(), yarn);
+            assert_eq!(fs::read_to_string(bin.join("yarn")).unwrap(), "yarn");
+            assert!(fs::symlink_metadata(bin.join("pnpm")).is_err());
+            assert_eq!(
+                fs::read_link(bin.join("other")).unwrap(),
+                std::path::Path::new("/usr/bin/env")
+            );
+        }
         assert_eq!(
             removed
                 .iter()

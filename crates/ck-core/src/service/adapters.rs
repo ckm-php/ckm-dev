@@ -24,8 +24,8 @@
 //! - **Valkey** stops with `SIGTERM`, which saves its snapshot first, and
 //!   is protected like MySQL because it holds data. Unix only.
 //! - **Mailpit** stops with `SIGTERM` and is not protected. It listens on
-//!   two ports: SMTP is the primary one, the web inbox an extra one. Unix
-//!   only.
+//!   two ports: SMTP is the primary one, the web inbox an extra one, which
+//!   refuses a `Host` that is a name other than `localhost`. Unix only.
 //! - **A site's start-up command** is the one service that is not a
 //!   runtime: `/bin/sh` runs the user's script in the site directory, with
 //!   the user's search path, locale and agent sockets, and stops with
@@ -74,13 +74,35 @@ const PHP_FPM_STOP_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long PostgreSQL may take to accept connections (a start after a
 /// crash replays its log first), and to stop after `SIGINT` (a fast
 /// shutdown ends the sessions, then writes a checkpoint).
-#[cfg(unix)]
 const POSTGRESQL_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How long Valkey may take to accept connections, and to stop after
 /// `SIGTERM`: the stop writes the whole snapshot to disk first.
-#[cfg(unix)]
 const VALKEY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The stop limits of the protected services (MySQL, PostgreSQL, Valkey).
+/// They are never killed, and the engine's shutdown stops its services one
+/// after the other, so these limits in a row are its longest part.
+const PROTECTED_STOP_LIMITS: [Duration; 3] = [MYSQL_TIMEOUT, POSTGRESQL_TIMEOUT, VALKEY_TIMEOUT];
+
+/// Room in a shutdown for the unprotected services: they usually stop
+/// within a second, and each is killed after its own limit.
+const SHUTDOWN_MARGIN: Duration = Duration::from_secs(60);
+
+/// How long an engine shutdown may take: every protected service's stop
+/// limit in a row, plus [`SHUTDOWN_MARGIN`]. Every wait for a stopping
+/// engine (the client's shutdown, a restore, the package removal) uses it.
+pub const SHUTDOWN_BUDGET: Duration = shutdown_budget();
+
+const fn shutdown_budget() -> Duration {
+    let mut seconds = SHUTDOWN_MARGIN.as_secs();
+    let mut index = 0;
+    while index < PROTECTED_STOP_LIMITS.len() {
+        seconds += PROTECTED_STOP_LIMITS[index].as_secs();
+        index += 1;
+    }
+    Duration::from_secs(seconds)
+}
 
 /// How long Mailpit may take to accept connections on both ports, and to
 /// stop after `SIGTERM`.
@@ -148,6 +170,11 @@ pub fn nginx(paths: &Paths, root: &Path) -> Result<ServiceSpec> {
 /// no credentials travel on the command line. Protected (D20): the
 /// manager never kills it.
 pub fn mysql(paths: &Paths, root: &Path) -> Result<ServiceSpec> {
+    mysql_on(paths, root, ports::MYSQL)
+}
+
+/// [`mysql`] waiting for `port`: the contract tests keep off the fixed one.
+pub(crate) fn mysql_on(paths: &Paths, root: &Path, port: u16) -> Result<ServiceSpec> {
     let mut defaults = OsString::from("--defaults-file=");
     defaults.push(config::mysql_cnf_path(paths));
     Ok(ServiceSpec {
@@ -155,7 +182,7 @@ pub fn mysql(paths: &Paths, root: &Path) -> Result<ServiceSpec> {
         program: bin(root, "mysqld"),
         args: vec![defaults.clone()],
         env: Vec::new(),
-        port: ports::MYSQL,
+        port,
         extra_ports: Vec::new(),
         ready: ReadyCheck::Port,
         working_dir: None,
@@ -305,6 +332,11 @@ pub fn mailpit(paths: &Paths, root: &Path) -> Result<ServiceSpec> {
 /// (D20), the message store in `<data>/db/mailpit`. It accepts any SMTP
 /// login, so an app configured with a user and password still delivers,
 /// and it makes no version check.
+///
+/// `--allowed-hosts` lists `127.0.0.1` and `localhost`; Mailpit also
+/// admits any IP-literal host. A request naming any other host is refused,
+/// so a website cannot reach the inbox by pointing its own name at
+/// 127.0.0.1 (DNS rebinding). An empty list would allow every host.
 #[cfg(unix)]
 pub(crate) fn mailpit_on(paths: &Paths, root: &Path, smtp: u16, ui: u16) -> Result<ServiceSpec> {
     let address = |port: u16| OsString::from(format!("127.0.0.1:{port}"));
@@ -322,6 +354,8 @@ pub(crate) fn mailpit_on(paths: &Paths, root: &Path, smtp: u16, ui: u16) -> Resu
             "--smtp-auth-allow-insecure".into(),
             "--smtp-disable-rdns".into(),
             "--disable-version-check".into(),
+            "--allowed-hosts".into(),
+            format!("127.0.0.1:{ui},localhost:{ui}").into(),
         ],
         env: Vec::new(),
         port: smtp,
@@ -437,15 +471,27 @@ pub fn site_command(
 }
 
 /// A start-up command's `PATH`: CK Dev's terminal commands
-/// (`launchers::commands_dir`), then the engine's own `PATH`, or the
-/// system folders when the engine has none. A data folder whose path
-/// cannot sit in a `PATH` (it holds a `:`) leaves the engine's as it is.
+/// (`launchers::commands_dir`), then the absolute folders of the engine's
+/// own `PATH`, or the system folders when it has none. An empty or
+/// relative entry would look up programs in the site directory, so it is
+/// dropped. A data folder whose path cannot sit in a `PATH` (it holds a
+/// `:`) leaves out CK Dev's commands.
 #[cfg(unix)]
 fn site_command_path_var(paths: &Paths, engine_path: Option<&OsStr>) -> OsString {
-    let engine: OsString = engine_path.map_or_else(|| "/usr/bin:/bin".into(), OsStr::to_owned);
+    let mut engine: Vec<PathBuf> = engine_path
+        .map(|path| {
+            std::env::split_paths(path)
+                .filter(|folder| folder.is_absolute())
+                .collect()
+        })
+        .unwrap_or_default();
+    if engine.is_empty() {
+        engine = vec![PathBuf::from("/usr/bin"), PathBuf::from("/bin")];
+    }
     let ours = crate::launchers::commands_dir(paths);
-    std::env::join_paths(std::iter::once(ours).chain(std::env::split_paths(&engine)))
-        .unwrap_or(engine)
+    std::env::join_paths(std::iter::once(ours).chain(engine.iter().cloned()))
+        .or_else(|_| std::env::join_paths(&engine))
+        .unwrap_or_else(|_| "/usr/bin:/bin".into())
 }
 
 /// The shared prefix and config arguments for Nginx.
@@ -610,6 +656,54 @@ mod tests {
         spec.validate().unwrap();
     }
 
+    /// Every wait for a stopping engine outlasts all the protected
+    /// services stopping in a row at their full limits, with room to spare:
+    /// a new protected service raises the budget or fails here.
+    #[cfg(unix)]
+    #[test]
+    fn the_shutdown_waits_cover_every_protected_stop_in_a_row() {
+        let paths = fixture();
+        let runtimes = paths.data.join("runtimes");
+        let specs = [
+            nginx(&paths, &runtimes.join("nginx")).unwrap(),
+            mysql(&paths, &runtimes.join("mysql")).unwrap(),
+            php_fpm(&paths, "8.5", &runtimes.join("php")).unwrap(),
+            postgresql(&paths, &runtimes.join("postgresql"), "18").unwrap(),
+            valkey(&paths, &runtimes.join("valkey")).unwrap(),
+            mailpit(&paths, &runtimes.join("mailpit")).unwrap(),
+        ];
+        let protected: Vec<Duration> = specs
+            .iter()
+            .filter(|spec| spec.protected)
+            .map(|spec| spec.stop_timeout)
+            .collect();
+        assert_eq!(protected, PROTECTED_STOP_LIMITS);
+        let in_a_row: Duration = protected.iter().sum();
+        for (name, wait) in [
+            ("SHUTDOWN_BUDGET", SHUTDOWN_BUDGET),
+            (
+                "client::SHUTDOWN_DEADLINE",
+                crate::client::SHUTDOWN_DEADLINE,
+            ),
+            (
+                "restart::RESTORE_WAIT",
+                crate::service::restart::RESTORE_WAIT,
+            ),
+            (
+                "uninstall::SUPERVISOR_STOP_WAIT",
+                crate::uninstall::SUPERVISOR_STOP_WAIT,
+            ),
+        ] {
+            assert!(
+                wait >= in_a_row + Duration::from_secs(30),
+                "{name} is {wait:?}, the protected stops take {in_a_row:?}"
+            );
+            // Two databases at 60 s each, one after the other, whatever
+            // the limits become.
+            assert!(wait >= Duration::from_secs(150), "{name} is {wait:?}");
+        }
+    }
+
     /// Protected, stopped by `SIGINT` (fast shutdown), with the fixed
     /// settings on the command line, where `ALTER SYSTEM` cannot reach.
     #[cfg(unix)]
@@ -678,6 +772,7 @@ mod tests {
             .into_owned();
         let ui = format!("127.0.0.1:{}", ports::MAIL_UI);
         let smtp = format!("127.0.0.1:{}", ports::MAIL_SMTP);
+        let hosts = format!("{ui},localhost:{}", ports::MAIL_UI);
         let want = [
             "--listen",
             &ui,
@@ -689,6 +784,8 @@ mod tests {
             "--smtp-auth-allow-insecure",
             "--smtp-disable-rdns",
             "--disable-version-check",
+            "--allowed-hosts",
+            &hosts,
         ];
         assert_eq!(spec.args.len(), want.len());
         for (index, want) in want.into_iter().enumerate() {
@@ -789,6 +886,35 @@ mod tests {
             format!("{}:/usr/bin:/bin", ours.display())
         );
         spec.validate().unwrap();
+
+        // Empty and relative entries would search the site directory.
+        let spec = site_command(
+            &paths,
+            &site,
+            &tunnel(None),
+            &script,
+            Some(OsStr::new(
+                ":bin:/usr/local/bin::./node_modules/.bin:/usr/bin:",
+            )),
+        )
+        .unwrap();
+        assert_eq!(
+            env_of(&spec, "PATH"),
+            format!("{}:/usr/local/bin:/usr/bin", ours.display())
+        );
+        // Nothing absolute left: the system folders.
+        let spec = site_command(
+            &paths,
+            &site,
+            &tunnel(None),
+            &script,
+            Some(OsStr::new(".:bin")),
+        )
+        .unwrap();
+        assert_eq!(
+            env_of(&spec, "PATH"),
+            format!("{}:/usr/bin:/bin", ours.display())
+        );
     }
 
     #[cfg(unix)]

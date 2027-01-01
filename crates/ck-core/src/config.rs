@@ -163,7 +163,8 @@ pub fn generate(
     let services = service_stores(paths)?;
     let secret = phpmyadmin_secret(paths)?;
     let missing = unready_sites(paths, sites);
-    let tools = web_tools(paths, installed, &php, &services.postgresql)?;
+    let postgresql_password = postgresql_password(paths, installed, &services.postgresql)?;
+    let tools = web_tools(paths, installed, &php, postgresql_password)?;
     let mut files = render(paths, &php, &services, &secret, &tools, sites, &missing)?;
     if registry::selected(paths, installed, "valkey")?.is_some() {
         files.push((
@@ -178,7 +179,7 @@ pub fn generate(
         ));
         files.push((
             postgresql_hba_path(paths),
-            render_postgresql_hba(services.postgresql.password),
+            render_postgresql_hba(postgresql_password),
         ));
     }
     // The folders the files land in. Their parents exist ([`layout::ensure`]);
@@ -239,12 +240,9 @@ pub(crate) fn render_nginx_marked(
     sites: &[Site],
 ) -> Result<NginxConf> {
     let php = php_lines_configured(paths, installed)?;
-    let tools = web_tools(
-        paths,
-        installed,
-        &php,
-        &service_settings::load_postgresql(paths)?,
-    )?;
+    let postgresql_password =
+        postgresql_password(paths, installed, &service_settings::load_postgresql(paths)?)?;
+    let tools = web_tools(paths, installed, &php, postgresql_password)?;
     render_nginx_parts(
         paths,
         &php,
@@ -308,7 +306,7 @@ pub(crate) fn web_tools(
     paths: &Paths,
     installed: &[InstalledRuntime],
     php: &[PhpLine],
-    postgresql: &PostgresqlSettings,
+    postgresql_password: bool,
 ) -> Result<WebTools> {
     let phpmyadmin = registry::selected(paths, installed, "phpmyadmin")?
         .map(|selected| paths.runtime_dir(&selected.name, &selected.version));
@@ -323,7 +321,7 @@ pub(crate) fn web_tools(
             line: line.line.clone(),
             socket,
             postgresql: registry::selected(paths, installed, "postgresql")?
-                .map(|_| postgresql.password),
+                .map(|_| postgresql_password),
             redis: registry::selected(paths, installed, "valkey")?.is_some(),
         });
     }
@@ -693,8 +691,8 @@ pub(crate) fn mysql_initialized_path(paths: &Paths) -> PathBuf {
 ///    `skip-name-resolve` a TCP connection's host is `127.0.0.1`, so
 ///    without that account the port answers nothing but refusal 1130. An
 ///    empty-password root on a loopback-only, same-user server is the
-///    XAMPP convention v1 ships; generated-password hardening is recorded
-///    for a later round.
+///    XAMPP convention; the user may set a password on it afterwards
+///    ([`crate::mysql_auth`]), and a datadir built here clears that flag.
 ///
 /// The datadir alone cannot say whether step 2 ran — it is non-empty the
 /// moment step 1 finishes — so the gate is [`mysql_initialized_path`],
@@ -734,6 +732,8 @@ pub(crate) fn ensure_mysql_initialized(
             if !datadir.exists() {
                 layout::create_private_dir(&datadir)?;
             }
+            // The datadir built here gives root@127.0.0.1 no password.
+            crate::mysql_auth::forget(paths)?;
         }
         // Data CK Dev never finished initializing: foreign, corrupt, or
         // the relic of a cycle whose rollback failed. Not ours to touch,
@@ -1120,6 +1120,35 @@ pub(crate) fn postgresql_initialized_path(paths: &Paths, major: &str) -> PathBuf
         .join(format!("postgresql-{major}.initialized"))
 }
 
+/// Whether 127.0.0.1 asks for PostgreSQL's password: the stored flag
+/// counts only for the selected PostgreSQL's cluster, and only once that
+/// cluster is built. Another major's flag, or a cluster about to be built
+/// (whose `postgres` has no password), renders `trust` and Adminer's
+/// passwordless mode from this start on.
+pub(crate) fn postgresql_password(
+    paths: &Paths,
+    installed: &[InstalledRuntime],
+    settings: &PostgresqlSettings,
+) -> Result<bool> {
+    if !settings.password {
+        return Ok(false);
+    }
+    let Some(postgresql) = registry::selected(paths, installed, "postgresql")? else {
+        return Ok(false);
+    };
+    let major = postgresql_major(postgresql)?;
+    if !settings.password_for(&major) {
+        return Ok(false);
+    }
+    Ok(matches!(
+        data_init(
+            &paths.postgresql_data_dir(&major),
+            &postgresql_initialized_path(paths, &major)
+        )?,
+        DataInit::Done
+    ))
+}
+
 /// The major of an installed PostgreSQL ("18" for `18.7-20261230-01`):
 /// its data folder's name, as each major needs its own.
 pub(crate) fn postgresql_major(runtime: &InstalledRuntime) -> Result<String> {
@@ -1137,8 +1166,8 @@ pub(crate) fn postgresql_major(runtime: &InstalledRuntime) -> Result<String> {
 /// MySQL's three states ([`DataInit`]): done (the marker and a data
 /// folder that holds data), ours to build (no data), or foreign data,
 /// which is refused and never built over. A build clears the stored
-/// password choice and rewrites `pg_hba.conf` without it, because the new
-/// cluster's `postgres` has no password.
+/// password choice for its major, because the new cluster's `postgres` has
+/// no password; the start rendered `pg_hba.conf` without it already.
 ///
 /// The build runs `initdb` (superuser `postgres`, no password, UTF-8, the
 /// built-in `C.UTF-8` locale and libc's `C`, so no host locale is needed)
@@ -1164,6 +1193,7 @@ pub(crate) fn ensure_postgresql_initialized(
     let major = postgresql_major(postgresql)?;
     let datadir = paths.postgresql_data_dir(&major);
     let marker = postgresql_initialized_path(paths, &major);
+    refuse_linked_dir(&datadir)?;
     match data_init(&datadir, &marker)? {
         DataInit::Done => return Ok(()),
         DataInit::Build { stale_marker } => {
@@ -1173,11 +1203,12 @@ pub(crate) fn ensure_postgresql_initialized(
         }
         DataInit::Foreign => return Err(postgresql_foreign(&datadir)),
     }
-    // The cluster about to be built has no password, so 127.0.0.1 goes
-    // back to no password too; this start already wrote its logins.
-    if service_settings::load_postgresql(paths)?.password {
+    // The cluster about to be built has no password, so its flag goes.
+    // This start already rendered no password for it
+    // ([`postgresql_password`]); another major's flag stays with its
+    // cluster.
+    if service_settings::load_postgresql(paths)?.password_for(&major) {
         service_settings::save_postgresql(paths, PostgresqlSettings::default())?;
-        write_postgresql_hba(paths, false)?;
     }
     layout::ensure_private_dir(&paths.postgresql_dir())?;
     let staging = paths.postgresql_dir().join(format!(".{major}.initdb"));
@@ -1231,6 +1262,24 @@ pub(crate) fn ensure_postgresql_initialized(
     }
     .and_then(|()| fs::rename(&staging, &datadir).map_err(|e| Error::io("rename", &staging, e)));
     take_back_marker(moved, &marker)
+}
+
+/// Refuses a link, or anything but a folder, at `dir`, as the layout
+/// refuses one at `db/mysql`: the server would follow it to data elsewhere.
+/// Nothing there is fine. The server checks the folder's owner and mode
+/// itself.
+fn refuse_linked_dir(dir: &Path) -> Result<()> {
+    let reason = match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.file_type().is_symlink() => "it is a symbolic link",
+        Ok(meta) if !meta.is_dir() => "it is not a folder",
+        Ok(_) => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(Error::io("inspect", dir, e)),
+    };
+    Err(Error::NotPrivate {
+        path: dir.to_path_buf(),
+        reason: reason.to_owned(),
+    })
 }
 
 fn postgresql_foreign(datadir: &Path) -> Error {
@@ -1535,8 +1584,9 @@ catch_workers_output = yes
 /// The localhost server (HTTP only) serves `phpmyadmin`, the selected
 /// phpMyAdmin's folder, on the newest PHP line, and passes that server's
 /// PHP alone the `CK_PMA_CONFIG` parameter naming the generated
-/// `config.inc.php`; phpMyAdmin's `doc`, `examples` and `sql` folders join
-/// the denied ones. With none installed it serves the empty
+/// `config.inc.php`; phpMyAdmin's `examples` and `sql` folders join the
+/// denied ones (`doc` stays served: the static help its pages link to).
+/// With none installed it serves the empty
 /// `<data>/web/phpmyadmin`, and the file is what it was before phpMyAdmin
 /// could be installed.
 ///
@@ -1634,7 +1684,7 @@ fn render_nginx_parts(
                 "            fastcgi_param CK_PMA_CONFIG {};\n",
                 ConfigPath::new(&phpmyadmin_config_path(paths))?.nginx()?
             ),
-            "libraries|templates|vendor|setup|doc|examples|sql",
+            "libraries|templates|vendor|setup|examples|sql",
         ),
         None => (
             ConfigPath::new(&phpmyadmin_web_dir(paths))?.nginx()?,
@@ -2060,10 +2110,9 @@ fn render_adminer_server(adminer: &AdminerServe) -> Result<String> {
     let mut settings = String::new();
     if let Some(password) = adminer.postgresql {
         settings.push_str(&format!(
-            "            fastcgi_param CK_ADMINER_PG_PORT {};\n            \
-             fastcgi_param CK_ADMINER_PG_PASSWORD {};\n",
+            "            fastcgi_param CK_ADMINER_PG_PORT {};\n            {}\n",
             ports::POSTGRESQL,
-            if password { "on" } else { "off" }
+            adminer_pg_mode_line(password)
         ));
     }
     if adminer.redis {
@@ -2073,11 +2122,8 @@ fn render_adminer_server(adminer: &AdminerServe) -> Result<String> {
         ));
     }
     Ok(format!(
-        r#"    # Adminer, on PHP {line}: its own name only, never the default server.
-    server {{
-        listen 127.0.0.1:{web};
-        server_name {host};
-        root {static_root};
+        r#"{ADMINER_HEADER}{line}: its own name only, never the default server.
+{opening}        root {static_root};
 
         location ^~ /static/ {{
             try_files $uri =404;
@@ -2089,9 +2135,57 @@ fn render_adminer_server(adminer: &AdminerServe) -> Result<String> {
     }}
 "#,
         line = adminer.line,
-        web = ports::WEB,
-        host = crate::adminer::HOST,
+        opening = adminer_server_opening(),
         params = fastcgi_params(&entry, "/index.php"),
+    ))
+}
+
+/// How Adminer's block begins: the comment's start, then, after its line,
+/// the lines [`adminer_server_opening`] gives.
+const ADMINER_HEADER: &str = "    # Adminer, on PHP ";
+
+fn adminer_server_opening() -> String {
+    format!(
+        "    server {{\n        listen 127.0.0.1:{};\n        server_name {};\n",
+        ports::WEB,
+        crate::adminer::HOST
+    )
+}
+
+/// The line that tells Adminer's entry whether PostgreSQL asks for a
+/// password.
+fn adminer_pg_mode_line(password: bool) -> String {
+    format!(
+        "fastcgi_param CK_ADMINER_PG_PASSWORD {};",
+        if password { "on" } else { "off" }
+    )
+}
+
+/// `conf`, a rendered `nginx.conf`, with only Adminer's PostgreSQL login
+/// mode set to `password`: every other byte stays, so pending changes to
+/// any other store wait for the next start. `None` when `conf` serves no
+/// Adminer that offers PostgreSQL, or already says `password`.
+///
+/// Adminer's block is the first one with its header: it is rendered
+/// before every site's block, so a site's custom rules cannot come first.
+pub(crate) fn with_adminer_pg_mode(conf: &str, password: bool) -> Option<String> {
+    let header = conf.find(&format!("\n{ADMINER_HEADER}"))? + 1;
+    let after_comment = header + conf[header..].find('\n')? + 1;
+    if !conf[after_comment..].starts_with(&adminer_server_opening()) {
+        return None;
+    }
+    let end = after_comment + conf[after_comment..].find("\n    }\n")?;
+    let block = &conf[after_comment..end];
+    let want = format!("            {}\n", adminer_pg_mode_line(password));
+    let other = format!("            {}\n", adminer_pg_mode_line(!password));
+    if block.matches(&other).count() != 1 || block.contains(&want) {
+        return None;
+    }
+    let at = after_comment + block.find(&other)?;
+    Some(format!(
+        "{}{want}{}",
+        &conf[..at],
+        &conf[at + other.len()..]
     ))
 }
 
@@ -2103,13 +2197,22 @@ fn render_adminer_server(adminer: &AdminerServe) -> Result<String> {
 /// (the stop command) needs no credentials. The initialization also
 /// creates an empty-password `root@127.0.0.1` (the XAMPP convention), so a
 /// dev machine's apps reach the server at `-h 127.0.0.1` (D20: loopback
-/// only).
+/// only); the user may give that account a password ([`crate::mysql_auth`]).
 ///
 /// `settings` are checked again here, so nothing unchecked is rendered.
 /// They are numbers only, and they come first in `[mysqld]`: MySQL takes
 /// the last value of an option, so the fixed bind address, port and paths
 /// after them always win.
 fn render_mysql(paths: &Paths, settings: &MysqlSettings) -> Result<String> {
+    render_mysql_on(paths, settings, ports::MYSQL)
+}
+
+/// [`render_mysql`] on `port`: the contract tests keep off the fixed one.
+pub(crate) fn render_mysql_on(
+    paths: &Paths,
+    settings: &MysqlSettings,
+    port: u16,
+) -> Result<String> {
     settings
         .validate()
         .map_err(|invalid| invalid_store(&Service::Mysql.store_path(paths), invalid))?;
@@ -2128,15 +2231,17 @@ fn render_mysql(paths: &Paths, settings: &MysqlSettings) -> Result<String> {
 # No host: MySQL's tools take the local socket as root@localhost, which the
 # one-time initialization creates with no password, so mysqladmin shutdown
 # needs no credentials. Apps connect with -h 127.0.0.1, where the same
-# initialization's empty root@127.0.0.1 answers (D20: loopback only).
+# initialization's root@127.0.0.1 answers (D20: loopback only), with no
+# password unless the user set one; root@localhost never has one.
 port = {port}
 socket = {socket}
 
 [mysqld]
 {user}bind-address = 127.0.0.1
-# MySQL 8's X protocol has its own address, and it is loopback too (D20). A
+# MySQL 8's X protocol is off: nothing in CK Dev speaks it, and its own
+# socket and port would let any local user in as root@localhost (D59). A
 # MariaDB runtime, if one is ever shipped, needs this file changed.
-mysqlx_bind_address = 127.0.0.1
+mysqlx = OFF
 port = {port}
 # The datadir lives outside runtimes/, so upgrades and uninstalls never
 # touch the databases.
@@ -2146,7 +2251,7 @@ pid-file = {pid}
 log-error = {log}
 skip-name-resolve
 "#,
-        port = ports::MYSQL,
+        port = port,
         datadir = datadir,
         socket = socket,
         pid = pid,
@@ -2376,13 +2481,17 @@ pub(crate) fn sendmail_command(program: &Path, smtp: u16) -> std::result::Result
 }
 
 /// `<data>/config/phpmyadmin/config.inc.php`: phpMyAdmin pointing at
-/// MySQL, logged in as the passwordless `root@127.0.0.1` the MySQL
-/// initialization creates (config auth, XAMPP style: the account is already
-/// open to anything on loopback, so the page adds no exposure, and Nginx's
-/// host allow-list keeps other names out). It keeps the profile's stored
-/// key, reports no errors and makes no call home.
+/// MySQL through its private socket, logged in as `root@localhost`, which
+/// never has a password (config auth). So the page logs in by itself
+/// whether or not the user gave `root@127.0.0.1` a password: by the
+/// owner's choice it is a passwordless root door for anything that can
+/// reach `localhost:8900`, which Nginx's host allow-list limits to
+/// loopback names. PHP-FPM runs as the same user, so it reaches the socket
+/// in the private run folder. It keeps the profile's stored key, reports
+/// no errors and makes no call home.
 fn render_phpmyadmin(paths: &Paths, secret: &[u8; 32]) -> Result<String> {
     let temp = ConfigPath::new(&phpmyadmin_tmp_dir(paths))?.php_code();
+    let socket = ConfigPath::new(&paths.run_dir().join("mysql.sock"))?.php_code();
     Ok(format!(
         r#"<?php
 // Generated by CK Dev. Do not edit: this file is regenerated from the
@@ -2392,10 +2501,11 @@ fn render_phpmyadmin(paths: &Paths, secret: &[u8; 32]) -> Result<String> {
 // <data>/state/phpmyadmin-secret, and reused across regenerations.
 $cfg['blowfish_secret'] = '{secret}';
 $i = 1;
-// MySQL's root@127.0.0.1 has no password and answers on loopback only.
+// MySQL's private socket, where root@localhost never has a password; a
+// password set for apps on 127.0.0.1 does not apply here.
 $cfg['Servers'][$i]['auth_type'] = 'config';
-$cfg['Servers'][$i]['host'] = '127.0.0.1';
-$cfg['Servers'][$i]['port'] = '{port}';
+$cfg['Servers'][$i]['host'] = 'localhost';
+$cfg['Servers'][$i]['socket'] = {socket};
 $cfg['Servers'][$i]['user'] = 'root';
 $cfg['Servers'][$i]['password'] = '';
 $cfg['Servers'][$i]['AllowNoPassword'] = true;
@@ -2408,7 +2518,7 @@ $cfg['SendErrorReports'] = 'never';
 $cfg['PmaNoRelation_DisableWarning'] = true;
 "#,
         secret = hex(secret),
-        port = ports::MYSQL,
+        socket = socket,
         temp = temp,
     ))
 }
@@ -2870,7 +2980,8 @@ host    all       all   127.0.0.1/32  scram-sha-256
     /// `initdb`: an empty folder is built once (in a staging folder, then
     /// renamed) with our flags; a done folder is never built again; data
     /// without the marker is refused and left as it is; a failed `initdb`
-    /// leaves no marker and no staging folder.
+    /// leaves no marker and no staging folder; a linked data folder is
+    /// refused.
     #[cfg(unix)]
     #[test]
     fn postgresql_initializes_once_and_never_over_foreign_data() {
@@ -2900,19 +3011,32 @@ host    all       all   127.0.0.1/32  scram-sha-256
         let staging = paths.postgresql_dir().join(".18.initdb");
 
         // Ours to build: nothing there yet. A password choice left from an
-        // earlier cluster is cleared, and 127.0.0.1 asks for none again.
-        let password = PostgresqlSettings { password: true };
-        service_settings::save_postgresql(&paths, password).unwrap();
-        write_postgresql_hba(&paths, true).unwrap();
+        // earlier cluster of this major is cleared; another major's stays
+        // with its cluster.
+        let password = PostgresqlSettings {
+            password: true,
+            major: Some("18".to_owned()),
+        };
+        let other = PostgresqlSettings {
+            password: true,
+            major: Some("17".to_owned()),
+        };
+        service_settings::save_postgresql(&paths, password.clone()).unwrap();
         ensure_postgresql_initialized(&paths, None).unwrap();
         assert!(!runs.exists(), "no PostgreSQL, nothing to build");
         assert!(service_settings::load_postgresql(&paths).unwrap().password);
+        // The start renders no password for the cluster about to be built.
+        let installed = &runtimes;
+        assert!(!postgresql_password(&paths, installed, &password).unwrap());
+        service_settings::save_postgresql(&paths, other.clone()).unwrap();
+        ensure_postgresql_initialized(&paths, Some(runtime)).unwrap();
+        assert_eq!(service_settings::load_postgresql(&paths).unwrap(), other);
+        fs::remove_dir_all(&data).unwrap();
+        fs::remove_file(&marker).unwrap();
+        fs::remove_file(&runs).unwrap();
+        service_settings::save_postgresql(&paths, password.clone()).unwrap();
         ensure_postgresql_initialized(&paths, Some(runtime)).unwrap();
         assert!(!service_settings::load_postgresql(&paths).unwrap().password);
-        assert_eq!(
-            fs::read_to_string(postgresql_hba_path(&paths)).unwrap(),
-            render_postgresql_hba(false)
-        );
         assert_eq!(
             fs::read_to_string(&runs).unwrap(),
             format!(
@@ -2925,11 +3049,21 @@ host    all       all   127.0.0.1/32  scram-sha-256
         assert!(marker.is_file());
         assert!(!staging.exists());
 
-        // Done: a second start runs nothing, and keeps the choice.
-        service_settings::save_postgresql(&paths, password).unwrap();
+        // Done: a second start runs nothing, and keeps the choice. The
+        // built cluster's flag counts; another major's, or none, does not,
+        // while a flag from before the major was stored counts for it.
+        service_settings::save_postgresql(&paths, password.clone()).unwrap();
         ensure_postgresql_initialized(&paths, Some(runtime)).unwrap();
         assert_eq!(fs::read_to_string(&runs).unwrap().lines().count(), 1);
         assert!(service_settings::load_postgresql(&paths).unwrap().password);
+        assert!(postgresql_password(&paths, installed, &password).unwrap());
+        assert!(!postgresql_password(&paths, installed, &other).unwrap());
+        let legacy = PostgresqlSettings {
+            password: true,
+            major: None,
+        };
+        assert!(postgresql_password(&paths, installed, &legacy).unwrap());
+        assert!(!postgresql_password(&paths, &[], &password).unwrap());
 
         // Foreign: data without the marker is refused and kept.
         fs::remove_file(&marker).unwrap();
@@ -2994,6 +3128,25 @@ host    all       all   127.0.0.1/32  scram-sha-256
         );
         take_back_marker(Ok(()), &stuck).unwrap();
         assert!(stuck.is_dir());
+
+        // A link at the data folder, as at `db/mysql`, is refused before
+        // anything is read or built through it.
+        fs::remove_dir_all(&data).unwrap();
+        let elsewhere = paths.state_dir().join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &data).unwrap();
+        let runs_before = fs::read_to_string(&runs).unwrap().lines().count();
+        let error = ensure_postgresql_initialized(&paths, Some(runtime)).unwrap_err();
+        assert!(
+            matches!(&error, Error::NotPrivate { path, .. } if *path == data),
+            "{error}"
+        );
+        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
+        assert_eq!(
+            fs::read_to_string(&runs).unwrap().lines().count(),
+            runs_before
+        );
+        assert!(!marker.exists());
     }
 
     #[cfg(unix)]
@@ -3351,15 +3504,17 @@ http {
 # No host: MySQL's tools take the local socket as root@localhost, which the
 # one-time initialization creates with no password, so mysqladmin shutdown
 # needs no credentials. Apps connect with -h 127.0.0.1, where the same
-# initialization's empty root@127.0.0.1 answers (D20: loopback only).
+# initialization's root@127.0.0.1 answers (D20: loopback only), with no
+# password unless the user set one; root@localhost never has one.
 port = 13306
 socket = \"/ck-fixture/Application Support/run/mysql.sock\"
 
 [mysqld]
 bind-address = 127.0.0.1
-# MySQL 8's X protocol has its own address, and it is loopback too (D20). A
+# MySQL 8's X protocol is off: nothing in CK Dev speaks it, and its own
+# socket and port would let any local user in as root@localhost (D59). A
 # MariaDB runtime, if one is ever shipped, needs this file changed.
-mysqlx_bind_address = 127.0.0.1
+mysqlx = OFF
 port = 13306
 # The datadir lives outside runtimes/, so upgrades and uninstalls never
 # touch the databases.
@@ -3380,10 +3535,11 @@ skip-name-resolve
 // <data>/state/phpmyadmin-secret, and reused across regenerations.
 $cfg['blowfish_secret'] = '000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f';
 $i = 1;
-// MySQL's root@127.0.0.1 has no password and answers on loopback only.
+// MySQL's private socket, where root@localhost never has a password; a
+// password set for apps on 127.0.0.1 does not apply here.
 $cfg['Servers'][$i]['auth_type'] = 'config';
-$cfg['Servers'][$i]['host'] = '127.0.0.1';
-$cfg['Servers'][$i]['port'] = '13306';
+$cfg['Servers'][$i]['host'] = 'localhost';
+$cfg['Servers'][$i]['socket'] = '/ck-fixture/Application Support/run/mysql.sock';
 $cfg['Servers'][$i]['user'] = 'root';
 $cfg['Servers'][$i]['password'] = '';
 $cfg['Servers'][$i]['AllowNoPassword'] = true;
@@ -3510,8 +3666,20 @@ $cfg['PmaNoRelation_DisableWarning'] = true;
         assert!(nginx.contains(&format!("listen 127.0.0.1:{};", ports::WEB)));
         let mysql = by_path("mysql.cnf");
         assert!(mysql.contains(&format!("port = {}", ports::MYSQL)));
+        // phpMyAdmin logs in through the private socket, so a password on
+        // 127.0.0.1 never locks it out.
         let phpmyadmin = by_path("config.inc.php");
-        assert!(phpmyadmin.contains(&format!("port'] = '{}'", ports::MYSQL)));
+        let socket = ConfigPath::new(&paths.run_dir().join("mysql.sock"))
+            .unwrap()
+            .php_code();
+        assert!(
+            phpmyadmin.contains("['host'] = 'localhost';"),
+            "{phpmyadmin}"
+        );
+        assert!(
+            phpmyadmin.contains(&format!("['socket'] = {socket};")),
+            "{phpmyadmin}"
+        );
         for (_, contents) in &rendered {
             assert!(!contents.contains("0.0.0.0"), "{}", contents);
             assert!(!contents.contains("listen [::"), "{}", contents);
@@ -4078,7 +4246,7 @@ $cfg['PmaNoRelation_DisableWarning'] = true;
 
     /// While phpMyAdmin is installed, the localhost server serves its
     /// selected folder, passes `CK_PMA_CONFIG` there and nowhere else, and
-    /// denies its doc, examples and sql folders; nothing else in the file
+    /// denies its examples and sql folders (not doc); nothing else in the file
     /// changes. With none installed the file stays as it was (the golden
     /// bytes above).
     #[test]
@@ -4126,7 +4294,7 @@ $cfg['PmaNoRelation_DisableWarning'] = true;
             )
             .replacen(
                 "(libraries|templates|vendor|setup)",
-                "(libraries|templates|vendor|setup|doc|examples|sql)",
+                "(libraries|templates|vendor|setup|examples|sql)",
                 1,
             )
             .replacen(last_param, &format!("{last_param}{param}"), 1);
@@ -4248,14 +4416,32 @@ catch_workers_output = yes
             layout::check_private_dir(&dir).unwrap();
         }
 
-        // A stored password turns the mode on; without PostgreSQL or Valkey
-        // their settings are left out, so the entry does not offer them.
-        crate::service_settings::save_postgresql(&paths, PostgresqlSettings { password: true })
-            .unwrap();
+        // A stored password on the built cluster turns the mode on; without
+        // PostgreSQL or Valkey their settings are left out, so the entry
+        // does not offer them.
+        let password = PostgresqlSettings {
+            password: true,
+            major: Some("18".to_owned()),
+        };
+        crate::service_settings::save_postgresql(&paths, password).unwrap();
+        // Not before the cluster is built: its `postgres` has no password.
+        let (unbuilt, ..) = files(&[stack.clone(), adminer.clone()].concat());
+        assert_eq!(unbuilt, nginx);
+        assert_eq!(
+            fs::read_to_string(postgresql_hba_path(&paths)).unwrap(),
+            render_postgresql_hba(false)
+        );
+        fs::create_dir_all(paths.postgresql_data_dir("18")).unwrap();
+        fs::write(paths.postgresql_data_dir("18").join("PG_VERSION"), "18\n").unwrap();
+        fs::write(postgresql_initialized_path(&paths, "18"), "initialized\n").unwrap();
         let (with_password, ..) = files(&[stack.clone(), adminer.clone()].concat());
         assert_eq!(
             with_password,
             nginx.replace("CK_ADMINER_PG_PASSWORD off;", "CK_ADMINER_PG_PASSWORD on;")
+        );
+        assert_eq!(
+            fs::read_to_string(postgresql_hba_path(&paths)).unwrap(),
+            render_postgresql_hba(true)
         );
         let php = installed("php", &["7.4.33-ck1", "8.5.14-20261230-01"]);
         let (alone, ..) = files(&[php.clone(), adminer.clone()].concat());
@@ -4969,7 +5155,8 @@ extension=soap
         assert_eq!(cnf.replacen(user, "", 1), unset);
         assert!(unset.contains("[mysqld]\nbind-address = 127.0.0.1\n"));
         assert_eq!(cnf.matches("bind-address").count(), 1);
-        assert_eq!(cnf.matches("mysqlx_bind_address = 127.0.0.1").count(), 1);
+        assert_eq!(cnf.matches("\nmysqlx = OFF\n").count(), 1);
+        assert!(!cnf.contains("mysqlx_"), "{cnf}");
 
         // One field: only its line.
         let one = render_mysql(

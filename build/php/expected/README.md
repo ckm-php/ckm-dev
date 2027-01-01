@@ -12,12 +12,14 @@ The extension lists of each PHP line on each OS, recorded from CI runs of `.gith
 
 ## Recorded
 
-Run [44498482769](https://github.com/ckm-php/ckm-dev/actions/runs/44498482769) on 2026-11-19 (commit `f809e35`), for all four pairs: 7.4 and 8.5, on Linux x86_64 and macOS arm64.
+`8.5-linux`: run [52698783564](https://github.com/ckm-php/ckm-dev/actions/runs/52698783564) on 2026-12-30 (commit `8c268f3`), from the archive's `ck-runtime.json`.
+
+The other three pairs (7.4 on both OSes, 8.5 on macOS): run [44498482769](https://github.com/ckm-php/ckm-dev/actions/runs/44498482769) on 2026-11-19 (commit `f809e35`), which also recorded 8.5 on Linux at the time. macOS builds are paused, so `8.5-macos` predates `pgsql`, `pdo_pgsql` and `redis`.
 
 - **`default`** is the archive's `ck-runtime.json` class. It matches the archive's listing: `ext/*.so` is exactly default plus optional. Each one loaded alone in the smoke runs of the PHP and contract jobs.
 - **`builtin`** is the archive's `ck-runtime.json` class, which is copied from the manifest. Each name was confirmed loaded by the smoke test's `builtin` check (`smoke: ok (17 checks)` in the PHP, contract and bare-root runs). That run checked a subset only.
 - PHP 7.4 builds opcache as a shared extension (`default`). PHP 8.5 always compiles it in (`builtin`) and has no `opcache.so`.
-- The Linux and macOS lists of each line are the same.
+- The Linux and macOS lists of each line were the same in that run.
 
 **8.5 `builtin`, 2026-11-19 (round 10):** `lexbor` and `uri` were added to both OSes, and to the manifest. The macOS log of `php -n -m` showed them; the Linux list could not be read from its log and is assumed to be the same. The first post-push PHP build proves both: the smoke stage now fails unless `php -n -m` equals the manifest's list exactly.
 

@@ -1214,16 +1214,38 @@ fn exited_while_starting(spec: &ServiceSpec, paths: &Paths, description: &str) -
     )
 }
 
+/// The most of a service's log a failed start copies into its
+/// `last_error`, and so into the supervisor log: the output is the user's
+/// script's and may be long.
+const START_LOG_TAIL_BYTES: usize = 1024;
+
 /// `reason`, followed for a service with no port by the last lines of its
-/// log: no port refused it, so the log is all that tells why it failed.
+/// log, at most [`START_LOG_TAIL_BYTES`] of them: no port refused it, so
+/// the log is all that tells why it failed.
 fn with_log_tail(spec: &ServiceSpec, paths: &Paths, reason: String) -> String {
     match spec.ready {
         ReadyCheck::Port => reason,
         ReadyCheck::AliveFor(_) => match restart::log_tail(paths, &spec.id) {
-            Some(tail) => format!("{reason}\n{tail}"),
+            Some(tail) => format!("{reason}\n{}", last_bytes(&tail, START_LOG_TAIL_BYTES)),
             None => reason,
         },
     }
+}
+
+/// The end of `text` within `limit` bytes, cut on a character boundary
+/// and marked as cut when it was.
+fn last_bytes(text: &str, limit: usize) -> String {
+    if text.len() <= limit {
+        return text.to_owned();
+    }
+    let mut start = text.len() - limit;
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    format!(
+        "(cut: only its last {limit} bytes follow)\n{}",
+        &text[start..]
+    )
 }
 
 /// Readiness passed: `running`, unless the child exited meanwhile.
@@ -1591,6 +1613,25 @@ mod tests {
         assert!(!paths.record_file(&ServiceId::new("mail").unwrap()).exists());
     }
 
+    /// A failed start quotes at most the last 1 KiB of the log, cut on a
+    /// character boundary and saying so.
+    #[test]
+    fn a_failed_start_quotes_at_most_the_last_kib_of_its_log() {
+        assert_eq!(last_bytes("short", START_LOG_TAIL_BYTES), "short");
+        // "é" is two bytes; the cut falls inside the first one kept.
+        let log = format!("{}é{}", "a".repeat(10), "b".repeat(1023));
+        let quoted = last_bytes(&log, START_LOG_TAIL_BYTES);
+        let (note, kept) = quoted.split_once('\n').unwrap();
+        assert_eq!(note, "(cut: only its last 1024 bytes follow)");
+        assert_eq!(kept, "b".repeat(1023));
+        let log = format!("{}é{}", "a".repeat(10), "b".repeat(1022));
+        let kept = last_bytes(&log, START_LOG_TAIL_BYTES);
+        assert!(
+            kept.ends_with(&format!("\né{}", "b".repeat(1022))),
+            "{kept}"
+        );
+    }
+
     /// A service with no port runs once it has stayed alive for its window
     /// and records port 0. One that exits first is a failed start quoting its
     /// log. A clean exit 0 later is not restarted, although the user wants it
@@ -1630,6 +1671,11 @@ mod tests {
             spec("alive", "30", window),
             spec("brief", "2", window),
             spec("broken", "--ck-not-an-option", Duration::from_secs(5)),
+            ServiceSpec {
+                program: PathBuf::from("/bin/sh"),
+                args: vec!["-c".into(), "printf '%03000d\\n' 7; exit 1".into()],
+                ..spec("noisy", "", Duration::from_secs(5))
+            },
         ];
         desired::add(&paths, &ServiceId::new("brief").unwrap()).unwrap();
         let manager = Manager::new(paths.clone(), specs).unwrap();
@@ -1665,6 +1711,14 @@ mod tests {
             assert!(log.is_some_and(|log| log.contains("sleep")), "{broken}");
             let failed = status("broken");
             assert_eq!((failed.state, failed.pid), (ServiceState::Failed, None));
+
+            // Long output: only its last KiB reaches `last_error`.
+            manager.start("noisy").await.unwrap_err();
+            let noisy = status("noisy").last_error.unwrap();
+            let (_, kept) = noisy
+                .split_once("(cut: only its last 1024 bytes follow)\n")
+                .unwrap_or_else(|| panic!("{noisy}"));
+            assert!(kept.len() <= 1024 && kept.ends_with('7'), "{kept}");
 
             let brief = manager.start("brief").await.unwrap();
             assert_eq!(brief.state, ServiceState::Running);

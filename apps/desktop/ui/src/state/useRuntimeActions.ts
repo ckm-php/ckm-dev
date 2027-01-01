@@ -47,7 +47,7 @@ export interface RuntimeActions {
   openPhpMyAdmin: () => void;
   /** Opens Adminer on `target`; it starts what it needs, then waits for one Login click. */
   openAdminer: (target: AdminerTarget) => void;
-  /** Opens Mailpit's inbox in the browser. */
+  /** Starts Mailpit when stopped, then opens its inbox in the browser. */
   openMailInbox: () => void;
 }
 
@@ -179,8 +179,11 @@ export function useRuntimeActions(
 
   const openMailInbox = useCallback(() => {
     setError(null);
-    bridge.openMailInbox().catch((reason: unknown) => setError(mapError(reason)));
-  }, [bridge]);
+    runService(() => bridge.openMailInbox()).then(
+      () => toast.show({ kind: 'success', text: 'The mail inbox is open in your browser.' }),
+      (reason: unknown) => setError(mapError(reason)),
+    );
+  }, [bridge, runService, toast]);
 
   const clearError = useCallback(() => setError(null), []);
 

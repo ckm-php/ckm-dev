@@ -282,7 +282,7 @@ export function DashboardPage({
               </Button>
             )}
             {shortcuts.inbox && (
-              <Button icon={Inbox} onClick={actions.openMailInbox}>
+              <Button icon={Inbox} disabled={statusState.busy} onClick={actions.openMailInbox}>
                 Open mail inbox
               </Button>
             )}

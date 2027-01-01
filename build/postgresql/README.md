@@ -5,7 +5,7 @@
 - fetches and verifies six pins: the source tarball, patchelf, and the Ubuntu 24.04 packages `libedit2`, `libedit-dev`, `libbsd0` and `libmd0`. It also checks the commit the tarball was cut from;
 - configures in a cleared environment with `--prefix=/opt/ck-dev-build/postgresql --disable-rpath --with-ssl=openssl --with-zlib --with-readline --with-libedit-preferred --without-icu`, then checks that `pg_config.h` and `LIBS` show OpenSSL, zlib and libedit, and no ICU, LZ4, zstd, LLVM or GNU readline;
 - runs `make world-bin` and `make install-world-bin` into a staging folder, which covers the server, the client tools and contrib. It never creates the prefix;
-- drops the headers, PGXS, the static libraries and the pkg-config files, and renames each shared library to its soname with no links;
+- drops the headers, PGXS, the static libraries, the pkg-config files and ECPG (`ecpg`, `libecpg*`, `libpgtypes*`), and renames each shared library to its soname with no links;
 - bundles `libedit.so.2`, `libbsd.so.0` and `libmd.so.0` with the bytes the pinned packages hold;
 - strips its own ELF files, then sets `DT_RPATH` with the pinned patchelf: `$ORIGIN/../lib` on `bin/` and `$ORIGIN` on `lib/`. The bundled libraries carry none: the executable's `DT_RPATH` finds them;
 - adds the licences and a provenance `ck-runtime.json`, audits the tree (`audit.sh`) and packs it with `ck-release pack`.
@@ -30,7 +30,7 @@ The install keeps the prefix's layout: `bin/` beside `share/` and `lib/`, with n
 
 `audit.sh` is static apart from `ldd`, and checks:
 
-- the layout and the programs and files the app needs;
+- the layout and the programs and files the app needs, and no ECPG file;
 - no link or special file anywhere;
 - every ELF file is an x86-64 ELF64 in `bin/` or `lib/`, and every program uses the standard loader;
 - the exact `DT_RPATH`, with no `RUNPATH`;

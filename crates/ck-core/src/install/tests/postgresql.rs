@@ -5,7 +5,8 @@ use std::time::Duration;
 use super::*;
 use crate::config;
 use crate::launchers;
-use crate::postgresql_auth::{self, Change, Password, Psql};
+use crate::password::{Change, Password};
+use crate::postgresql_auth::{self, Psql};
 use crate::runtime;
 use crate::service::adapters;
 use crate::service::{Manager, ServiceId, ServiceState, StopMethod, StopSignal};
@@ -256,7 +257,7 @@ fn postgresql_candidate_runs_through_the_service_manager() {
     run(&|| {
         assert_eq!(first("SELECT 1"), "1");
         assert!(!asked(None));
-        postgresql_auth::apply(&standard, &server, &set(), wait)
+        postgresql_auth::apply(&standard, &server, major, &set(), wait)
             .unwrap_or_else(|error| panic!("{error}\n{}", log_tail(&standard)));
         assert!(asked(None));
         assert!(asked(Some("wrong-password")));
@@ -277,7 +278,7 @@ fn postgresql_candidate_runs_through_the_service_manager() {
         assert_eq!(first("SELECT 1"), "1");
         assert!(asked(None));
         assert!(!asked(Some(password)));
-        postgresql_auth::apply(&standard, &server, &Change::Clear, wait)
+        postgresql_auth::apply(&standard, &server, major, &Change::Clear, wait)
             .unwrap_or_else(|error| panic!("{error}\n{}", log_tail(&standard)));
         assert!(!asked(None));
         assert_eq!(

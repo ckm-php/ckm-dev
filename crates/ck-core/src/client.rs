@@ -43,7 +43,7 @@ const CALL_DEADLINE: Duration = Duration::from_secs(90);
 
 /// How long `shutdown` waits for its reply, which comes only after every
 /// service has stopped, one after the other.
-const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(120);
+pub(crate) const SHUTDOWN_DEADLINE: Duration = crate::service::adapters::SHUTDOWN_BUDGET;
 
 /// How long `shutdown` waits, after the reply, for the original supervisor
 /// to stop listening.

@@ -106,6 +106,12 @@ enum Command {
         #[command(subcommand)]
         command: PostgresqlCommand,
     },
+    /// MySQL's password for `root` on 127.0.0.1 (Unix). The private socket
+    /// never asks for it, and the password itself is never stored.
+    Mysql {
+        #[command(subcommand)]
+        command: MysqlCommand,
+    },
     /// Sync the sites' hosts lines into the system hosts file (Linux
     /// only, D26).
     #[cfg(target_os = "linux")]
@@ -350,6 +356,16 @@ enum PostgresqlCommand {
 }
 
 #[derive(Subcommand)]
+enum MysqlCommand {
+    /// Ask for a password on 127.0.0.1, or ask for none again. Applied
+    /// while MySQL runs, and kept only when the logins check out.
+    Password {
+        #[command(subcommand)]
+        command: PasswordCommand,
+    },
+}
+
+#[derive(Subcommand)]
 enum PasswordCommand {
     /// Set the password, read as one line from stdin: 8 to 128 printable
     /// ASCII characters, no spaces.
@@ -460,6 +476,12 @@ impl Command {
             Self::Postgresql {
                 command:
                     PostgresqlCommand::Password {
+                        command: PasswordCommand::Set(flag) | PasswordCommand::Clear(flag),
+                    },
+            }
+            | Self::Mysql {
+                command:
+                    MysqlCommand::Password {
                         command: PasswordCommand::Set(flag) | PasswordCommand::Clear(flag),
                     },
             } => flag.json,
@@ -636,6 +658,14 @@ async fn dispatch(command: Command, paths: Paths) -> Result<()> {
                 commands::postgresql_password(&paths, false, flag.json).await
             }
         },
+        Command::Mysql {
+            command: MysqlCommand::Password { command },
+        } => match command {
+            PasswordCommand::Set(flag) => commands::mysql_password(&paths, true, flag.json).await,
+            PasswordCommand::Clear(flag) => {
+                commands::mysql_password(&paths, false, flag.json).await
+            }
+        },
         #[cfg(target_os = "linux")]
         Command::Hosts { command } => match command {
             HostsCommand::Status(flag) => commands::hosts_status(paths, flag.json),
@@ -707,8 +737,8 @@ mod tests {
     use clap::Parser as _;
 
     use super::{
-        Cli, Command, ExtCommand, PasswordCommand, PhpCommand, PostgresqlCommand, SiteCommand,
-        Switch,
+        Cli, Command, ExtCommand, MysqlCommand, PasswordCommand, PhpCommand, PostgresqlCommand,
+        SiteCommand, Switch,
     };
     use crate::commands::{Confirm, confirmation};
 
@@ -950,7 +980,7 @@ mod tests {
 
     /// The password is read from stdin only: no argument takes it.
     #[test]
-    fn the_postgresql_password_never_comes_from_an_argument() {
+    fn a_database_password_never_comes_from_an_argument() {
         let cli = Cli::try_parse_from(["ck", "postgresql", "password", "set", "--json"])
             .expect("parse postgresql password set");
         assert!(cli.command.json());
@@ -962,25 +992,31 @@ mod tests {
                 }
             }
         ));
-        let cli = Cli::try_parse_from(["ck", "postgresql", "password", "clear"])
-            .expect("parse postgresql password clear");
-        assert!(!cli.command.json());
-        for args in [
-            &["ck", "postgresql", "password", "set", "pencil-pencil"][..],
-            &[
-                "ck",
-                "postgresql",
-                "password",
-                "set",
-                "--password",
-                "pencil-pencil",
-            ][..],
-            &["ck", "postgresql", "password"][..],
-        ] {
-            assert!(
-                Cli::try_parse_from(args.iter().copied()).is_err(),
-                "{args:?} must be refused"
-            );
+        let cli = Cli::try_parse_from(["ck", "mysql", "password", "set", "--json"])
+            .expect("parse mysql password set");
+        assert!(cli.command.json());
+        assert!(matches!(
+            cli.command,
+            Command::Mysql {
+                command: MysqlCommand::Password {
+                    command: PasswordCommand::Set(_)
+                }
+            }
+        ));
+        for name in ["postgresql", "mysql"] {
+            let cli = Cli::try_parse_from(["ck", name, "password", "clear"])
+                .expect("parse password clear");
+            assert!(!cli.command.json());
+            for args in [
+                &["ck", name, "password", "set", "pencil-pencil"][..],
+                &["ck", name, "password", "set", "--password", "pencil-pencil"][..],
+                &["ck", name, "password"][..],
+            ] {
+                assert!(
+                    Cli::try_parse_from(args.iter().copied()).is_err(),
+                    "{args:?} must be refused"
+                );
+            }
         }
     }
 

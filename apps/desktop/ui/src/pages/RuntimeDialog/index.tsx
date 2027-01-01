@@ -29,6 +29,7 @@ import { ServiceSettingsTab } from './ServiceSettingsTab';
 const TAB_LABELS: Record<RuntimeTab, string> = {
   service: 'Service',
   settings: 'Settings',
+  password: 'Password',
   fpm: 'FPM',
   extensions: 'Extensions',
   config: 'Config',
@@ -57,6 +58,8 @@ export interface RuntimePanelProps extends RuntimeViewProps {
   onTab: (tab: RuntimeTab) => void;
   /** The Settings tab of a slot whose form the page owns (PostgreSQL's password). */
   settings?: ReactNode;
+  /** The Password tab, owned by the page too (MySQL's). */
+  password?: ReactNode;
 }
 
 /**
@@ -74,6 +77,7 @@ export function RuntimePanel({
   busy,
   onUninstall,
   settings,
+  password,
 }: RuntimePanelProps) {
   const idPrefix = `runtime-${slot.slot}`;
   const current = tab !== null && tabs.includes(tab) ? tab : tabs[0];
@@ -103,6 +107,7 @@ export function RuntimePanel({
           <ServiceSettingsTab bridge={bridge} name={slot.name} run={run} busy={busy} />
         )}
         {current === 'settings' && settings}
+        {current === 'password' && password}
         {current === 'config' && <ConfigTab bridge={bridge} name={slot.name} line={line} />}
         {current === 'service' && (
           <ServiceTab bridge={bridge} slot={slot} status={status} run={run} busy={busy} />

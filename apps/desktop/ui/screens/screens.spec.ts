@@ -357,6 +357,17 @@ const STATES: State[] = [
     },
   },
   {
+    name: 'database-mysql-password',
+    main: true,
+    scrolled: true,
+    setup: async (page) => {
+      await startEngine(page, ALL_INSTALLED);
+      await dismissToasts(page);
+      await page.goto(`/${ALL_INSTALLED}#/database/mysql?tab=password`);
+      await expect(page.getByRole('form', { name: 'MySQL password' })).toBeVisible();
+    },
+  },
+  {
     name: 'mail',
     main: true,
     scrolled: true,
@@ -364,7 +375,7 @@ const STATES: State[] = [
       await page.goto(`/${ALL_INSTALLED}#/mail`);
       const mailpit = page.getByRole('region', { name: 'Mailpit', exact: true });
       await mailpit.getByRole('button', { name: 'Start', exact: true }).click();
-      await expect(mailpit.getByRole('button', { name: 'Open inbox' })).toBeEnabled();
+      await expect(page.getByRole('status').filter({ hasText: 'Mailpit started.' })).toBeVisible();
       await dismissToasts(page);
     },
   },

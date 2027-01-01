@@ -7,22 +7,24 @@
 //! only when their check passes; otherwise the previous ones come back and
 //! the error says why.
 //!
-//! PostgreSQL's password applies by a reload instead
-//! (`postgresql_auth::apply_running`), also under the gate, and is never
-//! stored or logged: the window gets it once from Generate, or sends the
-//! one the user typed.
+//! PostgreSQL's and MySQL's passwords apply without a restart instead
+//! (`postgresql_auth::apply_running`, `mysql_auth::apply_running`), also
+//! under the gate, and are never stored or logged: the window gets one
+//! once from Generate, or sends the one the user typed.
 //!
 //! PHP-FPM is Linux only so far (D26), so on another OS the PHP commands
-//! and the PHP configs answer "not supported on this OS yet"; PostgreSQL's
-//! password answers the same on Windows, which has no PostgreSQL.
+//! and the PHP configs answer "not supported on this OS yet"; both
+//! passwords answer the same on Windows, which has no private database
+//! socket.
 
 use ck_core::config_view::{self, ConfigId, ConfigText};
+use ck_core::password::{Change, Password, PasswordStatus};
 use ck_core::php_settings::PhpCheckTarget;
-use ck_core::postgresql_auth::{self, Change, Password, PasswordStatus};
 use ck_core::service::RestartReport;
 use ck_core::service::restart::{self, SettingsChange};
 use ck_core::service_settings::{self, Service, ServiceSettings, ServiceSettingsInfo};
 use ck_core::{Error, ErrorBody, Paths};
+use ck_core::{mysql_auth, postgresql_auth};
 
 use crate::{Engine, body, current_paths, live, run_blocking, run_engine};
 
@@ -169,6 +171,47 @@ async fn change_postgresql_password(
     run_engine(move || async move {
         postgresql_auth::apply_running(&mut live(&paths), &paths, &change).await?;
         postgresql_auth::status(&paths)
+    })
+    .await
+}
+
+/// Whether 127.0.0.1 asks for MySQL root's password, and why it cannot be
+/// changed here when it cannot.
+#[tauri::command]
+pub async fn mysql_password_status() -> Result<PasswordStatus, ErrorBody> {
+    let paths = current_paths()?;
+    run_blocking(move || mysql_auth::status(&paths)).await
+}
+
+/// Sets MySQL root's password on 127.0.0.1 while MySQL runs; the previous
+/// login comes back when the check fails. Generate is
+/// [`postgresql_password_generate`]: the rule is the same.
+#[tauri::command]
+pub async fn mysql_password_set(
+    engine: tauri::State<'_, Engine>,
+    password: String,
+) -> Result<PasswordStatus, ErrorBody> {
+    let password = Password::new(password).map_err(|invalid| body(&Error::from(invalid)))?;
+    change_mysql_password(engine, Change::Set(password)).await
+}
+
+/// Asks for no password on 127.0.0.1 again, and removes it.
+#[tauri::command]
+pub async fn mysql_password_clear(
+    engine: tauri::State<'_, Engine>,
+) -> Result<PasswordStatus, ErrorBody> {
+    change_mysql_password(engine, Change::Clear).await
+}
+
+async fn change_mysql_password(
+    engine: tauri::State<'_, Engine>,
+    change: Change,
+) -> Result<PasswordStatus, ErrorBody> {
+    let _gate = engine.gate.lock().await;
+    let paths = current_paths()?;
+    run_engine(move || async move {
+        mysql_auth::apply_running(&mut live(&paths), &paths, &change).await?;
+        mysql_auth::status(&paths)
     })
     .await
 }

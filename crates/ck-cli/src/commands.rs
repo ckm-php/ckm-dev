@@ -13,8 +13,10 @@ use ck_core::ipc::protocol::ServiceStatus;
 use ck_core::paths::BuildKind;
 use ck_core::{ErrorCode, Paths, Result, client, supervisor};
 
+use ck_core::mysql_auth;
+use ck_core::password::{Change, Password};
 use ck_core::php_settings::{self, PhpCheckTarget, PhpSettings};
-use ck_core::postgresql_auth::{self, Change, Password};
+use ck_core::postgresql_auth;
 use ck_core::service::RestartReport;
 use ck_core::service::restart::{SettingsChange, apply_settings};
 
@@ -211,6 +213,28 @@ pub async fn postgresql_password(paths: &Paths, set: bool, json: bool) -> Result
         "PostgreSQL: 127.0.0.1 asks for the password; the private socket does not"
     } else {
         "PostgreSQL: no password on 127.0.0.1"
+    })
+}
+
+/// `ck mysql password set|clear [--json]`: `set` reads the password as one
+/// line from stdin, so it never reaches an argument;
+/// `mysql_auth::apply_running` applies it while MySQL runs and puts the
+/// previous login back when the check fails.
+pub async fn mysql_password(paths: &Paths, set: bool, json: bool) -> Result<()> {
+    let change = if set {
+        Change::Set(read_password()?)
+    } else {
+        Change::Clear
+    };
+    mysql_auth::apply_running(&mut live(paths), paths, &change).await?;
+    let status = mysql_auth::status(paths)?;
+    if json {
+        return output::print_ok(status);
+    }
+    output::print_line(if status.password {
+        "MySQL: root on 127.0.0.1 asks for the password; the private socket does not"
+    } else {
+        "MySQL: no password for root on 127.0.0.1"
     })
 }
 

@@ -139,6 +139,11 @@ struct Marker {
 /// The marker's schema version.
 const MARKER_VERSION: u32 = 1;
 
+/// The one PostgreSQL major CK Dev runs (D53): a later major needs a new
+/// data folder and a dump and restore, so neither a fresh install nor an
+/// update moves past it while the catalog lists a newer one.
+pub(crate) const POSTGRESQL_MAJOR: &str = "18";
+
 impl<'a> RuntimeService<'a> {
     /// Creates the data folders and binds the install path to one profile,
     /// trust set, transport and catalog URL.
@@ -185,7 +190,8 @@ impl<'a> RuntimeService<'a> {
 
     /// Installs the newest version of a single slot (`SINGLE_SLOTS`) or a
     /// tool (`TOOLS`) the signed catalog offers this computer, and returns
-    /// it with the outcome. PHP, Node and every other runtime need an
+    /// it with the outcome; for PostgreSQL the newest of
+    /// [`POSTGRESQL_MAJOR`]. PHP, Node and every other runtime need an
     /// explicit version: a PHP line or a Node major is the user's choice.
     pub fn install_newest<F>(
         &self,
@@ -205,7 +211,12 @@ impl<'a> RuntimeService<'a> {
             )));
         }
         let catalog = self.refresh(&clock)?;
-        let version = catalog::listing::newest(&catalog, &name).ok_or_else(|| {
+        let newest = if name.as_str() == "postgresql" {
+            catalog::listing::newest_in_line(&catalog, &name, POSTGRESQL_MAJOR)
+        } else {
+            catalog::listing::newest(&catalog, &name)
+        };
+        let version = newest.ok_or_else(|| {
             Error::Internal(format!("the catalog offers no {name} for this computer"))
         })?;
         let outcome = refreshed(
@@ -407,6 +418,16 @@ impl<'a> RuntimeService<'a> {
             return Ok((current, Vec::new()));
         }
         self.install_version(&name, &newest, Some(catalog), clock)?;
+        if name.as_str() == "node" {
+            // Best effort, before the old folder goes: the update is done
+            // either way, and `corepack enable` writes the links again.
+            let _ = launchers::repoint_node_links(
+                self.paths,
+                line,
+                &self.paths.runtime_dir(&name, &current),
+                &self.paths.runtime_dir(&name, &newest),
+            );
+        }
         let kept = version_number(&name, &newest)?;
         let removed = refreshed(self.paths, remove_older(self.paths, &name, &kept))?;
         Ok((newest, removed))
@@ -1146,11 +1167,13 @@ fn has_slots(name: &RuntimeName) -> bool {
 /// 8.4, Node 22 and PostgreSQL 18 only within their major; a newer Valkey
 /// may write a snapshot the older one cannot read, which would break a
 /// rollback), any newer version for Nginx, Mailpit, phpMyAdmin, Adminer and
-/// the other tools.
+/// the other tools. PostgreSQL also never leaves [`POSTGRESQL_MAJOR`].
 pub(crate) fn update_allowed(name: &str, current: &PatchVersion, candidate: &PatchVersion) -> bool {
     let any_line = !version::major_lined(name)
         && (matches!(name, "nginx" | "mailpit" | "phpmyadmin" | "adminer") || is_tool(name));
+    let held = name != "postgresql" || version::line_of(name, candidate) == POSTGRESQL_MAJOR;
     candidate > current
+        && held
         && (any_line || version::line_of(name, candidate) == version::line_of(name, current))
 }
 

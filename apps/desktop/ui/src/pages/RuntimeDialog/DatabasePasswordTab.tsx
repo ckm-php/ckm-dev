@@ -1,21 +1,28 @@
 import { useState } from 'react';
-import type { Bridge, PostgresqlPasswordStatus } from '../../bridge';
+import type { Bridge, PasswordStatus } from '../../bridge';
 import { Banner, Button, ErrorBanner, useConfirm, useToast } from '../../components';
 import { Copy } from '../../components/icons';
+import {
+  PASSWORD_COPY,
+  changePassword,
+  passwordCalls,
+  type PasswordDatabase,
+} from '../../state/databasePassword';
 import { mapError, type MappedError } from '../../state/errorMap';
 import type { StatusState } from '../../state/useStatus';
 
 /** The core's rule: 8 to 128 printable ASCII characters, no space. */
 const PASSWORD = /^[!-~]{8,128}$/;
 
-interface PostgresqlPasswordTabProps {
+interface DatabasePasswordTabProps {
   bridge: Bridge;
+  database: PasswordDatabase;
   /** Null until the page's read answers. */
-  status: PostgresqlPasswordStatus | null;
+  status: PasswordStatus | null;
   /** Why that read failed. */
   readError: MappedError | null;
   /** Called with the new choice after a change. */
-  onChange: (status: PostgresqlPasswordStatus) => void;
+  onChange: (status: PasswordStatus) => void;
   /** A change goes to the running server. */
   running: boolean;
   run: StatusState['run'];
@@ -23,18 +30,21 @@ interface PostgresqlPasswordTabProps {
 }
 
 /**
- * PostgreSQL's password for 127.0.0.1: set, or removed again. CK Dev does not keep it, so a
+ * A database's password for 127.0.0.1: set, or removed again. CK Dev does not keep it, so a
  * generated one stays on screen, with Copy, until the tab is left.
  */
-export function PostgresqlPasswordTab({
+export function DatabasePasswordTab({
   bridge,
+  database,
   status,
   readError,
   onChange,
   running,
   run,
   busy,
-}: PostgresqlPasswordTabProps) {
+}: DatabasePasswordTabProps) {
+  const text = PASSWORD_COPY[database];
+  const calls = passwordCalls(bridge, database);
   const toast = useToast();
   const confirm = useConfirm();
   const [draft, setDraft] = useState('');
@@ -70,12 +80,16 @@ export function PostgresqlPasswordTab({
     }
   };
 
-  const change = (action: () => Promise<PostgresqlPasswordStatus>, done: () => void) => {
+  const change = (action: () => Promise<PasswordStatus>, done: () => void) => {
     setError(null);
-    run(async () => {
-      onChange(await action());
-      done();
-    }).catch((reason: unknown) => setError(mapError(reason)));
+    void changePassword({
+      run,
+      action,
+      read: calls.status,
+      onChange,
+      onDone: done,
+      onError: (reason) => setError(mapError(reason)),
+    });
   };
 
   const generate = () => {
@@ -92,14 +106,13 @@ export function PostgresqlPasswordTab({
 
   const set = async () => {
     const ok = await confirm({
-      title: 'Set PostgreSQL’s password?',
-      message:
-        'Roles without a password stop working over TCP (127.0.0.1). CK Dev and the terminal commands still connect through the private socket.',
+      title: `Set ${text.name}’s password?`,
+      message: text.setMessage,
       confirmLabel: 'Set password',
     });
     if (!ok) return;
     change(
-      () => bridge.postgresqlPasswordSet(draft),
+      () => calls.set(draft),
       () => {
         setKept(generated ? draft : null);
         setDraft('');
@@ -111,14 +124,14 @@ export function PostgresqlPasswordTab({
 
   const remove = async () => {
     const ok = await confirm({
-      title: 'Remove PostgreSQL’s password?',
-      message: 'Any program on this computer can then sign in on 127.0.0.1 without one.',
+      title: `Remove ${text.name}’s password?`,
+      message: text.removeMessage,
       confirmLabel: 'Remove password',
       destructive: true,
     });
     if (!ok) return;
     change(
-      () => bridge.postgresqlPasswordClear(),
+      () => calls.clear(),
       () => {
         setKept(null);
         toast.show({ kind: 'success', text: 'The password is removed.' });
@@ -147,18 +160,21 @@ export function PostgresqlPasswordTab({
         </Banner>
       )}
       <form
-        aria-label="PostgreSQL password"
+        aria-label={`${text.name} password`}
         onSubmit={(event) => {
           event.preventDefault();
           if (valid && running && !busy) void set();
         }}
       >
         <p className="topic-note">
-          {status.password
-            ? 'Connections on 127.0.0.1 ask for your password.'
-            : 'Connections on 127.0.0.1 ask for no password.'}{' '}
-          CK Dev does not store it: set a new one if you forget it.
+          {status.password ? text.asks : text.asksNothing} CK Dev does not store it: set a new one
+          if you forget it.
         </p>
+        {text.notes.map((note) => (
+          <p key={note} className="topic-note">
+            {note}
+          </p>
+        ))}
         <div className="form-grid">
           <label className="field field-wide">
             New password
@@ -198,7 +214,7 @@ export function PostgresqlPasswordTab({
             </Button>
           )}
         </div>
-        {!running && <p className="form-note">Start PostgreSQL to change its password.</p>}
+        {!running && <p className="form-note">Start {text.name} to change its password.</p>}
       </form>
     </>
   );

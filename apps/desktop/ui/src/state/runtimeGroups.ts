@@ -78,7 +78,7 @@ const REDIS_CLIENT = 'phpredis';
 /**
  * The `.env` lines that point an app at a slot's service; empty when the slot has none.
  * `password`: PostgreSQL asks for one, which CK Dev does not keep, so the line holds a
- * placeholder.
+ * placeholder. MySQL's line stays empty either way; the page says to fill it in.
  */
 export function connectionLines(name: string, password = false): readonly string[] {
   switch (name) {
@@ -86,7 +86,7 @@ export function connectionLines(name: string, password = false): readonly string
       return ['REDIS_HOST=127.0.0.1', 'REDIS_PORT=16379', `REDIS_CLIENT=${REDIS_CLIENT}`];
     case 'mailpit':
       return ['MAIL_MAILER=smtp', 'MAIL_HOST=127.0.0.1', 'MAIL_PORT=11025'];
-    // D15 fixes the port; root has no password (D36: the stop helper relies on it).
+    // D15 fixes the port.
     case 'mysql':
       return [
         'DB_CONNECTION=mysql',

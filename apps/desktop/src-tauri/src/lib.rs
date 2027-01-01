@@ -315,12 +315,12 @@ async fn service_restart(
 }
 
 /// Starts the engine when needed, then each of `listed` it registers, or
-/// what the sites need when `listed` is `None`, in the registry's order.
-/// A service already running is left alone. A failed start is recorded and
-/// the rest still start; the failures come back as one `start_failed`,
-/// except a site's start-up command's: the user's own program, whose
-/// failure shows on its site, never as the engine's (the launch's boot,
-/// Start all).
+/// what the sites need when `listed` is `None`: the engine's services one
+/// by one in the registry's order, then the sites' start-up commands
+/// together ([`start_site_commands`]). A service already running is left
+/// alone. A failed start is recorded and the rest still start; the
+/// failures that leave the engine short ([`restart::engine_short_of`])
+/// come back as one `start_failed`.
 async fn start_services(paths: &Paths, listed: Option<Vec<ServiceId>>) -> Result<(), Error> {
     let mut connection = client::ensure(paths).await?;
     let services = connection.status().await?.services;
@@ -336,30 +336,85 @@ async fn start_services(paths: &Paths, listed: Option<Vec<ServiceId>>) -> Result
             fleet::installed_tools(paths)?,
         ),
     };
+    let (commands, engine): (Vec<ServiceId>, Vec<ServiceId>) = wanted
+        .into_iter()
+        .filter(|id| {
+            !services
+                .iter()
+                .any(|status| status.id == *id && status.state == ServiceState::Running)
+        })
+        .partition(startup::is_service);
     let mut failed = Vec::new();
-    for id in wanted {
-        let running = services
-            .iter()
-            .any(|status| status.id == id && status.state == ServiceState::Running);
-        if running {
-            continue;
-        }
+    let mut connected = true;
+    for id in engine {
         match connection.start(id.as_str()).await {
             Ok(_) => {}
             // The engine answered: the next start can still go ahead.
-            Err(Error::Remote { .. }) if startup::is_service(&id) => {}
-            Err(error @ Error::Remote { .. }) => failed.push((id, error)),
+            Err(error @ Error::Remote { .. }) => {
+                if restart::engine_short_of(id.as_str(), Err(&error)) {
+                    failed.push((id, error));
+                }
+            }
             // The connection is gone; the rest would fail the same way.
             Err(error) => {
                 failed.push((id, error));
+                connected = false;
                 break;
             }
         }
+    }
+    drop(connection);
+    if connected {
+        failed.extend(start_site_commands(paths, commands).await);
     }
     failures(failed, |service, reason| Error::StartFailed {
         service,
         reason,
     })
+}
+
+/// How many start-up commands [`start_site_commands`] starts at once, each
+/// on its own connection, well within the engine's connection limit.
+const COMMANDS_AT_ONCE: usize = 8;
+
+/// Starts the sites' start-up commands together, so a Start all waits about
+/// as long as the slowest one (up to its port's readiness limit), not the
+/// sum of them. Returns the failures that leave the engine short: the
+/// engine went away, or did not answer.
+async fn start_site_commands(paths: &Paths, commands: Vec<ServiceId>) -> Vec<(ServiceId, Error)> {
+    let mut failed = Vec::new();
+    for batch in commands.chunks(COMMANDS_AT_ONCE) {
+        let starts: Vec<_> = batch
+            .iter()
+            .map(|id| {
+                let (paths, service) = (paths.clone(), id.clone());
+                let start = tauri::async_runtime::spawn(async move {
+                    client::connect(&paths)
+                        .await?
+                        .start(service.as_str())
+                        .await
+                        .map(drop)
+                });
+                (id.clone(), start)
+            })
+            .collect();
+        for (id, start) in starts {
+            let started = start.await.unwrap_or_else(|error| {
+                Err(Error::Internal(format!(
+                    "the start did not finish: {error}"
+                )))
+            });
+            // An error the engine did not answer with (the connection
+            // failed or timed out) is the engine's, as in the loop above.
+            if let Err(error) = started
+                && (!matches!(error, Error::Remote { .. })
+                    || restart::engine_short_of(id.as_str(), Err(&error)))
+            {
+                failed.push((id, error));
+            }
+        }
+    }
+    failed
 }
 
 /// Stops each running or starting service: Nginx first, then the others in
@@ -1186,10 +1241,20 @@ fn mail_inbox_url() -> String {
     format!("http://127.0.0.1:{}/", ck_core::ports::MAIL_UI)
 }
 
-/// Opens Mailpit's inbox in the default browser. The window sends nothing,
-/// so only [`mail_inbox_url`] can be opened.
+/// Open inbox: starts the engine when needed and Mailpit when stopped, then
+/// opens [`mail_inbox_url`] in the default browser, only once it runs. The
+/// window sends nothing, so no other address can be opened.
 #[tauri::command]
-fn open_mail_inbox(app: tauri::AppHandle) -> Result<(), ErrorBody> {
+async fn open_mail_inbox(
+    app: tauri::AppHandle,
+    engine: tauri::State<'_, Engine>,
+) -> Result<(), ErrorBody> {
+    let _gate = engine.gate.lock().await;
+    let paths = current_paths()?;
+    let mailpit = ServiceId::new("mailpit").map_err(|e| body(&e))?;
+    start_listed(&paths, vec![mailpit], "The inbox")
+        .await
+        .map_err(|e| body(&e))?;
     let url = mail_inbox_url();
     app.opener()
         .open_url(&url, None::<&str>)
@@ -2322,6 +2387,9 @@ pub fn run() -> tauri::Result<()> {
             runtime_settings::postgresql_password_set,
             runtime_settings::postgresql_password_clear,
             runtime_settings::postgresql_password_generate,
+            runtime_settings::mysql_password_status,
+            runtime_settings::mysql_password_set,
+            runtime_settings::mysql_password_clear,
             runtime_settings::config_view,
             settings::settings_get,
             settings::settings_set,

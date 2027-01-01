@@ -7,6 +7,7 @@ Mailpit catches the mail local sites send: an SMTP server on `127.0.0.1:11025` a
 The CI contract test (`install::tests::mailpit::mailpit_candidate_runs_through_the_service_manager`, `#[ignore]`d unless `CK_MAILPIT_ARCHIVE` names the candidate) installs the packed archive in an isolated profile through the supervisor's registry and service manager. On two free loopback ports it then checks:
 
 - both ports come up;
+- the inbox answers 403 to a foreign Host and 200 to `localhost` (`--allowed-hosts`; a later pin must keep the flag);
 - the exact command PHP's `sendmail_path` runs (`mailpit sendmail -S`) delivers a message that the HTTP API lists;
 - the SIGTERM stop ends the server;
 - the message is still there after a restart.

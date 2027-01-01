@@ -18,6 +18,7 @@ use std::time::Duration;
 use ck_core::app_update::AppUpdate;
 use ck_core::branding::DISPLAY_NAME;
 use ck_core::service::ServiceState;
+use ck_core::site::startup;
 use tauri::Manager;
 use tauri::async_runtime::Mutex;
 use tauri::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
@@ -56,8 +57,12 @@ struct TrayMenu {
 /// What the menu shows.
 #[derive(Clone, PartialEq, Eq)]
 struct Snapshot {
-    /// Running services, or `None` when the engine is not running.
+    /// Running engine services, sites' start-up commands left out, or
+    /// `None` when the engine is not running.
     running: Option<usize>,
+    /// Whether anything runs, start-up commands included: Stop all stops
+    /// those too.
+    any_running: bool,
     /// Each site's slug and domain, in the store's order.
     sites: Vec<(String, String)>,
 }
@@ -259,15 +264,20 @@ async fn refresh(app: &tauri::AppHandle) {
 }
 
 async fn snapshot(app: &tauri::AppHandle) -> Snapshot {
-    let running = match crate::read_status(&app.state::<Engine>()).await {
-        Ok(status) if status.supervisor.is_some() => Some(
-            status
+    let (running, any_running) = match crate::read_status(&app.state::<Engine>()).await {
+        Ok(status) if status.supervisor.is_some() => {
+            let up: Vec<_> = status
                 .services
                 .iter()
                 .filter(|service| service.state == ServiceState::Running)
-                .count(),
-        ),
-        _ => None,
+                .collect();
+            let engine = up
+                .iter()
+                .filter(|service| !startup::is_service(&service.id))
+                .count();
+            (Some(engine), !up.is_empty())
+        }
+        _ => (None, false),
     };
     let sites = crate::current_paths()
         .ok()
@@ -279,7 +289,11 @@ async fn snapshot(app: &tauri::AppHandle) -> Snapshot {
             (site.slug, domain)
         })
         .collect();
-    Snapshot { running, sites }
+    Snapshot {
+        running,
+        any_running,
+        sites,
+    }
 }
 
 /// Changes only the parts that differ from `before` (everything when the
@@ -290,8 +304,9 @@ fn apply(app: &tauri::AppHandle, before: Option<&Snapshot>, after: &Snapshot) ->
     };
     if before.map(|shown| shown.running) != Some(after.running) {
         menu.status.set_text(status_line(after.running))?;
-        menu.stop_all
-            .set_enabled(after.running.is_some_and(|running| running > 0))?;
+    }
+    if before.map(|shown| shown.any_running) != Some(after.any_running) {
+        menu.stop_all.set_enabled(after.any_running)?;
     }
     if before.map(|shown| &shown.sites) != Some(&after.sites) {
         while menu.sites.remove_at(0)?.is_some() {}

@@ -73,6 +73,8 @@ describe('routeFromHash', () => {
       database: 'valkey',
       databaseTab: null,
     });
+    expect(routeFromHash('#/database/mysql?tab=password').databaseTab).toBe('password');
+    expect(routeFromHash('#/database/postgresql?tab=password').databaseTab).toBeNull();
     expect(routeFromHash('#/database/sqlite').database).toBeNull();
     expect(routeFromHash('#/mail').page).toBe('mail');
     expect(routeFromHash('#/about').page).toBe('about');

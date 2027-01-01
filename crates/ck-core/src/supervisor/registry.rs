@@ -223,6 +223,7 @@ fn real(paths: &Paths) -> Result<Vec<ServiceSpec>> {
     // A fresh MySQL datadir is initialized once, before any service starts;
     // a failure refuses the supervisor start. The binary that builds it is
     // the one about to run, so the schema and the server always match.
+    crate::mysql_auth::sweep_check_files(paths);
     config::ensure_mysql_initialized(paths, mysql)?;
     // PostgreSQL's data folder the same way, on Unix only (not built for
     // Windows).

@@ -8,8 +8,9 @@ use tokio::time::timeout;
 
 use super::*;
 use crate::config;
+use crate::password::{Change, Password};
 use crate::ports;
-use crate::postgresql_auth::{self, Change, Password, Psql};
+use crate::postgresql_auth::{self, Psql};
 use crate::service::adapters;
 use crate::service::spec::ServiceSpec;
 use crate::service::{Manager, ServiceId, ServiceState};
@@ -271,7 +272,7 @@ fn adminer_candidate_logs_in_to_postgresql_and_valkey() {
         let password = "pencil-Pencil-42";
         let server = Psql::on(&standard, &dir("postgresql"), pg).unwrap();
         let set = Change::Set(Password::new(password.to_owned()).unwrap());
-        postgresql_auth::apply(&standard, &server, &set, Duration::from_secs(10))
+        postgresql_auth::apply(&standard, &server, &major, &set, Duration::from_secs(10))
             .unwrap_or_else(|error| panic!("{error}\n{}", tail(&standard, "postgresql")));
         write_nginx();
         manager.stop("nginx").await.unwrap();

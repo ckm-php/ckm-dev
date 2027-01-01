@@ -123,12 +123,12 @@ install_deb() {
         fail "$package is not installed after apt-get install"
 }
 
-# The removal must finish on its own: prerm waits at most 60 s for the
-# supervisors, and it never fails the removal.
+# The removal must finish on its own: prerm waits at most 180 s for the
+# supervisors (ck_core's shutdown budget), and it never fails the removal.
 remove_deb() {
     local verb=$1
     say "apt-get $verb $package"
-    timeout 180 apt-get -q -y -o Dpkg::Use-Pty=0 "$verb" "$package" ||
+    timeout 300 apt-get -q -y -o Dpkg::Use-Pty=0 "$verb" "$package" ||
         fail "apt-get $verb $package failed or hung (exit $?)"
 }
 

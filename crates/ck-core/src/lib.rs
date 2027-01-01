@@ -19,6 +19,8 @@ pub mod ipc;
 pub mod launchers;
 pub mod layout;
 pub mod logs;
+pub mod mysql_auth;
+pub mod password;
 pub mod paths;
 mod php_manifest;
 pub mod php_settings;

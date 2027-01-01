@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Audits the PostgreSQL runtime tree before it is packed:
 # - the layout: bin/, lib/, share/, licenses/ and ck-runtime.json, with the
-#   programs and files the app runs, and no link or special file anywhere;
+#   programs and files the app runs, no ECPG, and no link or special file
+#   anywhere;
 # - every ELF file is x86-64, sits in bin/ or lib/, carries exactly its
 #   relative DT_RPATH (the bundled Ubuntu libraries none) and no RUNPATH,
 #   and links only the allowed host libraries or a file in lib/;
@@ -39,6 +40,8 @@ odd=$(find "$root" ! -type f ! -type d -print)
 [[ -z $odd ]] || fail "links or special files: $odd"
 odd=$(find "$root/bin" "$root/lib" -mindepth 1 ! -type f -print)
 [[ -z $odd ]] || fail "folders inside bin/ or lib/: $odd"
+odd=$(find "$root" \( -name 'ecpg*' -o -name 'libecpg*' -o -name 'libpgtypes*' \) -print)
+[[ -z $odd ]] || fail "ECPG files: $odd"
 for name in $PROGRAMS; do
   [[ -f $root/bin/$name ]] || fail "bin/$name is missing"
 done

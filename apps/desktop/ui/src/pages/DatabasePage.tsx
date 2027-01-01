@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import type { AdminerTarget, PostgresqlPasswordStatus } from '../bridge';
+import type { AdminerTarget, PasswordStatus } from '../bridge';
 import { Button, Card, CopyLines, EmptyState, ListRow, PageHeader } from '../components';
 import {
   ChevronLeft,
@@ -19,11 +19,12 @@ import {
   type DatabaseSlot,
   type DatabaseTab,
 } from '../nav';
+import { passwordCalls } from '../state/databasePassword';
 import { mapError, type MappedError } from '../state/errorMap';
 import { connectionLines, runtimeSlots, type RuntimeSlot } from '../state/runtimeGroups';
 import { versionText } from '../state/versionText';
 import { RuntimePanel, ServiceControls, ServiceFacts, SlotStateDot } from './RuntimeDialog';
-import { PostgresqlPasswordTab } from './RuntimeDialog/PostgresqlPasswordTab';
+import { DatabasePasswordTab } from './RuntimeDialog/DatabasePasswordTab';
 import { SlotActions } from './runtime/SlotActions';
 import type { RuntimePageProps } from './runtime/props';
 import '../styles/runtimes.css';
@@ -253,21 +254,23 @@ function DatabaseView({
   tool,
   tab,
 }: DatabaseViewProps) {
-  const [password, setPassword] = useState<PostgresqlPasswordStatus | null>(null);
+  const [password, setPassword] = useState<PasswordStatus | null>(null);
   const [passwordError, setPasswordError] = useState<MappedError | null>(null);
   const installed = slot.current !== null;
 
   useEffect(() => {
-    if (database !== 'postgresql' || !installed) return;
+    if (database === 'valkey' || !installed) return;
     let live = true;
-    bridge.postgresqlPasswordStatus().then(
-      (found) => {
-        if (live) setPassword(found);
-      },
-      (reason: unknown) => {
-        if (live) setPasswordError(mapError(reason));
-      },
-    );
+    passwordCalls(bridge, database)
+      .status()
+      .then(
+        (found) => {
+          if (live) setPassword(found);
+        },
+        (reason: unknown) => {
+          if (live) setPasswordError(mapError(reason));
+        },
+      );
     return () => {
       live = false;
     };
@@ -295,8 +298,20 @@ function DatabaseView({
     adminerTarget === undefined
       ? { label: 'Open phpMyAdmin', run: actions.openPhpMyAdmin }
       : { label: 'Open Adminer', run: () => actions.openAdminer(adminerTarget) };
-  // PostgreSQL's sentence and lines wait for the read; MySQL and Redis never ask for one.
-  const asksPassword = database === 'postgresql' ? password?.password : false;
+  // Undefined until the read answers; Redis never asks for a password.
+  const asksPassword = database === 'valkey' ? false : password?.password;
+  const passwordTab = database !== 'valkey' && (
+    <DatabasePasswordTab
+      bridge={bridge}
+      database={database}
+      status={password}
+      readError={passwordError}
+      onChange={setPassword}
+      running={running}
+      run={statusState.run}
+      busy={busy}
+    />
+  );
 
   return (
     <Card
@@ -353,13 +368,17 @@ function DatabaseView({
             Create a database first with createdb, for example createdb laravel.
           </p>
         )}
-        {asksPassword !== undefined && (
+        {/* MySQL's lines read the same either way, so only PostgreSQL's wait for the read. */}
+        {(database === 'mysql' || asksPassword !== undefined) && (
           <CopyLines
             lines={connectionLines(database, asksPassword)}
             caption="For your app’s .env"
             label={`${slot.title} connection lines, read-only`}
             copied="Copied the connection lines."
           />
+        )}
+        {database === 'mysql' && asksPassword && (
+          <p className="topic-note">After DB_PASSWORD=, add your MySQL password.</p>
         )}
         <RuntimePanel
           bridge={bridge}
@@ -371,19 +390,8 @@ function DatabaseView({
           run={statusState.run}
           busy={busy}
           onUninstall={(row) => void actions.uninstall(slot, row)}
-          settings={
-            database === 'postgresql' && (
-              <PostgresqlPasswordTab
-                bridge={bridge}
-                status={password}
-                readError={passwordError}
-                onChange={setPassword}
-                running={running}
-                run={statusState.run}
-                busy={busy}
-              />
-            )
-          }
+          settings={database === 'postgresql' && passwordTab}
+          password={database === 'mysql' && passwordTab}
         />
       </div>
     </Card>

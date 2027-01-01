@@ -516,8 +516,8 @@ export interface MysqlSettings {
 /** A service with a basics form. */
 export type ServiceSettingsName = 'nginx' | 'mysql';
 
-/** Whether 127.0.0.1 asks for PostgreSQL's password. */
-export interface PostgresqlPasswordStatus {
+/** Whether 127.0.0.1 asks for a database's password. */
+export interface PasswordStatus {
   password: boolean;
   /** Why a password cannot be set or removed on this computer; null when it can. */
   unavailable: string | null;
@@ -686,7 +686,10 @@ export interface Bridge {
   terminalCommandsSet(enabled: boolean): Promise<TerminalCommandsStatus>;
   /** The ports the services need (HTTP, HTTPS, MySQL, PostgreSQL, Valkey, Mailpit) and who holds each. */
   checkPorts(): Promise<PortInfo[]>;
-  /** Opens Mailpit's inbox (its fixed loopback address) in the default browser. */
+  /**
+   * Starts the engine and Mailpit when stopped, then opens Mailpit's inbox (its fixed loopback
+   * address) in the default browser.
+   */
   openMailInbox(): Promise<void>;
   /**
    * Starts the engine and whichever of MySQL, the newest PHP line and Nginx is stopped, then opens
@@ -700,16 +703,24 @@ export interface Bridge {
    * Refused, naming what is missing. The window sends no address.
    */
   openAdminer(target: AdminerTarget): Promise<void>;
-  postgresqlPasswordStatus(): Promise<PostgresqlPasswordStatus>;
+  postgresqlPasswordStatus(): Promise<PasswordStatus>;
   /**
    * Sets the password 127.0.0.1 asks for (8 to 128 printable ASCII characters, no spaces), while
    * PostgreSQL runs. It is never stored, and a failed check brings the previous login back.
    */
-  postgresqlPasswordSet(password: string): Promise<PostgresqlPasswordStatus>;
+  postgresqlPasswordSet(password: string): Promise<PasswordStatus>;
   /** Makes 127.0.0.1 ask for no password again. */
-  postgresqlPasswordClear(): Promise<PostgresqlPasswordStatus>;
-  /** A new random password for the form to show once; nothing changes. */
+  postgresqlPasswordClear(): Promise<PasswordStatus>;
+  /** A new random password for either form to show once; nothing changes. */
   postgresqlPasswordGenerate(): Promise<string>;
+  mysqlPasswordStatus(): Promise<PasswordStatus>;
+  /**
+   * Sets the password `root` on 127.0.0.1 asks for, under PostgreSQL's rules, while MySQL runs.
+   * The private socket never asks.
+   */
+  mysqlPasswordSet(password: string): Promise<PasswordStatus>;
+  /** Makes `root` on 127.0.0.1 ask for no password again. */
+  mysqlPasswordClear(): Promise<PasswordStatus>;
   /** Opens the data folder in the file manager. */
   openDataFolder(): Promise<void>;
   /**

@@ -79,7 +79,6 @@ t_strings "allowed: every named baked string" 0 '' lib/libcrypto.so.3 \
   "compiler: gcc -ffile-prefix-map=$T_B/= -I$T_B/deps/current/include" \
   "-DENGINESDIR=\"\\\"$T_B/deps/current/lib/engines-3\\\"\"" \
   "$T_B/deps/current/lib/ossl-modules" \
-  "'--with-pgsql=shared,$T_B/deps/current'" "'--with-pdo-pgsql=shared,$T_B/deps/legacy'" \
   "$T_B/deps/legacy/lib/engines-1.1" \
   "file://$T_B/deps/legacy/etc/xml/catalog" \
   "'PKG_CONFIG=$T_B/deps/current/bin/pkgconf'" \
@@ -90,6 +89,10 @@ t_strings "allowed: every named baked string" 0 '' lib/libcrypto.so.3 \
   ".:$T_B/php/8.5/prefix/share/php" \
   "$T_B/php/8.5/prefix/lib/php/extensions/no-debug-non-zts-20250925" \
   "$T_B/php/7.4/prefix/lib/php/extensions/no-debug-non-zts-20190902"
+t_strings "allowed: the deps prefix from the configure line in bin/php" 0 '' bin/php \
+  "'--with-pgsql=shared,$T_B/deps/current'" "'--with-pdo-pgsql=shared,$T_B/deps/legacy'"
+t_strings "refused: the deps prefix in a library" 1 "$T_B/deps/current" lib/libpq.so.5 \
+  "'--with-pgsql=shared,$T_B/deps/current'"
 t_strings "allowed: the null-folder strings" 0 '' bin/php \
   "$T_NULL/ssl" "$T_NULL/ssl/certs" "'--with-config-file-path=$T_NULL/php'" "$T_NULL/php.d" \
   /proc/ck-dev-none/ssl /System/ck-dev-none/php

@@ -121,14 +121,27 @@ impl MysqlSettings {
 }
 
 /// Whether PostgreSQL asks for the `postgres` password on 127.0.0.1; the
-/// private socket never does. Only this flag is stored: the password itself
-/// never is, and PostgreSQL keeps only its verifier. `{}` (or no file) is
-/// no password.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// private socket never does. Only this flag and the major whose cluster
+/// holds the verifier are stored: the password itself never is, and
+/// PostgreSQL keeps only its verifier. `{}` (or no file) is no password.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PostgresqlSettings {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub password: bool,
+    /// The PostgreSQL major ("18") the password was set on. Each major has
+    /// its own cluster, so another one's flag does not count. A store
+    /// without it was written before the field existed and counts for
+    /// whichever cluster runs, as it did then.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub major: Option<String>,
+}
+
+impl PostgresqlSettings {
+    /// The flag as it applies to `major`'s cluster.
+    pub fn password_for(&self, major: &str) -> bool {
+        self.password && self.major.as_deref().is_none_or(|set_on| set_on == major)
+    }
 }
 
 /// `<data>/state/postgresql-settings.json`
@@ -387,6 +400,25 @@ pub(crate) fn restore_store(path: &Path, snapshot: Option<Vec<u8>>) -> Result<()
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(Error::io("remove", path, e)),
         },
+    }
+}
+
+/// A failed change's store rollback: puts `before` back only while the
+/// store still holds what the change wrote (`written`; `Some(None)` when
+/// the write may have stopped halfway, `None` when it never started), so
+/// another change's store is left alone. Returns what went wrong.
+pub(crate) fn restore_own_store(
+    path: &Path,
+    before: Option<Vec<u8>>,
+    written: Option<Option<Vec<u8>>>,
+) -> Option<String> {
+    let written = written?;
+    match snapshot_store(path) {
+        Ok(now) if written.is_none() || now == written => restore_store(path, before)
+            .err()
+            .map(|error| format!("the settings could not be put back: {error}")),
+        Ok(_) => Some("the settings were changed meanwhile; not restored".to_owned()),
+        Err(error) => Some(format!("the settings could not be read: {error}")),
     }
 }
 

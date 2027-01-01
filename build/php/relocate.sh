@@ -63,6 +63,38 @@ ck_licence_files() {
   done
 }
 
+# ck_libpq_notices <source tree>: the licence comments of the files in
+# src/port and src/common that have terms of their own. All of them, since
+# which ones libpq links depends on the platform.
+ck_libpq_notices() {
+  local src=$1 path found=0
+  for path in "$src"/src/port/*.[ch] "$src"/src/common/*.[ch]; do
+    grep -q -E 'Redistribution and use|Permission to use, copy|Boost Software License' "$path" || continue
+    found=1
+    printf '==== %s ====\n' "${path#"$src"/}"
+    awk '
+      /\/\*/ && !inside { inside = 1; block = "" }
+      inside { block = block $0 "\n" }
+      inside && /\*\// {
+        inside = 0
+        if (block ~ /Copyright|Redistribution and use|Permission to use|Boost Software License/) printf "%s", block
+      }
+    ' "$path" || ck_die "deps licences: awk failed on $path"
+    printf '\n'
+  done
+  [ "$found" = 1 ] || ck_die "deps licences: no licence notice in $src/src/port or $src/src/common"
+}
+
+# ck_ships_libpq <root>: true when relocation put libpq in lib/. A line
+# without pgsql links none, although its stack builds one.
+ck_ships_libpq() {
+  local path
+  for path in "$1"/lib/libpq.*; do
+    if [ -f "$path" ]; then return 0; fi
+  done
+  return 1
+}
+
 # ck_deps_save_licenses: after ck_deps_build, copies each library's licence
 # files from its source tree into <prefix>/share/ck-licenses/<name>-<version>/,
 # which travels with the prefix to the PHP stage. A prefix restored with the
@@ -100,12 +132,14 @@ ck_deps_save_licenses() {
     case "$name" in
       postgresql)
         # Only libpq is built from this source (deps/libpq.sh).
+        ck_libpq_notices "$src" >"$dest/port-and-common-NOTICES"
         printf '%s\n' \
           "lib/ holds libpq, PostgreSQL's client library, built from the" \
           "postgresql-$version source (src/interfaces/libpq and the parts of" \
           "src/common and src/port it links), unmodified. Licence: the PostgreSQL" \
-          "Licence in COPYRIGHT; some files in src/common and src/port also carry" \
-          "their own BSD-style notices in the source." >"$dest/NOTICE"
+          "Licence in COPYRIGHT. port-and-common-NOTICES holds the notices of the" \
+          "files in src/common and src/port that have terms of their own (not all of" \
+          "them are linked)." >"$dest/NOTICE"
         ;;
     esac
   done <<<"$CK_PINS"
@@ -247,6 +281,7 @@ ck_php_licenses() {
 
   while IFS=$'\t' read -r name version _; do
     if ! ck_stack_library "$name"; then continue; fi
+    if [ "$name" = postgresql ] && ! ck_ships_libpq "$root"; then continue; fi
     saved="$CK_DEPS_PREFIX/share/ck-licenses/$name-$version"
     [ -d "$saved" ] || ck_die "relocate: no saved licence for $name $version in $saved; rebuild the stack"
     ck_run mkdir -p "$root/licenses/$name"
@@ -421,6 +456,7 @@ ck_php_runtime_json() {
   s_ca_license=$(ck_json_str "$CK_PHP_CACERT_LICENSE") || exit 1
   while IFS=$'\t' read -r name version _ sha _ license _ _; do
     if ! ck_stack_library "$name"; then continue; fi
+    if [ "$name" = postgresql ] && ! ck_ships_libpq "$root"; then continue; fi
     s_name=$(ck_json_str "$name") || exit 1
     s_version=$(ck_json_str "$version") || exit 1
     s_license=$(ck_json_str "$license") || exit 1

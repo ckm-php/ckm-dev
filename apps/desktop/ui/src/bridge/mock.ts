@@ -18,7 +18,7 @@ import type {
   PhpSettings,
   PhpSettingsInfo,
   PortInfo,
-  PostgresqlPasswordStatus,
+  PasswordStatus,
   RewritePreset,
   RewritePresetId,
   RewriteId,
@@ -37,6 +37,7 @@ import type {
   TrustStores,
   Upgrade,
 } from './index';
+import type { PasswordDatabase } from '../state/databasePassword';
 import { compareVersions, parseVersion } from '../operation';
 import { isSiteService } from '../state/runtimeGroups';
 
@@ -227,8 +228,8 @@ const sites: SiteInfo[] = [];
 let hostsCurrent = true;
 let trustInstalled = false;
 let supervisorRunning = false;
-/** PostgreSQL's password choice; null until changed, then the query switch no longer counts. */
-let postgresqlPassword: boolean | null = null;
+/** Each password choice; null until changed, then its query switch no longer counts. */
+const passwords: Record<PasswordDatabase, boolean | null> = { postgresql: null, mysql: null };
 
 const ADMINER_NEEDS_PHP = 'Adminer needs PHP 8.0 or newer. Install one from the PHP page first.';
 
@@ -834,19 +835,35 @@ function startupProblem(script: string, port: number | null): string | null {
   return null;
 }
 
-function passwordStatus(): PostgresqlPasswordStatus {
-  const password = postgresqlPassword ?? mockSwitch('mock-postgresql-password') === '1';
+function passwordStatus(database: PasswordDatabase): PasswordStatus {
+  const password = passwords[database] ?? mockSwitch(`mock-${database}-password`) === '1';
   return { password, unavailable: null };
 }
 
 /** A password change goes to the running server, as in the core. */
-function changePassword(password: boolean): Promise<PostgresqlPasswordStatus> {
-  const running = services.some((entry) => entry.id === 'postgresql' && entry.state === 'running');
+function changeMockPassword(
+  database: PasswordDatabase,
+  password: boolean,
+): Promise<PasswordStatus> {
+  const running = services.some((entry) => entry.id === database && entry.state === 'running');
   if (!supervisorRunning || !running) {
-    return Promise.reject(new Error('PostgreSQL is not running; start it, then try again'));
+    return Promise.reject(
+      new Error(
+        database === 'mysql'
+          ? 'MySQL is not running: start it, then change the password again'
+          : 'PostgreSQL is not running; start it, then try again',
+      ),
+    );
   }
-  postgresqlPassword = password;
-  return Promise.resolve(passwordStatus());
+  passwords[database] = password;
+  return Promise.resolve(passwordStatus(database));
+}
+
+/** A set under the core's rule. */
+function setMockPassword(database: PasswordDatabase, password: string): Promise<PasswordStatus> {
+  return /^[!-~]{8,128}$/.test(password)
+    ? changeMockPassword(database, true)
+    : Promise.reject(new Error('password: it must be 8 to 128 characters with no spaces'));
 }
 
 function terminalChoices(): TerminalChoices {
@@ -1243,7 +1260,18 @@ export const mockBridge: Bridge = {
     return Promise.resolve(terminalCommandsStatus());
   },
   checkPorts: () => Promise.resolve(portsView()),
-  openMailInbox: () => Promise.resolve(),
+  openMailInbox: () => {
+    if (!installed.some((row) => row.name === 'mailpit')) {
+      return Promise.reject(new Error('Mailpit is not installed; install it first'));
+    }
+    ensureSupervisor();
+    for (const entry of services) {
+      if (entry.id === 'mailpit') {
+        setRunning(entry, true);
+      }
+    }
+    return Promise.resolve();
+  },
   openPhpMyAdmin: () => {
     if (!installed.some((row) => row.name === 'phpmyadmin')) {
       return Promise.reject(new Error('phpMyAdmin is not installed; install it first'));
@@ -1282,13 +1310,13 @@ export const mockBridge: Bridge = {
     }
     return Promise.resolve();
   },
-  postgresqlPasswordStatus: () => Promise.resolve(passwordStatus()),
-  postgresqlPasswordSet: (password) =>
-    /^[!-~]{8,128}$/.test(password)
-      ? changePassword(true)
-      : Promise.reject(new Error('password: it must be 8 to 128 characters with no spaces')),
-  postgresqlPasswordClear: () => changePassword(false),
+  postgresqlPasswordStatus: () => Promise.resolve(passwordStatus('postgresql')),
+  postgresqlPasswordSet: (password) => setMockPassword('postgresql', password),
+  postgresqlPasswordClear: () => changeMockPassword('postgresql', false),
   postgresqlPasswordGenerate: () => Promise.resolve('Mk7rQ2xVb9TnLp4sWd8hFj3c'),
+  mysqlPasswordStatus: () => Promise.resolve(passwordStatus('mysql')),
+  mysqlPasswordSet: (password) => setMockPassword('mysql', password),
+  mysqlPasswordClear: () => changeMockPassword('mysql', false),
   openDataFolder: () => Promise.resolve(),
   openNotices: () => Promise.resolve(),
   appUpdate: () => Promise.resolve(mockAppUpdate()),

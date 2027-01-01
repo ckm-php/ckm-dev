@@ -46,8 +46,9 @@
 //!   `MYSQL_TCP_PORT` or `MYSQL_UNIX_PORT` is set. `valkey-cli` and
 //!   `redis-cli` add `-p 16379` only when no `-h`, `-p`, `-s` or `-u` comes
 //!   before the command. The PostgreSQL clients get our socket folder (or
-//!   `127.0.0.1`) and port as leading `--host=` and `--port=`, and
-//!   `PGUSER=postgres`, unless an argument or variable targets a server.
+//!   `127.0.0.1`) and port as leading `--host=` and `--port=`, unless an
+//!   argument or variable targets a server, and a leading
+//!   `--username=postgres` unless one also names a user.
 //! - **The generated `sh`** runs its helper programs (`tr`, `ls`, `awk`,
 //!   `id`, `dd`, `sed`) with `PATH=/usr/bin:/bin`, and names its own
 //!   variables `_l_*`, so neither the caller's PATH nor an exported
@@ -66,11 +67,12 @@
 //! - **Open terminal** runs `/bin/sh <data>/launchers/enter <folder>`
 //!   ([`enter_script`]): the user's shell (`/bin/sh` when `$SHELL` is not
 //!   an absolute executable) in the folder with the launcher folder first
-//!   on PATH.
+//!   on PATH; refused, naming the folder, when its path holds a `:`, which
+//!   PATH cannot carry.
 //! - **macOS and Windows:** not supported yet (D26); [`refresh`] does
 //!   nothing there, so the callers that run on every OS never fail on it.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
@@ -240,6 +242,15 @@ pub fn refresh(paths: &Paths) -> Result<()> {
 /// terminal runs with `/bin/sh` and the folder as its one argument.
 pub fn enter_script(paths: &Paths) -> Result<PathBuf> {
     imp::enter_script(paths)
+}
+
+/// After a Node major's patch update from the version folder `old` to
+/// `new`: each link in the major's npm global `bin` that points into `old`
+/// (corepack's `yarn` and `pnpm`) is pointed at the same file in `new`, or
+/// removed when `new` has no such file. Every other entry stays. Call it
+/// while `old` is still on disk.
+pub(crate) fn repoint_node_links(paths: &Paths, major: &str, old: &Path, new: &Path) -> Result<()> {
+    imp::repoint_node_links(paths, major, old, new)
 }
 
 /// "Remove CK Dev from this computer": removes our stubs from
@@ -468,9 +479,14 @@ mod imp {
         write_scripts(paths).map(drop)
     }
 
+    /// The script refuses a launcher folder with a `:` too; refused here
+    /// first, so the window shows why rather than a terminal that closes.
     pub(super) fn enter_script(paths: &Paths) -> Result<PathBuf> {
         layout::ensure(paths)?;
         write_scripts(paths)?;
+        if let Some(message) = path_split_message(&scripts_dir(paths))? {
+            return Err(Error::Internal(message));
+        }
         Ok(paths.launchers_dir().join(ENTER))
     }
 
@@ -636,9 +652,11 @@ mod imp {
 
     /// Makes one major's npm global folder, `<data>/node/<major>` with
     /// `bin`, `lib` and `etc`, and writes `etc/npmrc` naming it as npm's
-    /// `prefix`. What is there is kept: npm installs into it. A path npm
-    /// would read differently (a `$`, which npm expands) gets no npmrc, so
-    /// that major keeps npm's own default.
+    /// `prefix`, keeping the user's own settings in it (`npm config set -g`
+    /// writes there). What is there is kept: npm installs into it. A path
+    /// npm would read differently (a `$`, which npm expands) gets no
+    /// `prefix`, so that major keeps npm's own default. A file that is not
+    /// UTF-8, or a link, is not ours to rewrite, and is left.
     fn node_prefix(paths: &Paths, target: &NodeTarget) -> Result<()> {
         layout::ensure_private_dir(&paths.node_dir())?;
         layout::ensure_private_dir(&target.prefix)?;
@@ -654,27 +672,187 @@ mod imp {
             }
         }
         let npmrc = target.prefix.join("etc").join("npmrc");
-        match npmrc_text(&target.prefix, &target.major) {
+        let existing = match fs::symlink_metadata(&npmrc) {
+            Ok(meta) if meta.is_symlink() => return Ok(()),
+            Ok(meta) if meta.is_file() => {
+                match String::from_utf8(fs::read(&npmrc).map_err(|e| Error::io("read", &npmrc, e))?)
+                {
+                    Ok(text) => text,
+                    Err(_) => return Ok(()),
+                }
+            }
+            _ => String::new(),
+        };
+        match npmrc_text(&target.prefix, &target.major, &existing) {
             Some(text) => write_private(&npmrc, &text, DATA_MODE),
             None => remove_file(&npmrc),
         }
     }
 
-    /// The global npmrc of one major: `prefix` as a JSON string, which
-    /// npm's `ini` reads back exactly, so a space, `;` or `#` in the path
-    /// stays. `None` for a path that is not plain UTF-8 or holds a `$`
-    /// (npm expands `${NAME}` in every value).
-    pub(super) fn npmrc_text(prefix: &Path, major: &str) -> Option<String> {
-        let text = plain_text(prefix).ok()?;
-        if text.contains('$') {
-            return None;
+    /// The second line of the header [`npmrc_text`] writes.
+    const NPMRC_TAIL: &str =
+        "; its updates. A prefix in your ~/.npmrc or npm_config_prefix still wins.";
+
+    /// The global npmrc of one major: our header and `prefix` as a JSON
+    /// string, which npm's `ini` reads back exactly, so a space, `;` or `#`
+    /// in the path stays; then every line of `existing` (the file as it is)
+    /// but our header and its top-level `prefix`, as they are. No `prefix`
+    /// for a path that is not plain UTF-8 or holds a `$` (npm expands
+    /// `${NAME}` in every value): only the user's lines then, and `None`,
+    /// no file, when there are none.
+    pub(super) fn npmrc_text(prefix: &Path, major: &str, existing: &str) -> Option<String> {
+        let head = format!("; Generated by {DISPLAY_NAME}: npm's global folder for Node ");
+        let mut section = false;
+        let mut kept = String::new();
+        for line in existing.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                section = true;
+            }
+            let ours =
+                line.starts_with(&head) || line == NPMRC_TAIL || (!section && is_npm_prefix(line));
+            if !ours {
+                kept.push_str(line);
+                kept.push('\n');
+            }
         }
-        let quoted = serde_json::to_string(text).ok()?;
-        Some(format!(
-            "; Generated by {DISPLAY_NAME}: npm's global folder for Node {major}, kept across\n\
-             ; its updates. A prefix in your ~/.npmrc or npm_config_prefix still wins.\n\
-             prefix={quoted}\n"
-        ))
+        let quoted = plain_text(prefix)
+            .ok()
+            .filter(|text| !text.contains('$'))
+            .and_then(|text| serde_json::to_string(text).ok());
+        match quoted {
+            Some(quoted) => Some(format!(
+                "{head}{major}, kept across\n{NPMRC_TAIL}\n\
+                 prefix={quoted}\n{kept}"
+            )),
+            None if kept.trim().is_empty() => None,
+            None => Some(kept),
+        }
+    }
+
+    /// Whether npm's `ini` reads `line` as the key `prefix`: the text before
+    /// the first `=`, trimmed, unquoted, or else cut at a `;` or `#`, with
+    /// an array's `[]` taken off. Comments are no key.
+    fn is_npm_prefix(line: &str) -> bool {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with([';', '#']) {
+            return false;
+        }
+        let key = line.split('=').next().unwrap_or("").trim();
+        let quoted = key.len() >= 2
+            && ((key.starts_with('"') && key.ends_with('"'))
+                || (key.starts_with('\'') && key.ends_with('\'')));
+        let key = if quoted {
+            &key[1..key.len() - 1]
+        } else {
+            key.split([';', '#']).next().unwrap_or("").trim()
+        };
+        key.strip_suffix("[]").unwrap_or(key) == "prefix"
+    }
+
+    pub(super) fn repoint_node_links(
+        paths: &Paths,
+        major: &str,
+        old: &Path,
+        new: &Path,
+    ) -> Result<()> {
+        let (Some(new_name), true) = (new.file_name(), old.parent() == new.parent()) else {
+            return Err(Error::Internal(format!(
+                "{} and {} are not two versions of one runtime",
+                old.display(),
+                new.display()
+            )));
+        };
+        let bin = paths.node_prefix_dir(major).join("bin");
+        if !fs::symlink_metadata(&bin).is_ok_and(|meta| meta.is_dir()) {
+            return Ok(());
+        }
+        // corepack writes each link relative to the real path of the folder,
+        // so the data folder may be reached through a link of the user's.
+        let bases: Vec<PathBuf> = [Some(bin.clone()), fs::canonicalize(&bin).ok()]
+            .into_iter()
+            .flatten()
+            .collect();
+        let roots: Vec<PathBuf> = [Some(old.to_path_buf()), fs::canonicalize(old).ok()]
+            .into_iter()
+            .flatten()
+            .collect();
+        let entries = fs::read_dir(&bin).map_err(|e| Error::io("read", &bin, e))?;
+        for entry in entries {
+            let link = entry.map_err(|e| Error::io("read", &bin, e))?.path();
+            if !fs::symlink_metadata(&link).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                continue;
+            }
+            let target = fs::read_link(&link).map_err(|e| Error::io("read", &link, e))?;
+            let Some(moved) = bases
+                .iter()
+                .find_map(|base| swap_version(base, &target, &roots, new_name))
+            else {
+                continue;
+            };
+            if fs::metadata(bin.join(&moved)).is_ok() {
+                replace_link(&link, &moved)?;
+            } else {
+                remove_file(&link)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `target` (a link in `base`) with the folder it reaches that is one of
+    /// `roots` renamed to `new_name`, in the same form, relative or
+    /// absolute; `None` when it does not end inside one of `roots`. Read
+    /// lexically: `base` is the link's folder, so `..` leaves it.
+    fn swap_version(
+        base: &Path,
+        target: &Path,
+        roots: &[PathBuf],
+        new_name: &OsStr,
+    ) -> Option<PathBuf> {
+        use std::path::Component;
+
+        let mut at = if target.is_absolute() {
+            PathBuf::new()
+        } else {
+            base.to_path_buf()
+        };
+        let mut out = PathBuf::new();
+        let mut inside: Option<PathBuf> = None;
+        for component in target.components() {
+            match component {
+                Component::ParentDir => {
+                    at.pop();
+                }
+                Component::Normal(name) => {
+                    at.push(name);
+                    if inside.is_none() && roots.contains(&at) {
+                        at.set_file_name(new_name);
+                        inside = Some(at.clone());
+                        out.push(new_name);
+                        continue;
+                    }
+                }
+                Component::CurDir | Component::RootDir | Component::Prefix(_) => {
+                    at.push(component);
+                }
+            }
+            out.push(component);
+        }
+        let root = inside?;
+        (at.starts_with(&root) && at != root).then_some(out)
+    }
+
+    /// Points the link `link` at `target`, by a new link renamed over it.
+    fn replace_link(link: &Path, target: &Path) -> Result<()> {
+        let mut temp = link.as_os_str().to_owned();
+        temp.push(format!(".{}.tmp", std::process::id()));
+        let temp = PathBuf::from(temp);
+        let _ = fs::remove_file(&temp);
+        std::os::unix::fs::symlink(target, &temp).map_err(|e| Error::io("create", &temp, e))?;
+        fs::rename(&temp, link).map_err(|e| {
+            let _ = fs::remove_file(&temp);
+            Error::io("replace", link, e)
+        })
     }
 
     fn is_program(path: &Path) -> bool {
@@ -1395,17 +1573,17 @@ exec "$_l_bin" -p "$_l_port" "$@"
 "#;
 
     /// A PostgreSQL client launcher: our server (`host`, the port, and the
-    /// user `postgres`), and only when the user targets nothing. The host and
-    /// port go first as `--host=` and `--port=`, so they never reach the
-    /// environment of what the client starts (`\!` in `psql`); the user
-    /// stays `PGUSER`, because a `--username` would hide `psql`'s second
-    /// operand. The tool runs untouched when `PGHOST`,
-    /// `PGHOSTADDR`, `PGPORT` or `PGSERVICE` is set (even empty), or when an
-    /// argument names a host or port, or gives a connection string (a value
-    /// with `=`, or one starting `postgresql://` or `postgres://`) where the
-    /// tool reads a database to connect to. A plain database name keeps our
-    /// server. A user (`-U`) or `PGUSER` keeps our server with that user:
-    /// `PGUSER` is added only when neither is given.
+    /// user `postgres`), and only when the user targets nothing. All three go
+    /// first as `--host=`, `--port=` and `--username=`, so they never reach
+    /// the environment of what the client starts (`\!` in `psql`). The tool
+    /// runs untouched when `PGHOST`, `PGHOSTADDR`, `PGPORT` or `PGSERVICE` is
+    /// set (even empty), or when an argument names a host or port, or gives
+    /// a connection string (a value with `=`, or one starting
+    /// `postgresql://` or `postgres://`) where the tool reads a database to
+    /// connect to. A plain database name keeps our server. A user named by
+    /// `-U`, `PGUSER` (even empty) or `psql`'s user operand (the operand
+    /// after the database, which `-d` may give) keeps our server with that
+    /// user: `--username=` is added only when none is.
     ///
     /// Read as glibc's `getopt_long` reads them for these tools: options
     /// anywhere before `--`, after operands too; a long option by its whole
@@ -1434,17 +1612,19 @@ exec "$_l_bin" -p "$_l_port" "$@"
         let mut text = format!(
             "{SHEBANG}\n{MARKER}\n\
              # {tool} on {DISPLAY_NAME}'s PostgreSQL server as postgres unless you name a\n\
-             # host, port, service or connection string; -U or PGUSER changes only the user.\n\
+             # host, port, service or connection string; a user you name changes only the user.\n\
              _l_bin={}\n\
              _l_host={}\n\
              _l_port={port}\n\
              _l_user='postgres'\n\
              _l_longs={}\n\
-             _l_operand={}\n",
+             _l_operand={}\n\
+             _l_operand_user={}\n",
             sh_path(program)?,
             sh_str(host)?,
             sh_str(options.longs)?,
             u8::from(options.operand_db),
+            u8::from(options.operand_user),
         );
         text.push_str(&fill(POSTGRESQL_BODY, &[("@SHORT@", &short)]));
         Ok(text)
@@ -1475,6 +1655,9 @@ exec "$_l_bin" -p "$_l_port" "$@"
         pub(super) longs: &'static str,
         /// Whether an operand may be the database (`psql`, `pg_dump`).
         pub(super) operand_db: bool,
+        /// Whether the operand after the database (an operand, or `-d`'s
+        /// value) is the user (`psql`).
+        pub(super) operand_user: bool,
     }
 
     pub(super) fn postgresql_options(tool: &str) -> Option<PostgresqlOptions> {
@@ -1599,6 +1782,7 @@ exec "$_l_bin" -p "$_l_port" "$@"
             short_values,
             longs,
             operand_db,
+            operand_user: tool == "psql",
         })
     }
 
@@ -1620,7 +1804,10 @@ _l_conninfo() {
 }
 _l_targets() {
 	case $1 in
-	d) _l_conninfo "$2" ;;
+	d)
+		_l_db_option=1
+		_l_conninfo "$2"
+		;;
 	U)
 		_l_named_user=1
 		return 1
@@ -1653,6 +1840,8 @@ _l_long() {
 	[ "$_l_found" = - ] || _l_kind=$_l_found
 }
 _l_named_user=0
+_l_db_option=0
+_l_operands=0
 _l_value=
 _l_options=1
 for _l_arg in "$@"; do
@@ -1700,10 +1889,11 @@ for _l_arg in "$@"; do
 		;;
 	esac
 	[ "$_l_operand" = 0 ] || ! _l_conninfo "$_l_arg" || exec "$_l_bin" "$@"
+	_l_operands=$((_l_operands + 1))
 done
+[ "$_l_operand_user" = 0 ] || [ $((_l_operands + _l_db_option)) -lt 2 ] || _l_named_user=1
 if [ "$_l_named_user" = 0 ] && [ -z "${PGUSER+x}" ]; then
-	PGUSER=$_l_user
-	export PGUSER
+	set -- --username="$_l_user" "$@"
 fi
 exec "$_l_bin" --host="$_l_host" --port="$_l_port" "$@"
 "#;
@@ -1741,14 +1931,35 @@ exec "$_l_bin" --host="$_l_host" --port="$_l_port" "$@"
 
     /// `<data>/launchers/enter <folder>`: the user's shell in `folder` with
     /// the launcher folder first on PATH; `/bin/sh` when `$SHELL` is not an
-    /// absolute path to an executable file.
+    /// absolute path to an executable file. A launcher folder whose path
+    /// holds a `:` would split PATH, so that script only says so and fails.
     pub(super) fn enter_text(scripts: &Path) -> Result<String> {
+        if let Some(message) = path_split_message(scripts)? {
+            return Ok(format!(
+                "{SHEBANG}\n{MARKER}\n\
+                 printf '%s\\n' {} >&2\n\
+                 exit 1\n",
+                sh_str(&format!("enter: {message}"))?
+            ));
+        }
         Ok(format!(
             "{SHEBANG}\n{MARKER}\n\
              # Opens your shell in the folder given, with the launcher folder first on PATH.\n\
              _l_bin={}\n{ENTER_BODY}",
             sh_path(scripts)?
         ))
+    }
+
+    /// Why `folder` cannot go on PATH, when its path holds a `:`, PATH's
+    /// separator, which has no escape.
+    fn path_split_message(folder: &Path) -> Result<Option<String>> {
+        let text = plain_text(folder)?;
+        Ok(text.contains(':').then(|| {
+            format!(
+                "the terminal commands are in a folder whose path holds a ':', which PATH \
+                 cannot carry: {text}"
+            )
+        }))
     }
 
     const ENTER_BODY: &str = r#"case ${1-} in
@@ -2235,7 +2446,7 @@ exit 127
 
 #[cfg(not(target_os = "linux"))]
 mod imp {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     use super::Status;
     use crate::error::{Error, Result};
@@ -2271,6 +2482,17 @@ mod imp {
     pub(super) fn remove_all(paths: &Paths) -> Result<bool> {
         let _ = paths;
         Ok(false)
+    }
+
+    /// No npm global folder of ours here.
+    pub(super) fn repoint_node_links(
+        paths: &Paths,
+        major: &str,
+        old: &Path,
+        new: &Path,
+    ) -> Result<()> {
+        let _ = (paths, major, old, new);
+        Ok(())
     }
 
     fn not_supported() -> Error {
@@ -2831,12 +3053,12 @@ mod tests {
     }
 
     /// The PostgreSQL clients get our server (the private socket folder as
-    /// `--host=`, the port as `--port=`, both before the user's arguments,
-    /// and `PGUSER=postgres`) only when nothing is targeted: a plain
-    /// database keeps it;
-    /// a host, port, service or connection string (as a database value or
-    /// `psql`'s operand) adds nothing; `-U` or `PGUSER` keeps our server
-    /// with that user. Option values are never read as targets.
+    /// `--host=`, the port as `--port=` and `--username=postgres`, before
+    /// the user's arguments, never in the environment) only when nothing is
+    /// targeted: a plain database keeps it; a host, port, service or
+    /// connection string (as a database value or `psql`'s operand) adds
+    /// nothing; `-U`, `PGUSER` or `psql`'s user operand keeps our server with
+    /// that user. Option values are never read as targets.
     #[test]
     fn postgresql_clients_reach_our_server_unless_targeted() {
         let (root, paths) = profile("launchers-postgresql");
@@ -2875,17 +3097,20 @@ mod tests {
         };
         let socket = paths.run_dir().display().to_string();
         let words = |args: &[&str]| -> String { args.iter().map(|a| format!(" <{a}>")).collect() };
-        let ran = |tool: &str, user: &str, ours: bool, args: &[&str]| {
-            let server = if ours {
-                format!(" <--host={socket}> <--port=15432>")
-            } else {
-                String::new()
-            };
-            format!("ran {tool} unset unset {user}{server}{}\n", words(args))
+        let server = format!(" <--host={socket}> <--port=15432>");
+        let ran = |tool: &str, env_user: &str, added: &str, args: &[&str]| {
+            format!("ran {tool} unset unset {env_user}{added}{}\n", words(args))
         };
-        let ours = |tool: &str, args: &[&str]| ran(tool, "postgres", true, args);
-        let plain = |tool: &str, args: &[&str]| ran(tool, "unset", false, args);
-        let user = |tool: &str, args: &[&str]| ran(tool, "unset", true, args);
+        let ours = |tool: &str, args: &[&str]| {
+            ran(
+                tool,
+                "unset",
+                &format!("{server} <--username=postgres>"),
+                args,
+            )
+        };
+        let plain = |tool: &str, args: &[&str]| ran(tool, "unset", "", args);
+        let user = |tool: &str, args: &[&str]| ran(tool, "unset", &server, args);
 
         for (tool, args) in [
             ("psql", &[][..]),
@@ -2899,6 +3124,7 @@ mod tests {
             ("psql", &["-f", "-h", "shop"]),
             ("psql", &["--", "shop"]),
             ("pg_dump", &["shop"]),
+            ("pg_dump", &["-d", "shop", "other"]),
             ("pg_dumpall", &["-l", "postgres"]),
             ("pg_restore", &["-d", "shop", "dump=1.sql"]),
             ("createdb", &["shop", "a=b"]),
@@ -2974,13 +3200,21 @@ mod tests {
             &["--username=bob"],
             &["--user", "bob"],
             &["-XUbob", "shop"],
+            // psql reads the operand after the database as the user.
+            &["shop", "bob"],
+            &["-d", "shop", "bob"],
+            &["bob", "--dbname=shop"],
+            &["--", "shop", "bob"],
         ] {
             assert_eq!(run_env("psql", args, &[]), user("psql", args), "{args:?}");
         }
-        assert_eq!(
-            run_env("psql", &[], &[("PGUSER", "bob")]),
-            ran("psql", "bob", true, &[])
-        );
+        for env_user in ["bob", ""] {
+            assert_eq!(
+                run_env("psql", &[], &[("PGUSER", env_user)]),
+                ran("psql", env_user, &server, &[]),
+                "{env_user:?}"
+            );
+        }
         // `-d` takes no value in createuser, and `-l` none in psql.
         assert_eq!(
             run_env("createuser", &["-d", "host=db"], &[]),
@@ -3519,16 +3753,43 @@ mod tests {
         for sub in ["bin", "lib"] {
             assert!(prefix.join(sub).is_dir(), "{sub}");
         }
+        let ours = npmrc_text(&prefix, "22", "").unwrap();
+        assert_eq!(fs::read_to_string(&npmrc).unwrap(), ours);
+        assert!(ours.ends_with(&format!("\nprefix=\"{}\"\n", prefix.display())));
+        assert_eq!(npmrc_text(Path::new("/a/${HOME}/b"), "22", ""), None);
+        // `npm config set -g` rewrites the file without our header: a
+        // refresh keeps the user's lines and owns only the top-level prefix,
+        // and a second refresh changes nothing.
+        fs::write(
+            &npmrc,
+            format!(
+                "prefix={}\nfund=false\n; mine\n\"prefix\" = /elsewhere\nprefix[]=/x\n\
+                 [section]\nprefix=kept\n",
+                prefix.display()
+            ),
+        )
+        .unwrap();
+        let kept = "fund=false\n; mine\n[section]\nprefix=kept\n";
+        for _ in 0..2 {
+            write_scripts(&paths).unwrap();
+            assert_eq!(fs::read_to_string(&npmrc).unwrap(), format!("{ours}{kept}"));
+        }
         assert_eq!(
-            fs::read_to_string(&npmrc).unwrap(),
-            npmrc_text(&prefix, "22").unwrap()
+            npmrc_text(Path::new("/a/${HOME}/b"), "22", &format!("{ours}{kept}")).as_deref(),
+            Some(kept)
         );
-        assert!(
-            npmrc_text(&prefix, "22")
-                .unwrap()
-                .ends_with(&format!("\nprefix=\"{}\"\n", prefix.display()))
-        );
-        assert_eq!(npmrc_text(Path::new("/a/${HOME}/b"), "22"), None);
+        // A link in its place is not ours: neither it nor its target changes.
+        let elsewhere = root.path().join("elsewhere-npmrc");
+        fs::write(&elsewhere, "fund=false\n").unwrap();
+        fs::remove_file(&npmrc).unwrap();
+        symlink(&elsewhere, &npmrc).unwrap();
+        write_scripts(&paths).unwrap();
+        assert!(fs::symlink_metadata(&npmrc).unwrap().is_symlink());
+        assert_eq!(fs::read_link(&npmrc).unwrap(), elsewhere);
+        assert_eq!(fs::read_to_string(&elsewhere).unwrap(), "fund=false\n");
+        fs::remove_file(&npmrc).unwrap();
+        write_scripts(&paths).unwrap();
+        assert_eq!(fs::read_to_string(&npmrc).unwrap(), ours);
 
         // Node 26 ships no corepack: asked for, an error naming it, never
         // another major; with nothing asked for, the newest that ships it.
@@ -3767,7 +4028,8 @@ mod tests {
     }
 
     /// The enter script opens `$SHELL` (else `/bin/sh`) in the folder with
-    /// the launcher folder first on PATH, and refuses a relative folder.
+    /// the launcher folder first on PATH, and refuses a relative folder and
+    /// a launcher folder whose path holds a `:`.
     #[test]
     fn the_enter_script_puts_the_launchers_first_on_path() {
         let (root, paths) = profile("launchers-enter");
@@ -3821,5 +4083,32 @@ mod tests {
             assert!(out.status.success(), "{shell} {out:?}");
             assert_eq!(stdout(&out), format!("{}\n", folder.display()), "{shell}");
         }
+
+        // A ':' in the launcher folder's path would split PATH: refused,
+        // naming the folder, by the window's call and by the script itself.
+        let odd = Paths {
+            data: root.path().join("odd:data"),
+            ..paths.clone()
+        };
+        layout::ensure(&odd).unwrap();
+        let message = format!(
+            "the terminal commands are in a folder whose path holds a ':', which PATH \
+             cannot carry: {}",
+            odd.launchers_dir().join("bin").display()
+        );
+        let error = enter_script(&odd).unwrap_err().to_string();
+        assert!(error.contains(&message), "{error}");
+        let _guard = spawn_guard();
+        let out = Command::new("/bin/sh")
+            .arg(odd.launchers_dir().join("enter"))
+            .arg(&folder)
+            .env_clear()
+            .env("PATH", SYSTEM_PATH)
+            .env("SHELL", &shell)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert_eq!(stderr(&out), format!("enter: {message}\n"));
+        assert!(stdout(&out).is_empty(), "{out:?}");
     }
 }

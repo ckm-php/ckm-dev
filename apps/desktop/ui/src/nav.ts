@@ -36,6 +36,7 @@ export type SiteTab = (typeof SITE_TABS)[number];
 export const RUNTIME_TABS = [
   'service',
   'settings',
+  'password',
   'fpm',
   'extensions',
   'config',
@@ -59,14 +60,17 @@ export type PhpTab = (typeof PHP_TABS)[number];
 const DATABASE_SLOTS = ['mysql', 'postgresql', 'valkey'] as const;
 export type DatabaseSlot = (typeof DATABASE_SLOTS)[number];
 
-export type DatabaseTab = Extract<RuntimeTab, 'settings' | 'config' | 'logs' | 'about'>;
+export type DatabaseTab = Extract<
+  RuntimeTab,
+  'settings' | 'password' | 'config' | 'logs' | 'about'
+>;
 
 /**
  * Each database page's tabs; Start and Stop sit in its card. PostgreSQL's Settings is its
- * password, and Redis (Valkey) has no settings form.
+ * password, MySQL's password has its own tab, and Redis (Valkey) has no settings form.
  */
 export const DATABASE_TABS: Readonly<Record<DatabaseSlot, readonly DatabaseTab[]>> = {
-  mysql: ['settings', 'config', 'logs', 'about'],
+  mysql: ['settings', 'password', 'config', 'logs', 'about'],
   postgresql: ['settings', 'config', 'logs', 'about'],
   valkey: ['config', 'logs', 'about'],
 };
@@ -91,7 +95,7 @@ export const TOOL_SLOTS: readonly string[] = ['phpmyadmin', 'adminer', 'composer
 export function runtimeTabs(slot: string): readonly RuntimeTab[] {
   if (TOOL_SLOTS.includes(slot)) return ['about'];
   return RUNTIME_TABS.filter((tab) => {
-    if (tab === 'fpm' || tab === 'extensions') return false;
+    if (tab === 'password' || tab === 'fpm' || tab === 'extensions') return false;
     if (tab === 'settings') return SETTINGS_SLOTS.includes(slot);
     if (tab === 'config') return CONFIG_SLOTS.includes(slot);
     return true;
