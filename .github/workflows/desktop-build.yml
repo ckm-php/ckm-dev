@@ -11,8 +11,12 @@ run-name: Desktop build ${{ inputs.request }}
 #                 file and creates a DRAFT release v<version> with it and
 #                 SHA256SUMS. It never publishes: that, and ticking "Set as the
 #                 latest release", is the owner's click (build/deb/README.md).
+#   windows-nsis  only with windows=true in test mode: an UNSIGNED NSIS setup
+#                 exe for a test VM (read-only). No release, draft or catalog
+#                 entry is ever made from it.
 #
 #   gh workflow run "Desktop build" -R <owner>/<repo> --ref main [-f release=true] [-f request=<nonce>]
+#   gh workflow run "Desktop build" -R <owner>/<repo> --ref main -f windows=true
 on:
   workflow_dispatch:
     inputs:
@@ -24,6 +28,10 @@ on:
         description: Release command nonce (optional)
         type: string
         default: ''
+      windows:
+        description: Also build an unsigned Windows NSIS test installer (test mode only)
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -114,6 +122,75 @@ jobs:
         with:
           name: ck-dev-linux-deb
           path: ${{ runner.temp }}/out/ck-dev_*_amd64.deb
+          if-no-files-found: error
+          compression-level: 0
+
+  # A test installer for the owner's VM, never released: no signing, no
+  # notices (the Windows config drops the deb's notice collector), per user.
+  windows-nsis:
+    name: Windows NSIS test (windows-2025)
+    if: ${{ inputs.windows && !inputs.release }}
+    runs-on: windows-2025
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      # The pnpm version comes from `packageManager` in package.json.
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: pnpm
+          package-manager-cache: false
+
+      - name: Install JS dependencies
+        run: pnpm install --frozen-lockfile
+
+      # tauri.windows.conf.json is merged over tauri.conf.json on Windows only.
+      - name: Build the NSIS installer
+        run: pnpm tauri build --bundles nsis
+
+      # tauri names the file after productName ("CK Dev_1.0.4_x64-setup.exe");
+      # give it a name without spaces and write its hash beside it.
+      - name: Name the artifact and record its hash
+        run: |
+          mapfile -d '' exes < <(find target/release/bundle/nsis -maxdepth 1 -name '*_x64-setup.exe' -print0)
+          if [ "${#exes[@]}" -ne 1 ]; then
+            echo "::error::expected exactly one setup exe, found ${#exes[@]}" >&2
+            exit 1
+          fi
+          exe=${exes[0]}
+          re='_((0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*))_x64-setup\.exe$'
+          if ! [[ $exe =~ $re ]]; then
+            echo "::error::cannot read the version from $exe" >&2
+            exit 1
+          fi
+          version=${BASH_REMATCH[1]}
+          file="ck-dev_${version}_x64-setup.exe"
+          out=target/windows-nsis-out
+          mkdir -p "$out"
+          mv "$exe" "$out/$file"
+          sha=$(sha256sum "$out/$file" | awk '{ print $1 }')
+          printf '%s  %s\n' "$sha" "$file" >"$out/$file.sha256"
+          ls -l "$out"
+          cat "$out/$file.sha256"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ck-dev-windows-nsis
+          path: |
+            target/windows-nsis-out/ck-dev_*_x64-setup.exe
+            target/windows-nsis-out/ck-dev_*_x64-setup.exe.sha256
           if-no-files-found: error
           compression-level: 0
 

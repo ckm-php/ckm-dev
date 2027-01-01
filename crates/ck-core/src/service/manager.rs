@@ -1,9 +1,7 @@
 //! Starts, stops and watches services: ports are never changed, protected services never killed,
 //! one operation per service at a time. Crashed services restart (D39).
 
-use std::collections::BTreeSet;
-#[cfg(unix)]
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 #[cfg(unix)]
 use std::io;
 use std::path::PathBuf;
@@ -23,13 +21,9 @@ use crate::error::{Error, Result};
 use crate::ipc::protocol::ServiceStatus;
 use crate::paths::Paths;
 use crate::service::desired;
-use crate::service::identity::ProcessIdentity;
-#[cfg(unix)]
-use crate::service::identity::{self, IdentityCheck};
+use crate::service::identity::{self, IdentityCheck, ProcessIdentity};
 use crate::service::process::{self, Exit, Handle, LaunchFailure, Readiness, Spawned};
-#[cfg(unix)]
-use crate::service::record::ScannedRecord;
-use crate::service::record::{self, RECORD_SCHEMA, ServiceRecord};
+use crate::service::record::{self, RECORD_SCHEMA, ScannedRecord, ServiceRecord};
 use crate::service::restart;
 use crate::service::spec::{ReadyCheck, ServiceId, ServiceSpec};
 use crate::service::state::ServiceState;
@@ -52,7 +46,7 @@ const ORPHAN_STOP_WAIT: Duration = Duration::from_secs(3);
 /// What [`Manager::adopt`] did with one record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecordOutcome {
-    /// Matched its record and counts as running (Unix).
+    /// Matched its record and counts as running.
     Adopted(ServiceId),
     /// The file was deleted; only an orphaned start-up command is ever signalled.
     Discarded { file: PathBuf, reason: String },
@@ -62,6 +56,7 @@ pub enum RecordOutcome {
 
 #[cfg(all(test, windows))]
 mod windows_tests {
+    use std::ffi::OsString;
     use std::net::{Ipv4Addr, TcpListener};
 
     use super::*;
@@ -142,6 +137,104 @@ mod windows_tests {
         assert!(!service.lock().blocked);
         manager.stop_all().await.unwrap();
     }
+
+    /// Its libtest name, so the test binary can run it as a service.
+    const END_JOB_HELPER: &str = "service::manager::windows_tests::end_job_helper";
+    const END_JOB_ROLE: &str = "CK_TEST_END_JOB_ROLE";
+    const END_JOB_PORT: &str = "CK_TEST_END_JOB_PORT";
+
+    fn helper_args() -> Vec<OsString> {
+        [END_JOB_HELPER, "--exact", "--ignored", "--nocapture"]
+            .into_iter()
+            .map(OsString::from)
+            .collect()
+    }
+
+    /// The service of the test below: as `parent` it runs itself again as `child`, which holds
+    /// the port. Without the variables it does nothing.
+    #[test]
+    #[ignore = "only the service of ending_the_job_ends_the_service_and_its_child"]
+    fn end_job_helper() {
+        let Some(port) = std::env::var_os(END_JOB_PORT) else {
+            return;
+        };
+        match std::env::var(END_JOB_ROLE).as_deref() {
+            Ok("parent") => {
+                let _ = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(helper_args())
+                    .env(END_JOB_ROLE, "child")
+                    .status();
+            }
+            Ok("child") => {
+                let port: u16 = port.to_str().unwrap().parse().unwrap();
+                let _listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap();
+                std::thread::sleep(Duration::from_secs(120));
+            }
+            _ => {}
+        }
+    }
+
+    #[tokio::test]
+    async fn ending_the_job_ends_the_service_and_its_child() {
+        let root = TempDir::new("end-job");
+        let paths = Paths {
+            home: root.path().to_path_buf(),
+            data: root.path().join("data"),
+            profile: Profile::Isolated,
+        };
+        crate::layout::ensure(&paths).unwrap();
+        let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let spec = ServiceSpec {
+            id: ServiceId::new("cgi").unwrap(),
+            program: std::env::current_exe().unwrap(),
+            args: helper_args(),
+            env: vec![
+                (END_JOB_ROLE.into(), "parent".into()),
+                (END_JOB_PORT.into(), port.to_string().into()),
+            ],
+            port,
+            extra_ports: Vec::new(),
+            ready: ReadyCheck::Port,
+            working_dir: None,
+            inherit_env: Vec::new(),
+            stop: StopMethod::EndJob,
+            protected: false,
+            ready_timeout: DEFAULT_READY_TIMEOUT,
+            stop_timeout: DEFAULT_STOP_TIMEOUT,
+            restart: RestartPolicy {
+                min_uptime: Duration::ZERO,
+                ..RestartPolicy::PRODUCTION
+            },
+        };
+        // Wanted running, so only the stop itself keeps its non-zero exit from counting as a crash.
+        desired::add(&paths, &spec.id).unwrap();
+        let manager = Manager::new(paths, vec![spec]).unwrap();
+        let started = manager.start("cgi").await.unwrap();
+        assert_eq!(started.state, ServiceState::Running);
+
+        let stopped = manager.stop("cgi").await.unwrap();
+        assert_eq!(
+            (stopped.state, stopped.pid, stopped.last_error),
+            (ServiceState::Stopped, None, None)
+        );
+        // Only the child held the port, so a free port means the whole Job ended.
+        tokio::time::timeout(KILL_WAIT, async {
+            while TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_err() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let after = manager.status();
+        assert_eq!(
+            (after[0].restarts, after[0].restart_at.as_deref()),
+            (0, None)
+        );
+    }
 }
 
 /// Owns every service.
@@ -196,9 +289,9 @@ impl Manager {
         self.supervision.enabled.store(true, Ordering::SeqCst);
     }
 
-    /// Reads the records once at start and adopts matching, unclaimed processes (Unix).
-    /// Unverifiable claims block their services; stale ones are deleted. Only orphaned start-up
-    /// commands are signalled. Windows deletes every record.
+    /// Reads the records once at start and adopts matching, unclaimed processes; on Windows only
+    /// protected services, through their named Jobs. Unverifiable claims block their services;
+    /// stale ones are deleted. Only orphaned start-up commands (Unix) are signalled.
     pub async fn adopt(&self) -> Result<Vec<RecordOutcome>> {
         if self.services.iter().any(|service| {
             let inner = service.lock();
@@ -216,16 +309,7 @@ impl Manager {
             outcomes
         };
         #[cfg(windows)]
-        let outcomes = scanned
-            .into_iter()
-            .map(|entry| {
-                discard(
-                    entry.file,
-                    "services do not outlive the supervisor on Windows".to_owned(),
-                )
-            })
-            .collect();
-        #[cfg(unix)]
+        let outcomes = self.adopt_records(&scanned);
         self.watch_adopted();
         Ok(outcomes)
     }
@@ -313,61 +397,20 @@ impl Manager {
         scanned: &[ScannedRecord],
         verify: impl Fn(Pid, &ProcessIdentity) -> Result<()>,
     ) -> Vec<RecordOutcome> {
-        let mut pids = HashMap::<Pid, PidClaims>::new();
-        let classified: Vec<_> = scanned
+        let classified = scanned
             .iter()
-            .map(|entry| {
-                let claim = self.classify_record(entry, &verify)?;
-                let claims = pids.entry(claim.adopted.pid).or_default();
-                match &claim.admission {
-                    Ok(()) => claims.admissible += 1,
-                    Err(AdmissionFailure::Unverifiable(error)) => {
-                        claims.unverifiable.get_or_insert_with(|| error.to_string());
-                    }
-                    Err(AdmissionFailure::Refused(_)) => {}
-                }
-                Ok(claim)
-            })
+            .map(|entry| self.classify_record(entry, &verify))
             .collect();
+        settle(scanned, classified)
+    }
 
-        // Consider every same-pid claim before deleting or installing any record.
-        scanned
+    #[cfg(windows)]
+    fn adopt_records(&self, scanned: &[ScannedRecord]) -> Vec<RecordOutcome> {
+        let classified = scanned
             .iter()
-            .zip(classified)
-            .map(|(entry, classification)| {
-                let AdoptionClaim {
-                    service,
-                    adopted,
-                    admission,
-                } = match classification {
-                    Ok(claim) => claim,
-                    Err(reason) => return discard(entry.file.clone(), reason),
-                };
-                let claims = &pids[&adopted.pid];
-                if let Some(reason) = &claims.unverifiable {
-                    service.lock().block(ServiceState::Failed, reason.clone());
-                    RecordOutcome::Preserved {
-                        file: entry.file.clone(),
-                        reason: reason.clone(),
-                    }
-                } else if claims.admissible >= 2 {
-                    discard(
-                        entry.file.clone(),
-                        "another registered service records the same live pid".to_owned(),
-                    )
-                } else {
-                    match admission {
-                        Ok(()) => {
-                            service.lock().adopt(adopted);
-                            RecordOutcome::Adopted(service.spec.id.clone())
-                        }
-                        Err(failure) => {
-                            discard(entry.file.clone(), failure.into_error().to_string())
-                        }
-                    }
-                }
-            })
-            .collect()
+            .map(|entry| self.classify_record(entry))
+            .collect();
+        settle(scanned, classified)
     }
 
     /// Never waits for an operation.
@@ -431,11 +474,10 @@ impl Manager {
             .ok_or_else(|| Error::UnknownService(service.to_owned()))
     }
 
-    #[cfg(unix)]
     fn classify_record(
         &self,
         entry: &ScannedRecord,
-        verify: impl Fn(Pid, &ProcessIdentity) -> Result<()>,
+        #[cfg(unix)] verify: impl Fn(Pid, &ProcessIdentity) -> Result<()>,
     ) -> std::result::Result<AdoptionClaim<'_>, String> {
         let Some(record) = entry.record.as_ref() else {
             return Err("it is not a valid record".to_owned());
@@ -458,16 +500,28 @@ impl Manager {
         let Some(identity) = record.identity.as_ref() else {
             return Err("it has no process identity".to_owned());
         };
-        let pid = Pid::new(record.pid).map_err(|error| error.to_string())?;
+        self.claim(
+            service,
+            record.pid,
+            identity,
+            #[cfg(unix)]
+            verify,
+        )
+    }
+
+    #[cfg(unix)]
+    fn claim<'a>(
+        &self,
+        service: &'a Arc<Service>,
+        pid: u32,
+        identity: &ProcessIdentity,
+        verify: impl Fn(Pid, &ProcessIdentity) -> Result<()>,
+    ) -> std::result::Result<AdoptionClaim<'a>, String> {
+        let pid = Pid::new(pid).map_err(|error| error.to_string())?;
         let adopted = Adopted {
             pid,
             identity: identity.clone(),
-            other_services: self
-                .services
-                .iter()
-                .filter(|other| !Arc::ptr_eq(other, service))
-                .map(Arc::downgrade)
-                .collect(),
+            other_services: self.others(service),
         };
         let verify_identity = || verify(pid, identity).map_err(AdmissionFailure::identity);
         let identity = verify_identity();
@@ -477,16 +531,81 @@ impl Manager {
         }
         // A proven exit or mismatch stays stale even if the group lookup fails; otherwise recheck
         // identity after it.
-        let admission = identity.and(guards).and_then(|()| verify_identity());
+        let admission = identity
+            .and(guards)
+            .and_then(|()| verify_identity())
+            .map(|()| adopted);
         Ok(AdoptionClaim {
             service,
-            adopted,
+            pid: pid.get(),
             admission,
         })
     }
 
+    /// Only a protected service, in the Job named for it, as our user, from its recorded creation
+    /// time. The pinned handles keep the pid and the Job's name while it stays adopted.
+    #[cfg(windows)]
+    fn claim<'a>(
+        &self,
+        service: &'a Arc<Service>,
+        pid: u32,
+        identity: &ProcessIdentity,
+    ) -> std::result::Result<AdoptionClaim<'a>, String> {
+        if !service.spec.protected {
+            return Err(
+                "an unprotected service's Job ends it with its supervisor on Windows".to_owned(),
+            );
+        }
+        let pinned = match process::job_name(&self.paths, &service.spec.id)
+            .and_then(|job| identity::Pinned::open(pid, &job))
+        {
+            Ok(Ok(pinned)) => pinned,
+            Ok(Err(reason)) => {
+                return Ok(AdoptionClaim {
+                    service,
+                    pid,
+                    admission: Err(AdmissionFailure::Refused(Error::IdentityMismatch {
+                        pid,
+                        reason: reason.to_owned(),
+                    })),
+                });
+            }
+            Err(error) => {
+                return Ok(AdoptionClaim {
+                    service,
+                    pid,
+                    admission: Err(AdmissionFailure::Unverifiable(error)),
+                });
+            }
+        };
+        let adopted = Adopted {
+            pinned: Arc::new(pinned),
+            identity: identity.clone(),
+            other_services: self.others(service),
+        };
+        let identity = adopted.verify().map_err(AdmissionFailure::identity);
+        let guards = adopted.check_guards();
+        if let Err(AdmissionFailure::Refused(error)) = guards {
+            return Err(error.to_string());
+        }
+        // The open handle pins the pid, so no recheck is needed after the guards.
+        let admission = identity.and(guards).map(|()| adopted);
+        Ok(AdoptionClaim {
+            service,
+            pid,
+            admission,
+        })
+    }
+
+    fn others(&self, service: &Arc<Service>) -> Vec<Weak<Service>> {
+        self.services
+            .iter()
+            .filter(|other| !Arc::ptr_eq(other, service))
+            .map(Arc::downgrade)
+            .collect()
+    }
+
     /// Holds services weakly, so it ends with the manager.
-    #[cfg(unix)]
     fn watch_adopted(&self) {
         let mut watched: Vec<Weak<Service>> = self
             .services
@@ -514,21 +633,71 @@ impl Manager {
     }
 }
 
-#[cfg(unix)]
 struct AdoptionClaim<'a> {
     service: &'a Service,
-    adopted: Adopted,
-    admission: std::result::Result<(), AdmissionFailure>,
+    pid: u32,
+    admission: std::result::Result<Adopted, AdmissionFailure>,
 }
 
-#[cfg(unix)]
 #[derive(Default)]
 struct PidClaims {
     admissible: usize,
     unverifiable: Option<String>,
 }
 
-#[cfg(unix)]
+/// Considers every same-pid claim before deleting or installing any record.
+fn settle(
+    scanned: &[ScannedRecord],
+    classified: Vec<std::result::Result<AdoptionClaim<'_>, String>>,
+) -> Vec<RecordOutcome> {
+    let mut pids = HashMap::<u32, PidClaims>::new();
+    for claim in classified.iter().flatten() {
+        let claims = pids.entry(claim.pid).or_default();
+        match &claim.admission {
+            Ok(_) => claims.admissible += 1,
+            Err(AdmissionFailure::Unverifiable(error)) => {
+                claims.unverifiable.get_or_insert_with(|| error.to_string());
+            }
+            Err(AdmissionFailure::Refused(_)) => {}
+        }
+    }
+    scanned
+        .iter()
+        .zip(classified)
+        .map(|(entry, classification)| {
+            let AdoptionClaim {
+                service,
+                pid,
+                admission,
+            } = match classification {
+                Ok(claim) => claim,
+                Err(reason) => return discard(entry.file.clone(), reason),
+            };
+            let claims = &pids[&pid];
+            if let Some(reason) = &claims.unverifiable {
+                service.lock().block(ServiceState::Failed, reason.clone());
+                RecordOutcome::Preserved {
+                    file: entry.file.clone(),
+                    reason: reason.clone(),
+                }
+            } else if claims.admissible >= 2 {
+                discard(
+                    entry.file.clone(),
+                    "another registered service records the same live pid".to_owned(),
+                )
+            } else {
+                match admission {
+                    Ok(adopted) => {
+                        service.lock().adopt(adopted);
+                        RecordOutcome::Adopted(service.spec.id.clone())
+                    }
+                    Err(failure) => discard(entry.file.clone(), failure.into_error().to_string()),
+                }
+            }
+        })
+        .collect()
+}
+
 fn port_words(port: u16) -> String {
     if port == 0 {
         "no port".to_owned()
@@ -546,13 +715,11 @@ fn discard(file: PathBuf, reason: String) -> RecordOutcome {
 }
 
 /// Proven refusal versus inspection error; the error variant alone cannot tell.
-#[cfg(unix)]
 enum AdmissionFailure {
     Refused(Error),
     Unverifiable(Error),
 }
 
-#[cfg(unix)]
 impl AdmissionFailure {
     fn identity(error: Error) -> Self {
         match error {
@@ -568,18 +735,34 @@ impl AdmissionFailure {
     }
 }
 
-#[cfg(unix)]
 #[derive(Debug, Clone)]
 pub(super) struct Adopted {
+    #[cfg(unix)]
     pid: Pid,
+    /// Holds the process open, so its pid is never reused, and its Job, so the name lasts.
+    #[cfg(windows)]
+    pinned: Arc<identity::Pinned>,
     identity: ProcessIdentity,
     other_services: Vec<Weak<Service>>,
+}
+
+/// A proven mismatch counts as exit; a failed inspection stays an error.
+fn exited(check: IdentityCheck) -> Result<bool> {
+    match check {
+        IdentityCheck::Same => Ok(false),
+        IdentityCheck::Gone(_) => Ok(true),
+        IdentityCheck::Unverifiable(error) => Err(error),
+    }
 }
 
 #[cfg(unix)]
 impl Adopted {
     pub(super) fn pid(&self) -> Pid {
         self.pid
+    }
+
+    fn pid_number(&self) -> u32 {
+        self.pid.get()
     }
 
     pub(super) fn has_exited(&self) -> Result<bool> {
@@ -590,11 +773,11 @@ impl Adopted {
         &self,
         read_owner: impl FnOnce(Pid) -> io::Result<Option<Owner>>,
     ) -> Result<bool> {
-        match identity::check_with_owner(self.pid, &self.identity, read_owner) {
-            IdentityCheck::Same => Ok(false),
-            IdentityCheck::Gone(_) => Ok(true),
-            IdentityCheck::Unverifiable(error) => Err(error),
-        }
+        exited(identity::check_with_owner(
+            self.pid,
+            &self.identity,
+            read_owner,
+        ))
     }
 
     pub(super) fn check_before_action(
@@ -609,16 +792,7 @@ impl Adopted {
         self.has_exited_with(read_owner).map(|exited| !exited)
     }
 
-    fn check_guards(&self) -> std::result::Result<(), AdmissionFailure> {
-        let refuse = |reason| {
-            AdmissionFailure::Refused(Error::Internal(format!(
-                "cannot use process {} as a service: {reason}",
-                self.pid
-            )))
-        };
-        if self.pid.get() == std::process::id() {
-            return Err(refuse("it is the supervisor"));
-        }
+    fn check_group(&self) -> std::result::Result<(), AdmissionFailure> {
         let group = unix::process_group(self.pid).map_err(|error| {
             AdmissionFailure::Unverifiable(Error::os("look up a service process group", error))
         })?;
@@ -626,20 +800,63 @@ impl Adopted {
             AdmissionFailure::Unverifiable(Error::os("look up the supervisor process group", error))
         })?;
         if group == our_group {
-            return Err(refuse("it is in the supervisor process group"));
+            return Err(self.refuse("it is in the supervisor process group"));
         }
         if group != self.pid {
-            return Err(refuse("it does not lead its own process group"));
+            return Err(self.refuse("it does not lead its own process group"));
         }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+impl Adopted {
+    fn pid_number(&self) -> u32 {
+        self.pinned.pid()
+    }
+
+    fn verify(&self) -> Result<()> {
+        self.pinned.verify(&self.identity)
+    }
+
+    pub(super) fn has_exited(&self) -> Result<bool> {
+        exited(self.pinned.check(&self.identity))
+    }
+
+    /// D20: rechecked right before its stop command is launched.
+    pub(super) fn check_before_action(&self) -> Result<bool> {
+        if self.has_exited()? {
+            return Ok(false);
+        }
+        self.check_guards().map_err(AdmissionFailure::into_error)?;
+        self.has_exited().map(|exited| !exited)
+    }
+}
+
+impl Adopted {
+    fn refuse(&self, reason: &str) -> AdmissionFailure {
+        AdmissionFailure::Refused(Error::Internal(format!(
+            "cannot use process {} as a service: {reason}",
+            self.pid_number()
+        )))
+    }
+
+    fn check_guards(&self) -> std::result::Result<(), AdmissionFailure> {
+        let pid = self.pid_number();
+        if pid == std::process::id() {
+            return Err(self.refuse("it is the supervisor"));
+        }
+        #[cfg(unix)]
+        self.check_group()?;
         for service in self.other_services.iter().filter_map(Weak::upgrade) {
             let inner = service.lock();
-            if inner.status.pid == Some(self.pid.get())
+            if inner.status.pid == Some(pid)
                 && inner
                     .process
                     .as_ref()
                     .is_some_and(|process| process.exited.is_none())
             {
-                return Err(refuse("another registered service already uses its pid"));
+                return Err(self.refuse("another registered service already uses its pid"));
             }
         }
         Ok(())
@@ -810,7 +1027,6 @@ impl Service {
     }
 
     /// False once there is nothing left to watch.
-    #[cfg(unix)]
     fn check_adopted(&self, paths: &Paths) -> bool {
         let Some((generation, adopted)) = self.lock().adopted() else {
             return false;
@@ -896,16 +1112,14 @@ impl Inner {
         self.status.pid = Some(pid);
     }
 
-    #[cfg(unix)]
     fn adopt(&mut self, adopted: Adopted) {
-        let pid = adopted.pid.get();
+        let pid = adopted.pid_number();
         let generation = self.next_generation();
         self.install(generation, Handle::Adopted(adopted), pid);
         self.status.adopted = true;
         self.enter(ServiceState::Running);
     }
 
-    #[cfg(unix)]
     fn adopted(&self) -> Option<(u64, Adopted)> {
         match &self.process {
             Some(Process {
@@ -1092,7 +1306,7 @@ async fn start_service(
             service: spec.id.clone(),
             port: spec.port,
             pid,
-            identity,
+            identity: Some(identity),
         };
         record::write(&paths, &record).map_err(|error| format!("cannot write its record: {error}"))
     });
@@ -1155,19 +1369,14 @@ fn handle_launch_failure(service: &Arc<Service>, failure: LaunchFailure) -> Erro
     }
 }
 
-#[cfg(unix)]
-fn identity_of(pid: u32) -> std::result::Result<Option<ProcessIdentity>, String> {
+fn identity_of(pid: u32) -> std::result::Result<ProcessIdentity, String> {
+    #[cfg(unix)]
     let pid = Pid::new(pid).map_err(|error| error.to_string())?;
     match identity::read(pid) {
-        Ok(Some(identity)) => Ok(Some(identity)),
+        Ok(Some(identity)) => Ok(identity),
         Ok(None) => Err("it exited as soon as it started".to_owned()),
         Err(error) => Err(format!("cannot read its process identity: {error}")),
     }
-}
-
-#[cfg(windows)]
-fn identity_of(_pid: u32) -> std::result::Result<Option<ProcessIdentity>, String> {
-    Ok(None)
 }
 
 fn exited_while_starting(spec: &ServiceSpec, paths: &Paths, description: &str) -> String {

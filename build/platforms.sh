@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # The one reader of catalog/platforms.json (D37) and the one table of OSes and platforms.
 #
-#   platforms.sh active             active OS ids
-#   platforms.sh gate-matrix        their runner names as a JSON array
-#   platforms.sh gate-matrix --all  every known OS's runner
-#   platforms.sh known [<name>]     every OS id, or every platform of a runtime
-#   platforms.sh runtime <name>     the runtime's active platforms; fails if none
+#   platforms.sh active                   active OS ids
+#   platforms.sh gate-matrix              their runner names as a JSON array
+#   platforms.sh gate-matrix --with <os>  the same plus that known OS
+#   platforms.sh known [<name>]           every OS id, or every platform of a runtime
+#   platforms.sh runtime <name>           the runtime's active platforms; fails if none
 #
-# `known` and `--all` never read the switch. A bad switch or unknown name exits 1. Bash 3.2.
+# `known` never reads the switch. A bad switch or unknown name exits 1. Bash 3.2.
 
 set -euo pipefail
 
@@ -83,10 +83,23 @@ pf_main() {
       if [ "$#" -eq 1 ]; then
         active=$(pf_active)
         pf_runners <<<"$active"
-      elif [ "$#" -eq 2 ] && [ "$2" = --all ]; then
-        pf_known | pf_runners
+      elif [ "$#" -eq 3 ] && [ "$2" = --with ]; then
+        found=0
+        for os in $(pf_known); do
+          [ "$os" != "$3" ] || found=1
+        done
+        [ "$found" -eq 1 ] || pf_die "unknown OS: $3"
+        active=$(pf_active)
+        for os in $(pf_known); do
+          for platform in $active "$3"; do
+            if [ "$os" = "$platform" ]; then
+              printf '%s\n' "$os"
+              break
+            fi
+          done
+        done | pf_runners
       else
-        pf_die "usage: platforms.sh gate-matrix [--all]"
+        pf_die "usage: platforms.sh gate-matrix [--with <os>]"
       fi
       ;;
     known)
@@ -116,7 +129,7 @@ pf_main() {
       done
       [ "$found" -eq 1 ] || pf_die "$2 has no active platform in $PF_FILE"
       ;;
-    *) pf_die "usage: platforms.sh active | gate-matrix [--all] | known [<name>] | runtime <name>" ;;
+    *) pf_die "usage: platforms.sh active | gate-matrix [--with <os>] | known [<name>] | runtime <name>" ;;
   esac
 }
 

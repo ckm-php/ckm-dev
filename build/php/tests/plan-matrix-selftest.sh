@@ -64,7 +64,8 @@ for name in valkey mailpit composer phpmyadmin adminer node postgresql; do
 done
 # What exists, whatever the switch lists.
 [ "$(platforms "$tmp/linux" known)" = "$(platforms "$tmp/all" active)" ]
-[ "$(platforms "$tmp/linux" gate-matrix --all)" = "$(platforms "$tmp/all" gate-matrix)" ]
+[ "$(platforms "$tmp/linux" gate-matrix --with windows)" = '["ubuntu-24.04","windows-2025"]' ]
+[ "$(platforms "$tmp/all" gate-matrix --with windows)" = "$(platforms "$tmp/all" gate-matrix)" ]
 [ "$(platforms "$tmp/linux" known php)" = $'linux-x86_64\nmacos-aarch64' ]
 [ "$(platforms "$tmp/linux" known nginx)" = $'linux-x86_64\nmacos-aarch64' ]
 [ "$(platforms "$tmp/linux" known mysql)" = linux-x86_64 ]
@@ -84,14 +85,12 @@ switch_free() {
     ck_die "plan self-test: known needed the switch"
   [ "$(platforms "$1" known php)" = $'linux-x86_64\nmacos-aarch64' ] ||
     ck_die "plan self-test: known php needed the switch"
-  [ "$(platforms "$1" gate-matrix --all)" = '["ubuntu-24.04","macos-15","windows-2025"]' ] ||
-    ck_die "plan self-test: gate-matrix --all needed the switch"
 }
 
 reject_switch() {
   local message=$1 args
   printf '%s' "$2" >"$tmp/bad/catalog/platforms.json"
-  for args in active gate-matrix 'runtime php'; do
+  for args in active gate-matrix 'gate-matrix --with windows' 'runtime php'; do
     # shellcheck disable=SC2086 # args holds the subcommand and its argument
     if platforms "$tmp/bad" $args >"$tmp/out" 2>"$tmp/err" || [ -s "$tmp/out" ] ||
       ! grep -qF -- "$message" "$tmp/err"; then
@@ -127,7 +126,10 @@ if platforms "$tmp/linux" runtime python 2>/dev/null; then ck_die "plan self-tes
 if platforms "$tmp/linux" known python 2>/dev/null; then ck_die "plan self-test: known took an unknown runtime"; fi
 if platforms "$tmp/linux" known php nginx 2>/dev/null; then ck_die "plan self-test: known took two runtimes"; fi
 if platforms "$tmp/linux" gate-matrix --bogus 2>/dev/null; then ck_die "plan self-test: gate-matrix took an unknown flag"; fi
-if platforms "$tmp/linux" gate-matrix --all extra 2>/dev/null; then ck_die "plan self-test: gate-matrix took an extra argument"; fi
+if platforms "$tmp/linux" gate-matrix --with windows extra 2>/dev/null; then ck_die "plan self-test: gate-matrix took an extra argument"; fi
+if platforms "$tmp/linux" gate-matrix --with 2>/dev/null; then ck_die "plan self-test: gate-matrix took --with without an OS"; fi
+if platforms "$tmp/linux" gate-matrix --with freebsd 2>/dev/null; then ck_die "plan self-test: gate-matrix took an unknown OS"; fi
+if platforms "$tmp/linux" gate-matrix --all 2>/dev/null; then ck_die "plan self-test: gate-matrix still takes --all"; fi
 tree "$tmp/macos" '["macos"]'
 for name in mysql valkey mailpit composer phpmyadmin adminer node postgresql; do
   if platforms "$tmp/macos" runtime "$name" 2>/dev/null; then
@@ -136,7 +138,8 @@ for name in mysql valkey mailpit composer phpmyadmin adminer node postgresql; do
 done
 tree "$tmp/windows" '["windows"]'
 if platforms "$tmp/windows" runtime php 2>/dev/null; then ck_die "plan self-test: php had an active platform on Windows"; fi
-printf 'plan self-test: a missing, malformed, empty or unknown switch, bad arguments and a runtime with no active platform refused; known and gate-matrix --all need no switch\n'
+[ "$(platforms "$tmp/windows" gate-matrix --with linux)" = '["ubuntu-24.04","windows-2025"]' ]
+printf 'plan self-test: a missing, malformed, empty or unknown switch, bad arguments and a runtime with no active platform refused; known needs no switch\n'
 
 # Push and PR smoke every pair, paused OSes too.
 for root in "$tmp/linux" "$tmp/both"; do

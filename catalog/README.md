@@ -348,7 +348,7 @@ openssl pkey -in ~/.ck-dev-keys/ck-catalog-key-a.pem | ./target/debug/ck-release
 gh workflow run "Catalog check" -R ckm-php/ckm-dev -f mode=probe
 ```
 
-- It runs on the active OSes of `platforms.json` (Linux today, D37). A manual `all_platforms=true` run covers all three.
+- It runs on the active OSes of `platforms.json` (Linux today, D37). A manual `windows=true` run adds Windows.
 - `probe` works only while `transport-probe.txt` is on the `catalog-v1` release (until step 7).
 - A manual dispatch defaults to `run`; pass `-f mode=probe` or `-f mode=fetch` for the others.
 - The weekly run of the same workflow is independent of this push. It stays red until the first catalog is uploaded; that is expected.
@@ -594,4 +594,4 @@ Order matters:
 
 Until step 2 is done, Catalog check on that OS fails with "nothing for this platform". That is by design: `published.rs` stays strict.
 
-To see what a manual all-OS check would find first, dispatch `CI` or `Catalog check` with `all_platforms=true`. It never gates a release.
+To see what a manual Windows check would find first, dispatch `CI` or `Catalog check` with `windows=true`. It never gates a release. There is no such preview for macOS while it is paused.

@@ -1,8 +1,8 @@
-//! Process identity, to tell a pid from a later reuse: start time (plus boot id on Linux), and on
-//! Unix the owner uid. Windows never adopts. Re-checked before every signal, though a small race
-//! remains.
+//! Process identity, to tell a pid from a later reuse (D20): the start time, plus the boot id on
+//! Linux, and the process's user (the uids on Unix, the token SID on Windows). Unix re-checks it
+//! before every signal, though a small race remains. Windows adopts only a protected service,
+//! through its named Job, and holds the process open, so its pid cannot be reused while adopted.
 
-#[cfg(unix)]
 use std::io;
 use std::path::PathBuf;
 
@@ -10,15 +10,17 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(unix)]
 use ck_sys::unix::{self, Owner, Pid};
+#[cfg(windows)]
+use ck_sys::windows::{JobQuery, ProcessHandle};
 
-#[cfg(unix)]
 use crate::error::{Error, Result};
 
 /// The identity of one process, as seen at spawn.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProcessIdentity {
-    /// Compared for equality only.
+    /// Compared for equality only. Linux: clock ticks since boot; macOS: microseconds since the
+    /// Unix epoch; Windows: the creation time in 100 ns units since 1601 (`FILETIME`).
     pub start_time: u64,
     /// For diagnostics only, never for verification.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -52,6 +54,74 @@ mod record_tests {
     }
 }
 
+#[cfg(test)]
+mod windows_rule_tests {
+    use super::*;
+
+    fn unread<T>() -> io::Result<T> {
+        panic!("read after a proven mismatch")
+    }
+
+    fn denied<T>() -> io::Result<T> {
+        Err(io::ErrorKind::PermissionDenied.into())
+    }
+
+    fn recorded(start_time: u64) -> ProcessIdentity {
+        ProcessIdentity {
+            start_time,
+            exe: None,
+            boot_id: None,
+        }
+    }
+
+    #[test]
+    fn a_windows_process_must_run_from_its_recorded_creation_under_our_user_in_its_job() {
+        let expected = recorded(133_000_000_000_000_000);
+        let created = expected.start_time;
+        let running = || Ok(false);
+        let yes = || Ok(true);
+        assert_eq!(
+            windows_mismatch(&expected, running, || Ok(created), yes, yes).unwrap(),
+            None
+        );
+        assert_eq!(
+            windows_mismatch(&expected, running, || Ok(created), yes, || Ok(false)).unwrap(),
+            Some("it is not in its Job")
+        );
+        assert_eq!(
+            windows_mismatch(&expected, running, || Ok(created), || Ok(false), unread).unwrap(),
+            Some("it belongs to another user")
+        );
+        assert_eq!(
+            windows_mismatch(&expected, running, || Ok(created + 1), unread, unread).unwrap(),
+            Some("it started at a different time")
+        );
+        assert_eq!(
+            windows_mismatch(&expected, yes, unread, unread, unread).unwrap(),
+            Some("it is no longer running")
+        );
+    }
+
+    /// A read that fails leaves the process unverifiable, whichever read it is.
+    #[test]
+    fn a_failed_windows_read_is_never_proof_of_exit() {
+        let expected = recorded(7);
+        let results = [
+            windows_mismatch(&expected, denied, unread, unread, unread),
+            windows_mismatch(&expected, || Ok(false), denied, unread, unread),
+            windows_mismatch(&expected, || Ok(false), || Ok(7), denied, unread),
+            windows_mismatch(&expected, || Ok(false), || Ok(7), || Ok(true), denied),
+        ];
+        for result in results {
+            assert!(matches!(
+                classify(result.map_err(|error| Error::os("inspect a service process", error))),
+                IdentityCheck::Unverifiable(Error::Os { source, .. })
+                    if source.kind() == io::ErrorKind::PermissionDenied
+            ));
+        }
+    }
+}
+
 /// An observation, not permission to adopt or signal.
 #[cfg(unix)]
 pub fn read(pid: Pid) -> Result<Option<ProcessIdentity>> {
@@ -72,14 +142,132 @@ pub fn read(pid: Pid) -> Result<Option<ProcessIdentity>> {
     }))
 }
 
-#[cfg(unix)]
+/// An observation at spawn, not permission to adopt or signal. The caller holds the child's own
+/// handle, so the pid is still the child's.
+#[cfg(windows)]
+pub fn read(pid: u32) -> Result<Option<ProcessIdentity>> {
+    let inspect = |error| Error::os("inspect a new service process", error);
+    let Some(process) = ProcessHandle::open(pid).map_err(inspect)? else {
+        return Ok(None);
+    };
+    if process.has_exited().map_err(inspect)? {
+        return Ok(None);
+    }
+    Ok(Some(ProcessIdentity {
+        start_time: process.creation_time().map_err(inspect)?,
+        exe: None,
+        boot_id: None,
+    }))
+}
+
 #[derive(Debug)]
 pub enum IdentityCheck {
     Same,
-    /// The recorded process is no longer live at this pid under our user.
+    /// The recorded process is no longer live at this pid under our user (on Windows, also in its
+    /// Job).
     Gone(&'static str),
     /// An inspection failed; we cannot tell whether the process is still ours.
     Unverifiable(Error),
+}
+
+impl IdentityCheck {
+    /// Only [`IdentityCheck::Same`] is `Ok`; a proven mismatch is [`Error::IdentityMismatch`].
+    fn into_result(self, pid: u32) -> Result<()> {
+        match self {
+            Self::Same => Ok(()),
+            Self::Gone(reason) => Err(Error::IdentityMismatch {
+                pid,
+                reason: reason.to_owned(),
+            }),
+            Self::Unverifiable(error) => Err(error),
+        }
+    }
+}
+
+/// D20 on Windows, each read made only when the ones before it pass: still running, the recorded
+/// creation time, the supervisor's user, inside its Job. A failed read is an error (unverifiable),
+/// never proof of exit.
+#[cfg(any(windows, test))]
+pub(super) fn windows_mismatch(
+    expected: &ProcessIdentity,
+    exited: impl FnOnce() -> io::Result<bool>,
+    creation_time: impl FnOnce() -> io::Result<u64>,
+    same_user: impl FnOnce() -> io::Result<bool>,
+    in_job: impl FnOnce() -> io::Result<bool>,
+) -> io::Result<Option<&'static str>> {
+    if exited()? {
+        return Ok(Some("it is no longer running"));
+    }
+    if creation_time()? != expected.start_time {
+        return Ok(Some("it started at a different time"));
+    }
+    if !same_user()? {
+        return Ok(Some("it belongs to another user"));
+    }
+    if !in_job()? {
+        return Ok(Some("it is not in its Job"));
+    }
+    Ok(None)
+}
+
+/// A recorded protected service opened for adoption (Windows). The process handle keeps its pid
+/// from being reused; the Job handle, query-only, keeps the Job's name for the next supervisor.
+#[cfg(windows)]
+#[derive(Debug)]
+pub struct Pinned {
+    pid: u32,
+    process: ProcessHandle,
+    job: JobQuery,
+}
+
+#[cfg(windows)]
+impl Pinned {
+    /// The Job comes first: the service holds its own handle to it, so a missing name proves no
+    /// recorded process of it runs, a restart of the computer included. `Ok(Err(reason))` when it
+    /// is provably gone; any other failure to open is unverifiable.
+    pub fn open(pid: u32, job_name: &str) -> Result<std::result::Result<Self, &'static str>> {
+        let Some(job) =
+            JobQuery::open(job_name).map_err(|error| Error::os("open a service's Job", error))?
+        else {
+            return Ok(Err("its Job is gone, so it is no longer running"));
+        };
+        // Ours keeps the name while our service runs, so another owner means ours is gone.
+        if !job
+            .owned_by_current_user()
+            .map_err(|error| Error::os("read the owner of a service's Job", error))?
+        {
+            return Ok(Err("its Job belongs to another user"));
+        }
+        let Some(process) =
+            ProcessHandle::open(pid).map_err(|error| Error::os("open a service process", error))?
+        else {
+            return Ok(Err("it is no longer running"));
+        };
+        Ok(Ok(Self { pid, process, job }))
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// Only [`IdentityCheck::Same`] permits adopting it or launching its stop command.
+    pub fn check(&self, expected: &ProcessIdentity) -> IdentityCheck {
+        classify(
+            windows_mismatch(
+                expected,
+                || self.process.has_exited(),
+                || self.process.creation_time(),
+                || self.process.runs_as_current_user(),
+                || self.process.is_in(&self.job),
+            )
+            .map_err(|error| Error::os("inspect a service process", error)),
+        )
+    }
+
+    /// Like [`Pinned::check`], but as an error.
+    pub fn verify(&self, expected: &ProcessIdentity) -> Result<()> {
+        self.check(expected).into_result(self.pid)
+    }
 }
 
 /// Never reads the executable path; only [`IdentityCheck::Same`] permits signalling.
@@ -100,17 +288,9 @@ pub(super) fn check_with_owner(
 /// Like [`check`], but as an error.
 #[cfg(unix)]
 pub fn verify(pid: Pid, expected: &ProcessIdentity) -> Result<()> {
-    match check(pid, expected) {
-        IdentityCheck::Same => Ok(()),
-        IdentityCheck::Gone(reason) => Err(Error::IdentityMismatch {
-            pid: pid.get(),
-            reason: reason.to_owned(),
-        }),
-        IdentityCheck::Unverifiable(error) => Err(error),
-    }
+    check(pid, expected).into_result(pid.get())
 }
 
-#[cfg(unix)]
 fn classify(mismatch: Result<Option<&'static str>>) -> IdentityCheck {
     match mismatch {
         Ok(None) => IdentityCheck::Same,

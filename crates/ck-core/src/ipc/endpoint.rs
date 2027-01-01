@@ -94,12 +94,10 @@ impl Endpoint {
     /// The endpoint for a canonical data folder and a user SID string.
     #[cfg(windows)]
     pub fn derive(canonical_data: PathBuf, sid: &str) -> Self {
-        // Windows paths ignore case, so hash the lower-cased path.
-        let lowered = canonical_data.to_string_lossy().to_lowercase();
-        let hash = sha256_hex_prefix(lowered.as_bytes(), 16);
+        let stem = object_stem(&canonical_data, sid);
         Self {
             data: canonical_data,
-            address: PathBuf::from(format!(r"\\.\pipe\{DATA_DIR_NAME}-{sid}-{hash}")),
+            address: PathBuf::from(format!(r"\\.\pipe\{stem}")),
             fallback_dir: None,
         }
     }
@@ -125,6 +123,16 @@ impl Endpoint {
             socket,
         )))
     }
+}
+
+/// `ck-dev-<SID>-<32 hex>`: the stem of this user's named kernel objects for one canonical data
+/// folder (the supervisor's pipe, protected services' Jobs), so two profiles never share one.
+#[cfg(windows)]
+pub fn object_stem(canonical_data: &Path, sid: &str) -> String {
+    // Windows paths ignore case, so hash the lower-cased path.
+    let lowered = canonical_data.to_string_lossy().to_lowercase();
+    let hash = sha256_hex_prefix(lowered.as_bytes(), 16);
+    format!("{DATA_DIR_NAME}-{sid}-{hash}")
 }
 
 fn canonical_data(data: &Path) -> Result<Option<PathBuf>> {

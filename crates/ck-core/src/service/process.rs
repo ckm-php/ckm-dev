@@ -28,19 +28,20 @@ use ck_sys::windows::{
 };
 
 use crate::error::{Error, Result};
+#[cfg(windows)]
+use crate::ipc::endpoint;
 use crate::layout;
 use crate::paths::Paths;
 #[cfg(unix)]
 use crate::service::identity;
-#[cfg(unix)]
-use crate::service::manager::Adopted;
-use crate::service::manager::{KILL_WAIT, READY_POLL_INTERVAL};
+use crate::service::manager::{Adopted, KILL_WAIT, READY_POLL_INTERVAL};
+#[cfg(windows)]
+use crate::service::spec::ServiceId;
 use crate::service::spec::{ReadyCheck, ServiceSpec, StopMethod, StopSignal};
 
 /// A closed port can take seconds on Windows.
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(200);
 
-#[cfg(unix)]
 const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 /// The only inherited variables besides a spec's `inherit_env`; `PATH` is deliberately absent.
@@ -195,7 +196,7 @@ pub(super) async fn spawn(
     }
     #[cfg(windows)]
     let job = if spec.protected {
-        Job::protected()
+        Job::protected_named(&job_name(paths, &spec.id)?)
     } else {
         Job::kill_on_close()
     }
@@ -219,6 +220,15 @@ pub(super) async fn spawn(
             .assign(&child)
             .map_err(|error| format!("cannot put it in a Job Object: {error}"))
             .and_then(|()| {
+                // Its own handle keeps a protected Job's name for the next supervisor.
+                if spec.protected {
+                    job.share_with(&child)
+                        .map_err(|error| format!("cannot hand it its Job Object: {error}"))
+                } else {
+                    Ok(())
+                }
+            })
+            .and_then(|()| {
                 resume_initial_thread(pid)
                     .map_err(|error| format!("cannot resume its initial thread: {error}"))
             });
@@ -235,6 +245,20 @@ pub(super) async fn spawn(
         #[cfg(windows)]
         job,
     })
+}
+
+/// `Local\ck-dev-<SID>-<profile hash>-job-<id>`: a protected service's Job, in this session's
+/// namespace, one per user, data folder and service. Derived, never read from a record.
+#[cfg(windows)]
+pub(super) fn job_name(paths: &Paths, id: &ServiceId) -> Result<String> {
+    let data = std::fs::canonicalize(&paths.data)
+        .map_err(|error| Error::io("resolve", &paths.data, error))?;
+    let sid = ck_sys::windows::current_user_sid()
+        .map_err(|error| Error::os("read the current user's SID", error))?;
+    Ok(format!(
+        r"Local\{}-job-{id}",
+        endpoint::object_stem(&data, &sid)
+    ))
 }
 
 #[cfg(windows)]
@@ -633,7 +657,6 @@ impl ChildLink {
 #[derive(Debug, Clone)]
 pub(super) enum Handle {
     Owned(ChildLink),
-    #[cfg(unix)]
     Adopted(Adopted),
 }
 
@@ -675,13 +698,17 @@ impl Handle {
                 }
                 sent.map_err(Into::into)
             }
+            // The only Windows action is a kill, which an adopted service never gets.
+            #[cfg(windows)]
+            Self::Adopted(_) => {
+                Err(Error::Internal("cannot force-kill an adopted service".to_owned()).into())
+            }
         }
     }
 
     async fn wait_exit(&self, limit: Duration) -> bool {
         match self {
             Self::Owned(link) => link.wait_exit(limit).await,
-            #[cfg(unix)]
             Self::Adopted(adopted) => {
                 let deadline = Instant::now().checked_add(limit);
                 loop {
@@ -757,7 +784,7 @@ async fn wait_for_ports(spec: &ServiceSpec, link: &ChildLink) -> Readiness {
 }
 
 /// The stop sequence: graceful step, wait, then kill only an unprotected owned service; a protected
-/// one is never killed.
+/// one is never killed. An unprotected Windows service with no graceful step ends its Job at once.
 pub(super) async fn halt(
     spec: &ServiceSpec,
     paths: &Paths,
@@ -805,8 +832,19 @@ pub(super) async fn halt_with_owner(
                 }
                 return Ok(());
             }
+            // D20: an adopted process is rechecked right before its helper; an owned child's
+            // handle, held by its watcher, already pins it.
+            #[cfg(windows)]
+            if let Handle::Adopted(adopted) = handle
+                && !adopted.check_before_action().map_err(|error| {
+                    format!("cannot verify the service before its stop command: {error}")
+                })?
+            {
+                return Ok(());
+            }
             run_stop_command(spec, paths, program, args)
         }
+        StopMethod::EndJob => return end_job(spec, handle).await,
     };
     let reason = match requested {
         Ok(()) => {
@@ -823,11 +861,8 @@ pub(super) async fn halt_with_owner(
     if spec.protected {
         return Err(format!("{reason}; it is protected, so it is not killed"));
     }
-    #[cfg(unix)]
     if matches!(handle, Handle::Adopted(_)) {
-        return Err(format!(
-            "{reason}; it is adopted, so its group is not killed"
-        ));
+        return Err(format!("{reason}; it is adopted, so it is not killed"));
     }
     if let Err(error) = handle.act(Action::Kill).await {
         return Err(format!("{reason}, and killing it failed: {error}"));
@@ -850,6 +885,31 @@ async fn request_signal(handle: &Handle, signal: StopSignal) -> ActionResult {
 #[cfg(windows)]
 async fn request_signal(_handle: &Handle, _signal: StopSignal) -> ActionResult {
     Err(Error::Internal("Windows has no signals, so it needs a stop command".to_owned()).into())
+}
+
+/// Reaches only the owned child's own Job, after the watcher confirms it has not exited.
+#[cfg(windows)]
+async fn end_job(spec: &ServiceSpec, handle: &Handle) -> std::result::Result<(), String> {
+    // `validate` refuses this too: a protected service is never killed by any path.
+    if spec.protected {
+        return Err("it is protected, so its Job is never ended".to_owned());
+    }
+    if let Err(error) = handle.act(Action::Kill).await {
+        return Err(format!("cannot end its Job: {error}"));
+    }
+    if handle.wait_exit(KILL_WAIT).await {
+        Ok(())
+    } else {
+        Err(format!(
+            "it was still running {KILL_WAIT:?} after its Job was ended"
+        ))
+    }
+}
+
+/// `validate` refuses it off Windows; never fall through to the group kill.
+#[cfg(unix)]
+async fn end_job(_spec: &ServiceSpec, _handle: &Handle) -> std::result::Result<(), String> {
+    Err("only Windows stops a service by ending its Job".to_owned())
 }
 
 /// The stop helper is not a service: killed after `stop_timeout`.

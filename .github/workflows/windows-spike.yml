@@ -1,0 +1,337 @@
+# A research spike for the Windows port (round 42, checkpoint 0b); not part of
+# any build or release. Dispatch only. It downloads the official upstream
+# Windows files, checks each against a SHA-256 pinned below (and the upstream's
+# own sum file or signature where one exists) before it is unpacked, runs them
+# on windows-2025, and joins every probe's Markdown into one `findings` artifact
+# (docs/plans/round-42-findings.md). Each probe is its own job, so one failure
+# hides nothing else. Only S8 writes outside the runner's work and temp
+# folders: it puts a throwaway CA in LocalMachine\Root and removes it again.
+# Scripts: build/windows/spike/.
+#
+# A pin changes with its version: the SHA-256 and size come from the upstream's
+# sum file (PHP, EDB), or were measured after the upstream signature verified
+# (Nginx, MySQL), or measured over HTTPS where upstream publishes neither
+# (phpredis on downloads.php.net). Versions match the Linux pins in
+# catalog/sources.lock.json.
+name: Windows spike
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  # https://downloads.php.net/~windows/releases/ (sha256sum.txt)
+  PHP84_VERSION: 8.4.29
+  PHP84_SHA256: ed349675f2a8d34dd19867285465ee594e24157c4969c1fe7538366892f0eaa6
+  PHP84_SIZE: '35367230'
+  PHP85_VERSION: 8.5.14
+  PHP85_SHA256: 4cebe0d74f4945e2713062466d5d7cd32c50868ea38bc5606fe95360d582d8ae
+  PHP85_SIZE: '36383135'
+  # https://downloads.php.net/~windows/pecl/releases/redis/ publishes no sum or
+  # signature: measured over HTTPS on 2027-01-01.
+  PHPREDIS_VERSION: 6.4.0
+  PHPREDIS84_SHA256: 55b95d60535cd8ebb9fd9ba8920ef463e44c21fa53e09fe1dfc965ea4de16288
+  PHPREDIS84_SIZE: '999735'
+  PHPREDIS85_SHA256: 908b31727f26911354dde0c773f9b5f2388d49ad6caded236f34d3b4dd87cc26
+  PHPREDIS85_SIZE: '993721'
+  # https://nginx.org/download/: a .asc only; measured after it verified with
+  # Sergey Kandaurov's key (https://nginx.org/en/pgp_keys.html).
+  NGINX_VERSION: 1.30.8
+  NGINX_SHA256: ccd0c03ff665d4534e6595e455624ededc9eeb11a81a6a128920fcc928be1151
+  NGINX_SIZE: '2775867'
+  NGINX_PGP_FPR: D6786CE303D9A9022998DC6CC8464D549AF75C0A
+  # https://cdn.mysql.com/: a .asc and an MD5; measured after the .asc verified
+  # with MySQL Release Engineering's key (repo.mysql.com/RPM-GPG-KEY-mysql-2023).
+  MYSQL_VERSION: 8.4.13.1
+  MYSQL_SHA256: b96b13299bd0e74deaf543ae77d7aea5dac57bfae24ae30902d8899912a43382
+  MYSQL_SIZE: '281355352'
+  MYSQL_PGP_FPR: BCA43417C3B485DD128EC6D4B7B3B788A8D3785C
+  # READ-ONLY probe for Q9: get.enterprisedb.com is not an approved build host.
+  EDB_VERSION: 18.7-1
+  EDB_SHA256: ead0bbc27fb678fa24dcf86b738981323042abd073c744103bf7f3aed23f9a33
+  EDB_SIZE: '389515503'
+  # The @tauri-apps/cli in pnpm-lock.yaml, and its tag's commit.
+  TAURI_CLI_VERSION: 2.12.5
+  TAURI_COMMIT: 4acdc0a2230ced11567a90962b07eedfa53dc3d2
+
+jobs:
+  s6-runner:
+    name: S6 runner account and UAC
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Probe
+        shell: pwsh
+        run: |
+          Import-Module ./build/windows/spike/Spike.psm1
+          Start-Fragment -Id s6-runner -Title 'S6: the runner (account, elevation, UAC)'
+          $env:FRAGMENT = Join-Path $env:RUNNER_TEMP 'findings\s6-runner.md'
+          & ./build/windows/spike/s6-runner.ps1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: fragment-s6-runner
+          path: ${{ runner.temp }}/findings/
+          if-no-files-found: warn
+          retention-days: 14
+
+  s1-php:
+    name: S1 PHP ${{ matrix.line }} zip
+    runs-on: windows-2025
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        line: ['8.4', '8.5']
+    env:
+      PHP_LINE: ${{ matrix.line }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Start the fragment
+        shell: pwsh
+        run: |
+          Import-Module ./build/windows/spike/Spike.psm1
+          Start-Fragment -Id "s1-php-$env:PHP_LINE" -Title "S1: PHP $env:PHP_LINE NTS x64 zip"
+      - name: Fetch PHP and phpredis
+        run: |
+          n=${PHP_LINE/./}
+          version="PHP${n}_VERSION" sha="PHP${n}_SHA256" size="PHP${n}_SIZE"
+          rsha="PHPREDIS${n}_SHA256" rsize="PHPREDIS${n}_SIZE"
+          base=https://downloads.php.net/~windows
+          zip="php-${!version}-nts-Win32-vs17-x64.zip"
+          bash build/windows/spike/fetch.sh --env PHP_ZIP --alt "$base/releases/archives/$zip" \
+            "$base/releases/$zip" "${!sha}" "${!size}" "$RUNNER_TEMP/dl/php" "sums=$base/releases/sha256sum.txt"
+          bash build/windows/spike/fetch.sh --env REDIS_ZIP \
+            "$base/pecl/releases/redis/$PHPREDIS_VERSION/php_redis-$PHPREDIS_VERSION-$PHP_LINE-nts-vs17-x64.zip" \
+            "${!rsha}" "${!rsize}" "$RUNNER_TEMP/dl/redis" "none=the PECL Windows folder has no sum file or signature"
+      - name: Probe
+        shell: pwsh
+        run: ./build/windows/spike/s1-php.ps1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: fragment-s1-php-${{ matrix.line }}
+          path: ${{ runner.temp }}/findings/
+          if-no-files-found: warn
+          retention-days: 14
+
+  s2-nginx:
+    name: S2 Nginx zip with php-cgi
+    runs-on: windows-2025
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Start the fragment
+        shell: pwsh
+        run: |
+          Import-Module ./build/windows/spike/Spike.psm1
+          Start-Fragment -Id s2-nginx -Title "S2: Nginx $env:NGINX_VERSION zip, php-cgi in a Job, prefixes"
+      - name: Fetch Nginx and PHP 8.5
+        run: |
+          url="https://nginx.org/download/nginx-$NGINX_VERSION.zip"
+          bash build/windows/spike/fetch.sh --env NGINX_ZIP "$url" "$NGINX_SHA256" "$NGINX_SIZE" "$RUNNER_TEMP/dl/nginx" \
+            "pgp=$url.asc|$NGINX_PGP_FPR|https://nginx.org/keys/pluknet.key|https://nginx.org/keys/arut.key"
+          base=https://downloads.php.net/~windows/releases
+          zip="php-$PHP85_VERSION-nts-Win32-vs17-x64.zip"
+          bash build/windows/spike/fetch.sh --env PHP_ZIP --alt "$base/archives/$zip" \
+            "$base/$zip" "$PHP85_SHA256" "$PHP85_SIZE" "$RUNNER_TEMP/dl/php" "sums=$base/sha256sum.txt"
+      - name: Probe
+        shell: pwsh
+        run: ./build/windows/spike/s2-nginx.ps1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: fragment-s2-nginx
+          path: ${{ runner.temp }}/findings/
+          if-no-files-found: warn
+          retention-days: 14
+
+  s3-mysql:
+    name: S3 MySQL 8.4 zip
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Start the fragment
+        shell: pwsh
+        run: |
+          Import-Module ./build/windows/spike/Spike.psm1
+          Start-Fragment -Id s3-mysql -Title "S3: MySQL $env:MYSQL_VERSION winx64 zip"
+      - name: Fetch MySQL
+        run: |
+          url="https://cdn.mysql.com/Downloads/MySQL-8.4/mysql-$MYSQL_VERSION-winx64.zip"
+          bash build/windows/spike/fetch.sh --env MYSQL_ZIP "$url" "$MYSQL_SHA256" "$MYSQL_SIZE" "$RUNNER_TEMP/dl/mysql" \
+            "md5file=$url.md5" \
+            "pgp=$url.asc|$MYSQL_PGP_FPR|https://repo.mysql.com/RPM-GPG-KEY-mysql-2023"
+      - name: Probe
+        shell: pwsh
+        run: ./build/windows/spike/s3-mysql.ps1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: fragment-s3-mysql
+          path: ${{ runner.temp }}/findings/
+          if-no-files-found: warn
+          retention-days: 14
+
+  s4-edb:
+    name: S4 EDB PostgreSQL 18 zip (read-only probe for Q9)
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Start the fragment
+        shell: pwsh
+        run: |
+          Import-Module ./build/windows/spike/Spike.psm1
+          Start-Fragment -Id s4-edb -Title "S4: EDB PostgreSQL $env:EDB_VERSION Windows zip (READ-ONLY probe for Q9; EDB is not an approved host)"
+      - name: Fetch the EDB zip
+        run: |
+          url="https://get.enterprisedb.com/postgresql/postgresql-$EDB_VERSION-windows-x64-binaries.zip"
+          bash build/windows/spike/fetch.sh --env EDB_ZIP "$url" "$EDB_SHA256" "$EDB_SIZE" "$RUNNER_TEMP/dl/edb" \
+            "sha256file=$url.sha256"
+      - name: Probe
+        shell: pwsh
+        run: ./build/windows/spike/s4-postgresql.ps1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: fragment-s4-edb
+          path: ${{ runner.temp }}/findings/
+          if-no-files-found: warn
+          retention-days: 14
+
+  s5-nsis:
+    name: S5 Tauri NSIS template
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: tauri-apps/tauri
+          ref: ${{ env.TAURI_COMMIT }}
+          path: tauri
+          persist-credentials: false
+          sparse-checkout: |
+            crates/tauri-bundler
+            crates/tauri-utils
+            crates/tauri-cli
+      - name: Read the template
+        run: |
+          mkdir -p "$RUNNER_TEMP/findings"
+          export FRAGMENT="$RUNNER_TEMP/findings/s5-nsis.md"
+          printf '## S5: the Tauri %s NSIS template (hooks, running-app check, bundleVCRuntime)\n\n' "$TAURI_CLI_VERSION" >"$FRAGMENT"
+          bash build/windows/spike/s5-nsis.sh "$GITHUB_WORKSPACE/tauri" "$GITHUB_WORKSPACE"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: fragment-s5-nsis
+          path: ${{ runner.temp }}/findings/
+          if-no-files-found: warn
+          retention-days: 14
+
+  s8-ca:
+    name: S8 CA name constraints in the machine Root
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Probe
+        shell: pwsh
+        run: |
+          Import-Module ./build/windows/spike/Spike.psm1
+          Start-Fragment -Id s8-ca -Title 'S8: a .test-constrained CA in LocalMachine\Root (Schannel and CryptoAPI)'
+          $env:FRAGMENT = Join-Path $env:RUNNER_TEMP 'findings\s8-ca.md'
+          & ./build/windows/spike/s8-ca.ps1
+      - name: Remove the throwaway CA
+        if: ${{ always() }}
+        shell: pwsh
+        run: |
+          if (-not $env:CA_THUMBPRINT) { Write-Host 'No CA was imported.'; exit 0 }
+          $store = [System.Security.Cryptography.X509Certificates.X509Store]::new('Root', 'LocalMachine')
+          $store.Open('ReadWrite')
+          try {
+            foreach ($c in @($store.Certificates.Find('FindByThumbprint', $env:CA_THUMBPRINT, $false))) { $store.Remove($c) }
+            $left = @($store.Certificates.Find('FindByThumbprint', $env:CA_THUMBPRINT, $false)).Count
+          } finally { $store.Close() }
+          if ($left -ne 0) { Write-Host "::error::the throwaway CA $env:CA_THUMBPRINT is still in LocalMachine\Root"; exit 1 }
+          Write-Host "LocalMachine\Root holds no $env:CA_THUMBPRINT."
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: fragment-s8-ca
+          path: ${{ runner.temp }}/findings/
+          if-no-files-found: warn
+          retention-days: 14
+
+  findings:
+    name: Join the findings
+    needs: [s6-runner, s1-php, s2-nginx, s3-mysql, s4-edb, s5-nsis, s8-ca]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      # No fragment at all still writes a report below.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        with:
+          pattern: fragment-*
+          path: ${{ runner.temp }}/fragments
+          merge-multiple: true
+      - name: Join
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          out="$RUNNER_TEMP/findings.md"
+          {
+            echo '# Round 42: Windows spike findings'
+            echo
+            echo "Run $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID (attempt $GITHUB_RUN_ATTEMPT), commit $GITHUB_SHA, $(date -u +%Y-%m-%dT%H:%MZ)."
+            echo
+            echo 'PASS and FAIL answer a question; NOTE records a fact; ERROR means the probe itself broke. A job fails only on a broken probe or a failed download check.'
+            echo
+            echo '| Job | Result |'
+            echo '|---|---|'
+            jq -r 'to_entries[] | "| \(.key) | \(.value.result) |"' <<<"$RESULTS"
+            for id in s6-runner s1-php-8.4 s1-php-8.5 s2-nginx s3-mysql s4-edb s5-nsis s8-ca; do
+              echo
+              f="$RUNNER_TEMP/fragments/$id.md"
+              if [ -f "$f" ]; then
+                tr -d '\r' <"$f"
+              else
+                printf '## %s\n\nNo fragment: the job stopped before it wrote one.\n' "$id"
+              fi
+            done
+          } >"$out"
+          cat "$out" >>"$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: findings
+          path: ${{ runner.temp }}/findings.md
+          retention-days: 30

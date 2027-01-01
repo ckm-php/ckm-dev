@@ -12,8 +12,8 @@ on:
   pull_request:
   workflow_dispatch:
     inputs:
-      all_platforms:
-        description: Run the gate on every OS, paused ones too (never gates a release)
+      windows:
+        description: Also run on Windows (manual, never gates)
         type: boolean
         default: false
 
@@ -53,7 +53,7 @@ jobs:
 
       - name: shellcheck and bash -n
         run: |
-          mapfile -d '' files < <(find build/php build/nginx build/mysql build/valkey build/mailpit build/repack build/phpmyadmin build/composer build/adminer build/node build/postgresql build/notices build/deb catalog -type f -name '*.sh' -print0 | sort -z)
+          mapfile -d '' files < <(find build/php build/nginx build/mysql build/valkey build/mailpit build/repack build/phpmyadmin build/composer build/adminer build/node build/postgresql build/notices build/deb build/windows catalog -type f -name '*.sh' -print0 | sort -z)
           # The release command lives at the repository root, and the
           # platform switch's reader in build/ itself.
           files+=(release.sh build/platforms.sh)
@@ -89,7 +89,7 @@ jobs:
 
   # The gate runs on the active OSes of catalog/platforms.json (D37); paused
   # OSes keep their steps below and come back with the switch. A manual run
-  # with all_platforms covers every OS and gates nothing.
+  # with windows adds Windows and gates nothing.
   plan:
     name: Plan the gate
     runs-on: ubuntu-24.04
@@ -104,10 +104,10 @@ jobs:
       - name: Choose the operating systems
         id: plan
         env:
-          ALL_PLATFORMS: ${{ github.event_name == 'workflow_dispatch' && inputs.all_platforms }}
+          WITH_WINDOWS: ${{ github.event_name == 'workflow_dispatch' && inputs.windows }}
         run: |
-          if [ "$ALL_PLATFORMS" = true ]; then
-            matrix=$(bash build/platforms.sh gate-matrix --all)
+          if [ "$WITH_WINDOWS" = true ]; then
+            matrix=$(bash build/platforms.sh gate-matrix --with windows)
           else
             matrix=$(bash build/platforms.sh gate-matrix)
           fi

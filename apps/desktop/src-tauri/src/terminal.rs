@@ -210,7 +210,7 @@ pub fn site_open_terminal(slug: String) -> Result<(), ErrorBody> {
 #[tauri::command]
 pub fn site_open_terminal(slug: String) -> Result<(), ErrorBody> {
     let _ = slug;
-    Err(crate::linux_only_this_round("Open terminal"))
+    Err(crate::not_on_this_os("Open terminal"))
 }
 
 /// Skips relative and empty `PATH` entries, which mean the current folder.

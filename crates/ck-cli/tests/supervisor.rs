@@ -355,9 +355,11 @@ fn a_busy_port_fails_the_start_and_is_never_reassigned() {
         .expect("the test's listener still accepts");
 }
 
-fn crash_supervisor_with_a_running_service() -> (TestProfile, Proc) {
+fn crash_supervisor_with_a_running_service(protected: bool) -> (TestProfile, Proc) {
     let [port] = free_ports();
-    let mut profile = TestProfile::new(vec![dummy("svc", port)]);
+    let mut service = dummy("svc", port);
+    service.protected = protected;
+    let mut profile = TestProfile::new(vec![service]);
     profile.run_supervisor();
     let started = profile.start("svc");
     assert_eq!(started.state, ServiceState::Running, "{started:?}");
@@ -376,7 +378,7 @@ fn a_new_supervisor_adopts_a_surviving_service_even_with_a_stale_executable_path
 
     use ck_core::service::record::{self, ServiceRecord};
 
-    let (mut profile, service) = crash_supervisor_with_a_running_service();
+    let (mut profile, service) = crash_supervisor_with_a_running_service(false);
     assert!(
         service.is_alive(),
         "the service must outlive the supervisor"
@@ -409,7 +411,7 @@ fn a_new_supervisor_adopts_a_surviving_service_even_with_a_stale_executable_path
 #[cfg(windows)]
 #[test]
 fn services_end_with_a_crashed_supervisor_and_their_records_are_deleted() {
-    let (mut profile, service) = crash_supervisor_with_a_running_service();
+    let (mut profile, service) = crash_supervisor_with_a_running_service(false);
     wait_until(EXIT_WAIT, "the service to end with its Job", || {
         !service.is_alive()
     });
@@ -428,6 +430,147 @@ fn services_end_with_a_crashed_supervisor_and_their_records_are_deleted() {
         (service.state, service.pid, service.adopted),
         (ServiceState::Stopped, None, false)
     );
+}
+
+/// Ends a protected test service the supervisor no longer tracks, only when the test fails
+/// (Windows reuses pids, so a passing test checks its exit instead).
+#[cfg(windows)]
+struct EndIfFailed(Proc);
+
+#[cfg(windows)]
+impl Drop for EndIfFailed {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            self.0.kill();
+        }
+    }
+}
+
+/// D20 on Windows: a protected service outlives a crashed supervisor in its named Job; the next
+/// supervisor adopts it and stops it with its stop command.
+#[cfg(windows)]
+#[test]
+fn a_new_supervisor_adopts_a_surviving_protected_service() {
+    let (mut profile, service) = crash_supervisor_with_a_running_service(true);
+    let service = EndIfFailed(service);
+    assert!(
+        service.0.is_alive(),
+        "a protected service must outlive the supervisor"
+    );
+
+    profile.run_supervisor();
+    let adopted = profile.status().service("svc");
+    assert_eq!(
+        (adopted.state, adopted.pid, adopted.adopted),
+        (ServiceState::Running, Some(service.0.pid()), true)
+    );
+    assert!(
+        profile.supervisor_log().contains("adopted svc"),
+        "{}",
+        profile.supervisor_log()
+    );
+
+    let stopped = profile.stop("svc");
+    assert_eq!(
+        (stopped.state, stopped.pid, stopped.adopted),
+        (ServiceState::Stopped, None, false),
+        "{stopped:?}"
+    );
+    wait_until(EXIT_WAIT, "the adopted service to exit", || {
+        !service.0.is_alive()
+    });
+
+    // Nothing the supervisor held keeps the Job's name, so a new Job of that name can be made.
+    let started = profile.start("svc");
+    assert_eq!(
+        (started.state, started.adopted),
+        (ServiceState::Running, false),
+        "{started:?}"
+    );
+    assert_eq!(profile.stop("svc").state, ServiceState::Stopped);
+}
+
+/// A record that does not match is deleted as stale and nothing is adopted or ended: first the
+/// surviving service's pid with another creation time, then a live process of ours outside the
+/// service's Job.
+#[cfg(windows)]
+#[test]
+fn a_forged_record_is_refused_and_no_process_is_touched_on_windows() {
+    use std::process::{Child, Command, Stdio};
+
+    use ck_core::service::identity;
+    use ck_core::service::record::{self, ServiceRecord};
+
+    struct OwnChild(Child);
+
+    impl Drop for OwnChild {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let (mut profile, service) = crash_supervisor_with_a_running_service(true);
+    let service = EndIfFailed(service);
+    let id = ServiceId::new("svc").expect("a valid id");
+    let file = profile.paths().record_file(&id);
+    let real: ServiceRecord =
+        serde_json::from_slice(&fs::read(&file).expect("read the surviving record"))
+            .expect("decode the surviving record");
+    let refused = |profile: &mut TestProfile, reason: &str| {
+        profile.run_supervisor();
+        assert!(!file.exists(), "the forged record is deleted");
+        let status = profile.status().service("svc");
+        assert_eq!(
+            (status.state, status.pid, status.adopted),
+            (ServiceState::Stopped, None, false)
+        );
+        let log = profile.supervisor_log();
+        assert!(log.contains(reason), "{log}");
+        profile.kill_supervisor();
+    };
+
+    let mut forged = real.clone();
+    let recorded = forged.identity.as_mut().expect("a Windows identity");
+    recorded.start_time = recorded.start_time.wrapping_add(1);
+    record::write(profile.paths(), &forged).expect("write the forged record");
+    refused(&mut profile, "it started at a different time");
+    assert!(service.0.is_alive(), "the surviving service was ended");
+
+    let [other_port] = free_ports();
+    let mut stranger = OwnChild(
+        support::spawn(
+            Command::new(Program::TestService.path())
+                .args(["--port", &other_port.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null()),
+        )
+        .expect("run a process outside the Job"),
+    );
+    let pid = stranger.0.id();
+    let outside = ServiceRecord {
+        pid,
+        identity: Some(
+            identity::read(pid)
+                .expect("read the process's identity")
+                .expect("the process runs"),
+        ),
+        ..real
+    };
+    record::write(profile.paths(), &outside).expect("write the forged record");
+    refused(&mut profile, "it is not in its Job");
+    assert!(
+        stranger.0.try_wait().expect("check the process").is_none(),
+        "a process outside the Job was ended"
+    );
+    assert!(service.0.is_alive(), "the surviving service was ended");
+
+    // Test-owned only.
+    service.0.kill();
+    wait_until(EXIT_WAIT, "the surviving service to exit", || {
+        !service.0.is_alive()
+    });
 }
 
 #[cfg(unix)]

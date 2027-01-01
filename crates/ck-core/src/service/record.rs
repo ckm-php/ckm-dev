@@ -25,7 +25,7 @@ pub struct ServiceRecord {
     pub service: ServiceId,
     pub port: u16,
     pub pid: u32,
-    /// `None` on Windows; a Unix record without it is never adopted.
+    /// A record without it is never adopted.
     pub identity: Option<ProcessIdentity>,
 }
 

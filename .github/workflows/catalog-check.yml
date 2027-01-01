@@ -1,7 +1,7 @@
 # Fetches the published catalog over real HTTPS (T7,
 # crates/ck-net/tests/published.rs), read-only, on each active OS of
-# catalog/platforms.json (D37). A manual run with all_platforms adds the
-# paused OSes. Modes (CK_PUBLISHED_CHECK):
+# catalog/platforms.json (D37). A manual run with windows adds Windows.
+# Modes (CK_PUBLISHED_CHECK):
 #   probe  the catalog release's transport probe: TLS, GitHub's redirect and
 #          the strict URL parser; works only while transport-probe.txt is on
 #          catalog-v1
@@ -26,8 +26,8 @@ on:
         description: Release command nonce (optional)
         type: string
         default: ''
-      all_platforms:
-        description: Check on every OS, paused ones too
+      windows:
+        description: Also run on Windows (manual, never gates)
         type: boolean
         default: false
   schedule:
@@ -37,9 +37,9 @@ permissions:
   contents: read
 
 concurrency:
-  # An all-OS run waits for runners of paused OSes, so it never queues the
+  # A run with Windows waits for a paused OS's runner, so it never queues the
   # release command's check behind it.
-  group: ${{ github.workflow }}-${{ github.ref }}${{ inputs.all_platforms && '-all-platforms' || '' }}
+  group: ${{ github.workflow }}-${{ github.ref }}${{ inputs.windows && '-windows' || '' }}
   cancel-in-progress: false
 
 defaults:
@@ -61,10 +61,10 @@ jobs:
       - name: Choose the operating systems
         id: plan
         env:
-          ALL_PLATFORMS: ${{ github.event_name == 'workflow_dispatch' && inputs.all_platforms }}
+          WITH_WINDOWS: ${{ github.event_name == 'workflow_dispatch' && inputs.windows }}
         run: |
-          if [ "$ALL_PLATFORMS" = true ]; then
-            matrix=$(bash build/platforms.sh gate-matrix --all)
+          if [ "$WITH_WINDOWS" = true ]; then
+            matrix=$(bash build/platforms.sh gate-matrix --with windows)
           else
             matrix=$(bash build/platforms.sh gate-matrix)
           fi

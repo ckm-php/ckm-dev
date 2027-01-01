@@ -159,7 +159,7 @@ Every other string under `/opt` fails, as do home, temporary, `/usr/local` and `
 - **`php-publish.yml` ("PHP publish")** publishes one clean candidate. It runs on dispatch only, with `run_id` and `commit` inputs.
   - **`prepare`** (read-only) runs `release-check.sh`, replays the recorded scope through `plan-matrix.sh`, then runs `release-set.sh --scope`, `payload build` and `assets verify` on the candidate's `release-set`. It also checks each tag against the manifest's version and that no release or tag exists yet.
   - **`publish`** needs the owner's approval in the `release` environment, and refuses unless that environment holds the variable `RELEASE_GATE=armed`. It attests the archives, then `release-drafts.sh` creates and tracks each draft by ID, uploads and compares the files, and publishes each checked draft. The tags are created last. After a failure it reports leftover drafts without deleting releases.
-- **`catalog-check.yml` ("Catalog check")** runs `crates/ck-net/tests/published.rs` against what is published, on all three OSes.
+- **`catalog-check.yml` ("Catalog check")** runs `crates/ck-net/tests/published.rs` against what is published, on the active OSes (`windows=true` by hand adds Windows).
 
 The owner's steps around these workflows are in `catalog/README.md`.
 

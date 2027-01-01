@@ -13,8 +13,10 @@ use std::ptr;
 use tokio::net::windows::named_pipe::{NamedPipeClient, NamedPipeServer, ServerOptions};
 use tokio::process::Child;
 use windows_sys::Win32::Foundation::{
-    ERROR_NO_MORE_FILES, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, FALSE, GENERIC_ALL, GENERIC_WRITE,
-    HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, LocalFree, SetHandleInformation,
+    DuplicateHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER,
+    ERROR_NO_MORE_FILES, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, FALSE, FILETIME, GENERIC_ALL,
+    GENERIC_WRITE, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, LocalFree,
+    SetHandleInformation, SetLastError, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
@@ -39,14 +41,15 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
 };
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOBOBJECT_BASIC_LIMIT_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
+    JobObjectExtendedLimitInformation, OpenJobObjectW, SetInformationJobObject, TerminateJobObject,
 };
 use windows_sys::Win32::System::Pipes::{GetNamedPipeClientProcessId, GetNamedPipeServerProcessId};
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcess, OpenProcessToken, OpenThread,
-    PROCESS_QUERY_LIMITED_INFORMATION, ResumeThread, THREAD_SUSPEND_RESUME,
+    GetCurrentProcess, GetProcessTimes, OpenProcess, OpenProcessToken, OpenThread,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, ResumeThread, THREAD_SUSPEND_RESUME,
+    WaitForSingleObject,
 };
 use windows_sys::core::PWSTR;
 
@@ -64,6 +67,9 @@ const ACCESS_DENIED_ACE_TYPE: u8 = 1;
 const ACCESS_DENIED_OBJECT_ACE_TYPE: u8 = 6;
 const ACCESS_DENIED_CALLBACK_ACE_TYPE: u8 = 10;
 const ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE: u8 = 12;
+
+// Behind a feature we do not use, like the ACE types.
+const JOB_OBJECT_QUERY: u32 = 0x0004;
 
 // A writable parent lets someone replace a child, whatever its DACL.
 const DIRECTORY_MUTATION: u32 = GENERIC_ALL
@@ -353,7 +359,7 @@ pub fn is_owned_by_current_user(path: &Path) -> io::Result<bool> {
 }
 
 /// A service's Job Object: kill-on-close for unprotected services; protected ones survive the
-/// supervisor. Services always run inside one.
+/// supervisor in a named Job the next supervisor reopens. Services always run inside one.
 #[derive(Debug)]
 pub struct Job {
     handle: OwnedHandle,
@@ -368,10 +374,40 @@ impl Job {
         Ok(job)
     }
 
-    /// For protected services: no kill-on-close.
+    /// For protected services: no kill-on-close, named `name` (`Local\…`) so a later supervisor of
+    /// this user can find it. Owned by the current user, with a protected DACL for the user, SYSTEM
+    /// and Administrators. An existing object of that name is refused, never joined.
     #[allow(unsafe_code, reason = "Job Objects have no safe wrapper in std")]
-    pub fn protected() -> io::Result<Self> {
-        Self::create_anonymous()
+    pub fn protected_named(name: &str) -> io::Result<Self> {
+        let wide_name = wide_nul(OsStr::new(name))?;
+        let sid = current_user_sid()?;
+        let descriptor = security_descriptor(&format!(
+            "O:{sid}D:P(A;;GA;;;{sid})(A;;GA;;;SY)(A;;GA;;;BA)"
+        ))?;
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: size_u32::<SECURITY_ATTRIBUTES>()?,
+            lpSecurityDescriptor: descriptor.0,
+            bInheritHandle: FALSE,
+        };
+        // SAFETY: only this thread's last-error value changes.
+        unsafe { SetLastError(ERROR_SUCCESS) };
+        // SAFETY: the name, attributes and descriptor outlive the call; a null result is checked
+        // below.
+        let raw = unsafe { CreateJobObjectW(&raw const attributes, wide_name.as_ptr()) };
+        // Read at once: an existing Job comes back as a success.
+        let error = io::Error::last_os_error();
+        if raw.is_null() {
+            return Err(error);
+        }
+        // SAFETY: `raw` is a new handle nothing else owns.
+        let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+        if error.raw_os_error() == Some(ERROR_ALREADY_EXISTS.cast_signed()) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("a Job named {name} already exists"),
+            ));
+        }
+        Ok(Self { handle })
     }
 
     #[allow(unsafe_code, reason = "Job Objects have no safe wrapper in std")]
@@ -429,6 +465,40 @@ impl Job {
         Ok(())
     }
 
+    /// Gives the still-suspended `child` a query-only, non-inheritable handle to this Job. A name
+    /// lasts only while a handle is open, so this keeps a protected Job findable after the
+    /// supervisor's own handle closes, for exactly as long as the child runs. The child never
+    /// uses it.
+    #[allow(unsafe_code, reason = "DuplicateHandle has no safe wrapper")]
+    pub fn share_with(&self, child: &Child) -> io::Result<()> {
+        let Some(process) = child.raw_handle() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the child has already exited",
+            ));
+        };
+        // SAFETY: returns a pseudo-handle that needs no closing.
+        let current = unsafe { GetCurrentProcess() };
+        let mut in_child: HANDLE = ptr::null_mut();
+        // SAFETY: the Job and child handles are open for the call; `in_child` is a local
+        // out-parameter naming a handle in the child's table, which the child alone owns.
+        let duplicated = unsafe {
+            DuplicateHandle(
+                current,
+                self.handle.as_raw_handle(),
+                process,
+                &raw mut in_child,
+                JOB_OBJECT_QUERY,
+                FALSE,
+                0,
+            )
+        };
+        if duplicated == FALSE {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
     /// Ends every process in the Job with `exit_code`.
     #[allow(unsafe_code, reason = "Job Objects have no safe wrapper in std")]
     pub fn terminate(&self, exit_code: u32) -> io::Result<()> {
@@ -438,6 +508,135 @@ impl Job {
             return Err(io::Error::last_os_error());
         }
         Ok(())
+    }
+}
+
+/// A named Job reopened with query and read-control rights only: it can check membership and its
+/// owner, and can end nothing.
+#[derive(Debug)]
+pub struct JobQuery {
+    handle: OwnedHandle,
+}
+
+impl JobQuery {
+    /// `Ok(None)` when no object has this name; any other failure is an error.
+    #[allow(unsafe_code, reason = "OpenJobObjectW has no safe wrapper")]
+    pub fn open(name: &str) -> io::Result<Option<Self>> {
+        let wide_name = wide_nul(OsStr::new(name))?;
+        // SAFETY: the name outlives the call; a null result is checked below.
+        let raw =
+            unsafe { OpenJobObjectW(JOB_OBJECT_QUERY | READ_CONTROL, FALSE, wide_name.as_ptr()) };
+        if raw.is_null() {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND.cast_signed()) {
+                return Ok(None);
+            }
+            return Err(error);
+        }
+        // SAFETY: `raw` is a new handle nothing else owns.
+        let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+        Ok(Some(Self { handle }))
+    }
+
+    /// Whether the current user owns it, as [`Job::protected_named`] leaves it.
+    pub fn owned_by_current_user(&self) -> io::Result<bool> {
+        let security = SecurityInfo::read(self.handle.as_raw_handle(), SE_KERNEL_OBJECT)?;
+        Ok(security.owner_is(&ProcessUser::current()?))
+    }
+}
+
+/// A process opened only to inspect it, with `PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE`.
+/// While this handle is open, Windows never gives its pid to another process.
+#[derive(Debug)]
+pub struct ProcessHandle {
+    handle: OwnedHandle,
+}
+
+impl ProcessHandle {
+    /// `Ok(None)` when no process has this pid. Any other failure, such as another user's process
+    /// refusing access, is an error and never proof of exit.
+    #[allow(unsafe_code, reason = "OpenProcess has no safe wrapper")]
+    pub fn open(pid: u32) -> io::Result<Option<Self>> {
+        // SAFETY: no pointers; a null result is checked below.
+        let raw = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                FALSE,
+                pid,
+            )
+        };
+        if raw.is_null() {
+            let error = io::Error::last_os_error();
+            // How Windows answers a pid no process has.
+            if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER.cast_signed()) {
+                return Ok(None);
+            }
+            return Err(error);
+        }
+        // SAFETY: `raw` is a new handle nothing else owns.
+        let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+        Ok(Some(Self { handle }))
+    }
+
+    /// Never waits; the open handle makes it this same process.
+    #[allow(unsafe_code, reason = "WaitForSingleObject has no safe wrapper")]
+    pub fn has_exited(&self) -> io::Result<bool> {
+        // SAFETY: the handle is open with SYNCHRONIZE; a zero timeout returns at once.
+        match unsafe { WaitForSingleObject(self.handle.as_raw_handle(), 0) } {
+            WAIT_OBJECT_0 => Ok(true),
+            WAIT_TIMEOUT => Ok(false),
+            WAIT_FAILED => Err(io::Error::last_os_error()),
+            other => Err(io::Error::other(format!(
+                "waiting on a process returned {other:#x}"
+            ))),
+        }
+    }
+
+    /// 100 ns intervals since 1601-01-01 UTC (a `FILETIME`), as Windows recorded its creation.
+    #[allow(unsafe_code, reason = "GetProcessTimes has no safe wrapper")]
+    pub fn creation_time(&self) -> io::Result<u64> {
+        let mut creation = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        // SAFETY: the handle is open with limited query rights; the out-parameters are local.
+        let read = unsafe {
+            GetProcessTimes(
+                self.handle.as_raw_handle(),
+                &raw mut creation,
+                &raw mut exit,
+                &raw mut kernel,
+                &raw mut user,
+            )
+        };
+        if read == FALSE {
+            return Err(io::Error::last_os_error());
+        }
+        Ok((u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime))
+    }
+
+    /// Whether its token's user SID is the current process's.
+    pub fn runs_as_current_user(&self) -> io::Result<bool> {
+        let user = ProcessUser::of_process(self.handle.as_raw_handle())?;
+        Ok(ProcessUser::current()?.same_user(&user))
+    }
+
+    /// Whether it belongs to `job`.
+    #[allow(unsafe_code, reason = "IsProcessInJob has no safe wrapper")]
+    pub fn is_in(&self, job: &JobQuery) -> io::Result<bool> {
+        let mut member = FALSE;
+        // SAFETY: both handles are open with query rights; `member` is a local out-parameter.
+        let checked = unsafe {
+            IsProcessInJob(
+                self.handle.as_raw_handle(),
+                job.handle.as_raw_handle(),
+                &raw mut member,
+            )
+        };
+        if checked == FALSE {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(member != FALSE)
     }
 }
 
@@ -852,14 +1051,42 @@ mod tests {
         assert!(status.success(), "{status}");
     }
 
+    /// What adoption relies on: the child's own handle keeps a protected Job and its name after
+    /// the supervisor's handle closes, and the name goes with the child.
     #[tokio::test]
-    async fn a_protected_child_survives_its_job_handle_closing() {
-        let job = Job::protected().unwrap();
+    async fn a_protected_named_job_outlives_its_handle_for_as_long_as_its_child_runs() {
+        let name = format!(r"Local\{}", unique("ck-sys-test-job"));
+        let job = Job::protected_named(&name).unwrap();
+        assert_eq!(
+            Job::protected_named(&name).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        let user = ProcessUser::current().unwrap();
+        let security = SecurityInfo::read(job.handle.as_raw_handle(), SE_KERNEL_OBJECT).unwrap();
+        assert!(security.owner_is(&user));
+        assert!(security.dacl_protected().unwrap());
+        let allowed: Vec<_> = security
+            .aces()
+            .unwrap()
+            .unwrap()
+            .into_iter()
+            .map(|ace| ace.allowed_sid.unwrap())
+            .collect();
+        assert_eq!(
+            allowed,
+            [
+                user.sid_string().unwrap().as_str(),
+                SYSTEM_SID,
+                ADMINISTRATORS_SID
+            ]
+        );
+        drop(security);
+
         let mut child = suspended_exit_child();
         let pid = child.id().unwrap();
         job.assign(&child).unwrap();
+        job.share_with(&child).unwrap();
         drop(job);
-
         assert!(
             time::timeout(Duration::from_secs(1), child.wait())
                 .await
@@ -867,12 +1094,43 @@ mod tests {
             "a protected child died when its Job handle closed"
         );
 
+        let reopened = JobQuery::open(&name)
+            .unwrap()
+            .expect("the child's handle keeps the Job's name");
+        assert!(reopened.owned_by_current_user().unwrap());
+        let process = ProcessHandle::open(pid).unwrap().expect("the child runs");
+        assert!(process.is_in(&reopened).unwrap());
+        assert!(process.runs_as_current_user().unwrap());
+        assert!(!process.has_exited().unwrap());
+        let created = process.creation_time().unwrap();
+        assert_ne!(created, 0);
+        drop(reopened);
+
         resume_initial_thread(pid).unwrap();
         let status = time::timeout(Duration::from_secs(10), child.wait())
             .await
             .expect("the resumed child should exit")
             .unwrap();
         assert!(status.success(), "{status}");
+        assert!(process.has_exited().unwrap());
+        assert_eq!(process.creation_time().unwrap(), created);
+        // The child's handles close as it ends.
+        time::timeout(Duration::from_secs(5), async {
+            while JobQuery::open(&name).unwrap().is_some() {
+                time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the Job's name ends with its child");
+
+        drop(process);
+        drop(child);
+        match ProcessHandle::open(pid) {
+            Ok(None) => {}
+            // Reused meanwhile, by our user or another.
+            Ok(Some(reused)) => assert_ne!(reused.creation_time().unwrap(), created),
+            Err(error) => assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}"),
+        }
     }
 
     #[tokio::test]

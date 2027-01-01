@@ -48,19 +48,12 @@ pub async fn php_settings_save(
     .await
 }
 
-#[cfg(not(target_os = "linux"))]
-fn linux_only(what: &str) -> ErrorBody {
-    body(&Error::Internal(format!(
-        "{what} is not supported on this OS yet (D26)"
-    )))
-}
-
 /// Linux only so far (D26).
 #[cfg(not(target_os = "linux"))]
 #[tauri::command]
 pub fn php_settings_get(line: String) -> Result<PhpSettingsInfo, ErrorBody> {
     let _ = line;
-    Err(linux_only("editing PHP's settings"))
+    Err(crate::not_on_this_os("editing PHP's settings"))
 }
 
 /// Linux only so far (D26).
@@ -71,7 +64,7 @@ pub fn php_settings_save(
     settings: PhpSettings,
 ) -> Result<PhpSettingsInfo, ErrorBody> {
     let _ = (line, settings);
-    Err(linux_only("editing PHP's settings"))
+    Err(crate::not_on_this_os("editing PHP's settings"))
 }
 
 /// The Nginx or MySQL basics: what the user set and the defaults.
@@ -200,7 +193,7 @@ pub async fn config_view(id: String) -> Result<ConfigText, ErrorBody> {
     let id: ConfigId = id.parse().map_err(|error| body(&error))?;
     #[cfg(not(target_os = "linux"))]
     if matches!(id, ConfigId::PhpIni(_) | ConfigId::PhpFpm(_)) {
-        return Err(linux_only("showing PHP's config"));
+        return Err(crate::not_on_this_os("showing PHP's config"));
     }
     let paths = current_paths()?;
     run_blocking(move || config_view::read(&paths, &id)).await

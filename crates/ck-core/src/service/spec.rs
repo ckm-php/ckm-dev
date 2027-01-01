@@ -127,8 +127,8 @@ impl ServiceSpec {
             .chain(self.extra_ports.iter().copied())
     }
 
-    /// Checks the rules: absolute paths, ports matching readiness, safe inherited names, command
-    /// stops on Windows, non-zero timeouts.
+    /// Checks the rules: absolute paths, ports matching readiness, safe inherited names, a command
+    /// or (unprotected only) an ended Job as the stop on Windows, non-zero timeouts.
     /// Errors: [`Error::InvalidSpec`].
     pub fn validate(&self) -> Result<()> {
         let reason = if !self.program.is_absolute() {
@@ -160,7 +160,17 @@ impl ServiceSpec {
                     "the stop command {} is not an absolute path",
                     program.display()
                 ),
-                StopMethod::Signal(_) | StopMethod::Command { .. } => return Ok(()),
+                // Before the OS check, so the rule reads the same everywhere.
+                StopMethod::EndJob if self.protected => {
+                    "a protected service is never killed, so it cannot stop by ending its Job"
+                        .to_owned()
+                }
+                StopMethod::EndJob if !cfg!(windows) => {
+                    "only Windows stops a service by ending its Job".to_owned()
+                }
+                StopMethod::Signal(_) | StopMethod::Command { .. } | StopMethod::EndJob => {
+                    return Ok(());
+                }
             }
         };
         Err(Error::InvalidSpec {
@@ -217,7 +227,7 @@ fn extra_port_problem(port: u16, extra: &[u16]) -> Option<String> {
     })
 }
 
-/// The graceful step of a stop.
+/// How a stop begins: a graceful step, or for [`StopMethod::EndJob`] the end itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StopMethod {
     /// Unix only.
@@ -229,6 +239,9 @@ pub enum StopMethod {
         program: PathBuf,
         args: Vec<OsString>,
     },
+    /// Windows only, for an unprotected service with no graceful stop (php-cgi, Mailpit): ends
+    /// every process in its Job. Never allowed for a protected service.
+    EndJob,
 }
 
 /// Force-killing is never the graceful step.
@@ -399,6 +412,27 @@ mod tests {
             refusal(&valid(0, ReadyCheck::AliveFor(Duration::ZERO))),
             "the alive window is 0"
         );
+    }
+
+    #[test]
+    fn ending_the_job_is_only_for_an_unprotected_service_on_windows() {
+        let end_job = |protected| ServiceSpec {
+            stop: StopMethod::EndJob,
+            protected,
+            ..valid(0, ReadyCheck::AliveFor(Duration::from_secs(2)))
+        };
+        assert_eq!(
+            refusal(&end_job(true)),
+            "a protected service is never killed, so it cannot stop by ending its Job"
+        );
+        if cfg!(windows) {
+            end_job(false).validate().unwrap();
+        } else {
+            assert_eq!(
+                refusal(&end_job(false)),
+                "only Windows stops a service by ending its Job"
+            );
+        }
     }
 
     #[test]

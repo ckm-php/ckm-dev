@@ -1,0 +1,40 @@
+# OpenSSL config for the Windows research spike (windows-spike.yml, S2 and S8).
+# ca_ext copies the local CA profile of crates/ck-certs/src/lib.rs (ca_params):
+# P-256 key (on the command line), path length 0, key usage digitalSignature,
+# keyCertSign and cRLSign, no EKU, and name constraints that permit DNS `test`
+# only and exclude every IPv4 and IPv6 address. rcgen marks basicConstraints,
+# keyUsage and nameConstraints critical. The leaf sections copy
+# ensure_site_cert: CA:false (critical), serverAuth, one SAN.
+# OpenSSL may add an authority key identifier that rcgen leaves out; it does
+# not change which names the CA may sign.
+
+[req]
+distinguished_name = dn
+prompt = no
+
+[dn]
+CN = ck-spike
+
+[ca_ext]
+basicConstraints = critical, CA:true, pathlen:0
+keyUsage = critical, digitalSignature, keyCertSign, cRLSign
+nameConstraints = critical, permitted;DNS:test, excluded;IP:0.0.0.0/0.0.0.0, excluded;IP:::/::
+subjectKeyIdentifier = hash
+
+[leaf_test]
+basicConstraints = critical, CA:false
+extendedKeyUsage = serverAuth
+subjectAltName = DNS:site.test
+subjectKeyIdentifier = hash
+
+[leaf_com]
+basicConstraints = critical, CA:false
+extendedKeyUsage = serverAuth
+subjectAltName = DNS:example.com
+subjectKeyIdentifier = hash
+
+[leaf_ip]
+basicConstraints = critical, CA:false
+extendedKeyUsage = serverAuth
+subjectAltName = IP:127.0.0.1
+subjectKeyIdentifier = hash
