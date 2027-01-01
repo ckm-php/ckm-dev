@@ -1,37 +1,6 @@
-//! The hosts file: one marked block, merged exactly, elevated only when it
-//! is out of date (round 23).
-//!
-//! Everything here is pure about the hosts file except [`apply`] — the
-//! validating helper the elevated process runs —, [`sync`] — the
-//! explicit action that writes the block and launches that helper — and
-//! [`remove_from`] — the package removal's root step, which only takes our
-//! block out (`ck-desktop pkg-prerm`, on `apt remove`). None is ever run
-//! by a test or an agent against the real `/etc/hosts`: [`apply`] and
-//! [`remove_from`] take the hosts path as an argument, so their tests use a
-//! private fixture, and [`sync`]'s elevation and the package removal are
-//! the owner's acceptance.
-//! [`plan`] is [`apply`]'s validation alone, over bytes already read, so a
-//! helper that writes more than the hosts file can check everything before
-//! it writes anything.
-//!
-//! The contract every future round keeps:
-//!
-//! - CK Dev's hosts lines live only inside the markers, and only a sync
-//!   the user asked for writes them. Nothing at service start, nothing in
-//!   the background, never a prompt the user did not trigger. The one
-//!   other write is the package removal, which only takes the block out.
-//! - Every foreign line survives byte-for-byte, before, after, and in
-//!   place of our block's old position.
-//! - The block is ours top to bottom: a foreign line someone plants
-//!   between the markers does not survive a sync.
-//!
-//! One recorded window, not half-fixed: between a helper's read of the
-//! hosts file and its atomic rename (for the combined setup helper, that
-//! span includes the CA check), another process (a DHCP client, a VPN)
-//! may edit the file, and our rename then replaces that edit. The
-//! write itself is always whole; only a concurrent *foreign* edit can be
-//! lost, and `/etc/hosts` has no lock convention any tool honors, so the
-//! window is documented rather than papered over.
+//! The hosts file: one marked block, elevated only when stale. Only an explicit sync (or package
+//! removal, which takes the block out) writes it; foreign lines survive byte for byte. A concurrent
+//! foreign edit between our read and rename can be lost, since `/etc/hosts` has no lock.
 
 use std::process::{Command, Stdio};
 use std::{fs, io, path::Path, path::PathBuf};
@@ -41,20 +10,17 @@ use crate::layout;
 use crate::paths::Paths;
 use crate::site::{self, Site};
 
-/// The line our block starts with. Exact: anything else is a foreign line.
+/// Exact match: anything else is a foreign line.
 pub const BEGIN_MARKER: &str = "# ck-dev sites BEGIN";
 
-/// The line our block ends with. Exact: anything else is a foreign line.
+/// Exact match: anything else is a foreign line.
 pub const END_MARKER: &str = "# ck-dev sites END";
 
-/// The hosts file the elevated helper writes. Linux only so far (D26);
-/// the pure merge and the validation work on every OS.
+/// Linux only so far (D26); the merge works on every OS.
 #[cfg(target_os = "linux")]
 pub const HOSTS_FILE: &str = "/etc/hosts";
 
-/// The block exactly as it appears inside the markers, rendered from the
-/// site list alone: sorted domains, one `127.0.0.1` line each, ending with
-/// a newline after the end marker. No sites, no block at all.
+/// The block for the sites: sorted domains on `127.0.0.1`; empty without sites.
 pub fn render_block(sites: &[Site]) -> String {
     let mut domains: Vec<String> = sites.iter().map(|site| site.domain()).collect();
     domains.sort();
@@ -77,13 +43,7 @@ pub fn render_block(sites: &[Site]) -> String {
     block
 }
 
-/// Replaces our block in `hosts` with `block`, byte-exactly.
-///
-/// Without markers the block is appended after every foreign line (one
-/// blank line keeps it readable). With markers our whole block, and only
-/// it, is replaced — removed entirely when `block` is empty. A half or
-/// duplicated block is refused rather than guessed at: the file names
-/// itself broken, and the fix is by hand.
+/// Replaces our block with `block`, or appends it. A half or duplicated block is refused.
 pub fn merge_block(hosts: &str, block: &str) -> Result<String> {
     let begins = marker_offsets(hosts, BEGIN_MARKER);
     let ends = marker_offsets(hosts, END_MARKER);
@@ -103,10 +63,7 @@ pub fn merge_block(hosts: &str, block: &str) -> Result<String> {
         }
         ([begin], [end]) => {
             let (begin, end) = (*begin, *end);
-            // The suffix starts after the end marker's own line, whatever
-            // terminated it (`\n` or `\r\n`, or nothing at the end of the
-            // file); the block brings its own terminator, so the marker's
-            // never kept.
+            // Skips the end marker's own line ending; `block` brings its own.
             let after_end = hosts[end..]
                 .find('\n')
                 .map(|newline| end + newline + 1)
@@ -133,9 +90,7 @@ pub fn merge_block(hosts: &str, block: &str) -> Result<String> {
     }
 }
 
-/// `hosts` without our block, under [`merge_block`]'s marker rules:
-/// `Ok(None)` when there is no block, so nothing is to be written. A half,
-/// duplicated or swapped block is refused and left for the owner to fix.
+/// `hosts` without our block; `Ok(None)` when there is none. A broken block is refused.
 pub fn remove_block(hosts: &str) -> Result<Option<String>> {
     let merged = merge_block(hosts, "")?;
     if merged != hosts {
@@ -146,17 +101,13 @@ pub fn remove_block(hosts: &str) -> Result<Option<String>> {
     {
         return Ok(None);
     }
-    // Markers that remove nothing stand in the wrong order (an END line
-    // straight before the BEGIN line): not a block, never guessed at.
+    // END before BEGIN is not a block.
     Err(Error::Internal(
         "the hosts file's ck-dev markers are out of order; fix or remove them by hand".to_owned(),
     ))
 }
 
-/// The root-side removal at package removal (`ck-desktop pkg-prerm`): reads
-/// `hosts` once, takes our block out with [`remove_block`] and writes the
-/// rest with [`write_hosts_atomic`]. Returns whether a block was removed;
-/// no block means no write, and a malformed block is left untouched.
+/// The root step at package removal: takes our block out; `false` when there was none.
 pub fn remove_from(hosts: &Path) -> Result<bool> {
     let current = fs::read(hosts).map_err(|e| Error::io("read", hosts, e))?;
     let current = utf8(&current, hosts)?;
@@ -169,14 +120,10 @@ pub fn remove_from(hosts: &Path) -> Result<bool> {
     }
 }
 
-/// What a sync would find in the hosts file, for `ck hosts status` and the
-/// app's notice. A malformed block is not current: the next sync refuses
-/// it with the reason instead of writing over a guess.
+/// A malformed block is not current; the next sync refuses it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostsStatus {
-    /// The hosts file holds exactly the block the sites spell.
     Current,
-    /// No block yet, a stale block, or a broken one.
     NeedsSync,
 }
 
@@ -189,8 +136,7 @@ pub fn status(sites: &[Site], hosts: &str) -> HostsStatus {
     }
 }
 
-/// `<data>/config/hosts-block.txt`: what a sync writes and the elevated
-/// helper re-checks against the store.
+/// What a sync writes and the elevated helper re-checks.
 pub fn block_file(paths: &Paths) -> PathBuf {
     paths.config_dir().join("hosts-block.txt")
 }
@@ -198,22 +144,16 @@ pub fn block_file(paths: &Paths) -> PathBuf {
 /// The outcome of one [`sync`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SyncSummary {
-    /// The hosts file already held the block; nothing was launched.
     AlreadyCurrent,
-    /// The block differs, so the elevated helper ran.
     Elevated,
 }
 
-/// The explicit action behind `ck hosts sync` and the app's Sync button
-/// (round 23, checkpoint 4): render the block from the store, write it for
-/// the helper to re-check, and only when the hosts file would actually
-/// change, launch the helper elevated. Never at service start, never in
-/// the background.
+/// Renders the block and launches the elevated helper only if the hosts file would change. Never at
+/// service start or in the background.
 pub fn sync(paths: &Paths, hosts: &Path) -> Result<SyncSummary> {
     let sites = site::load(paths)?;
     let block = render_block(&sites);
-    // The data folder is created if this is the profile's first write, so
-    // a sync works before any supervisor start.
+    // So a sync works before any supervisor start.
     layout::ensure_private_dir(&paths.data)?;
     layout::ensure_private_dir(&paths.config_dir())?;
     let block_path = block_file(paths);
@@ -238,24 +178,15 @@ pub fn sync(paths: &Paths, hosts: &Path) -> Result<SyncSummary> {
 /// The outcome of one [`apply`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApplySummary {
-    /// The hosts file changed.
     Applied,
-    /// It already held the block; nothing was written.
     AlreadyCurrent,
 }
 
-/// The most a root helper reads from one named file
-/// ([`read_helper_input`]).
+/// The most a root helper reads from one named file ([`read_helper_input`]).
 pub const MAX_HELPER_INPUT: u64 = 1024 * 1024;
 
-/// Reads one file an elevated helper's command line named (the rendered
-/// block, the site store, the CA), as root: an absolute path to a regular
-/// file of at most [`MAX_HELPER_INPUT`] bytes, opened without following a
-/// symbolic link as its last component and, on Unix, without waiting on a
-/// FIFO or device; what was opened is checked, not the path. A link in a
-/// folder above the file is still followed: the files are the user's own,
-/// and whatever is read must still pass the helper's own checks before
-/// anything is written.
+/// Reads a file named on a root helper's command line: absolute, regular, small, never a symlink or
+/// FIFO. Linked parent folders are followed; the helper still checks the contents.
 pub fn read_helper_input(path: &Path) -> Result<Vec<u8>> {
     use std::io::Read as _;
 
@@ -283,9 +214,7 @@ pub fn read_helper_input(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// The root-side half of a sync, run by the elevated helper: reads the
-/// rendered block and the site store through [`read_helper_input`] and the
-/// hosts file, once each, then [`plan`], then the write.
+/// The root half of a sync.
 pub fn apply(rendered: &Path, sites: &Path, hosts: &Path) -> Result<ApplySummary> {
     let store = read_helper_input(sites)?;
     let block = read_helper_input(rendered)?;
@@ -308,17 +237,9 @@ pub enum HostsPlan {
     AlreadyCurrent,
 }
 
-/// The validation half of [`apply`], over bytes the caller read once; the
-/// paths only name the files in messages, nothing is opened here.
-///
-/// The site store is parsed and the block rendered again from it, so the
-/// rendered file cannot say anything the store does not: a stale,
-/// truncated or hand-edited block is refused, not merged. Then the block
-/// is merged into the hosts text, and nothing outside the markers can
-/// change. The web roots are not checked: the helper runs as root, where
-/// the user's folders are not its to inspect, and only the domains ever
-/// reach the hosts file. Text that is not UTF-8 is refused, never
-/// converted, so every foreign byte survives exactly.
+/// Validates before anything is written. The block is re-rendered from the site store, so a stale
+/// or edited rendered file is refused. Web roots are not checked (root has no business there).
+/// Non-UTF-8 is refused, never converted.
 pub fn plan(
     rendered: &[u8],
     rendered_path: &Path,
@@ -347,7 +268,6 @@ pub fn plan(
     Ok(HostsPlan::Write(merged))
 }
 
-/// The bytes as text, refused with the same error a text read would give.
 fn utf8<'a>(bytes: &'a [u8], path: &Path) -> Result<&'a str> {
     std::str::from_utf8(bytes).map_err(|e| {
         Error::io(
@@ -358,31 +278,32 @@ fn utf8<'a>(bytes: &'a [u8], path: &Path) -> Result<&'a str> {
     })
 }
 
-/// Writes the hosts file the way the system expects it: a hidden
-/// temporary file in the same folder, created fresh under a random name
-/// (never an existing file or link someone left there), flushed to disk,
-/// the original mode kept, then a rename, and the folder flushed so the
-/// rename reaches the disk too. A crash never leaves half a file, and the
-/// mode never changes under the system's hands. `layout::write_atomic` is
-/// not used because the hosts file is world-readable by design, not
-/// private like the data folder.
+/// Writes atomically, keeping owner, group, mode and symlinks; a crash never leaves half a file.
+/// Not `layout::write_atomic`: the hosts file is world-readable.
 pub(crate) fn write_hosts_atomic(hosts: &Path, contents: &str) -> Result<()> {
     use std::fs::File;
 
-    let dir = hosts
+    let link = fs::symlink_metadata(hosts)
+        .map_err(|e| Error::io("inspect", hosts, e))?
+        .file_type()
+        .is_symlink();
+    let target = if link {
+        fs::canonicalize(hosts).map_err(|e| Error::io("resolve", hosts, e))?
+    } else {
+        hosts.to_path_buf()
+    };
+    let dir = target
         .parent()
-        .ok_or_else(|| Error::Internal(format!("{} has no parent folder", hosts.display())))?;
-    let name = hosts
+        .ok_or_else(|| Error::Internal(format!("{} has no parent folder", target.display())))?;
+    let name = target
         .file_name()
-        .ok_or_else(|| Error::Internal(format!("{} is not a file name", hosts.display())))?;
-    let mode = fs::metadata(hosts)
-        .map_err(|e| Error::io("read the mode of", hosts, e))?
-        .permissions();
-    let mut random = [0u8; 8];
-    getrandom::fill(&mut random)
-        .map_err(|e| Error::Internal(format!("cannot read the OS randomness: {e}")))?;
-    let suffix: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
-    let tmp = dir.join(format!(".{}{TEMP_INFIX}{suffix}", name.to_string_lossy()));
+        .ok_or_else(|| Error::Internal(format!("{} is not a file name", target.display())))?;
+    let original = fs::metadata(&target).map_err(|e| Error::io("read the mode of", &target, e))?;
+    let tmp = dir.join(format!(
+        ".{}{TEMP_INFIX}{}",
+        name.to_string_lossy(),
+        random_suffix()?
+    ));
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -393,60 +314,78 @@ pub(crate) fn write_hosts_atomic(hosts: &Path, contents: &str) -> Result<()> {
     let file = options
         .open(&tmp)
         .map_err(|e| Error::io("create", &tmp, e))?;
-    if let Err(error) = fill_and_rename(file, &tmp, hosts, contents, mode) {
+    if let Err(error) = fill_and_rename(file, &tmp, &target, contents, &original) {
         let _ = fs::remove_file(&tmp);
         return Err(error);
     }
-    // Best effort: the folder entry too, so the rename itself survives a
-    // crash. A folder that cannot be opened for this is not a failure.
+    // Best effort folder sync.
     if let Ok(folder) = File::open(dir) {
         let _ = folder.sync_all();
     }
     Ok(())
 }
 
-/// The part of the temporary file's name between the hosts file's name and
-/// the random suffix.
 pub(crate) const TEMP_INFIX: &str = ".ck-new.";
 
-/// Writes `contents` into the fresh temporary file, gives it the hosts
-/// file's mode and renames it over the hosts file.
+/// A temporary name nobody can plant ahead.
+pub(crate) fn random_suffix() -> Result<String> {
+    let mut random = [0u8; 8];
+    getrandom::fill(&mut random)
+        .map_err(|e| Error::Internal(format!("cannot read the OS randomness: {e}")))?;
+    Ok(random.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+/// Writes `contents` into the fresh temporary file, gives it the replaced
+/// file's owner, group and mode, and renames it over that file.
 fn fill_and_rename(
     mut file: fs::File,
     tmp: &Path,
-    hosts: &Path,
+    target: &Path,
     contents: &str,
-    mode: fs::Permissions,
+    original: &fs::Metadata,
 ) -> Result<()> {
     use std::io::Write as _;
 
     file.write_all(contents.as_bytes())
         .map_err(|e| Error::io("write", tmp, e))?;
+    #[cfg(unix)]
+    keep_owner(&file, original).map_err(|e| Error::io("set the owner of", tmp, e))?;
+    file.set_permissions(original.permissions())
+        .map_err(|e| Error::io("set the mode of", tmp, e))?;
     file.sync_all().map_err(|e| Error::io("flush", tmp, e))?;
-    fs::set_permissions(tmp, mode).map_err(|e| Error::io("set the mode of", tmp, e))?;
-    fs::rename(tmp, hosts).map_err(|e| Error::io("replace", hosts, e))
+    fs::rename(tmp, target).map_err(|e| Error::io("replace", target, e))
+}
+
+/// Changes only what differs: another user's ownership needs root.
+#[cfg(unix)]
+fn keep_owner(file: &fs::File, original: &fs::Metadata) -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt as _, fchown};
+
+    let new = file.metadata()?;
+    let uid = (new.uid() != original.uid()).then(|| original.uid());
+    let gid = (new.gid() != original.gid()).then(|| original.gid());
+    if uid.is_none() && gid.is_none() {
+        return Ok(());
+    }
+    fchown(file, uid, gid)
 }
 
 /// How the helper is run elevated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ElevateTool {
-    /// The desktop's polkit dialog.
     Pkexec,
-    /// The terminal's password prompt.
     Sudo,
 }
 
-/// pkexec by absolute path on Linux, so no `PATH` entry picks the program
-/// that asks for the password. A missing file is "not installed", as before.
+/// Absolute, so no `PATH` entry picks the password prompt.
 #[cfg(target_os = "linux")]
 pub const PKEXEC: &str = "/usr/bin/pkexec";
 
-/// pkexec elsewhere: never installed there, so the sudo fallback runs.
+/// Not installed elsewhere, so the sudo fallback runs.
 #[cfg(not(target_os = "linux"))]
 pub const PKEXEC: &str = "pkexec";
 
-/// The command one elevated run uses, without spawning anything: the tests
-/// pin the exact shape here, because running it would prompt the owner.
+/// The command for one elevated run, without spawning it.
 pub fn helper_command(exe: &Path, args: &[&str], tool: ElevateTool) -> Command {
     let mut command = Command::new(match tool {
         ElevateTool::Pkexec => PKEXEC,
@@ -456,12 +395,8 @@ pub fn helper_command(exe: &Path, args: &[&str], tool: ElevateTool) -> Command {
     command
 }
 
-/// This program's own path, checked against the file on disk before it is
-/// handed to an elevation tool. A reinstall while CK Dev runs replaces the
-/// file the process started from; the kernel then reports the old path with
-/// a ` (deleted)` suffix, `pkexec` cannot exec it, and the failure reads as
-/// exit 127 — a sync bug that is really "reopen the app". This turns that
-/// into the one instruction that fixes it.
+/// This program's path, checked on disk: after a reinstall pkexec cannot exec the deleted path,
+/// which would read as a sync failure.
 pub fn program_path() -> Result<PathBuf> {
     let exe = std::env::current_exe().map_err(|e| Error::os("find this program's path", e))?;
     let replaced = exe.display().to_string().ends_with(" (deleted)") || !exe.exists();
@@ -475,19 +410,13 @@ pub fn program_path() -> Result<PathBuf> {
     Ok(exe)
 }
 
-/// Runs the helper elevated: pkexec first (the desktop's polkit dialog),
-/// then sudo, but only when pkexec is not installed at all — a pkexec the
-/// user denied is the user saying no, and asking again through sudo would
-/// nag. Only the explicit sync paths call this; tests and agents never do.
+/// Runs the helper elevated: pkexec, or sudo only if pkexec is not installed (a denied pkexec means
+/// no). Never called by tests or agents.
 pub fn launch(exe: &Path, args: &[&str]) -> Result<()> {
     launch_as(exe, args, "the hosts sync")
 }
 
-/// [`launch`] with the wording of whatever was being elevated, so a trust
-/// failure never talks about the hosts file's markers. Under pkexec the
-/// helper's error output is captured for the message ([`helper_failure`]);
-/// the prompt itself needs only the inherited input and output. Under sudo
-/// everything stays on the terminal, where the user already sees it.
+/// [`launch`] with a label, so a trust failure never talks about hosts markers.
 pub fn launch_as(exe: &Path, args: &[&str], what: &'static str) -> Result<()> {
     let mut pkexec = helper_command(exe, args, ElevateTool::Pkexec);
     pkexec
@@ -513,14 +442,10 @@ pub fn launch_as(exe: &Path, args: &[&str], what: &'static str) -> Result<()> {
     }
 }
 
-/// The most of the helper's error output a message carries.
 pub(crate) const HELPER_OUTPUT_LIMIT: usize = 400;
 
-/// The message for an elevated run that did not succeed. pkexec exits 126
-/// when the user dismissed its dialog and 127 when it could not get an
-/// authorization; the helper itself exits 2 on arguments it does not
-/// accept and 1 when it refused the change. Under sudo, 1 is also sudo's
-/// own failure, so only the exit code is named there.
+/// pkexec exits 126 when dismissed and 127 without authorization; the helper exits 2 on bad
+/// arguments and 1 on refusal. Under sudo, 1 is also sudo's own.
 pub(crate) fn helper_failure(
     tool: ElevateTool,
     code: Option<i32>,
@@ -545,9 +470,6 @@ pub(crate) fn helper_failure(
     Error::Internal(message)
 }
 
-/// The helper's error output for a message: trimmed, cut to
-/// [`HELPER_OUTPUT_LIMIT`] characters and escaped, after a colon; empty
-/// when there was none.
 fn helper_output(stderr: &[u8]) -> String {
     let text = String::from_utf8_lossy(stderr);
     let text = text.trim();
@@ -559,10 +481,7 @@ fn helper_output(stderr: &[u8]) -> String {
     format!(": {}{more}", escape_untrusted(&cut))
 }
 
-/// The byte offsets where a whole line of `hosts` is exactly `marker`. A
-/// line-terminating `\r` is tolerated, so a file someone's editor saved
-/// with CRLF endings still finds its block instead of growing a second
-/// one; any other trailing byte is a foreign line and never matches.
+/// Offsets of lines exactly equal to `marker`; a trailing `\r` is allowed.
 fn marker_offsets(hosts: &str, marker: &str) -> Vec<usize> {
     let mut found = Vec::new();
     let mut offset = 0;
@@ -581,15 +500,11 @@ mod tests {
     use crate::paths::Profile;
     use crate::test_support::TempDir;
 
-    /// A profile with a real project folder, so `site::save`'s disk checks
-    /// pass and the store can be written the way the sync writes it.
     fn profile() -> (TempDir, Paths) {
         let dir = TempDir::new("hosts");
         let home = dir.path().join("home");
         fs::create_dir_all(home.join("projects").join("myapp")).unwrap();
-        // Created through the code's own call, so the fixture passes the
-        // Windows protected-DACL check the same way it passes 0700 on
-        // Unix: `write_raw` below would create it anyway.
+        // Created through the code's own call so the Windows DACL check passes.
         layout::ensure_private_dir(&dir.path().join("data")).unwrap();
         let paths = Paths {
             home,
@@ -649,8 +564,7 @@ mod tests {
         let block = render_block(&[one_site(&profile().1)]);
         let hosts = hosts_fixture();
         let merged = merge_block(&hosts, &block).unwrap();
-        // Exactly the block is added: no separator line, so a removal
-        // later leaves exactly nothing behind.
+        // No separator line, so removal leaves nothing behind.
         assert_eq!(merged, format!("{hosts}{block}"));
     }
 
@@ -710,9 +624,7 @@ mod tests {
         assert_eq!(merged, hosts);
     }
 
-    /// A file saved with CRLF endings still finds its block instead of
-    /// growing a second one; only the terminator is tolerated, never any
-    /// other trailing byte.
+    /// Only the CR is tolerated.
     #[test]
     fn crlf_terminated_markers_are_still_our_block() {
         let (_dir, paths) = profile();
@@ -727,9 +639,7 @@ mod tests {
         );
     }
 
-    /// A marker with any other trailing byte is a foreign line: with no
-    /// exact markers left, the block is appended. (One exact marker alone
-    /// would be a half block, which the merge refuses instead.)
+    /// A lone exact marker would be a half block.
     #[test]
     fn a_marker_with_a_trailing_space_is_a_foreign_line() {
         let block = render_block(&[one_site(&profile().1)]);
@@ -738,8 +648,7 @@ mod tests {
         assert_eq!(merged, format!("{hosts}{block}"));
     }
 
-    /// The merge works in byte offsets, so multi-byte text survives both
-    /// directions without splitting a character.
+    /// Byte offsets must not split a character.
     #[test]
     fn multi_byte_foreign_lines_are_preserved_exactly() {
         let (_dir, paths) = profile();
@@ -767,9 +676,6 @@ mod tests {
         }
     }
 
-    /// The package removal's root step: only our block goes, every foreign
-    /// byte stays, a malformed block is left exactly as it is, and a file
-    /// without a block is never written.
     #[test]
     fn removing_the_block_keeps_every_foreign_byte() {
         let (dir, paths) = profile();
@@ -798,15 +704,12 @@ mod tests {
             );
         }
 
-        // No block: no change, and nothing is written (the file is not
-        // even replaced: its modification time stays).
+        // Nothing is written.
         let stamp = fs::metadata(&hosts).unwrap().modified().unwrap();
         assert_eq!(remove_block(&format!("{before}{after}")).unwrap(), None);
         assert!(!remove_from(&hosts).unwrap());
         assert_eq!(fs::metadata(&hosts).unwrap().modified().unwrap(), stamp);
 
-        // Malformed: half, duplicated or swapped markers are refused and
-        // the file keeps every byte.
         for malformed in [
             format!("{before}{BEGIN_MARKER}\n127.0.0.1 myapp.test\n{after}"),
             format!("{before}127.0.0.1 myapp.test\n{END_MARKER}\n{after}"),
@@ -841,7 +744,7 @@ mod tests {
             status(std::slice::from_ref(&site), &hosts_fixture()),
             HostsStatus::NeedsSync
         );
-        // A stale block: the domain list changed.
+        // A stale block.
         let mut other = one_site(&paths);
         other.slug = "other".to_owned();
         let stale = render_block(&[other]);
@@ -857,13 +760,10 @@ mod tests {
         let sites_path = site::store_path(&paths);
         site::save(&paths, &[one_site(&paths)]).unwrap();
 
-        // The sync's rendered file, exactly as the real sync writes it.
         let rendered = block_file(&paths);
         layout::ensure_private_dir(&paths.config_dir()).unwrap();
         layout::write_atomic(&rendered, render_block(&[one_site(&paths)]).as_bytes()).unwrap();
 
-        // A hosts fixture in the same private folder, world-readable like
-        // the real one.
         let hosts = dir.path().join("hosts");
         fs::write(&hosts, hosts_fixture()).unwrap();
         #[cfg(unix)]
@@ -890,11 +790,40 @@ mod tests {
                 0o644
             );
         }
-        // The second run changes nothing and writes nothing.
+        // Nothing is written.
         assert_eq!(
             apply(&rendered, &sites_path, &hosts).unwrap(),
             ApplySummary::AlreadyCurrent
         );
+    }
+
+    /// The link stays; its target keeps owner, group and mode.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_hosts_file_is_written_through() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        let dir = TempDir::new("hosts-link");
+        let real = dir.path().join("real");
+        fs::create_dir(&real).unwrap();
+        let target = real.join("hosts");
+        fs::write(&target, hosts_fixture()).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+        let before = fs::metadata(&target).unwrap();
+        let link = dir.path().join("hosts");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        write_hosts_atomic(&link, "127.0.0.1 localhost\n").unwrap();
+
+        assert_eq!(fs::read_link(&link).unwrap(), target);
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "127.0.0.1 localhost\n"
+        );
+        let after = fs::metadata(&target).unwrap();
+        assert_eq!(after.mode() & 0o777, 0o640);
+        assert_eq!((after.uid(), after.gid()), (before.uid(), before.gid()));
+        assert_eq!(fs::read_dir(&real).unwrap().count(), 1);
     }
 
     #[test]
@@ -908,8 +837,6 @@ mod tests {
 
         let hosts = dir.path().join("hosts");
         let old_block = render_block(&[one_site(&paths)]);
-        // The state a previous insert left: the block right after the
-        // foreign lines, nothing else.
         fs::write(&hosts, format!("127.0.0.1 localhost\n{old_block}")).unwrap();
         apply(&rendered, &sites_path, &hosts).unwrap();
         assert_eq!(fs::read_to_string(&hosts).unwrap(), "127.0.0.1 localhost\n");
@@ -933,12 +860,9 @@ mod tests {
             matches!(&err, Error::Internal(message) if message.contains("stale")),
             "{err:?}"
         );
-        // And the hosts file was not touched.
         assert_eq!(fs::read_to_string(&hosts).unwrap(), hosts_fixture());
     }
 
-    /// The elevated helper parses a store that carries a running directory
-    /// and HTTPS off, with no disk read: the hosts block is the same.
     #[test]
     fn the_plan_accepts_a_store_with_a_running_directory_and_https_off() {
         let (dir, paths) = profile();
@@ -967,8 +891,7 @@ mod tests {
         assert!(merged.contains("127.0.0.1 myapp.test"), "{merged}");
     }
 
-    /// Root opens only an absolute path to a regular file of at most
-    /// 1 MiB, never through a symlink, and never blocks on a FIFO.
+    /// Root opens only small regular files by absolute path.
     #[cfg(unix)]
     #[test]
     fn root_reads_only_small_regular_files_by_absolute_path() {
@@ -1006,8 +929,6 @@ mod tests {
         );
     }
 
-    /// The helper reads its two named inputs as `setup-apply` does: a
-    /// relative path or an input over 1 MiB is refused before any parse.
     #[test]
     fn apply_refuses_a_relative_or_oversized_input() {
         let (dir, paths) = profile();
@@ -1068,10 +989,8 @@ mod tests {
         );
         let long = vec![b'x'; 5000];
         assert!(message(ElevateTool::Pkexec, Some(1), &long).len() < 600);
-        // Under sudo, exit 1 is also sudo's own failure.
         let text = message(ElevateTool::Sudo, Some(1), b"");
         assert_eq!(text, "sudo did not finish the site setup (exit 1)");
-        // No message names a command to run instead.
         for code in [None, Some(1), Some(2), Some(126), Some(127), Some(3)] {
             assert!(!message(ElevateTool::Pkexec, code, b"").contains("`ck"));
         }
@@ -1100,9 +1019,7 @@ mod tests {
         }
     }
 
-    /// pkexec is never looked up on `PATH` on Linux, and a missing file at its
-    /// absolute path fails as "not found", the error `launch_as` falls back
-    /// to sudo on.
+    /// A missing pkexec must fail as "not found", which falls back to sudo.
     #[cfg(target_os = "linux")]
     #[test]
     fn pkexec_is_absolute_and_a_missing_one_reads_as_not_found() {

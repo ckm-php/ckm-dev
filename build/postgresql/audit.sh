@@ -1,26 +1,14 @@
 #!/usr/bin/env bash
-# Audits the PostgreSQL runtime tree before it is packed:
-# - the layout: bin/, lib/, share/, licenses/ and ck-runtime.json, with the
-#   programs and files the app runs, no ECPG, and no link or special file
-#   anywhere;
-# - every ELF file is x86-64, sits in bin/ or lib/, carries exactly its
-#   relative DT_RPATH (the bundled Ubuntu libraries none) and no RUNPATH,
-#   and links only the allowed host libraries or a file in lib/;
-# - each one resolves with nothing missing, bundled names inside the tree
-#   and host names in the system folder;
-# - no file names the build folder or the home folder, and the only build
-#   path any file holds is the configured prefix, which PostgreSQL bakes in.
-# Prints the glibc floor.
+# Audits the PostgreSQL tree before packing: layout, x86-64 ELF with exact relative DT_RPATH,
+# allowed libraries, nothing missing, and no build or home paths but the prefix.
 set -euo pipefail
 
 [[ $# == 2 ]] || { echo 'usage: audit.sh <runtime root> <build folder>' >&2; exit 2; }
 root=$(cd "$1" && pwd -P)
 build=$2
-# build.sh's PG_PREFIX.
 readonly PREFIX=/opt/ck-dev-build/postgresql
 readonly BUNDLED=' libedit.so.2 libbsd.so.0 libmd.so.0 '
-# The host's C library family, OpenSSL 3, zlib, and the terminfo library
-# libedit needs, as Ubuntu 24.04 and later ship them.
+# glibc, OpenSSL 3, zlib and terminfo, as Ubuntu 24.04+ ships them.
 readonly HOST=' libc.so.6 libm.so.6 libdl.so.2 libpthread.so.0 librt.so.1 ld-linux-x86-64.so.2 libssl.so.3 libcrypto.so.3 libz.so.1 libtinfo.so.6 '
 # shellcheck disable=SC2016 # $ORIGIN is for the loader, not the shell
 readonly BIN_RPATH='$ORIGIN/../lib' LIB_RPATH='$ORIGIN'
@@ -106,8 +94,7 @@ while IFS= read -r -d '' file; do
     floor_file=$rel
   fi
 
-  # The bundled libraries resolve in their executable's search path, not
-  # their own, so only the tree's own files are resolved here.
+  # Bundled libraries resolve via their executable, so only the tree's files are checked.
   if [[ -n $want ]]; then
     resolved=$(env -i PATH=/usr/bin:/bin ldd "$file" 2>&1) || {
       fail "ldd failed on $rel: $resolved"

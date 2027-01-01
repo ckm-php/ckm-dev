@@ -1,17 +1,5 @@
-//! Who holds a port (Linux), for the Settings page: free, a process of
-//! this user, or a program of another user. Read-only and without root:
-//! the listener comes from `/proc/net/tcp` and `/proc/net/tcp6` (its inode
-//! and uid), and the program name is looked up only among this user's own
-//! processes (`/proc/<pid>/fd` links to `socket:[<inode>]`, then `comm`),
-//! within a bound. Nothing is reassigned (D15). Whether a holder is
-//! CK Dev's is the caller's call, from the engine's service status.
-//!
-//! Only a listener that stops a bind on `127.0.0.1` counts (D20: services
-//! bind loopback): one on `127.0.0.1`, on the wildcard address, or on their
-//! IPv6 forms. A listener on another address leaves the port free for us.
-//!
-//! Linux only so far (D26): macOS and Windows answer "not supported on this
-//! OS yet".
+//! Who holds a port (Linux only, D26), read-only and without root, for the Settings page. Only
+//! listeners that block a bind on 127.0.0.1 count (D20); ports are never reassigned (D15).
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -33,32 +21,25 @@ pub struct Listener {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Holder {
     Free,
-    /// A process of this user; `program` is its `comm`.
     Process {
         pid: u32,
         program: String,
     },
-    /// A listener of this user whose process was not found within the
-    /// bound (or has just exited).
+    /// A listener of ours whose process was not found.
     ThisUser,
-    /// A listener of another user; `user` is the name when it resolves.
     OtherUser {
         uid: u32,
         user: Option<String>,
     },
 }
 
-/// The kernel's `TCP_LISTEN` state, as `/proc/net/tcp` prints it.
 const LISTEN_STATE: &str = "0A";
 
-/// The listeners in the text of `/proc/net/tcp` or `/proc/net/tcp6`.
-/// Lines that do not parse (the header among them), and sockets not in the
-/// listen state, are skipped.
+/// The listeners in `/proc/net/tcp*` text; other lines are skipped.
 pub fn parse_listeners(text: &str) -> Vec<Listener> {
     text.lines().filter_map(parse_line).collect()
 }
 
-/// `sl local rem st tx:rx tr:when retrnsmt uid timeout inode …`.
 fn parse_line(line: &str) -> Option<Listener> {
     let fields: Vec<&str> = line.split_whitespace().collect();
     if fields.len() < 10 || fields[3] != LISTEN_STATE {
@@ -76,8 +57,7 @@ fn parse_line(line: &str) -> Option<Listener> {
     })
 }
 
-/// The kernel prints each 32-bit word of the address as a host-order
-/// number in hex: 8 digits for IPv4, 32 for IPv6.
+/// Each 32-bit word of the address is printed in host order.
 fn parse_address(hex: &str) -> Option<IpAddr> {
     if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
@@ -115,13 +95,11 @@ mod imp {
     use super::{Holder, Listener, parse_listeners};
     use crate::error::{Error, Result};
 
-    /// At most this many processes are looked at for a program name.
+    /// Bounds the process scan.
     const MAX_PROCESSES: usize = 32_768;
-    /// At most this many descriptor links are read over all processes.
+    /// Bounds the process scan.
     const MAX_FD_LINKS: usize = 262_144;
-    /// `/etc/passwd` is read up to this size.
     const MAX_PASSWD_BYTES: u64 = 4 * 1024 * 1024;
-    /// A shown program or user name is cut to this many characters.
     const MAX_NAME_CHARS: usize = 64;
 
     pub(super) fn holder(port: u16) -> Result<Holder> {
@@ -147,9 +125,7 @@ mod imp {
         fs::read_to_string(path).map_err(|e| Error::io("read", path, e))
     }
 
-    /// The holder of `port` among `listeners`: a listener of this user
-    /// first (its process found by `find`), else another user's (named by
-    /// `name`).
+    /// Our own listener first, else another user's.
     pub(super) fn decide(
         listeners: &[Listener],
         port: u16,
@@ -181,7 +157,6 @@ mod imp {
         }
     }
 
-    /// Whether a listener on `address` stops a bind on `127.0.0.1`.
     pub(super) fn blocks_loopback(address: IpAddr) -> bool {
         let blocks = |v4: Ipv4Addr| v4 == Ipv4Addr::LOCALHOST || v4.is_unspecified();
         match address {
@@ -190,9 +165,7 @@ mod imp {
         }
     }
 
-    /// The pid and `comm` of a process of `own_uid` (`/proc/<pid>` owned by
-    /// it) holding one of the `inodes`; `None` when none is found within
-    /// the bounds. Processes that vanish or refuse a read are skipped.
+    /// The process of `own_uid` holding one of the `inodes`, within bounds.
     pub(super) fn find_process(proc: &Path, own_uid: u32, inodes: &[u64]) -> Option<(u32, String)> {
         let wanted: Vec<String> = inodes
             .iter()
@@ -233,8 +206,7 @@ mod imp {
         None
     }
 
-    /// The name of `uid` from the `passwd` file; `None` when it is not
-    /// there (a directory user, a deleted account).
+    /// `None` for directory or deleted accounts.
     pub(super) fn user_name(passwd: &Path, uid: u32) -> Option<String> {
         let mut bytes = Vec::new();
         fs::File::open(passwd)
@@ -252,9 +224,7 @@ mod imp {
         })
     }
 
-    /// A process or user name for display: control, line-separator and
-    /// bidi characters become `?` (a process sets its own `comm`), cut to
-    /// a bound; `None` when empty.
+    /// Safe for display: a process sets its own `comm`.
     pub(super) fn clean_name(name: &str) -> Option<String> {
         let cleaned: String = name
             .chars()
@@ -295,8 +265,7 @@ mod imp {
 mod tests {
     use super::*;
 
-    /// A synthetic table: two listeners, one connection and a bad line.
-    /// Addresses are in the kernel's host-order words (little-endian).
+    /// Kernel host-order (little-endian) words.
     const TCP: &str = "\
   sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
    0: 0100007F:22C4 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 4242 1 0000000000000000 100 0 0 10 0
@@ -359,8 +328,6 @@ mod tests {
         use super::imp::{blocks_loopback, decide, find_process, user_name};
         use crate::test_support::TempDir;
 
-        // A fixture `/proc`: process 100 holds socket 4242, process 200 does
-        // not; `self` is not a pid.
         let root = TempDir::new("portcheck");
         let proc = root.path().join("proc");
         for (pid, links, comm) in [
@@ -416,14 +383,11 @@ mod tests {
         );
         assert_eq!(lookup(13306), Holder::Free);
 
-        // Our listener without a process found within the bound.
         assert_eq!(find_process(&proc, own_uid, &[5555]), None);
-        // Another user's processes are never searched.
         assert_eq!(find_process(&proc, own_uid.wrapping_add(1), &[4242]), None);
-        // An unknown uid has no name.
         assert_eq!(user_name(&passwd, 4321), None);
 
-        // Only loopback and wildcard listeners block a bind on 127.0.0.1.
+        // Only loopback and wildcard listeners block 127.0.0.1.
         assert!(blocks_loopback(IpAddr::V4(Ipv4Addr::LOCALHOST)));
         assert!(blocks_loopback(IpAddr::V6(Ipv6Addr::UNSPECIFIED)));
         assert!(blocks_loopback(IpAddr::V6(
@@ -432,8 +396,6 @@ mod tests {
         assert!(!blocks_loopback(IpAddr::V6(Ipv6Addr::LOCALHOST)));
         assert!(!blocks_loopback(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 5))));
 
-        // A program that renames itself with control characters is shown
-        // safely.
         fs::write(proc.join("100").join("comm"), "evil\u{1b}[2J\u{202e}\n").unwrap();
         assert_eq!(
             lookup(8900),

@@ -1,15 +1,6 @@
-//! Adminer, the browser for CK Dev's PostgreSQL and Redis (Valkey): the
-//! rules its install and its Open action share.
-//!
-//! Adminer is a single slot (`runtime::SINGLE_SLOTS`) that Nginx serves at
-//! `http://adminer.localhost:<web port>/`, from its own server block, on
-//! the newest installed PHP line, which must be 8.0 or newer (the config
-//! module renders both; `build/adminer/README.md` is the contract with its
-//! entry file). A site's own line does not matter, so a PHP 7.4 site is
-//! unaffected; only a computer with no PHP 8.0 or newer is refused.
-//!
-//! Linux and macOS have the slot; Windows has no PHP-FPM, so the install
-//! is refused there as every single slot's is, and Open says so.
+//! Adminer for CK Dev's PostgreSQL and Redis (Valkey): the rules install and Open share. Nginx
+//! serves it at `adminer.localhost` on the newest PHP line, 8.0 or newer
+//! (`build/adminer/README.md`).
 
 use std::str::FromStr;
 
@@ -22,13 +13,13 @@ use crate::ports;
 use crate::service::spec::ServiceId;
 use crate::supervisor::registry;
 
-/// The one name Nginx answers Adminer on.
+/// The only name Nginx serves Adminer on.
 pub const HOST: &str = "adminer.localhost";
 
 /// Why Adminer cannot be installed or opened without a PHP 8.0 or newer.
 pub const NEEDS_PHP: &str = "Adminer needs PHP 8.0 or newer. Install one from the PHP page first.";
 
-/// The oldest PHP line Adminer's source tree runs on (its `composer.json`).
+/// The oldest PHP line Adminer runs on.
 pub(crate) const MIN_PHP: (u32, u32) = (8, 0);
 
 /// What Open shows in Adminer.
@@ -70,9 +61,7 @@ impl Target {
     }
 }
 
-/// The page Open goes to: Adminer's login for CK Dev's own server of
-/// `target`, on 127.0.0.1 (D20). Adminer asks for one Login click, and a
-/// password too once PostgreSQL has one.
+/// Adminer's login page for CK Dev's own server on 127.0.0.1 (D20).
 pub fn url(target: Target) -> String {
     let base = format!("http://{HOST}:{}/", ports::WEB);
     match target {
@@ -84,8 +73,7 @@ pub fn url(target: Target) -> String {
     }
 }
 
-/// The line Adminer runs on: the newest of `lines` when it is 8.0 or
-/// newer.
+/// The newest line, if it is 8.0 or newer.
 pub(crate) fn php_line(lines: &[PhpLine]) -> Option<&PhpLine> {
     lines
         .iter()
@@ -101,9 +89,7 @@ fn line_number(line: &str) -> Option<(u32, u32)> {
     Some((major.parse().ok()?, minor.parse().ok()?))
 }
 
-/// Refuses an install of Adminer, before anything stops or is fetched,
-/// while no PHP 8.0 or newer is installed ([`NEEDS_PHP`]). Nothing is
-/// installed for the user.
+/// Refuses the install, before anything stops or is fetched, without PHP 8.0 or newer.
 pub fn check_install(paths: &Paths) -> Result<()> {
     let lines = config::php_lines(paths, &install::installed(paths)?)?;
     match php_line(&lines) {
@@ -120,13 +106,8 @@ pub struct OpenPlan {
     pub url: String,
 }
 
-/// Checks that Adminer can show `target`, reading only, and names the
-/// services Open starts. Refused, naming the fix, when Adminer, the
-/// target's database or Nginx is not installed, when no PHP 8.0 or newer
-/// is ([`NEEDS_PHP`]), when the data folder's path is too long for
-/// Adminer's private socket, and, for PostgreSQL, when Adminer's PHP line
-/// loads neither `pgsql` nor `pdo_pgsql` (PHP builds before
-/// `-20261230-01` have neither, and the user may turn them off).
+/// Read-only check of what Open needs; names the services to start. Each refusal names the fix. PHP
+/// builds before `-20261230-01` have no PostgreSQL driver.
 pub fn open_plan(paths: &Paths, target: Target) -> Result<OpenPlan> {
     if !cfg!(unix) {
         return Err(Error::Internal(
@@ -176,7 +157,7 @@ pub fn open_plan(paths: &Paths, target: Target) -> Result<OpenPlan> {
     })
 }
 
-/// Whether the line's ini loads a PostgreSQL driver Adminer can use.
+/// Whether the line loads a PostgreSQL driver.
 fn loads_pgsql(line: &PhpLine) -> bool {
     line.extensions
         .load
@@ -214,9 +195,7 @@ mod tests {
         dir
     }
 
-    /// The install and Open refuse with the owner's warning while only PHP
-    /// 7.4 is installed; the newest line runs Adminer once one is 8.0 or
-    /// newer, compared as numbers.
+    /// Versions are compared as numbers.
     #[test]
     fn adminer_needs_a_php_line_of_8_0_or_newer() {
         let root = TempDir::new("adminer-php");
@@ -248,9 +227,6 @@ mod tests {
         assert!(php_line(&[line("7.4")]).is_none());
     }
 
-    /// Open checks what it needs before anything starts, and names the
-    /// target's database, Adminer's line and Nginx; PostgreSQL also needs
-    /// the line to load a PostgreSQL driver.
     #[cfg(unix)]
     #[test]
     fn open_names_the_fix_or_the_three_services() {
@@ -286,7 +262,7 @@ mod tests {
             "http://adminer.localhost:8900/?redis=127.0.0.1:16379&username="
         );
 
-        // A build without the PostgreSQL drivers (before -20261230-01).
+        // Builds before `-20261230-01` have no PostgreSQL drivers.
         let refused = open_plan(&paths, Target::Postgresql).unwrap_err();
         assert!(
             refused

@@ -32,9 +32,9 @@ import { TerminalCommandsSwitch } from './TerminalCommandsSwitch';
 
 export interface SettingsPageProps {
   bridge: Bridge;
-  /** The engine's status, for the ports held by CK Dev. */
+  /** For the ports held by CK Dev. */
   status: StatusInfo | null;
-  /** Runs an engine action with the status polling paused, then refreshes. */
+  /** With status polling paused. */
   run: StatusState['run'];
   busy: boolean;
 }
@@ -65,11 +65,7 @@ function portLine(port: PortInfo): string {
   }
 }
 
-/**
- * General (start at login, bring services back at login, close to tray and the theme), the command
- * line (terminal and the commands by their own names), the ports,
- * the data folder, the engine with its log, and the hosts file and local CA (System integration).
- */
+/** The Settings page. */
 export function SettingsPage({ bridge, status, run, busy }: SettingsPageProps) {
   const toast = useToast();
   const [info, setInfo] = useState<SettingsInfo | null>(null);
@@ -100,7 +96,7 @@ export function SettingsPage({ bridge, status, run, busy }: SettingsPageProps) {
     };
   }, [bridge]);
 
-  // The command line settings exist where start at login does (Linux only so far, D26).
+  // Where start at login exists (Linux only, D26).
   const commandLine = info?.start_at_login_supported ?? false;
   useEffect(() => {
     if (!commandLine) return;
@@ -121,8 +117,7 @@ export function SettingsPage({ bridge, status, run, busy }: SettingsPageProps) {
       (reason: unknown) => portsRequest.current === request && fail(reason),
     );
   }, [bridge, fail]);
-  // Each status poll is a new object; only a service starting or stopping changes who holds a
-  // port, so the check follows the services' states, not every poll.
+  // Follow service states, not every poll.
   const servicesKey =
     status?.services.map((service) => `${service.id}:${service.state}`).join(',') ?? '';
   useEffect(() => {
@@ -158,7 +153,7 @@ export function SettingsPage({ bridge, status, run, busy }: SettingsPageProps) {
       .setTerminal(id)
       .then(async (next) => {
         setTerminals(next);
-        // The settings hold the choice too: read them again, so a later save keeps it.
+        // So a later save keeps the choice.
         setInfo(await bridge.settings());
       })
       .catch(fail)
@@ -303,21 +298,18 @@ interface EngineCardProps {
   busy: boolean;
 }
 
-/**
- * The engine: its state, Restart everything (`ck apply`: back come exactly the services that
- * were running) and its log, read only while Show log is open.
- */
 function EngineCard({ bridge, status, run, busy }: EngineCardProps) {
   const toast = useToast();
-  // Retry restarts the engine with the services the user last left running: a second Apply
-  // would remember only what runs now.
+  // A second Apply would remember only what runs now, so Retry uses the user's last set.
   const [failure, setFailure] = useState<MappedError | null>(null);
   const [logOpen, setLogOpen] = useState(false);
 
   const retryRestart = () => {
     setFailure(null);
     run(() => bridge.restartEngine()).then(
-      () => toast.show({ kind: 'success', text: 'Engine restarted.' }),
+      (ran) => {
+        if (ran) toast.show({ kind: 'success', text: 'Engine restarted.' });
+      },
       (reason: unknown) => setFailure(mapError(reason)),
     );
   };
@@ -381,7 +373,7 @@ function EngineCard({ bridge, status, run, busy }: EngineCardProps) {
   );
 }
 
-/** The engine's log with Follow; mounted only while shown, so it reads nothing otherwise. */
+/** Mounted only while shown, so it reads nothing otherwise. */
 function EngineLog({ bridge }: { bridge: Bridge }) {
   const { view, loading, error, clearError, following, setFollowing } = useLogFollow(
     bridge,

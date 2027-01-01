@@ -1,37 +1,24 @@
 import type { CatalogRow, CatalogUpdate, SiteInfo } from '../bridge';
-import { TOOL_SLOTS, lineOfSlot, phpSlot } from '../nav';
-import { compareVersions } from '../operation';
+import { lineOfSlot, phpSlot } from '../nav';
 
-/** What a slot's row offers besides Settings: fill the empty slot, or move it to `update`. */
+/** Fill an empty slot or move to `update`. */
 export type SlotAction =
   { kind: 'install'; version: string } | { kind: 'update'; update: CatalogUpdate } | null;
 
-/**
- * One row of the Runtimes store: a slot holds one version (Nginx, MySQL, PostgreSQL, Valkey,
- * Mailpit, phpMyAdmin, Adminer, each PHP line, each Node major), and Composer's row its newest
- * installed version. A service row's id is the id of the service it runs (`php-8-5`, `nginx`,
- * `mysql`, `postgresql`, `valkey`, `mailpit`), so the dialog's route, Service tab and log
- * (`service:<slot>`) all use it as is; a tool row's id is its name (`phpmyadmin`, `adminer`,
- * `composer`), and `node-22` for a Node major.
- */
+/** One row of the Runtimes store; a service slot's id is its service id, a tool's is its name. */
 export interface RuntimeSlot {
   slot: string;
   name: string;
-  /**
-   * `tool`: no service of its own (phpMyAdmin and Adminer are Nginx's, Composer and Node are
-   * commands), so no state.
-   */
+  /** `tool` has no service, so no state. */
   kind: 'service' | 'tool';
-  /** `PHP 8.5`, `Nginx`, `MySQL`: the row and the dialog. */
   title: string;
-  /** `PHP`, `Nginx`, `MySQL`: before a version in messages. */
+  /** Used before a version in messages. */
   product: string;
   description: string;
-  /** The version the slot runs; null when nothing is installed in it. */
+  /** Null when nothing is installed. */
   current: CatalogRow | null;
-  /** The newest version the catalog offers for the slot. */
   newest: CatalogRow;
-  /** Other installed versions of the slot (an old PHP patch): uninstall only. */
+  /** Other installed versions: uninstall only. */
   leftovers: CatalogRow[];
   action: SlotAction;
 }
@@ -65,27 +52,17 @@ const NAME_ORDER = [
 /** What Composer's About tab offers to copy: run in a project folder, on that project's line. */
 export const COMPOSER_EXAMPLE = 'composer install';
 
-/**
- * Whether installing or updating `name` stops the services briefly; Composer and Node run none.
- */
-export function restartsServices(name: string): boolean {
-  return name !== 'composer' && name !== 'node';
-}
-
-/** The Redis client an app should use: CK Dev's PHP builds load phpredis by default. */
+/** PHP builds load phpredis by default. */
 const REDIS_CLIENT = 'phpredis';
 
-/**
- * The `.env` lines that point an app at a slot's service; empty when the slot has none.
- * CK Dev keeps no database password, so `DB_PASSWORD` stays empty; the page says to fill it in.
- */
+/** `.env` lines; no database password is kept, so `DB_PASSWORD` stays empty. */
 export function connectionLines(name: string): readonly string[] {
   switch (name) {
     case 'valkey':
       return ['REDIS_HOST=127.0.0.1', 'REDIS_PORT=16379', `REDIS_CLIENT=${REDIS_CLIENT}`];
     case 'mailpit':
       return ['MAIL_MAILER=smtp', 'MAIL_HOST=127.0.0.1', 'MAIL_PORT=11025'];
-    // D15 fixes the port.
+    // D15.
     case 'mysql':
       return [
         'DB_CONNECTION=mysql',
@@ -94,7 +71,7 @@ export function connectionLines(name: string): readonly string[] {
         'DB_USERNAME=root',
         'DB_PASSWORD=',
       ];
-    // Laravel's default database name; the server starts with none but `postgres`.
+    // Laravel's default name; only `postgres` exists at first.
     case 'postgresql':
       return [
         'DB_CONNECTION=pgsql',
@@ -109,14 +86,13 @@ export function connectionLines(name: string): readonly string[] {
   }
 }
 
-/** What Uninstall's confirmation says; a PostgreSQL's data folder stays on disk. */
+/** A PostgreSQL data folder stays on disk. */
 export function uninstallMessage(name: string): string {
   return name === 'postgresql'
     ? 'Its files are removed from this computer. Your databases are kept. You can install it again later.'
     : 'Its files are removed from this computer. You can install it again later.';
 }
 
-/** The PHP line of a version: `8.5` of `8.5.13-ck1`. */
 function phpLine(version: string): string {
   return version.split('.').slice(0, 2).join('.');
 }
@@ -131,7 +107,6 @@ function slotOf(row: Pick<CatalogRow, 'name' | 'version'>): string {
   return row.name === 'node' ? `node-${nodeMajorOf(row.version)}` : row.name;
 }
 
-/** The display name of a runtime: `php` is `PHP`, `valkey` is `Redis (Valkey)`. */
 function productOf(name: string): string {
   switch (name) {
     case 'php':
@@ -159,10 +134,7 @@ function productOf(name: string): string {
   }
 }
 
-/**
- * A service's name from its id alone (`php-8-5` is `PHP 8.5`, `mysql` is `MySQL`), for rows that
- * have a status but maybe no catalog listing yet.
- */
+/** For rows with a status but no catalog listing. */
 export function slotTitle(id: string): string {
   const line = lineOfSlot(id);
   return line !== null ? `PHP ${line}` : productOf(id);
@@ -173,17 +145,9 @@ function titleOf(row: Pick<CatalogRow, 'name' | 'version'>): string {
   return row.name === 'node' ? `Node ${nodeMajorOf(row.version)}` : productOf(row.name);
 }
 
-function newestOf(rows: CatalogRow[]): CatalogRow {
-  return rows.reduce((best, row) => (compareVersions(row.version, best.version) > 0 ? row : best));
-}
-
 /**
- * The catalog's rows as one row per slot: PHP lines and then Node majors, newest first, then
- * Nginx, MySQL, PostgreSQL, Valkey, Mailpit, phpMyAdmin, Adminer and Composer, then anything
- * else in catalog order.
- * The slot's version is its selected installed row
- * (else its newest installed one); an update comes only from the catalog's own update notice for
- * exactly that version, so the window never offers what `ck update` would refuse.
+ * One row per slot from rows sorted newest first per name. An update comes only from the
+ * catalog's notice for the slot's version, so nothing `ck update` would refuse is offered.
  */
 export function runtimeSlots(
   rows: readonly CatalogRow[],
@@ -195,10 +159,10 @@ export function runtimeSlots(
     bySlot.set(key, [...(bySlot.get(key) ?? []), row]);
   }
   const slots = [...bySlot.entries()].map(([slot, members]): RuntimeSlot => {
-    const newest = newestOf(members);
+    // The first row stands in if none is marked.
+    const newest = members.find((row) => row.newest) ?? members[0];
     const installed = members.filter((row) => row.installed);
-    const current =
-      installed.find((row) => row.selected) ?? (installed.length > 0 ? newestOf(installed) : null);
+    const current = installed.find((row) => row.selected) ?? installed[0] ?? null;
     const update = current
       ? updates.find((item) => item.name === current.name && item.installed === current.version)
       : undefined;
@@ -210,7 +174,7 @@ export function runtimeSlots(
     return {
       slot,
       name: newest.name,
-      kind: TOOL_SLOTS.includes(slot) || newest.name === 'node' ? 'tool' : 'service',
+      kind: newest.own_service ? 'service' : 'tool',
       title: titleOf(newest),
       product: productOf(newest.name),
       description: DESCRIPTIONS[newest.name] ?? '',
@@ -224,15 +188,8 @@ export function runtimeSlots(
     const index = NAME_ORDER.indexOf(name);
     return index === -1 ? NAME_ORDER.length : index;
   };
-  // A stable sort keeps the catalog order inside a name; PHP lines and Node majors go newest
-  // first.
-  return slots.sort(
-    (a, b) =>
-      rank(a.name) - rank(b.name) ||
-      (a.name === b.name && (a.name === 'php' || a.name === 'node')
-        ? compareVersions(b.newest.version, a.newest.version)
-        : 0),
-  );
+  // Stable sort keeps newest first within a name.
+  return slots.sort((a, b) => rank(a.name) - rank(b.name));
 }
 
 /** Whether `id` is a site's start-up command: its service belongs to the site, not to a list. */
@@ -267,7 +224,7 @@ export function navGroupOf(name: string): NavGroup {
   }
 }
 
-/** Each sidebar item's update count, for its badge (none at 0). */
+/** None at 0. */
 export function updateCounts(
   updates: readonly Pick<CatalogUpdate, 'name'>[],
 ): Record<NavGroup, number> {
@@ -300,14 +257,12 @@ export function splitInstalled(slots: readonly RuntimeSlot[]): {
 
 /** One row of the PHP page: a catalog line, its slot and how many sites use it. */
 export interface PhpLineRow {
-  /** `8.5`. */
   line: string;
   slot: RuntimeSlot;
-  /** The sites pinned to this line. */
   sites: number;
 }
 
-/** The PHP lines, newest first whether installed or not, with each line's site count. */
+/** Newest first, installed or not. */
 export function phpLines(
   slots: readonly RuntimeSlot[],
   sites: readonly Pick<SiteInfo, 'php_line'>[],

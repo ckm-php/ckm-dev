@@ -1,38 +1,12 @@
 # shellcheck shell=bash
-# T6, the static audit of a relocated PHP root (an unpacked archive or
-# $(ck_php_root <line>)), and the object-file helpers relocation shares.
-# Sourced by build.sh after lib/common.sh. It uses only system tools
-# (readelf on Linux; otool, lipo and codesign on macOS), so it also runs on a
-# fresh runner with no build root and no ck-release.
+# T6, the static audit of a relocated PHP root, plus helpers relocation shares.
+# Sourced by build.sh. Uses only system tools, so it runs without a build root.
 #
-# ck_audit <root> checks, and reports every violation before it fails:
+# ck_audit <root> reports every violation before failing: layout, ELF or Mach-O rules
+# (arch, allowed libraries, rpath, glibc versions, hardening), unused libraries, build
+# paths, baked defaults and backport notices.
 #
-# - Layout: only bin/{php,php-fpm,php-cgi}, ext/*.so, lib/*, etc/, licenses/
-#   and ck-runtime.json at the top; regular files and folders only (no
-#   links, devices or hidden names); the executable bit on every object file
-#   and on nothing else.
-# - Linux, every ELF: built for this CPU; each DT_NEEDED is in lib/ or in
-#   CK_AUDIT_LINUX_SYSTEM; libcrypt is never linked; DT_RPATH is exactly
-#   $ORIGIN/../lib (bin, ext) or $ORIGIN (lib) and there is no DT_RUNPATH;
-#   a library's soname is its file name; GLIBC_ versions at most
-#   CK_AUDIT_GLIBC_MAX, GLIBCXX_ at most CK_AUDIT_GLIBCXX_MAX, and no
-#   GLIBC_PRIVATE; a GNU_RELRO segment and a GNU_STACK segment that is not
-#   executable; bin/ files are position-independent executables.
-# - macOS, every Mach-O: arm64 only; each linked library is @rpath/<a file in
-#   lib/> or in CK_AUDIT_MACOS_SYSTEM; a library's id is @rpath/<its name>;
-#   exactly one LC_RPATH, @loader_path/../lib (bin, ext) or @loader_path
-#   (lib); minimum macOS at most CK_AUDIT_MACOS_MIN; a valid signature;
-#   bin/ files are PIE executables.
-# - Every library in lib/ is linked by something.
-# - No build path in any object file: see ck_audit_strings.
-# - The defaults read at every start point into the null folder: see
-#   ck_audit_null_dir.
-# - An archive built with security backports names their source and commit
-#   in a notice under licenses/: see ck_audit_backports. Single CVE fixes
-#   from AlmaLinux's package are named in their own notice: see
-#   ck_audit_cve_backports.
-#
-# Call the functions as plain commands, never in an `if`, `&&` or `||`.
+# Call the functions as plain commands, never in `if`, `&&` or `||`.
 
 if [ -n "${CK_AUDIT_SH_LOADED:-}" ]; then
   return 0
@@ -43,20 +17,17 @@ if [ -z "${CK_COMMON_SH_LOADED:-}" ]; then
 fi
 CK_AUDIT_SH_LOADED=1
 
-# The Linux baseline: the ubuntu-24.04 runner.
+# ubuntu-24.04 baseline.
 readonly CK_AUDIT_GLIBC_MAX=2.39
 readonly CK_AUDIT_GLIBCXX_MAX=3.4.32
-# The macOS baseline.
 readonly CK_AUDIT_MACOS_MIN=12.0
 
-# System libraries an archive may link on Linux: the glibc family, and
-# libstdc++ and libgcc_s for ICU and intl.
+# glibc family, plus libstdc++ and libgcc_s for ICU.
 readonly CK_AUDIT_LINUX_SYSTEM="libc.so.6 libm.so.6 libpthread.so.0 libdl.so.2
 librt.so.1 libresolv.so.2 libutil.so.1 ld-linux-x86-64.so.2 libstdc++.so.6
 libgcc_s.so.1"
 
-# System libraries and frameworks an archive may link on macOS. Xcode 16.4
-# links libnetwork.dylib into PHP's resolver; it ships from macOS 10.15 on.
+# Xcode 16.4 links libnetwork into PHP's resolver (macOS 10.15+).
 readonly CK_AUDIT_MACOS_SYSTEM="/usr/lib/libSystem.B.dylib
 /usr/lib/libc++.1.dylib
 /usr/lib/libiconv.2.dylib
@@ -67,17 +38,12 @@ readonly CK_AUDIT_MACOS_SYSTEM="/usr/lib/libSystem.B.dylib
 /System/Library/Frameworks/Security.framework/Versions/A/Security
 /System/Library/Frameworks/SystemConfiguration.framework/Versions/A/SystemConfiguration"
 
-# Build paths no object file may contain: home folders, temporary build
-# folders, /usr/local and package-manager prefixes. A folder under /tmp is
-# refused, but not a file directly in it, which is a runtime default (the
-# MySQL socket /tmp/mysql.sock). /opt is checked separately.
+# Build paths no object may contain. A file directly in /tmp is a runtime default
+# (mysql.sock); /opt is checked separately.
 readonly CK_AUDIT_BAD_PATHS='/home/[A-Za-z0-9._-]+|/Users/[A-Za-z0-9._-]+|/tmp/[A-Za-z0-9._-]+/|/private/(tmp|var)/|/var/folders/|/usr/local|/nix/store/'
 
-# The build-root strings an object file may hold, each matched whole: paths
-# read only on demand or only when the relocation contract's settings are
-# missing, and constants, the configure line and compiler flags that are
-# never read. Everything else under /opt fails, including the defaults
-# moved to the null folder (OpenSSL's ssl folder, PHP's ini folders).
+# Build-root strings allowed, each matched whole: never read at start. Anything else
+# under /opt fails.
 readonly CK_AUDIT_BAKED_DEPS='/opt/ck-dev-build/deps/(legacy|current)'
 readonly CK_AUDIT_BAKED_PHP='/opt/ck-dev-build/php/[0-9]+\.[0-9]+/prefix'
 readonly CK_AUDIT_BAKED="^(/opt/ck-dev-build/\
@@ -92,23 +58,20 @@ readonly CK_AUDIT_BAKED="^(/opt/ck-dev-build/\
 |$CK_AUDIT_BAKED_PHP/(bin|sbin|etc|var|lib/php|php/man|share/php)\
 |$CK_AUDIT_BAKED_PHP/lib/php/extensions/no-debug-non-zts-[0-9]+\
 )\$"
-# The defaults read at every start, which must point into the null folder.
+# These must point into the null folder.
 readonly CK_AUDIT_START_DEFAULTS="^($CK_AUDIT_BAKED_DEPS/ssl(/.*)?|/opt/ck-dev-build/php/[0-9]+\\.[0-9]+/no-ini(\\.d)?)\$"
 
 readonly CK_AUDIT_NL=$'\n'
 
-# The number of violations ck_audit found so far, and the names in lib/
-# that the files checked so far link.
+# Violation count, and lib/ names linked so far.
 CK_AUDIT_ERRORS=0
 CK_AUDIT_LINKED=
 
-# ck_audit_fail <message...>: records one violation and goes on.
 ck_audit_fail() {
   CK_AUDIT_ERRORS=$((CK_AUDIT_ERRORS + 1))
   printf 'ck-build: audit: %s\n' "$*" >&2
 }
 
-# ck_in_list <word> <list>: true when the word is one of the list's words.
 ck_in_list() {
   local word=$1 item
   local -a items
@@ -119,7 +82,6 @@ ck_in_list() {
   return 1
 }
 
-# ck_version_le <a> <b>: true when dotted version a is at most b.
 ck_version_le() {
   local a=$1 b=$2 x y
   while [ -n "$a" ] || [ -n "$b" ]; do
@@ -134,14 +96,12 @@ ck_version_le() {
   return 0
 }
 
-# ck_is_elf <file>: true when the file starts with the ELF magic.
 ck_is_elf() {
   local magic
   magic=$(LC_ALL=C head -c 4 "$1" | od -An -tx1 | tr -d ' \n') || return 1
   [ "$magic" = 7f454c46 ]
 }
 
-# ck_is_macho <file>: true when the file is a 64-bit Mach-O (or fat) file.
 ck_is_macho() {
   local magic
   magic=$(LC_ALL=C head -c 4 "$1" | od -An -tx1 | tr -d ' \n') || return 1
@@ -151,8 +111,7 @@ ck_is_macho() {
   return 1
 }
 
-# ck_elf_dynamic <file>: prints "<tag>\t<value>" for each NEEDED, RPATH,
-# RUNPATH and SONAME entry, from `readelf -dW`.
+# Prints "<tag>\t<value>" for NEEDED, RPATH, RUNPATH and SONAME.
 ck_elf_dynamic() {
   local out line tag value
   out=$(LC_ALL=C readelf -dW "$1") || ck_die "readelf -d failed on $1"
@@ -170,7 +129,6 @@ ck_elf_dynamic() {
   done <<<"$out"
 }
 
-# ck_elf_needed <file>: prints the file's DT_NEEDED names, one per line.
 ck_elf_needed() {
   local dynamic tag value
   dynamic=$(ck_elf_dynamic "$1") || exit 1
@@ -179,8 +137,6 @@ ck_elf_needed() {
   done <<<"$dynamic"
 }
 
-# ck_elf_symbol_versions <file> <prefix>: prints each required symbol
-# version that starts with <prefix>_ (GLIBC, GLIBCXX), one per line.
 ck_elf_symbol_versions() {
   local out line word rest
   out=$(LC_ALL=C readelf -VW "$1") || ck_die "readelf -V failed on $1"
@@ -195,10 +151,7 @@ ck_elf_symbol_versions() {
   done <<<"$out"
 }
 
-# ck_macho_loads <file>: prints "<command>\t<value>" for the file's
-# LC_ID_DYLIB, every LC_*_DYLIB it links, LC_RPATH, and its minimum macOS
-# (LC_BUILD_VERSION minos or LC_VERSION_MIN_MACOSX version), from
-# `otool -l`.
+# Prints "<command>\t<value>" from `otool -l`, including the minimum macOS.
 ck_macho_loads() {
   local out line cmd='' key rest value
   out=$(otool -l "$1") || ck_die "otool -l failed on $1"
@@ -225,7 +178,7 @@ ck_macho_loads() {
   done <<<"$out"
 }
 
-# ck_object_folder <root> <file>: prints bin, ext or lib.
+# Prints bin, ext or lib.
 ck_object_folder() {
   local rel=${2#"$1"/}
   case "$rel" in
@@ -234,10 +187,7 @@ ck_object_folder() {
   esac
 }
 
-# ck_audit_tokens <file> <start>: prints each distinct string in the file
-# that begins with <start> (an ERE with no metacharacters but the ones it
-# means) and runs on over path characters, sorted. A string ends at the
-# first other byte: NUL, a quote, '=', ':' or ','.
+# Prints strings beginning with <start> (an ERE), ended by NUL, quote, '=', ':' or ','.
 ck_audit_tokens() {
   local out status=0
   out=$(LC_ALL=C grep -a -o -E "$2[A-Za-z0-9._/+-]*" "$1" | LC_ALL=C sort -u) || status=$?
@@ -248,12 +198,8 @@ ck_audit_tokens() {
   esac
 }
 
-# ck_audit_strings <file>: records a violation for each build path in the
-# file. Under /opt only the strings CK_AUDIT_BAKED names are allowed, and in
-# PHP's own programs the stack's prefix, from the configure line that phpinfo
-# prints (--with-pgsql=shared,<prefix>). They sit under /opt/ck-dev-build,
-# which only root can create on a user's machine, and none is read at every
-# start.
+# Under /opt only CK_AUDIT_BAKED strings, and the stack prefix in PHP's own programs
+# (it is in the configure line); only root can create /opt/ck-dev-build.
 ck_audit_strings() {
   local file=$1 hits status opt line old
   status=0
@@ -265,8 +211,7 @@ ck_audit_strings() {
   esac
   case "$file" in
     */ext/fileinfo.so)
-      # libmagic's built-in database describes these paths as text to
-      # match; they are data, not where anything was built.
+      # libmagic's database mentions these paths as data.
       hits=$(printf '%s\n' "$hits" | LC_ALL=C grep -v -x -E '/nix/store/|/usr/local') || { [ "$?" -eq 1 ] || ck_die "grep failed on $file"; }
       ;;
   esac
@@ -298,8 +243,6 @@ ck_audit_strings() {
   fi
 }
 
-# ck_audit_has_string <file> <string>: records a violation unless the file
-# holds <string> as a whole string (see ck_audit_tokens).
 ck_audit_has_string() {
   local tokens
   tokens=$(ck_audit_tokens "$1" "$2") || exit 1
@@ -309,9 +252,7 @@ ck_audit_has_string() {
   esac
 }
 
-# ck_audit_null_dir <root>: proves the defaults read at every start point
-# into the null folder: OpenSSL's config folder in libcrypto, and PHP's ini
-# path and scan folder in bin/php.
+# OpenSSL's config folder and PHP's ini paths must be the null folder.
 ck_audit_null_dir() {
   local root=$1 null file count=0
   null=$(ck_platform_null_dir)
@@ -327,16 +268,10 @@ ck_audit_null_dir() {
   fi
 }
 
-# The repository an end-of-life line's security backports may come from, and
-# the notice folder relocate.sh writes for them.
 readonly CK_AUDIT_BACKPORTS_REPO=https://github.com/remicollet/php-src-security
 readonly CK_AUDIT_BACKPORTS_NOTICE=licenses/php-security-backports/NOTICE
 
-# ck_audit_backports <root>: ck-runtime.json holds exactly one
-# `"security_backports":` line. When it is null, there is no backports
-# notice; otherwise it names the one allowed repository and a commit, and
-# licenses/ holds the notice naming both. The line is the one relocate.sh
-# writes, read with sed so the audit needs no JSON tool.
+# The one `security_backports` line matches its licenses/ notice; sed, so no JSON tool.
 ck_audit_backports() {
   local root=$1 json="$1/ck-runtime.json" lines value repo commit notice
   notice="$root/$CK_AUDIT_BACKPORTS_NOTICE"
@@ -377,9 +312,7 @@ ck_audit_backports() {
 
 readonly CK_AUDIT_CVE_BACKPORTS_NOTICE=licenses/php-cve-backports/NOTICE
 
-# ck_audit_cve_backports <root>: ck-runtime.json holds exactly one
-# `"cve_backports":` line. When its list is empty there is no notice for
-# them; otherwise the notice names every listed id.
+# The `cve_backports` ids match their notice.
 ck_audit_cve_backports() {
   local root=$1 json="$1/ck-runtime.json" lines value notice id
   notice="$root/$CK_AUDIT_CVE_BACKPORTS_NOTICE"
@@ -410,12 +343,8 @@ ck_audit_cve_backports() {
     ck_audit_fail "ck-runtime.json's cve_backports list names no id"
 }
 
-# ck_audit_elf_hardening <file> <bin|ext|lib>: records a violation unless
-# the file has a GNU_RELRO segment and a GNU_STACK segment without the
-# execute flag, and, in bin/, is a position-independent executable (type
-# DYN with a program interpreter). readelf names a PIE "DYN (Shared object
-# file)" before binutils 2.38 and "DYN (Position-Independent Executable
-# file)" after, so only DYN is matched.
+# Needs GNU_RELRO, non-executable GNU_STACK and PIE bin/. Match DYN only: readelf's
+# wording changed in binutils 2.38.
 ck_audit_elf_hardening() {
   local file=$1 folder=$2 header line type='' phdrs ptype rest flags count=0 relro=0 interp=0 stack=''
   header=$(LC_ALL=C readelf -hW "$file") || ck_die "readelf -h failed on $file"
@@ -438,7 +367,7 @@ ck_audit_elf_hardening() {
       INTERP) interp=1 ;;
       GNU_RELRO) relro=1 ;;
       GNU_STACK)
-        # Flg, then Align: drop the alignment; the flags may hold a space.
+        # Drop the alignment; flags may hold a space.
         flags=${rest% *}
         case "$flags" in
           *E*) stack='exec' ;;
@@ -465,7 +394,6 @@ ck_audit_elf_hardening() {
   fi
 }
 
-# ck_audit_layout <root>: the folder and file rules.
 ck_audit_layout() {
   local root=$1 path name found
   for path in "$root"/* "$root"/.*; do
@@ -510,8 +438,6 @@ ck_audit_layout() {
   [ -z "$found" ] || ck_audit_fail "executable files outside bin/, ext/ and lib/: ${found//"$CK_AUDIT_NL"/, }"
 }
 
-# ck_audit_linux_file <root> <file> <cpu>: the ELF rules for one file;
-# adds the names in lib/ it links to CK_AUDIT_LINKED.
 ck_audit_linux_file() {
   local root=$1 file=$2 cpu=$3 folder want header dynamic tag value rpaths='' runpath='' soname=''
   local needed=0 v versions max=
@@ -548,8 +474,7 @@ ck_audit_linux_file() {
       SONAME) soname=$value ;;
     esac
   done <<<"$dynamic"
-  # Guards against a parse that silently finds nothing; libraries such as
-  # ICU's data library may need nothing at all.
+  # Guards against a parse that silently finds nothing; ICU data may need nothing.
   if [ "$needed" -eq 0 ] && [ "$folder" = bin ]; then
     ck_audit_fail "$file has no DT_NEEDED entries; is readelf's output readable?"
   fi
@@ -593,8 +518,6 @@ ck_audit_linux_file() {
   done <<<"$versions"
 }
 
-# ck_audit_macos_file <root> <file>: the Mach-O rules for one file; adds
-# the names in lib/ it links to CK_AUDIT_LINKED.
 ck_audit_macos_file() {
   local root=$1 file=$2 folder want loads cmd value name archs header rpaths='' id='' minos=''
   folder=$(ck_object_folder "$root" "$file") || exit 1
@@ -660,7 +583,6 @@ ck_audit_macos_file() {
   fi
 }
 
-# ck_audit <root>: runs every check on the root and dies if any failed.
 ck_audit() {
   local root=${1:-} os cpu file name
   case "$root" in
@@ -681,7 +603,7 @@ ck_audit() {
   ck_log "audit: $root"
   ck_audit_layout "$root"
   for file in "$root"/bin/* "$root"/ext/* "$root"/lib/*; do
-    # Links and other non-files were reported by the layout check.
+    # Already reported by the layout check.
     if [ -L "$file" ] || [ ! -f "$file" ]; then continue; fi
     [ -x "$file" ] || ck_audit_fail "$file is not executable"
     case "$os" in

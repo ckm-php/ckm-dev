@@ -1,18 +1,8 @@
 # shellcheck shell=bash
-# curl: shared libcurl, linked by PHP (curl), built against the stack's own
-# OpenSSL and zlib only. Sourced by deps/all.sh.
+# Shared libcurl for PHP, against the stack's OpenSSL and zlib only.
 
-# ck_dep_curl: every optional library curl would detect on the runner is
-# named off, so libcurl links nothing outside the stack and the system. The
-# list covers the curl versions both stacks may pin; autoconf only warns
-# about an option a version does not have.
-#
-# - No CA bundle or CA path is baked in; PHP passes curl.cainfo.
-# - LDAP is off, so neither the runner's libldap nor macOS's is linked.
-# - No docs or built-in manual.
-# - The curl and wcurl tools are removed again: <prefix>/bin comes first on
-#   the hermetic PATH, and a curl with no CA store would break every later
-#   download (lib/fetch.sh runs `curl`).
+# Every optional library is turned off. No CA path baked in (PHP passes curl.cainfo).
+# The curl tools are removed: on the hermetic PATH they would break later downloads.
 ck_dep_curl() {
   local version src jobs prefix=$CK_DEPS_PREFIX
   version=$(ck_dep_version curl)

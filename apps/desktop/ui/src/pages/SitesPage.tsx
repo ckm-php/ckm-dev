@@ -48,26 +48,19 @@ import { RunningDirField } from './RunningDirField';
 
 interface SitesPageProps {
   bridge: Bridge;
-  /** `#/sites?add`: open the form and the folder picker. */
+  /** `#/sites?add`: open the form and picker. */
   addRequested: boolean;
-  /** The Add site flow, held by App so it outlives this page. */
+  /** Held by App, so it outlives this page. */
   flowStore: AddSiteFlowStore;
 }
 
-/** The installed PHP lines, each once. */
 function installedLines(installed: InstalledInfo[]): string[] {
   return [
     ...new Set(installed.filter((row) => row.name === 'php').map((row) => phpLineOf(row.version))),
   ];
 }
 
-/**
- * The sites this profile serves, each row opening its details, and the one-click Add site: the
- * folder picker opens first (its running directory and URL rewrite are suggested, under More
- * options), press Add, and the flow saves the site, installs what it lacks, sets up hosts and
- * HTTPS and starts the services, ending on an Open button. A small banner points to Settings when
- * the hosts file or the local CA needs repair.
- */
+/** The sites list and the one-click Add site. */
 export function SitesPage({ bridge, addRequested, flowStore }: SitesPageProps) {
   const toast = useToast();
   const [sites, setSites] = useState<SiteInfo[] | null>(null);
@@ -82,19 +75,17 @@ export function SitesPage({ bridge, addRequested, flowStore }: SitesPageProps) {
   const [presets, setPresets] = useState<RewritePreset[]>([]);
   const [webDir, setWebDir] = useState('');
   const [https, setHttps] = useState(true);
-  // The detect of the folder in the field; null until one answers for it.
+  // Null until a detect answers.
   const [detect, setDetect] = useState<SiteDetect | null>(null);
   const [repair, setRepair] = useState(false);
   const { flow, busy: flowBusy, runs } = useAddSiteFlow(flowStore);
   const requestRef = useRef(0);
   const detectRef = useRef(0);
   const chooseRef = useRef<HTMLButtonElement>(null);
-  // The picker opens once per Add request, never again when the effect re-runs (StrictMode).
+  // Once per Add request, even under StrictMode.
   const pickedRef = useRef(false);
 
-  // Only the newest reply is applied, so a refresh already in flight cannot overwrite the list
-  // an action just changed. The catalog is read from the cache; only a computer that never
-  // fetched it asks the network once, so the PHP select can offer lines to install.
+  // Only the newest reply is applied; the catalog asks the network only if never fetched.
   const refresh = useCallback((): Promise<void> => {
     const request = ++requestRef.current;
     const catalog = bridge
@@ -120,13 +111,12 @@ export function SitesPage({ bridge, addRequested, flowStore }: SitesPageProps) {
     );
   }, [bridge]);
 
-  // Again after each finished Add site run, which may have saved a site or installed PHP.
+  // After each finished Add site run.
   useEffect(() => {
     void refresh();
   }, [refresh, runs]);
 
-  // The trust read can take seconds, so the banner loads on its own and shows only once both
-  // reads have answered; a failed read shows nothing here (Settings has the full card).
+  // Slow trust read, so the banner shows only once both reads answer.
   useEffect(() => {
     let live = true;
     Promise.all([bridge.hostsStatus(), bridge.trustStatus()]).then(
@@ -157,16 +147,13 @@ export function SitesPage({ bridge, addRequested, flowStore }: SitesPageProps) {
     };
   }, [bridge]);
 
-  // `#/sites?add` opens the form (adjusted while rendering, not in an effect), then focus moves
-  // to Browse.
+  // Adjusted while rendering, then focus moves to Browse.
   const [addSeen, setAddSeen] = useState(false);
   if (addRequested !== addSeen) {
     setAddSeen(addRequested);
     if (addRequested) setFormOpen(true);
   }
 
-  // A new folder drops the last detect; its own answer, when it comes, preselects the running
-  // directory and the URL rewrite.
   const changeRoot = (value: string) => {
     detectRef.current += 1;
     setRoot(value);
@@ -175,7 +162,7 @@ export function SitesPage({ bridge, addRequested, flowStore }: SitesPageProps) {
     if (!slugEdited) setSlug(slugFromFolder(value));
   };
 
-  // Read-only, and only a hint: a folder that cannot be read leaves the form as it is.
+  // Only a hint; failures leave the form.
   const detectFolder = (folder: string) => {
     const path = folder.trim();
     if (path === '') return;
@@ -192,7 +179,7 @@ export function SitesPage({ bridge, addRequested, flowStore }: SitesPageProps) {
     );
   };
 
-  // The native dialog only chooses; validation stays in `ck_core::site`.
+  // The dialog only chooses; `ck_core::site` validates.
   const chooseFolder = async () => {
     try {
       const picked = await bridge.pickFolder();
@@ -205,8 +192,7 @@ export function SitesPage({ bridge, addRequested, flowStore }: SitesPageProps) {
     }
   };
 
-  // An explicit Add request replaces a finished flow still on show (a running one stays) and
-  // opens the folder picker, unless a flow still runs.
+  // An Add request replaces a finished flow; a running one stays.
   const pickForRequest = useEffectEvent(() => {
     flowStore.close();
     chooseRef.current?.focus();
@@ -222,7 +208,6 @@ export function SitesPage({ bridge, addRequested, flowStore }: SitesPageProps) {
     pickForRequest();
   }, [addRequested]);
 
-  // The header and empty-state buttons: the form, with the picker already open over it.
   const startAdd = () => {
     setFormOpen(true);
     void chooseFolder();
@@ -239,8 +224,7 @@ export function SitesPage({ bridge, addRequested, flowStore }: SitesPageProps) {
     detectRef.current += 1;
   };
 
-  // Started from the click only (never an effect); the store runs one flow at a time, so one
-  // press adds one site.
+  // From a click only, never an effect, so one press adds one site.
   const runFrom = (start: FlowState) => {
     if (flowBusy) return;
     setError(null);
@@ -464,6 +448,7 @@ export function SitesPage({ bridge, addRequested, flowStore }: SitesPageProps) {
                 }
                 trailing={
                   <>
+                    {site.https && <span className="badge">HTTPS</span>}
                     {site.folder_missing && (
                       <StatusPill status="failed" label={folderProblemText(site)?.label} />
                     )}
@@ -515,7 +500,6 @@ interface FlowCardProps {
   onOpen: (slug: string) => void;
 }
 
-/** The running Add site flow: one row per step, then Open or Retry. */
 function FlowCard({ flow, busy, onRetry, onClose, onOpen }: FlowCardProps) {
   const domain = `${flow.request.slug}.test`;
   const failed = failedStep(flow);

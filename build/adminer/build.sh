@@ -1,10 +1,6 @@
 #!/usr/bin/env bash
-# Repacks the pinned upstream Adminer release zip as our runtime archive:
-# fetch and verify the pin, check the zip's listing, unpack only what Adminer
-# runs from (adminer/ without its development helpers, the Redis driver
-# plugin and LICENSE) with upstream's bytes unchanged, put our index.php
-# entry beside it, audit the tree statically and pack it with ck-release. No
-# Adminer code is run.
+# Repacks the pinned Adminer release zip: verify, check the listing, unpack only what runs
+# (bytes unchanged), add our index.php, audit and pack. No Adminer code runs.
 
 adminer_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 # shellcheck source=../php/lib/common.sh
@@ -43,10 +39,8 @@ IFS=$'\t' read -r _ _ url sha size _ _ file <<<"$line"
 [ "$file" = "adminer-$upstream.zip" ] || ck_die "unexpected Adminer archive name: $file"
 zip=$(ck_fetch adminer "$upstream" "$url" "$sha" "$size" "$file")
 
-# The listing is checked before anything is unpacked: every member sits under
-# the one top folder, with no absolute path, backslash or '..', and is a
-# folder or a regular file. zipinfo's long listing starts each member's line
-# with its mode, whose first letter is its type.
+# The listing is checked before unpacking: one top folder, no absolute or `..` paths, only
+# files and folders.
 top="adminer-$upstream"
 listing=$(unzip -Z1 "$zip") || ck_die "cannot list $zip"
 while IFS= read -r member; do
@@ -63,7 +57,7 @@ long=$(unzip -Z "$zip" | sed '1,2d;$d') || ck_die "cannot list $zip"
 types=$(cut -c 1 <<<"$long" | LC_ALL=C sort -u | tr -d '\n')
 [[ $types == '-d' || $types == '-' ]] || ck_die "refusing $zip: it holds a link or a special entry"
 
-# Upstream's requirement, which the app checks before it offers Adminer.
+# Upstream's requirement, checked by the app.
 composer=$(unzip -p "$zip" "$top/composer.json") || ck_die "$zip has no $top/composer.json"
 grep -qF '"php": ">=8.0"' <<<"$composer" ||
   ck_die "$top/composer.json no longer requires PHP >=8.0; update the app's minimum and this check"
@@ -76,8 +70,7 @@ others=$(find "$staging" ! -type d ! -type f -print)
 [ -z "$others" ] || ck_die "refusing $zip: it unpacked something not a folder or regular file: ${others%%$'\n'*}"
 src="$staging/$top"
 
-# What the glue relies on (index.php in this folder). A new upstream that
-# changes any of it stops the build until the glue is reviewed.
+# index.php relies on these; a change stops the build for review.
 grep -qxF "const VERSION = \"$upstream\";" "$src/adminer/include/version.inc.php" ||
   ck_die "adminer/include/version.inc.php does not name Adminer $upstream"
 grep -qF "(function_exists('adminer_object') ? adminer_object() :" "$src/adminer/include/bootstrap.inc.php" ||
@@ -95,8 +88,7 @@ grep -qF 'SqlDriver::$drivers = array("server" =>' "$src/adminer/drivers/mysql.i
   ck_die "upstream's LICENSE changed; review the licence in this script and refresh-pins.sh"
 grep -qF "Adminer $upstream " "$adminer_dir/CHANGES" || ck_die "build/adminer/CHANGES does not name Adminer $upstream"
 
-# Development helpers, not part of what index.php runs: designs.php is a
-# second entry with its own adminer_object().
+# Dev helpers; designs.php is a second entry point.
 rm -f -- "$src/adminer/designs.php" "$src/adminer/lang/README.md"
 
 tree="$work/runtime"
@@ -106,7 +98,7 @@ mv -- "$src/plugins/drivers/redis.php" "$tree/plugins/drivers/redis.php"
 install -m 644 "$src/LICENSE" "$tree/licenses/adminer/LICENSE"
 install -m 644 "$adminer_dir/CHANGES" "$tree/licenses/adminer/CHANGES"
 install -m 644 "$adminer_dir/index.php" "$tree/index.php"
-# The zip's modes are a mix of FAT and Unix ones; the bytes stay upstream's.
+# The zip mixes FAT and Unix modes.
 find "$tree" -type d -exec chmod 755 {} +
 find "$tree" -type f -exec chmod 644 {} +
 

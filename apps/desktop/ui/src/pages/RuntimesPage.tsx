@@ -14,13 +14,7 @@ import {
 import { pageHref, runtimeHref, slotHref, useRoute, type RuntimeTab } from '../nav';
 import { catalogAgeText } from '../operation';
 import { mapError, type MappedError } from '../state/errorMap';
-import {
-  groupSlots,
-  restartsServices,
-  runtimeSlots,
-  splitInstalled,
-  type RuntimeSlot,
-} from '../state/runtimeGroups';
+import { groupSlots, runtimeSlots, splitInstalled, type RuntimeSlot } from '../state/runtimeGroups';
 import { versionText } from '../state/versionText';
 import { RuntimeDialog, SlotStatusPill } from './RuntimeDialog';
 import { SlotActions } from './runtime/SlotActions';
@@ -36,13 +30,7 @@ const closeDialog = () => {
   window.location.hash = pageHref('runtimes');
 };
 
-/**
- * The runtimes without a page of their own (Nginx, Composer and any later name): installed
- * ones first, each row opening its dialog (`#/runtimes/<slot>`), then those the catalog offers to
- * install; a last card points at the PHP, Node, Database and Mail pages. The listing is the App's shared
- * catalog state (cached rows, then the one start-up refresh, D10); Refresh fetches it again, and
- * offline the cached rows stay.
- */
+/** Runtimes without their own page; installed first. Uses App's catalog (D10). */
 export function RuntimesPage({ bridge, catalog, statusState, actions }: RuntimePageProps) {
   const route = useRoute();
   const { listing, loading, refreshing, offline } = catalog;
@@ -59,8 +47,7 @@ export function RuntimesPage({ bridge, catalog, statusState, actions }: RuntimeP
   );
   const open = route.runtime !== null ? slots.find((slot) => slot.slot === route.runtime) : null;
 
-  // The dialog is for an installed slot only: an unknown slot, or one just uninstalled, goes back
-  // to the list once the catalog has loaded and no action is running.
+  // An unknown or just-uninstalled slot goes back to the list.
   const stale =
     route.runtime !== null && listing !== null && !open?.current && actions.active === null;
   useEffect(() => {
@@ -131,7 +118,7 @@ export function RuntimesPage({ bridge, catalog, statusState, actions }: RuntimeP
         <Card
           title="Available"
           description={
-            sections.available.some((slot) => restartsServices(slot.name))
+            sections.available.some((slot) => !slot.newest.tool)
               ? 'Installing a service stops your services briefly and brings them back.'
               : undefined
           }

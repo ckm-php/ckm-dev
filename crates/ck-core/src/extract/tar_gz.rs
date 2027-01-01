@@ -1,23 +1,5 @@
-//! Reads a tar.gz archive entry by entry into a [`Tree`].
-//!
-//! The entries are read raw. In its normal mode the `tar` crate reads a GNU
-//! long name or a PAX header whole, with no cap, before it returns the entry
-//! that the header describes. Here each such header is capped at
-//! [`MAX_EXTENSION_BYTES`], counted against the size cap, and applied to the
-//! next entry:
-//!
-//! - its name is the GNU long name, else the PAX `path`, else the header's
-//!   own (`prefix/name` for ustar); its link target likewise, from the GNU
-//!   long link, the PAX `linkpath` or the header. An entry with both a GNU
-//!   and a PAX name is refused, since readers disagree on which one wins;
-//! - PAX records are read strictly by their length prefix. A `size` record
-//!   must match the header's size, and a `GNU.sparse.*` record means a sparse
-//!   file, which is refused;
-//! - one entry may have at most one header of each kind, and one that
-//!   describes no entry refuses the archive.
-//!
-//! Folders and links must hold no data, so every byte the gzip stream
-//! produces is a header, padding, or counted against the size cap.
+//! Reads a tar.gz raw: the `tar` crate would read long names and PAX headers uncapped, so extension
+//! headers are capped, counted and applied here. Ambiguous or duplicate headers refuse the archive.
 
 use std::fs::File;
 use std::io::{self, Read};
@@ -29,10 +11,8 @@ use super::names::EntryPath;
 use super::{Tree, archive_refused, refused};
 use crate::error::{Error, Result, escape_untrusted};
 
-/// The most bytes in one GNU long name or long link, or one PAX header.
 const MAX_EXTENSION_BYTES: u64 = 64 * 1024;
 
-/// Reads every entry of the tar.gz in `file` into `tree`.
 pub(super) fn read(file: &mut File, tree: &mut Tree<'_>) -> Result<()> {
     // Multi-member gzip, as `gzip -d` reads it.
     let mut archive = Archive::new(MultiGzDecoder::new(file));
@@ -62,7 +42,7 @@ pub(super) fn read(file: &mut File, tree: &mut Tree<'_>) -> Result<()> {
                     ));
                 }
                 tree.count_entry()?;
-                // Skipped: what it sets applies to no rule here.
+                // Nothing it sets affects any rule.
                 read_extension(&mut entry, size, tree)?;
             }
             _ => {
@@ -79,7 +59,6 @@ pub(super) fn read(file: &mut File, tree: &mut Tree<'_>) -> Result<()> {
     Ok(())
 }
 
-/// Unpacks one entry that is not an extension header.
 fn unpack_entry<R: Read>(
     entry: &mut Entry<'_, R>,
     extensions: Extensions,
@@ -138,8 +117,7 @@ fn unpack_entry<R: Read>(
     }
 }
 
-/// The name of a file or link (`noun`): a name ending in `/` (which
-/// [`EntryPath::parse`] would drop) or a bare `./` is refused.
+/// A file or link name ending in `/` or a bare `./` is refused.
 fn parse_non_folder(name: &[u8], noun: &str) -> Result<EntryPath> {
     if name.ends_with(b"/") {
         return Err(refused(name, format!("is a {noun} whose name ends in '/'")));
@@ -147,7 +125,6 @@ fn parse_non_folder(name: &[u8], noun: &str) -> Result<EntryPath> {
     EntryPath::parse(name)?.ok_or_else(|| refused(name, format!("is a {noun} with no name")))
 }
 
-/// Folders and links hold no data in a tar archive.
 fn no_data(name: &[u8], size: u64) -> Result<()> {
     if size != 0 {
         return Err(refused(
@@ -158,8 +135,6 @@ fn no_data(name: &[u8], size: u64) -> Result<()> {
     Ok(())
 }
 
-/// Reads one extension header's data, at most [`MAX_EXTENSION_BYTES`], and
-/// counts it against the size cap.
 fn read_extension(entry: &mut dyn Read, size: u64, tree: &mut Tree<'_>) -> Result<Vec<u8>> {
     if size > MAX_EXTENSION_BYTES {
         return Err(archive_refused(format!(
@@ -178,8 +153,7 @@ fn read_extension(entry: &mut dyn Read, size: u64, tree: &mut Tree<'_>) -> Resul
     Ok(data)
 }
 
-/// A GNU long name or link without the one NUL that ends it. Any other NUL
-/// stays and breaks the name rules.
+/// Strips only the final NUL; any other breaks the name rules.
 fn gnu_name(mut data: Vec<u8>) -> Vec<u8> {
     if data.last() == Some(&0) {
         data.pop();
@@ -215,7 +189,6 @@ impl Extensions {
         self.long_name.is_none() && self.long_link.is_none() && self.pax.is_none()
     }
 
-    /// The entry's effective name.
     fn name(&self, header: &Header) -> Result<Vec<u8>> {
         let pax = self.pax.as_ref().and_then(|pax| pax.path.as_deref());
         Ok(match pick(self.long_name.as_deref(), pax, "name")? {
@@ -224,7 +197,6 @@ impl Extensions {
         })
     }
 
-    /// The entry's effective link target, if it has one.
     fn link(&self, header: &Header) -> Result<Option<Vec<u8>>> {
         let pax = self.pax.as_ref().and_then(|pax| pax.linkpath.as_deref());
         Ok(match pick(self.long_link.as_deref(), pax, "link target")? {
@@ -238,7 +210,7 @@ impl Extensions {
     }
 }
 
-/// The GNU value or the PAX one; both is refused.
+/// Both a GNU and a PAX value is refused: readers disagree which wins.
 fn pick<'a>(gnu: Option<&'a [u8]>, pax: Option<&'a [u8]>, what: &str) -> Result<Option<&'a [u8]>> {
     match (gnu, pax) {
         (Some(gnu), Some(_)) => Err(refused(
@@ -258,8 +230,7 @@ struct Pax {
 }
 
 impl Pax {
-    /// Reads `<length> <key>=<value>\n` records strictly; a malformed one
-    /// refuses the archive. Other keys (times, owners, xattrs) are ignored.
+    /// Reads PAX records strictly; other keys are ignored.
     fn parse(mut data: &[u8]) -> Result<Self> {
         let mut pax = Self::default();
         while !data.is_empty() {
@@ -284,8 +255,7 @@ impl Pax {
     }
 }
 
-/// One record, its key and value, and the bytes after it. The length counts
-/// the whole record, its own digits and the newline included.
+/// The length counts the whole record.
 fn record(data: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
     let space = data.iter().position(|&byte| byte == b' ')?;
     let length = usize::try_from(decimal(&data[..space])?).ok()?;
@@ -301,7 +271,6 @@ fn record(data: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
     Some((&body[..equals], &body[equals + 1..], rest))
 }
 
-/// A non-empty run of ASCII digits as a number.
 fn decimal(digits: &[u8]) -> Option<u64> {
     if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
         return None;

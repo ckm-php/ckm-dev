@@ -1,5 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { Bridge, RewriteId, RewritePreset, SiteInfo, TrustInfo } from '../bridge';
+import {
+  type ApplyFailure,
+  type Bridge,
+  type RewriteId,
+  type RewritePreset,
+  type SiteInfo,
+  startSiteServices,
+  type TrustInfo,
+} from '../bridge';
 import { nothingChanged } from '../bridge/errors';
 import {
   Banner,
@@ -62,9 +70,9 @@ import '../styles/topic.css';
 interface SiteDetailsPageProps {
   bridge: Bridge;
   slug: string;
-  /** The one status poller: the start-up command's state and controls. */
+  /** The one status poller. */
   statusState: StatusState;
-  /** Called after a change that restarts services, so the sidebar can catch up. */
+  /** So the sidebar can catch up. */
   onServicesChanged: () => void;
 }
 
@@ -75,13 +83,10 @@ const TABS: { value: SiteTab; label: string }[] = [
   { value: 'logs', label: 'Logs' },
 ];
 
-/** What a section needs to change the site: the save, then a restart so it is served. */
+/** Saves, then restarts so it is served. */
 type SaveAndRestart = (save: () => Promise<unknown>, done: string) => void;
 
-/**
- * One site: the header's Open, Copy URL, Open folder and Open terminal, then four tabs: Overview
- * (PHP and Node, directories, SSL and Remove in one scroll), URL rewrite, Start-up and Logs.
- */
+/** One site: header actions, then Overview, URL rewrite, Start-up and Logs tabs. */
 export function SiteDetailsPage({
   bridge,
   slug,
@@ -97,8 +102,9 @@ export function SiteDetailsPage({
   const [nodeMajors, setNodeMajors] = useState<string[]>([]);
   const [presets, setPresets] = useState<RewritePreset[]>([]);
   const [error, setError] = useState<MappedError | null>(null);
-  // Set only when a restart failed after the change was saved.
+  // Only when a restart failed after a saved change.
   const [retry, setRetry] = useState<(() => void) | null>(null);
+  const [down, setDown] = useState<{ failed: ApplyFailure[]; done: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false);
   const requestRef = useRef(0);
@@ -147,7 +153,6 @@ export function SiteDetailsPage({
     };
   }, [bridge]);
 
-  /** `retryFor` names the Retry for the failure, when it can offer one. */
   const run = async (
     action: () => Promise<string | null>,
     retryFor?: () => (() => void) | null,
@@ -157,6 +162,7 @@ export function SiteDetailsPage({
     setBusy(true);
     setError(null);
     setRetry(null);
+    setDown(null);
     try {
       const text = await action();
       if (text) toast.show({ kind: 'success', text });
@@ -203,8 +209,7 @@ export function SiteDetailsPage({
     }
   };
 
-  // A saved change serves only after a restart, so each one restarts and brings the services
-  // back, starting what the sites need (a new PHP line) when anything was running.
+  // A saved change needs a restart; what serves this site starts too.
   const saveAndRestart: SaveAndRestart = (save, done) => {
     let saved = false;
     void run(
@@ -212,24 +217,31 @@ export function SiteDetailsPage({
         await save();
         saved = true;
         const applied = await bridge.applyRestart();
-        if (applied.restarted.length > 0) await bridge.startAll();
-        onServicesChanged();
-        return done;
+        const failed = [...applied.failed];
+        if (applied.restarted.length > 0) {
+          const rest = applied.services.filter(({ id }) => !applied.restarted.includes(id));
+          failed.push(...(await startSiteServices(bridge, slug, rest)));
+        }
+        return outcome(failed, done);
       },
       () => (saved ? () => retryRestart(done) : null),
     );
   };
 
-  // The change is saved, but the restart left services down. A second Apply would remember only
-  // what runs now, so Retry restarts the engine with the services the user last left running,
-  // then starts what the sites need.
+  /** Null while the warning shows what stayed down. */
+  const outcome = (failed: ApplyFailure[], done: string) => {
+    onServicesChanged();
+    if (failed.length === 0) return done;
+    setDown({ failed, done });
+    return null;
+  };
+
+  // A second Apply would remember only what runs now, so Retry restarts with the user's last set.
   const retryRestart = (done: string) =>
     void run(
       async () => {
-        await bridge.restartEngine();
-        await bridge.startAll();
-        onServicesChanged();
-        return done;
+        const { services } = await bridge.restartEngine();
+        return outcome(await startSiteServices(bridge, slug, services), done);
       },
       () => () => retryRestart(done),
     );
@@ -239,7 +251,7 @@ export function SiteDetailsPage({
       title: `Remove ${site.domain}?`,
       message: `CK Dev stops serving it${
         site.startup ? ' and stops its start-up command' : ''
-      }. If services are running, they restart briefly. The folder ${site.root} and its files are kept.`,
+      }. If Nginx is running, it restarts briefly. The folder ${site.root} and its files are kept.`,
       confirmLabel: 'Remove site',
       destructive: true,
     });
@@ -251,7 +263,7 @@ export function SiteDetailsPage({
       if (removed.apply_error !== null) {
         toast.show({
           kind: 'warning',
-          text: `${site.domain} removed, but the restart failed: ${removed.apply_error.message}`,
+          text: `${site.domain} removed, but Nginx was not updated: ${removed.apply_error.message}`,
         });
       }
       if (removed.startup_error !== null) {
@@ -326,6 +338,29 @@ export function SiteDetailsPage({
           }}
         />
       )}
+      {down && (
+        <Banner
+          kind="warning"
+          title="Saved, but not everything came back"
+          actions={
+            <Button
+              size="sm"
+              icon={RotateCw}
+              disabled={busy}
+              onClick={() => retryRestart(down.done)}
+            >
+              Retry
+            </Button>
+          }
+          onDismiss={() => setDown(null)}
+        >
+          {down.failed.map(({ service, reason }) => (
+            <div key={service}>
+              {service}: {reason}
+            </div>
+          ))}
+        </Banner>
+      )}
       {folderProblem !== null && (
         <Banner kind="warning" title={folderProblem.label}>
           <span className="mono">{site.web_root}</span> {folderProblem.detail}
@@ -394,7 +429,7 @@ export function SiteDetailsPage({
                       value={site.node ?? ''}
                       disabled={busy}
                       onChange={(event) => {
-                        // Nothing is served by Node, so the save needs no restart.
+                        // No restart: nothing is served by Node.
                         const next = event.target.value;
                         void run(async () => {
                           await bridge.siteSetNode(site.slug, next || null);
@@ -480,18 +515,15 @@ interface DirectoriesSectionProps {
   onError: (reason: unknown) => void;
 }
 
-/**
- * The site directory (what Open folder and Open terminal use) and the running directory inside
- * it (what Nginx serves). Mounted again after each save, so the draft starts from the store.
- */
+/** Remounted after each save, so the draft starts from the store. */
 function DirectoriesSection({ bridge, site, busy, onSave, onError }: DirectoriesSectionProps) {
   const [root, setRoot] = useState(site.root);
   const [webDir, setWebDir] = useState(site.web_dir);
-  // Null until a detect answers for the folder in the field.
+  // Null until a detect answers.
   const [subfolders, setSubfolders] = useState<string[] | null>(null);
   const detectRef = useRef(0);
 
-  // Read-only; a folder that cannot be read (a missing one) just offers no subfolders.
+  // Read only; an unreadable folder offers no subfolders.
   const detect = useCallback(
     (folder: string, preselect: boolean) => {
       const request = ++detectRef.current;
@@ -613,11 +645,10 @@ interface SslSectionProps {
   onSave: SaveAndRestart;
 }
 
-/** HTTPS on or off, the certificate's expiry and one trust line with each store behind Details. */
 function SslSection({ bridge, site, busy, onSave }: SslSectionProps) {
   const [trust, setTrust] = useState<TrustInfo | null>(null);
 
-  // The trust read can take seconds (certutil on every browser store), so it loads here only.
+  // Slow (certutil per store), so loaded only here.
   useEffect(() => {
     let live = true;
     bridge.trustStatus().then(
@@ -710,16 +741,12 @@ interface RewriteTabProps {
   site: SiteInfo;
   presets: RewritePreset[];
   busy: boolean;
-  /** Runs one action with the whole page busy; the text it returns is toasted. */
+  /** The returned text is toasted. */
   onRun: (action: () => Promise<string | null>) => Promise<void>;
   onServicesChanged: () => void;
 }
 
-/**
- * The site's URL rewrite rules. A save restarts Nginx only, unlike the other sections, and one
- * refused before anything was written keeps the draft beside Nginx's own error. Any other
- * failure is the page's to show.
- */
+/** A save restarts only Nginx; a refusal keeps the draft with Nginx's error. */
 function RewriteTab({ bridge, site, presets, busy, onRun, onServicesChanged }: RewriteTabProps) {
   const [draft, setDraft] = useState(() => rewriteDraft(site.rewrite));
   const [saving, setSaving] = useState(false);
@@ -824,7 +851,6 @@ const SITE_LOGS: { value: SiteLog; label: string }[] = [
   { value: 'error', label: 'Errors' },
 ];
 
-/** The site's own Nginx logs, with Follow, and a link to its PHP line's log. */
 function LogsTab({ bridge, site }: { bridge: Bridge; site: SiteInfo }) {
   const [which, setWhich] = useState<SiteLog>('access');
   const { view, loading, error, clearError, following, setFollowing } = useLogFollow(

@@ -1,25 +1,24 @@
-import type { ApplyResult, SetupResult, StoreFailure, SyncInfo, TrustInfo } from '../bridge';
-
-/**
- * The short wording for the hosts file, the local CA and the sites: one status word, one line,
- * and the per-store list that sits behind a Details toggle.
- */
+import type {
+  ApplyResult,
+  Bridge,
+  SetupResult,
+  StoreFailure,
+  SyncInfo,
+  TrustInfo,
+} from '../bridge';
 
 /** The hosts file and the local CA together: still loading, all in place, or something not. */
 export type IntegrationState = 'checking' | 'ready' | 'needs_repair';
 
-/**
- * The trust word while no site serves HTTPS and the CA is not trusted: it is installed with the
- * first HTTPS site, so nothing needs repair until then.
- */
+/** Until the first HTTPS site, the CA needs no repair. */
 export const TRUST_NOT_NEEDED = 'not_needed';
 
-/** `hosts` is the hosts status word; both null while their reads are in flight. */
-export function integrationState(
-  hosts: string | null,
-  trust: Pick<TrustInfo, 'status'> | null,
-): IntegrationState {
+type TrustWord = Pick<TrustInfo, 'status'> & Partial<Pick<TrustInfo, 'ca_key_missing'>>;
+
+/** Both null while loading. */
+export function integrationState(hosts: string | null, trust: TrustWord | null): IntegrationState {
   if (hosts === null || trust === null) return 'checking';
+  if (trust.ca_key_missing) return 'needs_repair';
   const trustReady = trust.status === 'current' || trust.status === TRUST_NOT_NEEDED;
   return hosts === 'current' && trustReady ? 'ready' : 'needs_repair';
 }
@@ -40,17 +39,16 @@ export function integrationPill(state: IntegrationState): {
 }
 
 /** The one line under the pill; `trust` tells whether HTTPS is part of it yet. */
-export function integrationLine(
-  state: IntegrationState,
-  trust: Pick<TrustInfo, 'status'> | null = null,
-): string {
+export function integrationLine(state: IntegrationState, trust: TrustWord | null = null): string {
   switch (state) {
     case 'ready':
       return trust?.status === TRUST_NOT_NEEDED
         ? 'Your .test sites open in every browser over HTTP; no site uses HTTPS yet.'
         : 'Your .test sites open in every browser, over HTTPS too.';
     case 'needs_repair':
-      return 'Repair fixes it; your password may be asked for once.';
+      return trust?.ca_key_missing
+        ? 'The local CA has lost its key. Repair HTTPS makes a new one; your password may be asked for once.'
+        : 'Repair fixes it; your password may be asked for once.';
     case 'checking':
       return 'Checking…';
   }
@@ -85,32 +83,24 @@ export function hostsDetail(hosts: string): string {
   }
 }
 
-/** The labels a Firefox profile's failure starts with: one per place Firefox keeps profiles. */
+/** The labels Firefox profile failures start with. */
 const FIREFOX_ROOTS = ['firefox', 'snap:firefox', 'flatpak:org.mozilla.firefox'];
 
 function isFirefox(store: string): boolean {
   return FIREFOX_ROOTS.some((root) => store === root || store.startsWith(`${root} (`));
 }
 
-/** `line`, followed by each distinct reason of `failures`. */
 function withReasons(line: string, failures: StoreFailure[]): string {
   const reasons = [...new Set(failures.map((failure) => failure.reason))];
   return reasons.length > 0 ? `${line} — ${reasons.join('; ')}` : line;
 }
 
-/**
- * The Details line of a CA no site needs yet, so an untrusted store under a Ready pill explains
- * itself; none otherwise.
- */
+/** Explains an untrusted store under a Ready pill. */
 export function trustNeedDetail(trust: Pick<TrustInfo, 'status'>): string[] {
   return trust.status === TRUST_NOT_NEEDED ? ['Local CA: not needed until a site uses HTTPS'] : [];
 }
 
-/**
- * One line per store that reads the local CA, for the Details list. `failed` is what the last
- * Repair could not change: each reason goes on its store's line, and one that matches no line
- * gets its own.
- */
+/** A failure that matches no store line gets its own. */
 export function trustDetails(
   trust: Pick<TrustInfo, 'stores'>,
   failed: StoreFailure[] = [],
@@ -171,13 +161,23 @@ function notChanged(failed: StoreFailure[] | undefined): string {
     : '';
 }
 
-/**
- * What Repair did. `neededRepair` is the state before the click: the setup re-syncs the browser
- * stores without a prompt, so `elevated` alone misses a repair that needed no password.
- */
+/** Browser stores re-sync without a prompt, so `elevated` alone misses such repairs. */
 export function repairResultText(result: SetupResult, neededRepair: boolean): string {
   const head = neededRepair || result.elevated ? 'Repaired.' : 'Nothing needed repair.';
   return `${head}${notChanged(result.failed)}`;
+}
+
+/** The Repair button's words; it names HTTPS while a new CA is needed. */
+export function repairLabel(trust: TrustWord | null): string {
+  return trust?.ca_key_missing ? 'Repair HTTPS' : 'Repair';
+}
+
+/** The one Repair of Settings and the Dashboard, behind at most one password prompt. */
+export function runRepair(
+  bridge: Pick<Bridge, 'systemSetup' | 'repairHttps'>,
+  trust: TrustWord | null,
+): Promise<SetupResult> {
+  return trust?.ca_key_missing ? bridge.repairHttps() : bridge.systemSetup();
 }
 
 /** What Remove CA did. */

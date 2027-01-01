@@ -1,25 +1,9 @@
 # shellcheck shell=bash
-# The PHP stage: configure, build and install one PHP line into its prefix,
-# $(ck_php_prefix <line>), against the line's library stack. Sourced by
-# build.sh after deps/all.sh.
-#
-# The configure flags come from the line's extension classes in
-# catalog/php-lines.json (`ck-release lock line`): builtin is compiled in,
-# default and optional are built `=shared` (except the out-of-tree ones,
-# which pecl.sh builds after PHP). --disable-all starts from
-# nothing, so no extension is built that the manifest does not name, and
-# --enable-option-checking=fatal stops on a flag the line's configure does
-# not know.
-#
-# The source is the pinned php.net tarball plus build/php/patches/<line>/
-# (patches/README.md, lib/patches.sh). An end-of-life line's security patch
-# is there exactly when the lock pins its php-patches commit, and each
-# backport exactly when the lock pins its php-backport, with the SHA256 the
-# pin records; the generated lexers, parsers and configure a patch's
-# sources need are rebuilt with re2c, bison and ./buildconf, never taken
-# stale from the tarball.
-#
-# Call the functions as plain commands, never in an `if`, `&&` or `||`.
+# Configures, builds and installs one PHP line against its library stack; sourced by build.sh.
+# Extension classes come from catalog/php-lines.json; --disable-all plus
+# --enable-option-checking=fatal keep the build to exactly those.
+# Patches come from build/php/patches/<line>/, matching the lock's pins.
+# Call the functions as plain commands, never in `if`, `&&` or `||`.
 
 if [ -n "${CK_PHP_SH_LOADED:-}" ]; then
   return 0
@@ -32,7 +16,6 @@ CK_PHP_SH_LOADED=1
 # shellcheck source=lib/patches.sh
 . "$CK_REPO_ROOT/build/php/lib/patches.sh"
 
-# What `lock line` says about the loaded line.
 CK_PHP_LINE=
 CK_PHP_VERSION=
 CK_PHP_RELEASE=
@@ -42,53 +25,42 @@ CK_PHP_LICENSE=
 CK_PHP_BUILTIN=
 CK_PHP_DEFAULT=
 CK_PHP_OPTIONAL=
-# The line's security end date and, for an end-of-life line, where its
-# backports come from: `none` when the line has no patch source, branch or
-# pinned commit. CK_PHP_SECURITY_PATCH_PIN is the SHA256 the php-patches pin
-# records for the security patch, `none` without a pin.
+# `none` when a line has no patch source, branch or commit.
 CK_PHP_SECURITY_UNTIL=
 CK_PHP_PATCH_SOURCE=
 CK_PHP_BACKPORTS_REPO=
 CK_PHP_BACKPORTS_BRANCH=
 CK_PHP_BACKPORTS_COMMIT=
 CK_PHP_SECURITY_PATCH_PIN=
-# The line's php-backport pins, one `<id> <sha256>` line each.
+# One `<id> <sha256>` per line.
 CK_PHP_BACKPORT_PINS=
-# The stack's pins, kept because ck_pins_load replaces CK_PINS.
+# Kept because ck_pins_load replaces CK_PINS.
 CK_PHP_STACK_PINS=
-# The verified CA bundle in the download cache, and its pin.
 CK_PHP_CACERT=
 CK_PHP_CACERT_VERSION=
 CK_PHP_CACERT_LICENSE=
-# The PHP source pin.
 CK_PHP_SOURCE_SHA256=
-# Patch file names applied to the source, and their SHA256s in the same
-# order, space-separated.
+# Applied patch names and SHA256s, space-separated, in order.
 CK_PHP_PATCHES=
 CK_PHP_PATCH_SHA256S=
 # The security patch's SHA256, when the line has one.
 # shellcheck disable=SC2034 # read by relocate.sh
 CK_PHP_SECURITY_SHA256=
-# The first --version line of each generator the patches made the build
-# run, empty when it did not run.
+# Empty when the generator did not run.
 CK_PHP_RE2C_VERSION=
 CK_PHP_BISON_VERSION=
 # shellcheck disable=SC2034 # read by relocate.sh
 CK_PHP_AUTOCONF_VERSION=
-# macOS: the SDK's usr folder, where iconv.h is.
+# macOS: where iconv.h is.
 CK_PHP_ICONV_DIR=
-# The configure arguments, built by ck_php_configure_args.
 CK_PHP_CONFIGURE=()
 
-# ck_php_run <dir> <argv...>: runs one command in <dir> and dies if it fails.
 ck_php_run() {
   local dir=$1
   shift
   (cd "$dir" && ck_run "$@") || ck_die "php: $1 failed in $dir"
 }
 
-# ck_php_line_load <line>: reads `ck-release lock line <line>` into the
-# CK_PHP_* variables above.
 ck_php_line_load() {
   local line=${1:-} info key value
   ck_check_line "$line"
@@ -141,7 +113,7 @@ ck_php_line_load() {
     none:none | remi-php-src-security:https://github.com/*) ;;
     *) ck_die "lock line $line: patch source '$CK_PHP_PATCH_SOURCE' from '$CK_PHP_BACKPORTS_REPO'" ;;
   esac
-  # ck-release requires the pin whenever the line names its branch.
+  # ck-release requires the pin once the line names its branch.
   case "$CK_PHP_BACKPORTS_BRANCH:$CK_PHP_BACKPORTS_COMMIT" in
     none:none) ;;
     "PHP-$line-security-backports:"*)
@@ -161,8 +133,7 @@ ck_php_line_load() {
   fi
 }
 
-# ck_php_stack_load: loads the line's stack pins, checks the stack was built
-# from exactly these pins, and fetches the CA bundle. Needs ck_hermetic_env.
+# Checks the stack was built from these pins.
 ck_php_stack_load() {
   local os pin name version url sha size license file
   [ "${CK_DEPS_PREFIX:-}" = "$(ck_deps_prefix "$CK_PHP_STACK")" ] ||
@@ -189,9 +160,7 @@ ck_php_stack_load() {
   CK_PHP_CACERT_LICENSE=$license
 }
 
-# ck_php_ext_flag <name> <builtin|shared>: prints the configure flag that
-# builds the extension that way, or nothing when the line always builds it
-# in. Dies for a name or class it does not know.
+# Prints the configure flag, or nothing if always built in.
 ck_php_ext_flag() {
   local name=$1 class=$2 shared='' opt=${1//_/-} major=${CK_PHP_LINE%%.*}
   case "$class" in
@@ -205,12 +174,11 @@ ck_php_ext_flag() {
       ;;
     json)
       [ -z "$shared" ] || ck_die "php: json cannot be shared"
-      # json is always built in from 8.0.
+      # json is built in from 8.0.
       if [ "$major" -lt 8 ]; then echo --enable-json; fi
       ;;
     opcache)
-      # 7.4 builds opcache.so whatever the flag says; 8.5 always builds it in
-      # and has no flag.
+      # 7.4 always builds opcache.so; 8.5 has no flag.
       if [ -n "$shared" ]; then echo --enable-opcache; fi
       ;;
     libxml)
@@ -225,7 +193,6 @@ ck_php_ext_flag() {
       fi
       ;;
     redis)
-      # Not in PHP's source: pecl.sh builds it after PHP, so no flag here.
       [ -n "$shared" ] || ck_die "php: redis is built shared only"
       ;;
     mysqli | pdo_mysql)
@@ -233,8 +200,7 @@ ck_php_ext_flag() {
       echo "--with-$opt=shared,mysqlnd"
       ;;
     pgsql | pdo_pgsql)
-      # The stack's prefix, so configure runs the stack's pg_config (from
-      # libpq.sh) and never searches /usr/bin for the runner's.
+      # The stack's pg_config, never the runner's.
       [ -n "$shared" ] || ck_die "php: $name is built shared only"
       [ -x "${CK_DEPS_PREFIX:-}/bin/pg_config" ] ||
         ck_die "php: no pg_config in the stack (${CK_DEPS_PREFIX:-unset}); run build.sh deps first"
@@ -253,15 +219,12 @@ ck_php_ext_flag() {
   esac
 }
 
-# ck_php_line_cflags <line>: prints extra CFLAGS a line needs on today's
-# compilers. Only lines that are built get an entry.
 ck_php_line_cflags() {
   local os
   os=$(ck_os)
   case "$1" in
     7.4)
-      # 7.4 predates C23 and the compilers that made these warnings errors;
-      # without the flags configure's own probes also fail silently.
+      # 7.4 predates C23; without these, configure probes fail silently.
       printf '%s' "-std=gnu17 -Wno-error=implicit-function-declaration"
       printf ' %s' -Wno-error=incompatible-pointer-types -Wno-error=int-conversion
       if [ "$os" = macos ]; then
@@ -271,17 +234,13 @@ ck_php_line_cflags() {
   esac
 }
 
-# ck_php_configure_args <line>: fills CK_PHP_CONFIGURE.
 ck_php_configure_args() {
   local line=$1 prefix null name flag major=${1%%.*}
   local -a names
   prefix=$(ck_php_prefix "$line")
   null=$(ck_platform_null_dir)
-  # The ini path and scan folder, read at every start without -n, -c or
-  # PHPRC: the app always passes -c or PHPRC, and these sit in the null
-  # folder, which no account can create.
-  # --disable-rpath: relocation sets every library search path, so PHP adds
-  # none of its own.
+  # Ini paths point in the null folder, which nobody can create; the app passes -c or PHPRC.
+  # --disable-rpath: relocation sets the search paths.
   CK_PHP_CONFIGURE=(
     --enable-option-checking=fatal
     --prefix="$prefix"
@@ -307,9 +266,7 @@ ck_php_configure_args() {
     if [ -n "$flag" ]; then CK_PHP_CONFIGURE+=("$flag"); fi
   done
   if [ "$major" -lt 8 ]; then
-    # 7.x uses the system's crypt when it supports every algorithm; these
-    # answers force PHP's bundled crypt, so libcrypt.so.1 (missing on Fedora
-    # and Arch) is never needed. 8.x bundles it unless told otherwise.
+    # Force PHP's bundled crypt on 7.x, so libcrypt.so.1 (missing on Fedora and Arch) is never needed.
     CK_PHP_CONFIGURE+=(
       ac_cv_crypt_des=no
       ac_cv_crypt_ext_des=no
@@ -321,12 +278,7 @@ ck_php_configure_args() {
   fi
 }
 
-# ck_php_patch_regen <paths>: from newline-separated source paths a patch
-# touches, prints what the build must regenerate, one word per line in this
-# order: re2c (a lexer source, .re or .l: Zend's scanners are .l files that
-# re2c reads), bison (a parser source, .y) and buildconf (configure.ac or
-# an .m4 file). The php.net tarball ships the generated files, which the
-# patches leave as they are.
+# Prints what to regenerate (re2c, bison, buildconf), since the tarball ships generated files.
 ck_php_patch_regen() {
   local path re2c=0 bison=0 conf=0
   while IFS= read -r path; do
@@ -341,7 +293,6 @@ ck_php_patch_regen() {
   if [ "$conf" -eq 1 ]; then echo buildconf; fi
 }
 
-# ck_php_tool_version <tool>: prints the first line of `<tool> --version`.
 ck_php_tool_version() {
   local out
   out=$("$1" --version) || ck_die "php: $1 --version failed"
@@ -350,14 +301,8 @@ ck_php_tool_version() {
   printf '%s\n' "$out"
 }
 
-# ck_php_apply_patches <src> <line>: checks the security patch and the
-# backports against their pins before anything is applied, then applies
-# build/php/patches/<line>/*.patch in name order (0000-security.patch, each
-# 0001-<id>.patch, then the build fixes), with no fuzz, and records their
-# names and SHA256s. Then it
-# prepares what the patches need regenerated: re2c and bison must be on the
-# PATH for a lexer or parser source, and configure.ac or an .m4 file reruns
-# ./buildconf --force.
+# Checks patches against pins, applies them in order with no fuzz, records them, then
+# regenerates what they need (re2c and bison on PATH; buildconf for autoconf files).
 ck_php_apply_patches() {
   local src=$1 line=$2 dir="$CK_REPO_ROOT/build/php/patches/$2" patch sha paths='' regen word
   CK_PHP_PATCHES=
@@ -415,10 +360,7 @@ ck_php_apply_patches() {
   done <<<"$regen"
 }
 
-# ck_php_generators_check <src>: after configure, dies when configure turned
-# off a generator the patches need. PHP's configure sets RE2C or YACC to
-# `exit 0;` when the tool is missing or too old and the tarball ships the
-# generated file, so make would build the old lexer or parser silently.
+# PHP's configure silently disables a missing generator, so die if a patch needs it.
 ck_php_generators_check() {
   local src=$1 var tool version
   [ -f "$src/Makefile" ] || ck_die "php: configure wrote no Makefile in $src"
@@ -436,9 +378,7 @@ ck_php_generators_check() {
   done
 }
 
-# ck_php_version_check <src>: dies unless main/php_version.h still names the
-# pinned version after the patches, which the smoke test and the release
-# version rely on.
+# The smoke test and release version rely on the pinned version.
 ck_php_version_check() {
   local src=$1 found
   found=$(sed -n 's/^#define PHP_VERSION "\(.*\)"$/\1/p' "$src/main/php_version.h") ||
@@ -447,9 +387,7 @@ ck_php_version_check() {
     ck_die "php: after the patches, main/php_version.h names PHP_VERSION '$found', not $CK_PHP_VERSION"
 }
 
-# ck_php_build <line>: builds the line from a fresh source tree into a fresh
-# prefix. Loads the line, sets the hermetic environment and platform flags
-# (left exported for relocation), and checks the stack is built.
+# Fresh source and prefix; leaves platform flags exported for relocation.
 ck_php_build() {
   local line=${1:-} os dir src prefix pin name version url sha size file archive
   local jobs cflags ldflags libs sdk epoch
@@ -462,8 +400,7 @@ ck_php_build() {
 
   CK_PHP_ICONV_DIR=
   if [ "$os" = macos ]; then
-    # macOS has no /usr/include; iconv.h is only in the SDK, and libiconv
-    # resolves to /usr/lib/libiconv.2.dylib through the SDK's stub.
+    # macOS has iconv.h only in the SDK.
     sdk=$(xcrun --show-sdk-path) || ck_die "php: xcrun --show-sdk-path failed"
     [ -f "$sdk/usr/include/iconv.h" ] || ck_die "php: no iconv.h in the SDK at $sdk"
     CK_PHP_ICONV_DIR="$sdk/usr"
@@ -485,9 +422,7 @@ ck_php_build() {
   ck_unpack "$archive" "$src"
   [ -f "$src/configure" ] || ck_die "php: no configure script in $src"
   [ -f "$src/main/php_version.h" ] || ck_die "php: no main/php_version.h in $src"
-  # The build date compilers bake in (__DATE__, __TIME__) comes from the
-  # pinned source, read before patches touch any file, so a rebuild of the
-  # same pin bakes the same date. Only the PHP stage sets it so far.
+  # __DATE__ and __TIME__ come from the pinned source, so rebuilds match.
   epoch=$(ck_platform_mtime "$src/main/php_version.h") || exit 1
   export SOURCE_DATE_EPOCH="$epoch"
   ck_php_apply_patches "$src" "$line"
@@ -498,19 +433,16 @@ ck_php_build() {
   # shellcheck disable=SC2153 # LDFLAGS comes from ck_platform_env
   ldflags=$LDFLAGS
   if [ "$os" = linux ]; then
-    # Drops any library nothing uses, such as a libcrypt that configure
-    # found but the bundled crypt never calls.
+    # Drops unused libraries, such as libcrypt.
     ldflags="$ldflags -Wl,--as-needed"
   fi
   libs=''
   if [ "$os" = macos ] && [ "$line" = 7.4 ]; then
-    # 7.4's configure no longer finds the resolver (res_9_*, dns_*) with
-    # today's clang, so ext/standard/dns.c would not link. It drops -l from
-    # LDFLAGS; LIBS reaches the link line.
+    # 7.4 no longer finds the resolver with new clang; LIBS reaches the link line.
     libs=-lresolv
   fi
   jobs=$(ck_jobs)
-  # configure records CFLAGS, LDFLAGS and LIBS in the Makefile.
+  # configure records CFLAGS, LDFLAGS and LIBS.
   # shellcheck disable=SC2153 # CFLAGS and LDFLAGS come from ck_platform_env
   ck_php_run "$src" env CFLAGS="$CFLAGS${cflags:+ $cflags}" LDFLAGS="$ldflags" LIBS="$libs" \
     ./configure "${CK_PHP_CONFIGURE[@]}"

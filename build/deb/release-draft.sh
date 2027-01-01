@@ -1,23 +1,11 @@
 #!/usr/bin/env bash
 # release-draft.sh preflight|create|upload|verify-assets|report
 #
-# The app release of desktop-build.yml (D33): one DRAFT release v<version>
-# holding the deb and SHA256SUMS. It never publishes and never deletes;
-# publishing (and ticking "Set as the latest release") is the owner's click
-# in the GitHub page (build/deb/README.md).
+# The draft release of desktop-build.yml (D33): the deb and SHA256SUMS. Never publishes or
+# deletes; publishing is the owner's click.
 #
-# Inputs, from the workflow's environment:
-#   GITHUB_REPOSITORY, GITHUB_SHA, GITHUB_REF, GITHUB_RUN_ID,
-#   GITHUB_RUN_ATTEMPT, GITHUB_SERVER_URL, RUNNER_TEMP   (set by Actions)
-#   GH_TOKEN         the job's token (contents: write)
-#   COMMIT           this run's commit; must equal GITHUB_SHA on main
-#   VERSION          the deb's plain x.y.z version
-#   RELEASE_DIR      the folder holding exactly the deb and SHA256SUMS
-#   ATTESTATION_URL  (create) the attestation of the deb
-#
-# GitHub can give a draft an untagged-* name, so only the ID the creation
-# returns is used afterwards, and each step checks the draft is still ours
-# (its ID, draft state, commit and the run marker in its notes).
+# Env: Actions' GITHUB_*, RUNNER_TEMP, GH_TOKEN, COMMIT, VERSION, RELEASE_DIR, ATTESTATION_URL.
+# GitHub may name a draft untagged-*, so only its ID is used, and each step checks it is ours.
 set -euo pipefail
 
 die() {
@@ -48,7 +36,6 @@ repo="repos/$GITHUB_REPOSITORY"
 state="${RUNNER_TEMP:?}/release-draft"
 digits='^[1-9][0-9]*$'
 
-# The release set: exactly the deb and SHA256SUMS, and the sums match.
 check_set() {
     local names
     names=$(cd "$RELEASE_DIR" && find . -mindepth 1 -maxdepth 1 -print | sed 's#^\./##' | LC_ALL=C sort)
@@ -72,7 +59,7 @@ recorded_id() {
     printf '%s\n' "$id"
 }
 
-# Reads a release reply on stdin; true when it is this run's draft.
+# True when the reply on stdin is this run's draft.
 is_our_draft() {
     local id=$1
     jq -e --arg id "$id" --arg tag "$tag" --arg commit "$COMMIT" --arg marker "$(marker)" '
@@ -90,8 +77,7 @@ read_draft() {
     printf '%s\n' "$reply"
 }
 
-# matching-refs is a prefix match (v1.0.0 also lists v1.0.0-rc1); only an
-# exact ref counts, and an unreadable answer fails closed.
+# Only an exact ref counts; an unreadable answer fails closed.
 no_tag() {
     gh api "$repo/git/matching-refs/tags/$tag" |
         jq -e --arg ref "refs/tags/$tag" 'type == "array" and all(.[]; .ref != $ref)' >/dev/null ||
@@ -101,8 +87,7 @@ no_tag() {
 preflight() {
     local releases
     check_set
-    # Drafts included: the job's token can see them. A leftover draft may list
-    # a temporary tag; its title is still ours.
+    # Includes drafts; a leftover one may have a temporary tag but our title.
     releases=$(gh api "$repo/releases?per_page=100" --paginate \
         --jq '.[] | [.tag_name, (if .draft then .name else "" end)] | @tsv')
     if awk -F '\t' -v tag="$tag" -v title="$title" \
@@ -166,10 +151,7 @@ create() {
         echo
         marker
     } >"$notes"
-    # A draft only. make_latest asks GitHub to make it the latest release once
-    # the owner publishes it; the runbook still has the owner tick "Set as the
-    # latest release", because the update notice of 0.1.0 and 0.2.0 reads that
-    # address.
+    # Draft only. The owner still ticks "Set as the latest release", which 0.1.0 and 0.2.0 read.
     reply=$(gh api "$repo/releases" --method POST -F draft=true -f make_latest=true \
         -f "tag_name=$tag" -f "target_commitish=$COMMIT" -f "name=$title" -F "body=@$notes")
     id=$(jq -er '.id | select(type == "number")' <<<"$reply")
@@ -191,8 +173,7 @@ upload() {
     done
 }
 
-# What was uploaded must be byte for byte what was checked: exactly the two
-# names, each digest and each downloaded file equal to the local one.
+# Byte for byte the two checked files.
 verify_assets() {
     local id reply rows asset_id name asset_state digest hash fetched count
     check_set

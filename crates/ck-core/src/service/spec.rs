@@ -1,4 +1,4 @@
-//! What a service is: how to start it, where it listens, and how to stop it.
+//! What a service is: start, listen and stop.
 
 use std::ffi::OsString;
 use std::fmt;
@@ -18,12 +18,8 @@ pub const DEFAULT_READY_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long a stop waits after the graceful step, by default.
 pub const DEFAULT_STOP_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// A service id: `[a-z0-9][a-z0-9-]{0,31}`, and not a Windows device name
-/// (`con`, `prn`, `aux`, `nul`, `com0`–`com9`, `lpt0`–`lpt9`).
-///
-/// It becomes a file name (`run/services/<id>.json`, `logs/services/<id>.log`),
-/// so every constructor checks it, including deserialization. Device names are
-/// refused on every OS, so a data folder stays portable.
+/// It becomes a file name, so every constructor checks it; Windows device names are refused
+/// everywhere.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct ServiceId(String);
@@ -44,8 +40,6 @@ impl ServiceId {
     }
 }
 
-/// `[a-z0-9][a-z0-9-]{0,31}`, and not a device name. Every allowed byte is
-/// ASCII, so any other character fails the byte checks.
 fn is_valid_id(id: &str) -> bool {
     let Some((first, rest)) = id.as_bytes().split_first() else {
         return false;
@@ -58,9 +52,6 @@ fn is_valid_id(id: &str) -> bool {
         && !is_windows_device_name(id)
 }
 
-/// Windows reserves these names for devices, so they are refused on every OS to
-/// keep record and log file names portable. An id is already lower case, so
-/// the comparison needs no case folding.
 fn is_windows_device_name(id: &str) -> bool {
     match id.as_bytes() {
         b"con" | b"prn" | b"aux" | b"nul" => true,
@@ -89,63 +80,46 @@ impl fmt::Display for ServiceId {
     }
 }
 
-/// One service the supervisor can run.
-///
-/// The IPC never carries any of this: requests name a registered `id` only.
+/// The IPC carries only an id, never this.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServiceSpec {
     pub id: ServiceId,
-    /// Absolute path of the program. Never looked up on `PATH`.
+    /// Never looked up on `PATH`.
     pub program: PathBuf,
-    /// Passed as a list, never through a shell.
+    /// Never through a shell.
     pub args: Vec<OsString>,
-    /// Added last, after the inherited variables.
+    /// Added after the inherited variables.
     pub env: Vec<(OsString, OsString)>,
-    /// The loopback port the service listens on, or 0 for a service with
-    /// none, which only [`ReadyCheck::AliveFor`] allows. Checked free before
-    /// each start, never changed. Records, adoption and status keep only this
-    /// one, 0 meaning none.
+    /// The loopback port, or 0 for none. Checked free before each start, never changed.
     pub port: u16,
-    /// Further loopback ports the service listens on, such as a web UI beside
-    /// a mail port. Each is checked free before a start and awaited by
-    /// readiness, like `port`. Empty for most services.
+    /// Further ports, checked and awaited like `port`.
     pub extra_ports: Vec<u16>,
-    /// When a new process counts as started: [`ReadyCheck::Port`] for every
-    /// runtime service.
     pub ready: ReadyCheck,
-    /// Absolute; the service and its stop command run there. `None` runs
-    /// them in the profile's data folder, as every runtime service does.
+    /// `None` runs in the data folder.
     pub working_dir: Option<PathBuf>,
-    /// Variables copied from the supervisor's own environment, when set
-    /// there, after the profile's home and before `env`. Empty for every
-    /// runtime service, whose environment stays the cleared one.
+    /// Copied from the supervisor's environment; empty for runtimes.
     pub inherit_env: Vec<OsString>,
     pub stop: StopMethod,
-    /// A protected service is never force-killed: a stop that times out
-    /// returns `stop_failed` and leaves it running.
+    /// Never force-killed.
     pub protected: bool,
     /// How long [`ReadyCheck::Port`] waits for the ports.
     pub ready_timeout: Duration,
     pub stop_timeout: Duration,
-    /// Restart on crash (D39); [`RestartPolicy::PRODUCTION`] for every real
-    /// service.
+    /// Restart on crash (D39).
     pub restart: RestartPolicy,
 }
 
 /// When a new service process counts as started.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReadyCheck {
-    /// Every port the spec declares accepts a loopback connection within its
-    /// `ready_timeout`.
+    /// Every port accepts within `ready_timeout`.
     Port,
-    /// The process is still alive after this long, for a service that
-    /// declares no port. An exit before then is a failed start.
+    /// For services with no port; an exit before this is a failed start.
     AliveFor(Duration),
 }
 
 impl ServiceSpec {
-    /// The ports the service declares: the primary port, then every extra
-    /// port; none for a service whose port is 0.
+    /// The primary then extra ports; none when the primary port is 0.
     pub fn ports(&self) -> impl Iterator<Item = u16> {
         (self.port != 0)
             .then_some(self.port)
@@ -153,17 +127,9 @@ impl ServiceSpec {
             .chain(self.extra_ports.iter().copied())
     }
 
-    /// Checks the rules a spec must meet before the manager accepts it.
-    ///
-    /// The programs (service and stop command) and the working folder are
-    /// absolute. A service ready by its ports has a port that is not 0, and
-    /// extra ports that differ from each other and from the port; one ready
-    /// by staying alive has a window above 0 and no port at all. Each
-    /// inherited name is one variable name, and never the home folder or the
-    /// test-profile variables, which the profile decides. On Windows the
-    /// stop method is a command, because Windows has no signals. Both
-    /// timeouts are above 0, and so are the restart policy's first delay and
-    /// window. A broken rule gives [`Error::InvalidSpec`].
+    /// Checks the rules: absolute paths, ports matching readiness, safe inherited names, command
+    /// stops on Windows, non-zero timeouts.
+    /// Errors: [`Error::InvalidSpec`].
     pub fn validate(&self) -> Result<()> {
         let reason = if !self.program.is_absolute() {
             format!(
@@ -203,7 +169,6 @@ impl ServiceSpec {
         })
     }
 
-    /// Why the ports do not fit the readiness, if they do not.
     fn port_problem(&self) -> Option<String> {
         match self.ready {
             ReadyCheck::Port if self.port == 0 => Some("the port is 0".to_owned()),
@@ -219,10 +184,7 @@ impl ServiceSpec {
     }
 }
 
-/// Why a name cannot be inherited, if one cannot. It must be one variable
-/// name. The profile sets the home folder, and a service never sees the
-/// test-profile variables (D21), so none of those may come from the
-/// supervisor. Windows names ignore case, so the comparison does too.
+/// The profile owns the home and test variables (D21); Windows names ignore case.
 fn inherit_problem(names: &[OsString]) -> Option<String> {
     names.iter().find_map(|name| {
         let text = name.to_string_lossy();
@@ -241,7 +203,6 @@ fn inherit_problem(names: &[OsString]) -> Option<String> {
     })
 }
 
-/// Why `extra` cannot sit beside `port`, if it cannot.
 fn extra_port_problem(port: u16, extra: &[u16]) -> Option<String> {
     extra.iter().enumerate().find_map(|(index, &extra_port)| {
         if extra_port == 0 {
@@ -259,13 +220,10 @@ fn extra_port_problem(port: u16, extra: &[u16]) -> Option<String> {
 /// The graceful step of a stop.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StopMethod {
-    /// Send this signal to the process-group leader. Unix only.
+    /// Unix only.
     Signal(StopSignal),
-    /// Run this command and wait for the service to exit, as `nginx -s quit`
-    /// will be. Any OS.
-    ///
-    /// Every helper must target the verified instance, owned or adopted, not
-    /// a stale pidfile or a bare port.
+    /// Run a command and wait for exit. It must target the verified instance, not a stale pidfile
+    /// or port.
     Command {
         /// Absolute path, never looked up on `PATH`.
         program: PathBuf,
@@ -273,8 +231,7 @@ pub enum StopMethod {
     },
 }
 
-/// A signal that asks a service to exit. `SIGKILL` is not one: force-killing
-/// is the manager's last step, never the graceful one.
+/// Force-killing is never the graceful step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StopSignal {
@@ -308,7 +265,6 @@ mod tests {
             "php-8-2",
             "a-",
             longest.as_str(),
-            // Only the exact device names are refused.
             "com10",
             "console",
             "nul-1",
@@ -395,7 +351,6 @@ mod tests {
         }
     }
 
-    /// A spec `validate` accepts on every OS, for a test to change.
     fn valid(port: u16, ready: ReadyCheck) -> ServiceSpec {
         let program = std::env::current_exe().unwrap();
         ServiceSpec {
@@ -433,7 +388,6 @@ mod tests {
         portless.validate().unwrap();
         assert_eq!(portless.ports().count(), 0);
 
-        // Every other service keeps its old refusal.
         assert_eq!(refusal(&valid(0, ReadyCheck::Port)), "the port is 0");
         assert!(refusal(&valid(40001, alive)).contains("declares no port"));
         let with_extra = ServiceSpec {
@@ -460,7 +414,7 @@ mod tests {
         assert!(
             refusal(&with(Some(PathBuf::from("relative")), &[])).contains("not an absolute path")
         );
-        // Inheriting any of these would let a test profile's service out.
+        // Inheriting these would let a test service out of its profile.
         for name in [OS_HOME_VAR, HOME_VAR, DATA_VAR, "ck_dev_home"] {
             assert!(
                 refusal(&with(None, &[name])).contains("set by the profile"),

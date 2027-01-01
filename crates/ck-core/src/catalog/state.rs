@@ -1,5 +1,4 @@
-//! Which catalog was accepted last (`state/catalog-state.json`), and the lock
-//! that lets one accept at a time compare and write it (`state/catalog.lock`).
+//! The last accepted catalog (`state/catalog-state.json`) and the lock that serializes accepts.
 
 use std::cmp::Ordering;
 use std::fs::{self, File, TryLockError};
@@ -17,7 +16,6 @@ use crate::paths::Paths;
 /// How long [`CatalogLock::acquire`] retries before giving up.
 pub const LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The pause between two tries of the lock.
 const LOCK_RETRY: Duration = Duration::from_millis(20);
 
 /// `state/catalog-state.json`: `{"sequence": 7, "payload_sha256": "<64 hex>"}`.
@@ -32,28 +30,13 @@ pub struct CatalogState {
 /// Whether an offered catalog replaces the stored one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decision {
-    /// Write the catalog and the new state.
     Store,
-    /// The same catalog as the stored one: keep the state. `accept` repairs
-    /// the cached catalog, but never replaces one with a higher sequence.
+    /// Same catalog: keep the state. `accept` never replaces a higher-sequence cache.
     Unchanged,
 }
 
-/// Compares an offered catalog with the stored state:
-///
-/// | Stored | Offered | Result |
-/// |---|---|---|
-/// | any | sequence below `min_sequence` | [`Error::CatalogOutdated`] |
-/// | none (first use) | sequence at least `min_sequence` | [`Decision::Store`] |
-/// | any | lower sequence | [`Error::CatalogOutdated`] |
-/// | any | same sequence and payload SHA-256 | [`Decision::Unchanged`] |
-/// | any | same sequence, other payload | [`Error::CatalogConflict`] |
-/// | any | higher sequence | [`Decision::Store`] |
-///
-/// The floor holds after first use too: an app whose floor was raised above
-/// the stored sequence accepts nothing below the floor.
-///
-/// A state file that cannot be read never gets here: [`read`] fails instead.
+/// Compares an offered catalog with the stored state. Below the floor or lower than stored is
+/// outdated; the same sequence with another payload is a conflict.
 pub fn decide(
     stored: Option<&CatalogState>,
     offered: &CatalogState,
@@ -82,9 +65,8 @@ pub fn decide(
     }
 }
 
-/// Reads the state. `Ok(None)` only when the file does not exist; a file that
-/// cannot be read or parsed is an error ([`Error::Io`] or
-/// [`Error::BadFile`]), never first use.
+/// Reads the state. `Ok(None)` only when the file is missing; an unreadable one is an error, never
+/// first use.
 pub fn read(paths: &Paths) -> Result<Option<CatalogState>> {
     let path = paths.catalog_state_file();
     let bytes = match fs::read(&path) {
@@ -111,12 +93,10 @@ pub struct CatalogLock {
 }
 
 impl CatalogLock {
-    /// Opens (creating 0600) `state/catalog.lock` and retries `try_lock`
-    /// until it succeeds, or gives [`Error::Timeout`] after [`LOCK_TIMEOUT`].
+    /// Takes the lock, or gives [`Error::Timeout`] after [`LOCK_TIMEOUT`].
     pub fn acquire(paths: &Paths) -> Result<Self> {
         let path = paths.catalog_lock_file();
-        // Creating needs write access, and Windows locks only handles opened
-        // for reading or writing. Nothing is ever written.
+        // Write access is needed to create it, and Windows locks only read or write handles.
         let file = layout::private_file_options()
             .read(true)
             .write(true)

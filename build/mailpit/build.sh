@@ -1,8 +1,5 @@
 #!/usr/bin/env bash
-# Repacks the pinned upstream Mailpit release as our runtime archive: fetch
-# and verify the pin, accept only the three files upstream ships, audit that
-# the binary is a static x86-64 executable, and pack the tree with
-# ck-release. No Mailpit bytes are rebuilt.
+# Repacks the pinned Mailpit release: only its three files, a static x86-64 binary, unchanged.
 
 mailpit_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 # shellcheck source=../php/lib/common.sh
@@ -40,8 +37,7 @@ line=$(ck_pin mailpit) || exit 1
 IFS=$'\t' read -r _ _ url sha size _ _ file <<<"$line"
 archive=$(ck_fetch mailpit "$upstream" "$url" "$sha" "$size" "$file")
 
-# The asset has no top-level folder, so ck_unpack does not fit: check the
-# listing (exactly three regular files) before anything is written.
+# No top folder, so check the listing before writing.
 listing=$(tar -tzf "$archive" | LC_ALL=C sort) || ck_die "cannot list $archive"
 [ "$listing" = $'LICENSE\nREADME.md\nmailpit' ] ||
   ck_die "the Mailpit archive does not hold exactly LICENSE, README.md and mailpit"

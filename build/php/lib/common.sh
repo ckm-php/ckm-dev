@@ -1,14 +1,9 @@
 # shellcheck shell=bash
-# Helpers every PHP build script sources first. The function names and the
-# folder layout are frozen: see build/php/README.md.
+# Helpers every PHP build script sources first; names and layout are frozen (README.md).
 #
-# Bash 3.2 only: no associative arrays, mapfile, namerefs or ${var,,}. Under
-# `set -u` bash before 4.4 fails on "${empty[@]}", so expand an array that may
-# be empty as ${arr[@]+"${arr[@]}"}. Assign a command's output on its own line
-# (`x=$(f)`, not `local x=$(f)`), or a failure in f is lost.
-#
-# Sourcing sets strict mode and umask and defines functions and read-only
-# constants. It creates nothing and changes no other variable.
+# Bash 3.2 only: no associative arrays, mapfile or ${var,,}; expand possibly empty arrays as
+# ${arr[@]+"${arr[@]}"}; assign command output on its own line, or failures are lost.
+# Sourcing sets strict mode and creates nothing.
 
 if [ -n "${CK_COMMON_SH_LOADED:-}" ]; then
   return 0
@@ -22,32 +17,25 @@ CK_COMMON_SH_LOADED=1
 set -euo pipefail
 umask 022
 
-# The fixed build root. Only root can create it on a user's machine, so no
-# path baked into a build can point to a folder a user controls. Never
-# overridable.
+# Only root can create it on a user's machine. Never overridable.
 readonly CK_BUILD_ROOT=/opt/ck-dev-build
 
-# The repository root, found from this file's location.
 CK_REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd -P)
 # shellcheck disable=SC2034 # used by the files that source this one
 readonly CK_REPO_ROOT
 
-# The release version patterns (ck_release_version_re, ck_release_upstream).
 # shellcheck source=version.sh
 . "$(dirname "${BASH_SOURCE[0]}")/version.sh"
 
-# ck_log <message...>: prints one line to stderr.
 ck_log() {
   printf 'ck-build: %s\n' "$*" >&2
 }
 
-# ck_die <message...>: prints an error line to stderr and exits 1.
 ck_die() {
   printf 'ck-build: error: %s\n' "$*" >&2
   exit 1
 }
 
-# ck_require_cmd <command...>: exits 1 unless every command is on PATH.
 ck_require_cmd() {
   local cmd
   for cmd in "$@"; do
@@ -55,7 +43,7 @@ ck_require_cmd() {
   done
 }
 
-# ck_run <argv...>: prints the command, shell-quoted, to stderr, then runs it.
+# Prints the command, then runs it.
 ck_run() {
   [ "$#" -gt 0 ] || ck_die "ck_run: no command"
   local quoted
@@ -64,7 +52,6 @@ ck_run() {
   "$@"
 }
 
-# ck_os: prints linux or macos (ck-core's OS names); exits 1 elsewhere.
 ck_os() {
   local kernel
   kernel=$(uname -s)
@@ -75,7 +62,6 @@ ck_os() {
   esac
 }
 
-# ck_cpu: prints x86_64 or aarch64 (ck-core's CPU names); exits 1 elsewhere.
 ck_cpu() {
   local machine
   machine=$(uname -m)
@@ -86,7 +72,7 @@ ck_cpu() {
   esac
 }
 
-# ck_jobs: prints the parallel job count: CK_JOBS if set, else the CPU count.
+# CK_JOBS, else the CPU count.
 ck_jobs() {
   local jobs
   if [ -n "${CK_JOBS:-}" ]; then
@@ -100,7 +86,6 @@ ck_jobs() {
   echo "$jobs"
 }
 
-# ck_check_stack <stack>: exits 1 unless the stack is legacy or current.
 ck_check_stack() {
   case "${1:-}" in
     legacy | current) ;;
@@ -108,27 +93,22 @@ ck_check_stack() {
   esac
 }
 
-# ck_check_line <line>: exits 1 unless the PHP line looks like 8.5.
 ck_check_line() {
   local re='^[0-9]+\.[0-9]+$'
   [[ ${1:-} =~ $re ]] || ck_die "not a PHP line such as 8.5: ${1:-}"
 }
 
-# ck_check_release_version <3|4> <version> <label>: exits 1 unless the
-# version is one of our release versions with that many dotted numbers.
 ck_check_release_version() {
   local re
   re=$(ck_release_version_re "${1:-}") || ck_die "ck_check_release_version: not 3 or 4: ${1:-}"
   [[ ${2:-} =~ ^${re}$ ]] || ck_die "invalid ${3:-} version: ${2:-}"
 }
 
-# ck_build_root: prints the fixed build root.
 ck_build_root() {
   echo "$CK_BUILD_ROOT"
 }
 
-# ck_cache_dir: prints the download cache: CK_CACHE_DIR (absolute) if set,
-# else <root>/cache. Each pin gets its own folder, <cache>/<name>-<version>/.
+# CK_CACHE_DIR, else <root>/cache; one folder per pin.
 ck_cache_dir() {
   if [ -n "${CK_CACHE_DIR:-}" ]; then
     case "$CK_CACHE_DIR" in
@@ -140,52 +120,42 @@ ck_cache_dir() {
   fi
 }
 
-# ck_deps_prefix <stack>: prints the stack's install prefix, with bin, lib,
-# include, lib/pkgconfig and share under it.
 ck_deps_prefix() {
   ck_check_stack "${1:-}"
   echo "$CK_BUILD_ROOT/deps/$1"
 }
 
-# ck_src_dir <stack>: prints the folder that holds the stack's unpacked
-# library sources, one <name>-<version>/ folder each.
 ck_src_dir() {
   ck_check_stack "${1:-}"
   echo "$CK_BUILD_ROOT/src/$1"
 }
 
-# ck_php_dir <line>: prints the line's working folder.
 ck_php_dir() {
   ck_check_line "${1:-}"
   echo "$CK_BUILD_ROOT/php/$1"
 }
 
-# ck_php_src_dir <line>: prints the line's unpacked PHP source tree.
 ck_php_src_dir() {
   ck_check_line "${1:-}"
   echo "$CK_BUILD_ROOT/php/$1/src"
 }
 
-# ck_php_prefix <line>: prints the --prefix PHP is configured and installed with.
 ck_php_prefix() {
   ck_check_line "${1:-}"
   echo "$CK_BUILD_ROOT/php/$1/prefix"
 }
 
-# ck_php_root <line>: prints the relocated archive tree that `ck-release pack` packs.
+# The tree `ck-release pack` packs.
 ck_php_root() {
   ck_check_line "${1:-}"
   echo "$CK_BUILD_ROOT/php/$1/root"
 }
 
-# ck_out_dir: prints the folder for archives and their descriptors.
 ck_out_dir() {
   echo "$CK_BUILD_ROOT/out"
 }
 
-# ck_hermetic_env <stack>: resets the build environment to the stack's
-# prefix and the system's base tools, so configure never finds Homebrew,
-# /usr/local or a runner's development libraries.
+# So configure never finds Homebrew, /usr/local or runner dev libraries.
 ck_hermetic_env() {
   ck_check_stack "${1:-}"
   local prefix
@@ -208,8 +178,7 @@ ck_hermetic_env() {
   export TZ=UTC
 }
 
-# ck_release <args...>: runs ck-release from CK_RELEASE_BIN, an absolute
-# path set before the build, since the hermetic PATH has no cargo.
+# The hermetic PATH has no cargo.
 ck_release() {
   case "${CK_RELEASE_BIN:-}" in
     /*) ;;

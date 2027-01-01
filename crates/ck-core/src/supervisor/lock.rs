@@ -1,7 +1,5 @@
-//! The single-instance lock: `File::try_lock` on `run/supervisor.lock`.
-//!
-//! The file stays empty, because the Windows lock is mandatory and would stop
-//! clients reading it. Clients learn the supervisor's pid from `hello`.
+//! The single-instance lock on `run/supervisor.lock`. The file stays empty: a Windows lock is
+//! mandatory and would stop clients reading it.
 
 use std::fs::{File, TryLockError};
 
@@ -9,24 +7,18 @@ use crate::error::{Error, Result};
 use crate::layout;
 use crate::paths::Paths;
 
-/// Proof that this process is the one supervisor for a data folder. Dropping
-/// it releases the lock.
+/// Proof that this process is the one supervisor; released on drop.
 #[derive(Debug)]
 pub struct InstanceLock {
     _file: File,
 }
 
 impl InstanceLock {
-    /// Opens (creating 0600) and tries to lock `run/supervisor.lock`.
-    /// `Ok(None)` when another process holds it.
-    ///
-    /// The lock belongs to this open file (`flock` on Unix, `LockFileEx` on
-    /// Windows), so a second call in the same process is refused too. std
-    /// opens the file non-inheritable, so service children never hold it.
+    /// Takes the lock, `Ok(None)` when held. std opens it non-inheritable, so children never hold
+    /// it.
     pub fn try_acquire(paths: &Paths) -> Result<Option<Self>> {
         let path = paths.lock_file();
-        // Creating needs write access, and Windows locks only handles opened
-        // for reading or writing. Nothing is ever written.
+        // Write access is needed to create it; Windows locks only read or write handles.
         let file = layout::private_file_options()
             .read(true)
             .write(true)
@@ -52,8 +44,7 @@ mod tests {
 
     #[test]
     fn a_second_lock_on_the_same_folder_is_refused_while_the_first_is_held() {
-        // No other test may fork while the first lock is open: the child
-        // would keep it held after the drop below.
+        // A forked child would keep the lock after the drop.
         let _spawns = test_support::spawn_guard();
         let root = TempDir::new("lock");
         let paths = Paths {
@@ -66,7 +57,7 @@ mod tests {
         let first = InstanceLock::try_acquire(&paths)
             .unwrap()
             .expect("nobody holds the lock yet");
-        // A separate open of the same file, as a second supervisor makes.
+        // A second open, as a second supervisor makes.
         assert!(InstanceLock::try_acquire(&paths).unwrap().is_none());
         assert!(InstanceLock::try_acquire(&paths).unwrap().is_none());
 

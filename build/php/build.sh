@@ -1,42 +1,16 @@
 #!/usr/bin/env bash
 # The PHP build pipeline's entry point (build/php/README.md). CI only.
 #
-#   build.sh deps <legacy|current>
-#       Builds the library stack into $(ck_deps_prefix <stack>), from pinned
-#       source, and saves each library's licence under
-#       <prefix>/share/ck-licenses/<name>-<version>/.
+#   build.sh deps <legacy|current>     the library stack, with licences
+#   build.sh php <X.Y>                 needs the stack; builds, relocates, audits, smoke-tests
+#                                      and packs; prints the archive and descriptor paths
+#   build.sh audit <root>              T6, the static audit
+#   build.sh bare-root <archive>       T7: runs it with no host libraries
 #
-#   build.sh php <X.Y>
-#       Needs the line's stack, already built (or restored) at its prefix.
-#       Builds PHP into $(ck_php_prefix <X.Y>), then the line's out-of-tree
-#       extensions (pecl.sh) into the same prefix, assembles and relocates
-#       $(ck_php_root <X.Y>) with ck-runtime.json and licences, audits it
-#       (T6), runs the smoke test on it, then packs it with `ck-release pack`
-#       into $(ck_out_dir):
-#         php-<version>-<os>-<cpu>.tar.gz   the archive
-#         php-<version>-<os>-<cpu>.json     its descriptor
-#       Prints the archive path, then the descriptor path, one per line.
+# Only those paths go to stdout. Exit 1 on failure, 2 on bad usage.
 #
-#   build.sh audit <root>
-#       T6, the static audit, on an unpacked or relocated root.
-#
-#   build.sh bare-root <archive.tar.gz>
-#       T7: Linux runs the archive in a bare root file system under Docker;
-#       macOS runs it with Homebrew and the /usr/local library folders
-#       hidden by the workflow.
-#
-# Only the paths that `php` prints go to stdout; every log and every tool's
-# output goes to stderr. Exit 1 on any failure, 2 on bad usage.
-#
-# Environment:
-#   CK_RELEASE_BIN  absolute path of ck-release; deps and php only
-#   CK_JOBS         optional parallel job count
-#   CK_CACHE_DIR    optional absolute download cache folder
-#
-# deps and php need /opt/ck-dev-build to exist and be writable. The workflow
-# creates it with sudo on the runner; no script here runs sudo. audit and
-# bare-root use system tools only and need neither the build root nor
-# ck-release.
+# Environment: CK_RELEASE_BIN (deps, php), CK_JOBS, CK_CACHE_DIR.
+# deps and php need a writable /opt/ck-dev-build; no script here runs sudo.
 
 CK_BUILD_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 # shellcheck source=deps/all.sh
@@ -64,7 +38,6 @@ EOF
   exit 2
 }
 
-# ck_build_needs_root: dies unless the build root is a writable folder.
 ck_build_needs_root() {
   local root
   root=$(ck_build_root)
@@ -73,8 +46,6 @@ ck_build_needs_root() {
   fi
 }
 
-# ck_build_needs_release: dies unless CK_RELEASE_BIN names an executable by
-# its absolute path, before any work starts.
 ck_build_needs_release() {
   case "${CK_RELEASE_BIN:-}" in
     /*) ;;
@@ -83,8 +54,7 @@ ck_build_needs_release() {
   [ -x "$CK_RELEASE_BIN" ] || ck_die "not executable: $CK_RELEASE_BIN"
 }
 
-# ck_php_pack <line>: packs the relocated root and prints the archive and
-# descriptor paths on fd 3, the original stdout.
+# Paths go to fd 3, the original stdout.
 ck_php_pack() {
   local line=$1 os cpu asset out root
   os=$(ck_os)
@@ -134,6 +104,6 @@ ck_build_main() {
   esac
 }
 
-# Tools print to stdout; keep it for the paths `php` prints.
+# Keep stdout for the paths.
 exec 3>&1 1>&2
 ck_build_main "$@"

@@ -1,20 +1,5 @@
-//! The Runtimes panel's data (round 24): what the signed catalog offers this
-//! computer, newest first, with the installed and selected marks, and which
-//! selected runtimes have a newer version to update to.
-//!
-//! This module reads; it never writes. [`cached_listing`] uses the verified
-//! cache only — no network — so the panel paints immediately and still works
-//! offline, and [`available`] refreshes through the existing verified path
-//! first. Both build the same shape, so the UI never has two ways to read a
-//! row.
-//!
-//! An expired cached catalog still lists its entries with their age: the
-//! versions are worth showing, and [`Listing::expired`] (like the artifact
-//! check) is what stops an install from it.
-//!
-//! The listing also carries the app's own update offer ([`Listing::app`]),
-//! by [`app_update::offer`]'s rule for this build and computer, so the
-//! window reads it from the same verified catalog as the runtimes.
+//! The Runtimes panel's data: what the signed catalog offers this computer, with installed and
+//! selected marks and updates. Read-only; an expired cache still lists, but installs are refused.
 
 use std::cmp::Ordering;
 use std::collections::HashSet;
@@ -30,6 +15,7 @@ use crate::error::Result;
 use crate::install::InstalledRuntime;
 use crate::paths::Paths;
 use crate::runtime;
+use crate::runtime_kinds;
 use crate::version::PatchVersion;
 
 /// One catalog version the picker shows.
@@ -37,25 +23,20 @@ use crate::version::PatchVersion;
 pub struct AvailableRuntime {
     pub name: RuntimeName,
     pub version: RuntimeVersion,
-    /// The version without our build part, the one the window shows:
-    /// "8.5.13" for `8.5.13-ck2` or `8.5.13-20261227-01`. The whole version
-    /// when it has no such shape.
+    /// The version without the build part: "8.5.13" for `8.5.13-ck2`.
     pub upstream: String,
-    /// The build's label ([`crate::version::Build::label`]): "2" for
-    /// `-ck2`, "2026-12-27" or "2026-12-27 #2" for a dated build; `None`
-    /// without one.
+    /// The build label ([`crate::version::Build::label`]), if any.
     pub build: Option<String>,
     /// The SPDX expression shown beside the row.
     pub license: String,
     /// The release notes the catalog carries for this version.
     pub notes: Option<String>,
-    /// This exact version is on disk.
     pub installed: bool,
-    /// This is the version the runtime runs: the selected patch of its PHP
-    /// line, the selected version of a single slot (Nginx, MySQL, Valkey,
-    /// Mailpit, phpMyAdmin), or a tool's newest installed version (the
-    /// patch of each installed Node major).
+    /// The version in use: a slot's selected version, or a tool's or Node major's newest installed.
     pub selected: bool,
+    /// The newest in its slot (PHP line, Node major, else runtime); the window does not order
+    /// versions itself.
+    pub newest: bool,
 }
 
 /// A selected installed runtime with a newer catalog version.
@@ -66,14 +47,12 @@ pub struct Update {
     pub installed: RuntimeVersion,
     /// The newest catalog version newer than `installed`.
     pub newest: RuntimeVersion,
-    /// `newest` is already on disk, so the action only selects it.
+    /// Already on disk, so the update only selects it.
     pub newest_installed: bool,
     /// Whether `newest` is a new upstream version or only a new build of
     /// the installed one.
     pub kind: UpdateKind,
-    /// Every catalog version the update moves past, newest first: from
-    /// `newest` down to the one just above `installed`, so the notes of a
-    /// skipped version are shown too.
+    /// Every version the update moves past, newest first, so skipped notes show.
     pub changes: Vec<Change>,
 }
 
@@ -82,8 +61,7 @@ pub struct Update {
 pub enum UpdateKind {
     /// A newer upstream version ("8.5.12" to "8.5.13").
     Upstream,
-    /// The same upstream version, rebuilt (`-ck1` to `-ck2`, or `-ck3` to
-    /// a dated build).
+    /// The same upstream version, rebuilt.
     Rebuild,
 }
 
@@ -104,8 +82,7 @@ pub struct Change {
     pub upstream: String,
     /// As [`AvailableRuntime::build`].
     pub build: Option<String>,
-    /// The same upstream version as the step below it: the next older
-    /// change, or the installed version for the oldest change.
+    /// Same upstream version as the step below it.
     pub rebuild: bool,
     pub notes: Option<String>,
 }
@@ -119,19 +96,14 @@ pub struct Listing {
     pub expires: u64,
     /// `now` is at or past `expires`: the rows are shown, installs refused.
     pub expired: bool,
-    /// Seconds since the cached catalog was written, when it is known.
     pub age_seconds: Option<u64>,
-    /// Newest first per runtime name; runtimes in name order.
     pub runtimes: Vec<AvailableRuntime>,
-    /// One per selected installed runtime with a newer version.
     pub updates: Vec<Update>,
-    /// A newer release of this app with a package for this computer;
-    /// never offered from an expired catalog.
+    /// The app's own update; never from an expired catalog.
     pub app: Option<AppUpdate>,
 }
 
-/// The listing from the cached catalog only: no network. `Ok(None)` when
-/// none is cached. An expired cache is still listed (see the module notes).
+/// The listing from the cached catalog, no network; `Ok(None)` when none is cached.
 pub fn cached_listing(paths: &Paths, trust: &Trust, now: SystemTime) -> Result<Option<Listing>> {
     let Some(catalog) = cached(paths, trust)? else {
         return Ok(None);
@@ -139,8 +111,7 @@ pub fn cached_listing(paths: &Paths, trust: &Trust, now: SystemTime) -> Result<O
     build(paths, &catalog, now).map(Some)
 }
 
-/// Refreshes the signed catalog through `transport` (the existing verified
-/// path) and builds its listing.
+/// Refreshes the verified catalog, then lists it.
 pub fn available(
     paths: &Paths,
     trust: &Trust,
@@ -152,7 +123,6 @@ pub fn available(
     build(paths, &catalog, now)
 }
 
-/// One row's source data, after the platform filter and the dedupe.
 struct Entry {
     name: RuntimeName,
     version: RuntimeVersion,
@@ -172,6 +142,8 @@ fn build(paths: &Paths, catalog: &Catalog, now: SystemTime) -> Result<Listing> {
         .filter(|(_, selected)| *selected)
         .map(|(runtime, _)| (runtime.name.as_str(), runtime.version.as_str()))
         .collect();
+    // Newest first, so a slot's first row is its newest.
+    let mut slots = HashSet::new();
     let runtimes = entries
         .iter()
         .map(|entry| {
@@ -186,6 +158,7 @@ fn build(paths: &Paths, catalog: &Catalog, now: SystemTime) -> Result<Listing> {
                 notes: entry.notes.clone(),
                 installed: on_disk.contains(&key),
                 selected: selected.contains(&key),
+                newest: slots.insert((entry.name.as_str(), slot_line(&entry.name, &entry.version))),
             }
         })
         .collect();
@@ -206,8 +179,7 @@ fn build(paths: &Paths, catalog: &Catalog, now: SystemTime) -> Result<Listing> {
     })
 }
 
-/// The catalog's versions for this computer, one row per name and version,
-/// newest first per name, then in name order.
+/// This computer's versions, one row per name and version.
 fn entries(catalog: &Catalog) -> Vec<Entry> {
     let Some(platform) = Platform::current() else {
         return Vec::new();
@@ -222,8 +194,7 @@ fn entries(catalog: &Catalog) -> Vec<Entry> {
         {
             continue;
         }
-        // One version may be split over several entries (one per platform),
-        // and the platform filter can keep more than one of them here.
+        // A version may span several entries, one per platform.
         if !seen.insert((runtime.name.as_str(), runtime.version.as_str())) {
             continue;
         }
@@ -242,9 +213,7 @@ fn entries(catalog: &Catalog) -> Vec<Entry> {
     entries
 }
 
-/// The newest version of `name` the catalog offers this computer, the row
-/// the Runtimes listing shows first: what `ck install nginx` (or `mysql`,
-/// `valkey`, `mailpit`) installs when no version is named.
+/// The newest version of `name` for this computer: what a version-less install picks.
 pub(crate) fn newest(catalog: &Catalog, name: &RuntimeName) -> Option<RuntimeVersion> {
     entries(catalog)
         .into_iter()
@@ -252,9 +221,7 @@ pub(crate) fn newest(catalog: &Catalog, name: &RuntimeName) -> Option<RuntimeVer
         .map(|entry| entry.version)
 }
 
-/// The newest version of `name` in `line` ([`crate::version::line_of`]:
-/// Node's major) the catalog offers this computer: what a Node major's
-/// update installs.
+/// The newest in `line` (Node's major).
 pub(crate) fn newest_in_line(
     catalog: &Catalog,
     name: &RuntimeName,
@@ -270,8 +237,16 @@ pub(crate) fn newest_in_line(
         .map(|entry| entry.version)
 }
 
-/// A version's upstream part and build label; the whole version and no
-/// build when it is not in the shape our builds use for `name`.
+/// The slot a version belongs to; empty for single-slot runtimes.
+fn slot_line(name: &RuntimeName, version: &RuntimeVersion) -> String {
+    runtime_kinds::find(name.as_str())
+        .filter(|runtime| runtime.has_parallel_lines())
+        .and_then(|_| PatchVersion::parse_runtime(name.as_str(), version.as_str()))
+        .map(|parsed| crate::version::line_of(name.as_str(), &parsed))
+        .unwrap_or_default()
+}
+
+/// The upstream part and build label, or the whole version if it has another shape.
 fn split(name: &RuntimeName, version: &RuntimeVersion) -> (String, Option<String>) {
     match PatchVersion::parse_runtime(name.as_str(), version.as_str()) {
         Some(parsed) => (parsed.upstream(), parsed.build().label()),
@@ -279,9 +254,7 @@ fn split(name: &RuntimeName, version: &RuntimeVersion) -> (String, Option<String
     }
 }
 
-/// Newest first among the versions of `name`: dotted versions and their
-/// build part compare as [`PatchVersion`] orders them; anything else sorts
-/// after them, by text.
+/// Newest first; unparseable versions sort last.
 fn newest_first(name: &RuntimeName, a: &RuntimeVersion, b: &RuntimeVersion) -> Ordering {
     match (
         PatchVersion::parse_runtime(name.as_str(), a.as_str()),
@@ -296,14 +269,8 @@ fn newest_first(name: &RuntimeName, a: &RuntimeVersion, b: &RuntimeVersion) -> O
     }
 }
 
-/// Updates mirror `ck update`'s own rules ([`runtime::update_allowed`]): a
-/// newer exact patch of the same PHP line, a newer MySQL or Valkey of the
-/// same line (8.4 stays 8.4, 9.2 stays 9.2), a newer Node or PostgreSQL of
-/// the same major, or any newer Nginx, Mailpit, phpMyAdmin or Composer.
-/// Only the selected installed version of a runtime (a tool's newest, each
-/// Node major's patch) is the thing that would change, so only it is
-/// offered, and an unparseable version never is (update refuses those).
-/// Every version the same rules allow is one of the update's changes.
+/// Updates follow [`runtime::update_allowed`]. Only the version in use is offered one; unparseable
+/// versions never are.
 fn updates_of(installed: &[(InstalledRuntime, bool)], entries: &[Entry]) -> Vec<Update> {
     let on_disk: HashSet<(&str, &str)> = installed
         .iter()
@@ -311,10 +278,7 @@ fn updates_of(installed: &[(InstalledRuntime, bool)], entries: &[Entry]) -> Vec<
         .collect();
     let mut updates = Vec::new();
     for (runtime, selected) in installed {
-        let slotted = runtime.name.as_str() == "php"
-            || runtime::SINGLE_SLOTS.contains(&runtime.name.as_str())
-            || runtime::TOOLS.contains(&runtime.name.as_str());
-        if !*selected || !slotted {
+        if !*selected || runtime_kinds::find(runtime.name.as_str()).is_none() {
             continue;
         }
         let Some(current) =
@@ -322,8 +286,7 @@ fn updates_of(installed: &[(InstalledRuntime, bool)], entries: &[Entry]) -> Vec<
         else {
             continue;
         };
-        // `entries` is newest first per name, so the first change is the
-        // newest.
+        // Newest first, so the first change is the newest.
         let allowed: Vec<(PatchVersion, &Entry)> = entries
             .iter()
             .filter(|entry| entry.name == runtime.name)
@@ -369,7 +332,7 @@ fn updates_of(installed: &[(InstalledRuntime, bool)], entries: &[Entry]) -> Vec<
     updates
 }
 
-/// How long ago the cached catalog was written, from its file's mtime.
+/// From the file's mtime.
 fn cache_age(paths: &Paths, now: SystemTime) -> Option<u64> {
     let path = paths.catalog_file();
     let modified = fs::metadata(path).and_then(|meta| meta.modified()).ok()?;
@@ -432,7 +395,6 @@ mod tests {
         runtime
     }
 
-    /// An isolated profile whose cache holds one signed catalog.
     struct Fixture {
         _root: TempDir,
         paths: Paths,
@@ -444,7 +406,6 @@ mod tests {
             Self::signed(test_signing::payload(1, EXPIRES, runtimes))
         }
 
-        /// The cache holds `payload`, signed.
         fn signed(payload: Vec<u8>) -> Self {
             let root = TempDir::new("listing");
             let paths = Paths {
@@ -471,7 +432,6 @@ mod tests {
         }
 
         #[cfg(unix)]
-        /// The folder `install::installed` sees, without the archive.
         fn install_folder(&self, runtime: &str, text: &str) {
             fs::create_dir_all(self.paths.runtime_dir(&name(runtime), &version(text))).unwrap();
         }
@@ -491,7 +451,6 @@ mod tests {
         )
     }
 
-    /// The other v1 platform, so a row can be proved filtered out.
     fn elsewhere(platform: Platform) -> Platform {
         if platform.os == Os::Linux {
             Platform {
@@ -511,13 +470,11 @@ mod tests {
         let here = Platform::current().expect("a v1 computer");
         let there = elsewhere(here);
         let fixture = Fixture::new(json!([
-            // A version split over two entries is one row here.
             runtime_for(here, "php", "8.5.12-ck1", b"old"),
             runtime_for(here, "php", "8.5.13-ck1", b"new"),
             runtime_for(there, "php", "8.5.13-ck1", b"new"),
             runtime_for(here, "nginx", "1.30.8-ck1", b"old"),
             runtime_for(here, "nginx", "1.30.8-ck2", b"new"),
-            // Only another platform has it.
             runtime_for(there, "node", "22.0.0", b"node"),
         ]));
 
@@ -548,6 +505,40 @@ mod tests {
         assert!(listing.updates.is_empty());
     }
 
+    #[test]
+    fn one_row_of_each_slot_is_marked_newest() {
+        let here = Platform::current().expect("a v1 computer");
+        let fixture = Fixture::new(json!([
+            runtime_for(here, "php", "8.4.20-ck1", b"a"),
+            runtime_for(here, "php", "8.5.12-ck1", b"b"),
+            runtime_for(here, "php", "8.5.13-ck1", b"c"),
+            runtime_for(here, "mysql", "8.4.14-ck1", b"d"),
+            runtime_for(here, "mysql", "9.1.0-ck1", b"e"),
+            runtime_for(here, "node", "22.11.0-ck1", b"f"),
+            runtime_for(here, "node", "22.12.0-ck1", b"g"),
+            runtime_for(here, "node", "24.1.0-ck1", b"h"),
+        ]));
+
+        let newest: Vec<(String, String)> = fixture
+            .listing(NOW)
+            .runtimes
+            .into_iter()
+            .filter(|row| row.newest)
+            .map(|row| (row.name.to_string(), row.version.to_string()))
+            .collect();
+        assert_eq!(
+            newest,
+            [
+                ("mysql", "9.1.0-ck1"),
+                ("node", "24.1.0-ck1"),
+                ("node", "22.12.0-ck1"),
+                ("php", "8.5.13-ck1"),
+                ("php", "8.4.20-ck1"),
+            ]
+            .map(|(name, version)| (name.to_owned(), version.to_owned()))
+        );
+    }
+
     // Selections and update notices are Linux/macOS only (D26).
     #[cfg(unix)]
     #[test]
@@ -555,7 +546,6 @@ mod tests {
         let here = Platform::current().expect("a v1 computer");
         let fixture = Fixture::new(json!([
             runtime_for(here, "php", "8.5.12-ck1", b"old"),
-            // Skipped by the update, so its notes come with it.
             with_notes(
                 runtime_for(here, "php", "8.5.12-ck2", b"rebuilt"),
                 "Rebuilt against zlib 1.3.2.",
@@ -572,8 +562,7 @@ mod tests {
         ]));
         fixture.install_folder("php", "8.5.12-ck1");
         fixture.install_folder("nginx", "1.30.8-ck1");
-        // A rollback pins the older PHP patch; Nginx has no pin, so the
-        // newest installed version runs.
+        // Nginx has no pin, so the newest installed version runs.
         fs::write(
             crate::config::php_selection_path(&fixture.paths, "8.5"),
             b"8.5.12-ck1\n",
@@ -595,7 +584,6 @@ mod tests {
         assert!(row("nginx", "1.30.8-ck1").installed);
         assert!(row("nginx", "1.30.8-ck1").selected);
         assert!(!row("nginx", "1.30.8-ck2").installed);
-        // The window shows the upstream version and the build apart.
         let newest_php = row("php", "8.5.13-ck1");
         assert_eq!(newest_php.upstream, "8.5.13");
         assert_eq!(newest_php.build.as_deref(), Some("1"));
@@ -639,8 +627,6 @@ mod tests {
             ]
         );
 
-        // Installing and selecting the newer patch ends the PHP notice; the
-        // already-installed newest is reported as a selection-only update.
         fixture.install_folder("php", "8.5.13-ck1");
         fs::write(
             crate::config::php_selection_path(&fixture.paths, "8.5"),
@@ -655,7 +641,6 @@ mod tests {
                 .all(|update| update.name.as_str() != "php")
         );
 
-        // A newer PHP version of another line is not an update to this one.
         let fixture = Fixture::new(json!([
             runtime_for(here, "php", "8.4.13-ck1", b"84"),
             runtime_for(here, "php", "8.5.13-ck1", b"85"),
@@ -687,8 +672,6 @@ mod tests {
         fixture.install_folder("valkey", "9.2.2-ck1");
         fixture.install_folder("mailpit", "1.35.1-ck1");
         fixture.install_folder("phpmyadmin", "5.2.3-ck1");
-        // A tool runs its newest installed version, so the update is
-        // offered from 2.11.0, not from the older 2.10.0.
         fixture.install_folder("composer", "2.10.0-ck1");
         fixture.install_folder("composer", "2.11.0-ck1");
         let listing = fixture.listing(NOW);
@@ -699,7 +682,6 @@ mod tests {
             .map(|row| row.version.as_str())
             .collect();
         assert_eq!(selected, ["2.11.0-ck1"]);
-        // In the installed order, which sorts by name.
         assert_eq!(
             listing.updates,
             [
@@ -725,7 +707,6 @@ mod tests {
                     newest: version("8.4.14-ck1"),
                     newest_installed: false,
                     kind: UpdateKind::Upstream,
-                    // The next line is never a change of this one.
                     changes: vec![change("8.4.14-ck1", "8.4.14", "1", false, None)],
                 },
                 Update {
@@ -746,15 +727,10 @@ mod tests {
                 },
             ]
         );
-        // The newest in the catalog is still what a version-less install
-        // picks: a first MySQL is not an update.
         let catalog = cached(&fixture.paths, &fixture.trust).unwrap().unwrap();
         assert_eq!(newest(&catalog, &name("mysql")), Some(version("9.1.0-ck1")));
     }
 
-    /// Every installed Node major runs its own patch, so each is selected
-    /// and offered its own update, within its major only; a major's update
-    /// installs that major's newest catalog patch.
     #[cfg(unix)]
     #[test]
     fn each_node_major_is_selected_and_updates_within_itself() {
@@ -816,10 +792,9 @@ mod tests {
     #[test]
     fn the_app_is_offered_only_when_newer_for_this_computer_and_unexpired() {
         let here = Platform::current().expect("a v1 computer");
-        // The only package kind built so far is the Linux x86_64 deb.
+        // The only package kind built is the Linux x86_64 deb.
         let has_package = here.os == Os::Linux && here.arch == Arch::X86_64;
-        // Far above and below any real version, so bumping this build's
-        // version never changes the outcome.
+        // Far from any real version, so bumping ours never changes the result.
         let with_app = |version: &str| {
             let mut payload: Value =
                 serde_json::from_slice(&test_signing::payload(1, EXPIRES, json!([]))).unwrap();
@@ -848,19 +823,14 @@ mod tests {
         } else {
             assert_eq!(offered, None);
         }
-        // An expired cache still lists, but offers no app.
         assert_eq!(newer.listing(EXPIRES).app, None);
 
         assert_eq!(with_app("0.0.0").listing(NOW).app, None);
-        // No entry at all.
         let fixture = Fixture::new(json!([runtime_for(here, "php", "8.5.13-ck1", b"php")]));
         assert_eq!(fixture.listing(NOW).app, None);
     }
 
-    // A catalog with a dated build is accepted (an app at 0.3.x accepts it
-    // too and skips the row), it keeps the app's own update offer, and the
-    // dated build is a rebuild of the same upstream `-ck<N>`, never the
-    // other way.
+    // Older apps accept the catalog and skip a dated row.
     #[cfg(unix)]
     #[test]
     fn a_dated_build_is_a_rebuild_of_ck_builds_and_never_the_reverse() {
@@ -926,7 +896,6 @@ mod tests {
             has_package.then(|| "999.0.0".to_owned())
         );
 
-        // Installed dated: a later `-ck<N>` of the same version is older.
         let fixture = Fixture::new(json!([
             runtime_for(here, "php", "8.5.13-20261227-01", b"dated"),
             runtime_for(here, "php", "8.5.13-ck4", b"ck4"),
@@ -934,7 +903,6 @@ mod tests {
         fixture.install_folder("php", "8.5.13-20261227-01");
         assert!(fixture.listing(NOW).updates.is_empty());
 
-        // The first dated build of a new upstream version is no rebuild.
         let fixture = Fixture::new(json!([runtime_for(
             here,
             "php",

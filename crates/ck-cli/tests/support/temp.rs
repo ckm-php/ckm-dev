@@ -1,7 +1,4 @@
-//! Temporary folders for the tests, and the check that a path lies inside one.
-//!
-//! Shared by the debug-only tests (through `support`) and the release-only
-//! `release_build.rs` (through `#[path]`), so everything here is used by both.
+//! Temporary test folders and a containment check, shared with `release_build.rs`.
 
 use std::fs::{self, DirBuilder};
 use std::io;
@@ -10,8 +7,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{env, process, thread};
 
-/// A new, empty folder under the system's temporary folder, private to this
-/// user. It is removed on drop.
+/// Private; removed on drop.
 #[derive(Debug)]
 pub struct TempRoot(PathBuf);
 
@@ -19,9 +15,7 @@ impl TempRoot {
     pub fn create() -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
 
-        // Short, to keep the socket path short. The time keeps a folder left
-        // by an earlier run with the same pid from being reused: creating it
-        // fails instead.
+        // Short for the socket path; the time stops reuse of a leftover folder.
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |since| since.subsec_nanos());
@@ -44,8 +38,7 @@ impl TempRoot {
 
 impl Drop for TempRoot {
     fn drop(&mut self) {
-        // On Windows a process that is still exiting can hold a file open for
-        // a moment.
+        // Windows may briefly hold files open.
         for _ in 0..50 {
             match fs::remove_dir_all(&self.0) {
                 Err(error) if error.kind() != io::ErrorKind::NotFound => {
@@ -66,20 +59,14 @@ fn private_dir_builder() -> DirBuilder {
     builder
 }
 
-/// The user's temporary folder on Windows already admits only this user,
-/// SYSTEM and Administrators.
+/// The Windows temp folder is already private.
 #[cfg(windows)]
 fn private_dir_builder() -> DirBuilder {
     DirBuilder::new()
 }
 
-/// Whether `path` lies strictly inside `root`, comparing canonical paths
-/// component by component. A plain prefix check is not enough, because the
-/// test-profile variables accept `..`.
-///
-/// `path` need not exist yet: its nearest existing ancestor is canonicalized
-/// and the missing names are appended. Panics when that cannot be done, such as
-/// for a `..` after a missing folder or a link whose target is missing.
+/// Compares canonical components, since test variables accept `..`. Missing tails are appended;
+/// panics if it cannot resolve.
 pub fn is_inside(path: &Path, root: &Path) -> bool {
     let root = fs::canonicalize(root)
         .unwrap_or_else(|error| panic!("cannot resolve {}: {error}", root.display()));

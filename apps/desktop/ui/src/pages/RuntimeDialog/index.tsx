@@ -19,6 +19,7 @@ import { mapError, type MappedError } from '../../state/errorMap';
 import { COMPOSER_EXAMPLE, isSiteService, type RuntimeSlot } from '../../state/runtimeGroups';
 import { servicePill } from '../../state/serviceStatus';
 import { useLogFollow } from '../../state/useLogFollow';
+import { useOpenPhpMyAdmin } from '../../state/useRuntimeActions';
 import type { StatusState } from '../../state/useStatus';
 import { phpLineOf } from '../../state/siteForm';
 import { buildText, versionText } from '../../state/versionText';
@@ -39,33 +40,26 @@ const TAB_LABELS: Record<RuntimeTab, string> = {
 
 interface RuntimeViewProps {
   bridge: Bridge;
-  /** An installed slot. */
   slot: RuntimeSlot;
   status: StatusInfo | null;
-  /** The status poller's `run`: service actions pause the poll, then refresh. */
+  /** Service actions pause the poll, then refresh. */
   run: StatusState['run'];
-  /** A service action or a runtime action (install, update, uninstall) is running. */
   busy: boolean;
-  /** Asks, then uninstalls `row`; the page owns the confirm and the progress. */
   onUninstall: (row: CatalogRow) => void;
 }
 
 export interface RuntimePanelProps extends RuntimeViewProps {
-  /** The tabs to show, in order: `runtimeTabs` in the dialog, `PHP_TABS` or `DATABASE_TABS` inline. */
   tabs: readonly RuntimeTab[];
-  /** The tab to show; null, or one not in `tabs`, shows the first. */
+  /** Null or unknown shows the first. */
   tab: RuntimeTab | null;
   onTab: (tab: RuntimeTab) => void;
-  /** The Settings tab of a slot whose form the page owns (PostgreSQL's password). */
+  /** For pages that own the form (PostgreSQL's password). */
   settings?: ReactNode;
-  /** The Password tab, owned by the page too (MySQL's). */
+  /** MySQL's, also page-owned. */
   password?: ReactNode;
 }
 
-/**
- * One runtime's tabs without a dialog around them: its service, settings, generated config, log
- * and what is installed. The PHP and Database pages show it inline; the Runtimes dialog wraps it.
- */
+/** A runtime's tabs without the dialog. */
 export function RuntimePanel({
   bridge,
   slot,
@@ -124,13 +118,13 @@ export function RuntimePanel({
 }
 
 interface RuntimeDialogProps extends RuntimeViewProps {
-  /** The route's tab; null opens Settings when the slot has one, else its first tab. */
+  /** Null opens Settings if present. */
   tab: RuntimeTab | null;
   onTab: (tab: RuntimeTab) => void;
   onClose: () => void;
 }
 
-/** The Runtimes page's dialog for a slot without a page of its own (Nginx, Composer). */
+/** For slots without a page of their own. */
 export function RuntimeDialog({ tab, onClose, ...view }: RuntimeDialogProps) {
   const { slot } = view;
   return (
@@ -151,10 +145,7 @@ export function SlotStatusPill({ slot, status }: { slot: RuntimeSlot; status: St
   return <StatusPill {...servicePill(status.services.find((item) => item.id === slot.slot))} />;
 }
 
-/**
- * A service's state as a dot after its name in a list; an unknown state says nothing to a screen
- * reader.
- */
+/** An unknown state is silent to screen readers. */
 export function SlotStateDot({ slot, status }: { slot: string; status: StatusInfo | null }) {
   const pill =
     status === null
@@ -181,7 +172,7 @@ function ServiceTab(props: ServiceProps) {
   );
 }
 
-/** The service's state, PID and port. A site's start-up command may listen on none. */
+/** A site command may have no port. */
 export function ServiceFacts({
   slot,
   status,
@@ -210,13 +201,11 @@ export function ServiceFacts({
 
 interface ServiceControlsProps extends Omit<ServiceProps, 'slot'> {
   slot: Pick<RuntimeSlot, 'slot' | 'title'>;
-  /** The page's own buttons after Restart, such as Open inbox or Open phpMyAdmin. */
   extra?: ReactNode;
-  /** What Stop's confirmation says stops working. */
   stopMessage?: string;
 }
 
-/** Start or Stop, Restart and the page's `extra` buttons, with any failure above them. Stop asks first. */
+/** Stop asks first. */
 export function ServiceControls({
   bridge,
   slot,
@@ -231,13 +220,15 @@ export function ServiceControls({
   const [error, setError] = useState<MappedError | null>(null);
   const id = slot.slot;
   const service = status?.services.find((item) => item.id === id) ?? null;
-  // With the engine off there is no service entry; Start brings the engine up first.
+  // No service entry while the engine is off.
   const state = service?.state ?? 'stopped';
 
   const act = (action: () => Promise<unknown>, success: string) => {
     setError(null);
     run(action).then(
-      () => toast.show({ kind: 'success', text: success }),
+      (ran) => {
+        if (ran) toast.show({ kind: 'success', text: success });
+      },
       (reason: unknown) => setError(mapError(reason)),
     );
   };
@@ -283,7 +274,7 @@ export function ServiceControls({
   );
 }
 
-/** The service's log with Follow; mounted only while its tab shows, so nothing polls behind. */
+/** Mounted only while shown, so nothing polls behind. */
 export function ServiceLog({ bridge, id }: { bridge: Bridge; id: string }) {
   const { view, error, clearError, following, setFollowing } = useLogFollow(bridge, id);
   return (
@@ -318,18 +309,10 @@ export function AboutTab({
   busy,
   onUninstall,
 }: Pick<RuntimeViewProps, 'bridge' | 'slot' | 'run' | 'busy' | 'onUninstall'>) {
-  const toast = useToast();
   const [error, setError] = useState<MappedError | null>(null);
+  const openPhpMyAdmin = useOpenPhpMyAdmin(bridge, run, setError);
   const current = slot.current;
   if (!current) return null;
-  // It starts MySQL, PHP and Nginx when they are stopped, so it runs as a service action.
-  const openPhpMyAdmin = () => {
-    setError(null);
-    run(() => bridge.openPhpMyAdmin()).then(
-      () => toast.show({ kind: 'success', text: 'phpMyAdmin is open in your browser.' }),
-      (reason: unknown) => setError(mapError(reason)),
-    );
-  };
   return (
     <>
       {error && <ErrorBanner error={error} onDismiss={() => setError(null)} />}

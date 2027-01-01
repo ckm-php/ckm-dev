@@ -1,28 +1,6 @@
-//! The PHP settings each line's runtime dialog edits:
-//! `<data>/state/php-settings.json`, keyed by PHP line.
-//!
-//! ```json
-//! {"8.5":{"ini":{"memory_limit_mb":512},"extensions":{"disable":["xsl"]}}}
-//! ```
-//!
-//! - **Only what the user set is stored, and only that is rendered.** Every
-//!   field is optional; a field left out keeps PHP's built-in value (or,
-//!   for the FPM pool and `date.timezone`, the generated file's), so a site
-//!   that never opens the form runs exactly as before.
-//! - **Unknown fields are refused,** and every value is checked on save and
-//!   again on load, with the store rules of `service_settings`: a store that
-//!   does not parse, names a line with no fixed port or breaks a rule is an
-//!   error naming the file.
-//! - **Cross-field rules use effective values**, the stored value or else
-//!   its default: `post_max_size` must hold `upload_max_filesize`, and the
-//!   FPM pool keeps FPM's own ordering, even when only one side is set.
-//! - **Additional directives** are free `key = value` lines with a
-//!   deny-list ([`check_directives`]); a wrong value is the user's to fix.
-//!   They start no section and name no `extension` or `zend_extension`, so
-//!   native extensions load only through the Extensions choices. Every
-//!   other key takes effect as in any php.ini, including keys that run PHP
-//!   code or programs (`auto_prepend_file`, `sendmail_path`): the user's
-//!   own configuration, run with the user's rights.
+//! The PHP settings per line (`state/php-settings.json`). Only what the user set is stored and
+//! rendered; unknown fields and bad values are refused; cross-field rules use effective values.
+//! Directives are free `key = value` lines that may not load extensions.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -39,18 +17,15 @@ use crate::{config, install, php_manifest, ports};
 /// The largest additional-directives text, in bytes.
 pub const MAX_DIRECTIVES_BYTES: usize = 8 * 1024;
 
-/// The longest directive key.
 const MAX_KEY: usize = 64;
 
-/// The longest `date.timezone`; the longest IANA name is about 30.
 const MAX_TIMEZONE: usize = 64;
 
-/// PHP's built-in `upload_max_filesize` and `post_max_size` (2M and 8M),
-/// which the cross-field rule compares against when only one is set.
+/// PHP's built-in sizes, used when only one side is set.
 const PHP_UPLOAD_MAX_MB: u32 = 2;
 const PHP_POST_MAX_MB: u32 = 8;
 
-/// The generated pool's values, which an unset FPM field keeps.
+/// The generated pool's values.
 const FPM_MAX_CHILDREN: u32 = 5;
 const FPM_START_SERVERS: u32 = 2;
 const FPM_MIN_SPARE: u32 = 1;
@@ -87,7 +62,7 @@ impl PhpSettings {
     }
 }
 
-/// The php.ini form. Units are in the field names; times are seconds.
+/// The php.ini form.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PhpIni {
@@ -128,9 +103,8 @@ impl PhpIni {
         *self == Self::default()
     }
 
-    /// What each field is when it is not set: PHP's built-in values, and
-    /// the generated ini's `date.timezone = UTC`. `max_input_time` is left
-    /// out: PHP's built-in -1 means `max_execution_time` applies.
+    /// What an unset field means. `max_input_time` is left out: PHP's -1 means `max_execution_time`
+    /// applies.
     pub fn defaults() -> Self {
         Self {
             memory_limit_mb: Some(128),
@@ -193,9 +167,7 @@ impl PhpIni {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorReporting {
-    /// `E_ALL`
     All,
-    /// `E_ALL & ~E_DEPRECATED`
     NoDeprecated,
     /// `E_ERROR | E_PARSE | E_CORE_ERROR | E_COMPILE_ERROR | E_USER_ERROR | E_RECOVERABLE_ERROR`
     ErrorsOnly,
@@ -224,7 +196,6 @@ pub struct FpmPool {
     pub request_terminate_timeout: Option<u32>,
 }
 
-/// The pool FPM runs with: each field as set, or else its default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct EffectivePool {
     pub(crate) pm: PmMode,
@@ -244,7 +215,6 @@ pub enum PmMode {
 }
 
 impl PmMode {
-    /// The value of FPM's `pm` key.
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Static => "static",
@@ -271,7 +241,6 @@ impl FpmPool {
         }
     }
 
-    /// The values the generated pool renders.
     pub(crate) fn effective(&self) -> EffectivePool {
         EffectivePool {
             pm: self.pm.unwrap_or(PmMode::Dynamic),
@@ -282,8 +251,8 @@ impl FpmPool {
         }
     }
 
-    /// The ranges, then FPM's own ordering for `dynamic` on the effective
-    /// values: `min_spare <= start <= max_spare <= max_children`.
+    /// Ranges, then FPM's ordering for `dynamic`: `min_spare <= start <= max_spare <=
+    /// max_children`.
     pub fn validate(&self) -> Result<(), Invalid> {
         check_range("max_children", self.max_children, 1, 1_024, "workers")?;
         check_range("start_servers", self.start_servers, 1, 1_024, "workers")?;
@@ -340,8 +309,7 @@ impl FpmPool {
     }
 }
 
-/// The extensions turned on or off against the build's default set: the
-/// line loads (default ∪ enable) − disable.
+/// Loads (default ∪ enable) − disable.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ExtensionChoices {
@@ -356,9 +324,7 @@ impl ExtensionChoices {
         self.enable.is_empty() && self.disable.is_empty()
     }
 
-    /// Each name is `[a-z0-9_]{1,32}` and in one set only. Whether the
-    /// build ships it is checked against its manifest when the ini is
-    /// rendered.
+    /// Names are `[a-z0-9_]{1,32}`, in one set only; the manifest check happens at render.
     pub fn validate(&self) -> Result<(), Invalid> {
         for (field, names) in [("enable", &self.enable), ("disable", &self.disable)] {
             if let Some(name) = names
@@ -381,9 +347,7 @@ impl ExtensionChoices {
     }
 }
 
-/// `date.timezone`: 1–64 of `A-Z a-z 0-9 _ + - /`, starting with a letter,
-/// with no empty or `..` part, so the value needs no quoting in the ini.
-/// Whether PHP knows the zone is PHP's to say.
+/// Safe to write unquoted; whether PHP knows the zone is PHP's to say.
 pub fn check_timezone(zone: &str) -> Result<(), Invalid> {
     let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '+' | '-' | '/');
     let well_formed = (1..=MAX_TIMEZONE).contains(&zone.len())
@@ -403,19 +367,9 @@ pub fn check_timezone(zone: &str) -> Result<(), Invalid> {
     }
 }
 
-/// The additional directives: at most [`MAX_DIRECTIVES_BYTES`], and each
-/// line blank or `key = value`.
-///
-/// - **Key:** 1–64 of `A-Z a-z 0-9 _ .`, starting with a letter; never
-///   `extension` or `zend_extension` (in any case), so native extensions
-///   load only through the Extensions tab.
-/// - **No sections:** a `[...]` line is refused.
-/// - **Value:** no control character but a tab, every quote closed on its
-///   own line, and `$` only inside double quotes (`value_problem`): PHP's
-///   ini scanner lets a quoted value run over line breaks, which would
-///   swallow the lines rendered after it.
-/// - **Comments:** a whole `; …` line is refused (it is not `key = value`);
-///   a trailing `; …` after the value is allowed, under the value's rules.
+/// Each line blank or `key = value`, no sections, no `extension`/`zend_extension`. Quotes must
+/// close on their line and `$` only inside double quotes, because a quoted value can otherwise
+/// swallow the lines rendered after it.
 pub fn check_directives(text: &str) -> Result<(), Invalid> {
     const FIELD: &str = "directives";
     if text.len() > MAX_DIRECTIVES_BYTES {
@@ -467,19 +421,8 @@ pub fn check_directives(text: &str) -> Result<(), Invalid> {
     Ok(())
 }
 
-/// Why PHP's ini scanner might not read `value` as ending on its own line,
-/// or `None` when every `"…"` and `'…'` closes on it, read left to right.
-///
-/// - A `"` inside `'…'` and a `\` before a `"` are refused, so the answer
-///   holds however the scanner treats single quotes and escapes.
-/// - `$` is refused outside double quotes: there PHP reads it together
-///   with the next character (a quote too, or `\` and one more) as plain
-///   text, which would leave open a quote counted here as closing.
-/// - Inside double quotes, `${` must be `${NAME}`, NAME of letters, digits
-///   and `_`: PHP reads a variable there, inside which a quote opens a new
-///   string instead of closing this one.
-///
-/// It knows no comments, so a trailing `; …` is held to the same rules.
+/// Why PHP's ini scanner might not end `value` on its line. `\"` and `"` inside `'…'` are refused;
+/// `$` outside double quotes can hide a quote; `${` inside them must be `${NAME}`.
 fn value_problem(value: &str) -> Option<&'static str> {
     const QUOTE: &str = "a quote is not closed on the same line";
     const DOLLAR: &str = "'$' is allowed only inside double quotes, and '${' only as ${NAME}";
@@ -529,11 +472,8 @@ pub struct PhpDefaults {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ExtensionClass {
-    /// Compiled into PHP: always on.
     Builtin,
-    /// Shared and loaded unless disabled.
     Default,
-    /// Shared and loaded only when enabled.
     Optional,
 }
 
@@ -542,8 +482,7 @@ pub enum ExtensionClass {
 pub struct ExtensionInfo {
     pub name: String,
     pub class: ExtensionClass,
-    /// Whether it is on: always for a built-in one, otherwise by its
-    /// class and the user's choice ((default ∪ enable) − disable).
+    /// Always for a built-in; otherwise the class and the user's choice.
     pub enabled: bool,
 }
 
@@ -551,10 +490,8 @@ pub struct ExtensionInfo {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PhpSettingsInfo {
     pub line: String,
-    /// What the user set; everything else is its default.
     pub settings: PhpSettings,
     pub defaults: PhpDefaults,
-    /// The line's extensions, by name.
     pub extensions: Vec<ExtensionInfo>,
 }
 
@@ -563,8 +500,7 @@ pub fn store_path(paths: &Paths) -> PathBuf {
     paths.state_dir().join("php-settings.json")
 }
 
-/// A PHP minor line with a fixed FPM port, such as `8.5`; anything else is
-/// refused.
+/// A PHP line with a fixed FPM port.
 pub fn check_line(line: &str) -> Result<()> {
     if ports::php_fpm(line).is_some() {
         Ok(())
@@ -576,7 +512,7 @@ pub fn check_line(line: &str) -> Result<()> {
     }
 }
 
-/// Every line's stored settings. A missing store is nothing set.
+/// A missing store is nothing set.
 pub fn load(paths: &Paths) -> Result<BTreeMap<String, PhpSettings>> {
     let path = store_path(paths);
     let store: BTreeMap<String, PhpSettings> = read_store(&path)?;
@@ -600,9 +536,7 @@ pub fn get(paths: &Paths, line: &str) -> Result<PhpSettings> {
     Ok(load(paths)?.remove(line).unwrap_or_default())
 }
 
-/// `line`'s form: its stored settings, the defaults and the extensions of
-/// the line's installed build (none when the line is not installed or its
-/// manifest cannot be read).
+/// `line`'s settings, defaults and extensions (none if the build is missing or unreadable).
 pub fn info(paths: &Paths, line: &str) -> Result<PhpSettingsInfo> {
     let settings = get(paths, line)?;
     let extensions = match installed_root(paths, line)? {
@@ -620,10 +554,8 @@ pub fn info(paths: &Paths, line: &str) -> Result<PhpSettingsInfo> {
     })
 }
 
-/// Whether `settings` may be stored for `line`: every rule, and, when the
-/// line is installed, every extension name against its build's manifest
-/// and `ext/` (`php_manifest::check_choices`). A line that is not
-/// installed has no manifest yet; its names are checked when it renders.
+/// Every rule, plus extension names against the installed build; uninstalled lines are checked when
+/// rendered.
 pub fn check(paths: &Paths, line: &str, settings: &PhpSettings) -> Result<()> {
     check_line(line)?;
     settings.validate()?;
@@ -633,8 +565,7 @@ pub fn check(paths: &Paths, line: &str, settings: &PhpSettings) -> Result<()> {
     Ok(())
 }
 
-/// Refuses a line with no installed build, before its settings are
-/// applied: nothing would check them, and nothing would run them.
+/// Nothing would check or run settings for an uninstalled line.
 pub fn require_installed(paths: &Paths, line: &str) -> Result<()> {
     if installed_root(paths, line)?.is_some() {
         return Ok(());
@@ -645,7 +576,6 @@ pub fn require_installed(paths: &Paths, line: &str) -> Result<()> {
     )))
 }
 
-/// The folder of the patch `line` runs, when the line is installed.
 fn installed_root(paths: &Paths, line: &str) -> Result<Option<PathBuf>> {
     let installed = install::installed(paths)?;
     Ok(config::php_lines(paths, &installed)?
@@ -654,8 +584,7 @@ fn installed_root(paths: &Paths, line: &str) -> Result<Option<PathBuf>> {
         .map(|candidate| candidate.root))
 }
 
-/// Checks ([`check`]) and stores `line`'s settings atomically. A line with
-/// nothing set leaves the store, so the file holds only what the user set.
+/// A line with nothing set leaves the store.
 pub fn save(paths: &Paths, line: &str, settings: &PhpSettings) -> Result<()> {
     check(paths, line, settings)?;
     let mut store = load(paths)?;
@@ -682,16 +611,7 @@ pub const INI_KEYS: [&str; 11] = [
     "date.timezone",
 ];
 
-/// Sets one typed field by its PHP name (`ck php set`); the value
-/// `default` clears it. The value is read the way the form stores it:
-///
-/// - sizes in MB, as `256`, `256M` or `1G` (`memory_limit` also takes -1);
-/// - times and `max_input_vars` as whole numbers;
-/// - switches as `on` or `off`;
-/// - `error_reporting` as `all`, `no_deprecated` or `errors_only`;
-/// - `date.timezone` as a name such as `Asia/Yangon`.
-///
-/// Ranges and the cross-field rules are [`PhpSettings::validate`]'s.
+/// Sets one field by PHP's name; `default` clears it. Sizes take `M` or `G`, switches `on`/`off`.
 pub fn set_ini(ini: &mut PhpIni, key: &str, value: &str) -> Result<(), Invalid> {
     let clear = value.eq_ignore_ascii_case("default");
     let bad = |what: &str| {
@@ -738,8 +658,7 @@ pub fn set_ini(ini: &mut PhpIni, key: &str, value: &str) -> Result<(), Invalid> 
             _ => Err(bad("on or off")),
         }
     };
-    // A size past i32 is out of every range, so it saturates and
-    // `validate` refuses it.
+    // A size past i32 saturates and `validate` refuses it.
     let megabytes = |size: Option<i64>| size.map(|mb| u32::try_from(mb).unwrap_or(u32::MAX));
     match key {
         "memory_limit" => {
@@ -784,10 +703,8 @@ pub fn set_ini(ini: &mut PhpIni, key: &str, value: &str) -> Result<(), Invalid> 
     Ok(())
 }
 
-/// Turns the extension `name` on or off in `settings`, against the line's
-/// build (`extensions`, from [`info`]): a default one is turned off by
-/// listing it in `disable`, an optional one on by listing it in `enable`.
-/// A built-in or unknown name is refused.
+/// Default extensions are turned off via `disable`, optional ones on via `enable`; built-in or
+/// unknown names are refused.
 pub fn choose_extension(
     settings: &mut PhpSettings,
     extensions: &[ExtensionInfo],
@@ -824,12 +741,9 @@ pub fn choose_extension(
 /// What the apply check runs for one installed PHP line ([`php_check`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PhpCheckTarget {
-    /// `<data>/config/php-<line>.ini`, as the supervisor's start wrote it.
     pub ini: PathBuf,
-    /// The line's `bin/php`.
     pub php: PathBuf,
-    /// The extensions that ini loads, as `php -m` names them; a default
-    /// extension the build does not ship is skipped and not listed.
+    /// As `php -m` names them; skipped defaults are left out.
     pub extensions: Vec<String>,
 }
 
@@ -840,8 +754,7 @@ impl PhpCheckTarget {
     }
 }
 
-/// The check target of `line` as the stores now render it, or `None` when
-/// the line is not installed.
+/// `None` when the line is not installed.
 pub fn check_target(paths: &Paths, line: &str) -> Result<Option<PhpCheckTarget>> {
     check_line(line)?;
     let installed = install::installed(paths)?;
@@ -857,7 +770,6 @@ pub fn check_target(paths: &Paths, line: &str) -> Result<Option<PhpCheckTarget>>
         .iter()
         .map(|load| match load {
             php_manifest::Load::Shared(name) => name.clone(),
-            // `zend_extension=<dir>/opcache.so`
             php_manifest::Load::Zend(path) => path
                 .file_stem()
                 .map(|stem| stem.to_string_lossy().into_owned())
@@ -871,17 +783,10 @@ pub fn check_target(paths: &Paths, line: &str) -> Result<Option<PhpCheckTarget>>
     }))
 }
 
-/// How long `php -m` may take before the check fails.
 const PHP_CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Checks a rendered ini the way FPM cannot: runs `php -n -c <ini> -m`
-/// with a cleared environment and a timeout, then [`check_module_list`].
-/// PHP exits 0 on a bad value, an unknown key or an extension it cannot
-/// load, saying so only in its output, so the exit code alone proves
-/// nothing.
-///
-/// `expected_exts` are the names the ini loads, as the manifest spells
-/// them (`opcache`, `pdo_mysql`).
+/// Runs `php -n -c <ini> -m`: PHP exits 0 on bad values or unloadable extensions, so the output is
+/// checked.
 pub fn php_check(ini_path: &Path, php_bin: &Path, expected_exts: &[String]) -> Result<()> {
     let mut command = Command::new(php_bin);
     command
@@ -900,15 +805,8 @@ pub fn php_check(ini_path: &Path, php_bin: &Path, expected_exts: &[String]) -> R
     )
 }
 
-/// The verdict on one `php -m` run:
-///
-/// - **Any output on stderr fails:** a startup warning, an extension that
-///   did not load, an ini syntax error.
-/// - **stdout is only the module list:** a `[PHP Modules]` or
-///   `[Zend Modules]` header, blank lines, or a module name. Anything
-///   else, such as a warning PHP displayed there, fails.
-/// - **Every expected extension is listed,** compared in lower case, with
-///   `Zend OPcache` as `opcache`.
+/// Any stderr fails, stdout may only be the module list, and every expected extension must be
+/// listed.
 fn check_module_list(success: bool, stdout: &str, stderr: &str, expected: &[String]) -> Result<()> {
     let failed = |why: String| Error::Internal(format!("PHP refused the settings: {why}"));
     let quote = |text: &str| {
@@ -1000,7 +898,7 @@ mod tests {
 
     #[test]
     fn each_field_follows_its_rule_on_effective_values() {
-        // (settings, the field refused; None when accepted)
+        // (settings, refused field)
         let cases = [
             (PhpSettings::default(), None),
             (
@@ -1025,7 +923,7 @@ mod tests {
                 ini(|i| i.memory_limit_mb = Some(65_537)),
                 Some("memory_limit_mb"),
             ),
-            // PHP's own post_max_size (8 MB) is below a 64 MB upload.
+            // PHP's default post_max_size (8 MB) is below a 64 MB upload.
             (
                 ini(|i| i.upload_max_filesize_mb = Some(64)),
                 Some("post_max_size_mb"),
@@ -1076,9 +974,9 @@ mod tests {
                 ini(|i| i.date_timezone = Some(String::new())),
                 Some("date_timezone"),
             ),
-            // max_children alone, under the generated max_spare_servers (3).
+            // Below the generated max_spare_servers (3).
             (fpm(|f| f.max_children = Some(2)), Some("max_spare_servers")),
-            // ...which only `dynamic` orders.
+            // Only `dynamic` orders these.
             (
                 fpm(|f| {
                     f.pm = Some(PmMode::Static);
@@ -1162,7 +1060,6 @@ mod tests {
             "x = 'a\"b'",
             "x = 1\u{0}",
             "x = 1\ry = 2",
-            // A whole-line comment, and a trailing one the quote rule refuses.
             "; a comment",
             "; a = b",
             "x = 1 ; it's",
@@ -1173,7 +1070,6 @@ mod tests {
             "x = ${a",
             "x = 1 ; $5",
             "x = 'a$'",
-            // Inside double quotes, only `${NAME}`.
             "x = \"${a\"",
             "x = \"${ab:-\\}\"",
             "x = \"${ab:-$}\"",
@@ -1201,7 +1097,6 @@ mod tests {
         };
         let path = store_path(&paths);
 
-        // No file: nothing set, and nothing created.
         assert_eq!(get(&paths, "8.5").unwrap(), PhpSettings::default());
         assert!(!paths.data.exists());
         assert!(get(&paths, "8.5.13").is_err());
@@ -1226,17 +1121,14 @@ mod tests {
         );
         assert_eq!(get(&paths, "8.5").unwrap(), chosen);
 
-        // A value that breaks a rule is not saved.
         assert!(save(&paths, "8.5", &ini(|i| i.memory_limit_mb = Some(1))).is_err());
         assert!(save(&paths, "9.9", &chosen).is_err());
         assert_eq!(get(&paths, "8.5").unwrap(), chosen);
 
-        // Clearing every value takes the line back out.
         save(&paths, "8.5", &PhpSettings::default()).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "{}\n");
 
-        // A hand-edited store: an unknown field, an unknown line, a bad
-        // value or bad JSON is an error that names the file.
+        // Any bad store is an error naming the file.
         for text in [
             r#"{"8.5":{"ini":{"memory_limit_mb":512,"extension":"x"}}}"#,
             r#"{"8.5":{"listen":"0.0.0.0:9000"}}"#,
@@ -1254,9 +1146,6 @@ mod tests {
         }
     }
 
-    /// `ck php set`: each value is read into its typed field, `default`
-    /// clears it, and an unknown key or a value of the wrong shape is
-    /// refused naming the key.
     #[test]
     fn a_set_reads_each_value_into_its_typed_field() {
         let set = |key: &str, value: &str| {
@@ -1346,7 +1235,7 @@ mod tests {
         }
         assert_eq!(set("max_input_vars", "default"), Ok(PhpIni::default()));
 
-        // (key, value, the field named)
+        // (key, value, field named)
         for (key, value, field) in [
             ("extension", "redis", "key"),
             ("memory_limit_mb", "256", "key"),
@@ -1362,15 +1251,11 @@ mod tests {
         ] {
             assert_eq!(set(key, value).unwrap_err().field, field, "{key} {value}");
         }
-        // A size past every range is left to `validate`.
         let mut ini = PhpIni::default();
         set_ini(&mut ini, "memory_limit", "4194304G").unwrap();
         assert!(ini.validate().is_err());
     }
 
-    /// `ck php ext enable|disable`: a default extension is turned off in
-    /// `disable`, an optional one on in `enable`; a built-in or unknown name
-    /// is refused.
     #[test]
     fn an_extension_choice_follows_its_class() {
         let build = [
@@ -1414,18 +1299,15 @@ mod tests {
         let verdict = |success, stdout: &str, stderr: &str, names: &[&str]| {
             check_module_list(success, stdout, stderr, &expected(names))
         };
-        // Case-insensitive, and opcache by its display name.
         assert!(verdict(true, listing, "", &["curl", "pdo", "opcache", "pdo_mysql"]).is_ok());
         assert!(verdict(true, listing, "\n", &[]).is_ok());
 
-        // A missing extension is named.
         let error = verdict(true, listing, "", &["curl", "soap", "intl"]).unwrap_err();
         assert!(
             error.to_string().ends_with("not loaded: soap, intl"),
             "{error}"
         );
 
-        // Any stderr fails, even with a clean exit and a full list.
         for stderr in [
             "PHP Warning:  Failed to set memory limit to 0 bytes in Unknown on line 0\n",
             "PHP Warning:  PHP Startup: Unable to load dynamic library 'nope'\n",
@@ -1437,14 +1319,12 @@ mod tests {
                 "{error}"
             );
         }
-        // A warning displayed on stdout, before or inside the list.
         for stdout in [
             format!("\nWarning: PHP Startup: Unable to load dynamic library 'x'\n{listing}"),
             listing.replace("date\n", "date\nWarning: something: here\n"),
         ] {
             assert!(verdict(true, &stdout, "", &["curl"]).is_err(), "{stdout}");
         }
-        // No list, or a failed exit.
         assert!(verdict(true, "", "", &[]).is_err());
         assert!(verdict(false, listing, "", &["curl"]).is_err());
     }

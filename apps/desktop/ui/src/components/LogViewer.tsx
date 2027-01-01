@@ -4,15 +4,12 @@ import type { ShownLine } from '../state/logView';
 import { cx } from './cx';
 
 export interface LogViewerProps {
-  /** The lines to show, oldest first (a `LogView`'s lines, filtered or not). */
+  /** Oldest first. */
   lines: readonly ShownLine[];
-  /** The log's end is still loading. */
   loading: boolean;
-  /** Keep the newest line in sight while the reader is at the bottom. */
+  /** Only while the reader is at the bottom. */
   follow: boolean;
-  /** Accessible name, for example "nginx log lines". */
   label: string;
-  /** Shown when there are no lines; defaults to "This log is empty." */
   emptyText?: string;
 }
 
@@ -23,13 +20,10 @@ const LEVEL_LABELS: Record<LogLevel, string> = {
   debug: 'Debug',
 };
 
-/** How close to the bottom, in pixels, still counts as reading the newest lines. */
+/** Pixels that still count as the bottom. */
 const BOTTOM_SLACK = 24;
 
-/**
- * The lines of one log, with their levels. Reading (the end, then Follow) is `useLogFollow`'s;
- * the toolbar (Follow, search, level) belongs to the page that shows the viewer.
- */
+/** Reading is `useLogFollow`'s; the toolbar is the page's. */
 export function LogViewer({
   lines,
   loading,

@@ -1,22 +1,11 @@
 # shellcheck shell=bash
-# T7: runs a packed PHP archive where no library but its own and the allowed
-# system ones can be found. Sourced by build.sh after audit.sh and smoke.sh.
-# CI only: it never runs on a developer's machine.
+# T7: runs a packed PHP archive where only its own and allowed system libraries exist. CI only.
 #
-# - Linux: a root file system holding only the unpacked archive, the
-#   allow-listed system libraries copied from the host at the paths the host
-#   loads them from, the program interpreter, glibc's iconv codecs, an empty /tmp and the smoke
-#   script. It is imported into the local Docker image store (no registry)
-#   and run with no network as an unprivileged user.
-# - macOS: the workflow moves /opt/homebrew and the /usr/local library
-#   folders away first (it has sudo; this script does not). The archive is unpacked into a folder
-#   with a space and run with an empty environment, so no DYLD_* variable is
-#   set.
+# - Linux: a minimal root file system (archive, allowed libraries, iconv codecs), imported into
+#   local Docker and run unprivileged with no network.
+# - macOS: the workflow moves Homebrew and /usr/local away first; this script has no sudo.
 #
-# Both audit the unpacked archive, check `php -v`, and run the smoke script
-# with every shared extension loaded.
-#
-# Call the functions as plain commands, never in an `if`, `&&` or `||`.
+# Both audit, check `php -v` and run the smoke test. Call functions as plain commands.
 
 if [ -n "${CK_BARE_ROOT_SH_LOADED:-}" ]; then
   return 0
@@ -27,11 +16,10 @@ if [ -z "${CK_AUDIT_SH_LOADED:-}" ] || [ -z "${CK_SMOKE_SH_LOADED:-}" ]; then
 fi
 CK_BARE_ROOT_SH_LOADED=1
 
-# The temporary folder and image of the current run, removed on exit.
 CK_BARE_WORK=
 CK_BARE_IMAGE=
 
-# ck_bare_cleanup: removes what the run created. Runs from the EXIT trap.
+# Runs from the EXIT trap.
 ck_bare_cleanup() {
   if [ -n "$CK_BARE_IMAGE" ]; then
     docker image rm -f "$CK_BARE_IMAGE" >/dev/null 2>&1 || true
@@ -41,8 +29,7 @@ ck_bare_cleanup() {
   esac
 }
 
-# ck_bare_unpack <archive> <dest>: unpacks a packed archive into <dest>,
-# which must exist, after checking its listing has no absolute or `..` path.
+# Refuses absolute and `..` paths.
 ck_bare_unpack() {
   local archive=$1 dest=$2 listing member
   listing=$(tar -tzf "$archive") || ck_die "bare root: cannot list $archive"
@@ -58,9 +45,6 @@ ck_bare_unpack() {
   ck_run tar -xzf "$archive" -C "$dest"
 }
 
-# ck_bare_version <archive>: prints the upstream PHP version its file name
-# gives: php-<release version>-<os>-<cpu>.tar.gz, such as
-# php-8.5.13-20261227-01-linux-x86_64.tar.gz.
 ck_bare_version() {
   local base=${1##*/} os cpu rest
   os=$(ck_os)
@@ -75,8 +59,6 @@ ck_bare_version() {
   ck_release_upstream "$rest"
 }
 
-# ck_bare_host_lib <soname>: prints the path the host's loader resolves the
-# soname to, or nothing when the host does not have it.
 ck_bare_host_lib() {
   local cache line name rest
   cache=$(/sbin/ldconfig -p) || ck_die "bare root: ldconfig -p failed"
@@ -94,20 +76,17 @@ ck_bare_host_lib() {
   done <<<"$cache"
 }
 
-# ck_bare_copy_host <rootfs> <path>: copies a host file, following links, to
-# the same path inside the root file system.
 ck_bare_copy_host() {
   local rootfs=$1 path=$2
   ck_run mkdir -p "$rootfs$(dirname "$path")"
   ck_run cp -L "$path" "$rootfs$path"
 }
 
-# ck_bare_root_linux <archive> <version>
 ck_bare_root_linux() {
   local archive=$1 version=$2 rootfs php_dir="/ck dev/php" interp header so path gconv host_glibc status=0
   local -a run sonames
   ck_require_cmd docker tar readelf getconf
-  # The root borrows the runner's libc; a newer host would not prove the floor.
+  # A newer host would not prove the glibc floor.
   host_glibc=$(LC_ALL=C getconf GNU_LIBC_VERSION) || ck_die "bare root: cannot read the host glibc version"
   [ "$host_glibc" = "glibc $CK_AUDIT_GLIBC_MAX" ] ||
     ck_die "bare root: expected host glibc $CK_AUDIT_GLIBC_MAX, got $host_glibc"
@@ -134,8 +113,7 @@ ck_bare_root_linux() {
     fi
     ck_bare_copy_host "$rootfs" "$path"
   done
-  # glibc's iconv codecs and their config ship with glibc on every
-  # distribution; PHP's iconv extension needs them.
+  # Ships with glibc everywhere; PHP's iconv needs it.
   gconv=/usr/lib/x86_64-linux-gnu/gconv
   [ -d "$gconv" ] || ck_die "bare root: the host has no $gconv"
   ck_run mkdir -p "$rootfs${gconv%/*}"
@@ -163,11 +141,9 @@ ck_bare_root_linux() {
   ck_smoke_check "smoke.php in the bare root" "$status"
 }
 
-# ck_bare_root_macos <archive> <version>
 ck_bare_root_macos() {
   local archive=$1 version=$2 root dir
-  # /usr/local itself is on the sealed system volume, so the workflow moves
-  # only Homebrew and the /usr/local folders a link or dyld can search.
+  # /usr/local itself is sealed, so only the searched folders move.
   for dir in /opt/homebrew /usr/local/lib /usr/local/include /usr/local/opt \
     /usr/local/Cellar /usr/local/Frameworks; do
     if [ -e "$dir" ] || [ -L "$dir" ]; then
@@ -181,7 +157,6 @@ ck_bare_root_macos() {
   ck_smoke "$root" "$version"
 }
 
-# ck_bare_root <archive.tar.gz>: T7 for this OS.
 ck_bare_root() {
   local archive=${1:-} version os
   [ -f "$archive" ] || ck_die "bare root: not a file: $archive"

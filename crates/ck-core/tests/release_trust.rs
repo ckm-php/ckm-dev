@@ -1,9 +1,5 @@
-//! A release build trusts only the catalog keys built into it, and never
-//! requests plain HTTP, even when it is handed an isolated profile (D6, D21).
-//!
-//! Release builds only: `cargo test -p ck-core --release --locked --test
-//! release_trust`. Each test asserts a refusal, never an empty key slot, so
-//! it keeps passing once the owner adds the real key.
+//! A release build trusts only its built-in keys and never requests plain HTTP (D6, D21). Release
+//! builds only.
 #![cfg(not(debug_assertions))]
 
 #[path = "support/signing.rs"]
@@ -34,15 +30,13 @@ fn at(unix_seconds: u64) -> SystemTime {
     UNIX_EPOCH + Duration::from_secs(unix_seconds)
 }
 
-/// A new folder under the system's temporary folder, removed on drop.
 struct TempRoot(PathBuf);
 
 impl TempRoot {
     fn create() -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
 
-        // The time keeps a folder left by an earlier run with the same pid
-        // from being reused: creating it fails instead.
+        // The time keeps a leftover folder from being reused.
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |since| since.subsec_nanos());
@@ -57,8 +51,7 @@ impl TempRoot {
         Self(path)
     }
 
-    /// A test profile inside this folder, built by hand: `Paths::current`
-    /// in a release build would resolve to the user's real folders.
+    /// `Paths::current` would resolve to real folders in a release build.
     fn paths(&self) -> Paths {
         Paths {
             home: self.0.clone(),
@@ -88,8 +81,7 @@ fn a_catalog_signed_by_a_key_the_app_does_not_hold_is_refused() {
     );
     let envelope = key.sign(SIGNING_CONTEXT, &payload).to_bytes();
 
-    // Trusting the test key accepts the same bytes, so below only the
-    // app's own keys can refuse them.
+    // Trusting the test key accepts the same bytes, so only the app's keys refuse them.
     let control = TempRoot::create();
     let control_paths = control.paths();
     layout::ensure(&control_paths).expect("create the control's data folder");

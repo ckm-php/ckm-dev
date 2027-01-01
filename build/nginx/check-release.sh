@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
-# Validate exactly one Nginx release holding exactly the active platforms of
-# catalog/platforms.json (D37), as this checkout's switch lists them: the
-# publish workflow runs it at the candidate's own commit.
+# Validates one Nginx release holding exactly the switch's active platforms (D37).
 
 nginx_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 # shellcheck source=../php/lib/common.sh
@@ -19,7 +17,7 @@ platforms=$(bash "$nginx_dir/../platforms.sh" runtime nginx) ||
 files=(SHA256SUMS)
 archives=()
 for platform in $platforms; do
-  # Only the tar.gz platforms this check knows.
+  # Only known tar.gz platforms.
   [[ $platform =~ ^(linux-x86_64|macos-aarch64)$ ]] || ck_die "unsupported Nginx platform: $platform"
   files+=("$tag-$platform.json" "$tag-$platform.tar.gz")
   archives+=("$tag-$platform.tar.gz")
@@ -33,7 +31,7 @@ expected=$(printf '%s\n' "${files[@]}" | LC_ALL=C sort)
 for file in "${files[@]}"; do
   [[ -f "$folder/$file" && ! -L "$folder/$file" ]] || ck_die "not a regular release file: $file"
 done
-# SHA256SUMS lists the archives in the switch's order, as nginx-build.yml writes it.
+# In the switch's order, as nginx-build.yml writes it.
 expected=$(cd "$folder" && sha256sum "${archives[@]}")
 printf '%s\n' "$expected" | cmp -s - "$folder/SHA256SUMS" || ck_die "wrong SHA256SUMS for $tag"
 

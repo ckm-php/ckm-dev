@@ -9,14 +9,13 @@ interface NumberFieldProps {
   value: string;
   onChange: (value: string) => void;
   rule: NumberRule;
-  /** What an empty field means, shown greyed in it. */
+  /** Greyed when empty. */
   placeholder: string;
   problem?: string;
-  /** Shown after the range while there is no problem. */
   note?: string;
 }
 
-/** A whole-number field: text, so a typo is refused rather than read as "not set". */
+/** Text, so a typo is refused, not "unset". */
 export function NumberField({
   label,
   value,
@@ -62,16 +61,16 @@ export function NumberField({
 
 interface ChoiceFieldProps<T extends string> {
   label: string;
-  /** Undefined: not set, so the default shows. */
+  /** Undefined shows the default. */
   value: T | undefined;
   fallback: T | undefined;
   choices: readonly { value: T; label: string }[];
-  /** Picking the default unsets the field. */
+  /** Picking the default unsets. */
   onChange: (value: T | undefined) => void;
   hint?: string;
 }
 
-/** A fixed choice; the default is marked, and choosing it stores nothing. */
+/** Choosing the default stores nothing. */
 export function ChoiceField<T extends string>({
   label,
   value,
@@ -106,7 +105,7 @@ interface SettingSwitchProps {
   label: string;
   value: boolean | undefined;
   fallback: boolean | undefined;
-  /** Switching to the default unsets the field. */
+  /** Switching to the default unsets. */
   onChange: (value: boolean | undefined) => void;
 }
 
@@ -123,10 +122,7 @@ export function SettingSwitch({ label, value, fallback, onChange }: SettingSwitc
   );
 }
 
-/**
- * A settings save through the status poller's `run`, since applying restarts the engine. `run`
- * skips the action while another one runs, so only a reply that arrived counts as saved.
- */
+/** Applying restarts the engine; `run` skips while another action runs. */
 export function useSettingsSave(run: StatusState['run']) {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<MappedError | null>(null);
@@ -154,15 +150,13 @@ export function useSettingsSave(run: StatusState['run']) {
 interface SettingsFormProps {
   label: string;
   children: ReactNode;
-  /** The draft differs from what is stored. */
   changed: boolean;
-  /** Every field is already empty (all defaults), so Reset has nothing to do. */
+  /** So Reset has nothing to do. */
   atDefaults: boolean;
   valid: boolean;
-  /** A save or another runtime action is running. */
   busy: boolean;
   saving: boolean;
-  /** The last save went through; shown until the next edit. */
+  /** Until the next edit. */
   saved: boolean;
   error: MappedError | null;
   onDismissError: () => void;
@@ -196,7 +190,7 @@ export function SettingsForm({
       }}
     >
       {children}
-      {/* Next to Save, where the eye is after pressing it. */}
+      {/* Next to Save. */}
       {error && <ErrorBanner error={error} onDismiss={onDismissError} />}
       {saved && !changed && !error && <Banner title="Saved." />}
       <div className="form-actions">

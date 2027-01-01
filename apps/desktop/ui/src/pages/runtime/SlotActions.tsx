@@ -8,16 +8,13 @@ import { updateLabel } from '../../state/versionText';
 interface SlotActionsProps {
   slot: RuntimeSlot;
   actions: RuntimeActions;
-  /** Something else runs (a catalog refresh, a service action), so the buttons wait. */
+  /** Something else runs. */
   disabled?: boolean;
-  /** Secondary where the view already has its main button (a card header, a second list). */
+  /** Where the view already has a main button. */
   variant?: 'primary' | 'secondary';
 }
 
-/**
- * A slot's Install or Update button, or the running action's progress and elapsed time when it
- * is this slot's; nothing when the slot is current. Every page with runtime rows uses it.
- */
+/** Install or Update, or this slot's running progress; nothing when current. */
 export function SlotActions({
   slot,
   actions,

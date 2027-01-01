@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react';
-import type { AppUpdate, Bridge, SiteInfo } from '../bridge';
+import { useCallback, useEffect, useState } from 'react';
+import type { AppUpdate, Bridge, SiteInfo, TrustInfo } from '../bridge';
 import {
   Button,
   Card,
@@ -23,7 +23,14 @@ import {
 } from '../components/icons';
 import { ADD_SITE_HREF, pageHref, siteHref, slotHref } from '../nav';
 import { mapError, type MappedError } from '../state/errorMap';
-import { integrationState, siteLineText } from '../state/repairText';
+import {
+  integrationLine,
+  integrationState,
+  repairLabel,
+  repairResultText,
+  runRepair,
+  siteLineText,
+} from '../state/repairText';
 import { runtimeServices, runtimeSlots, slotTitle } from '../state/runtimeGroups';
 import { servicePill } from '../state/serviceStatus';
 import { appUpdateView } from '../state/appUpdateView';
@@ -36,33 +43,31 @@ function go(href: string) {
 }
 
 interface DashboardProps extends RuntimePageProps {
-  /** The app's own update; null while there is none. */
   appUpdate: AppUpdate | null;
 }
 
-/** Whether the hosts file or the local CA needs repair; false until both reads answer. */
-function useNeedsRepair(bridge: Bridge): boolean {
-  const [repair, setRepair] = useState(false);
-  // A failed read shows nothing here; Settings has the full card.
+/** Also null until both reads answer. */
+function useNeedsRepair(bridge: Bridge): { trust: TrustInfo | null; reload: () => void } {
+  const [trust, setTrust] = useState<TrustInfo | null>(null);
+  const [reads, setReads] = useState(0);
+  // A failed read shows nothing; Settings has the card.
   useEffect(() => {
     let live = true;
     Promise.all([bridge.hostsStatus(), bridge.trustStatus()]).then(
-      ([hosts, trust]) => {
-        if (live) setRepair(integrationState(hosts.status, trust) === 'needs_repair');
+      ([hosts, found]) => {
+        if (live) setTrust(integrationState(hosts.status, found) === 'needs_repair' ? found : null);
       },
       () => undefined,
     );
     return () => {
       live = false;
     };
-  }, [bridge]);
-  return repair;
+  }, [bridge, reads]);
+  const reload = useCallback(() => setReads((count) => count + 1), []);
+  return { trust, reload };
 }
 
-/**
- * The landing page: what needs attention (the app's update, a repair, runtime updates), the sites
- * with Open, the services by product name, and one-click shortcuts to phpMyAdmin and the inbox.
- */
+/** The landing page: attention items, sites, services and shortcuts. */
 export function DashboardPage({
   bridge,
   catalog,
@@ -74,7 +79,7 @@ export function DashboardPage({
   const { status } = statusState;
   const [sites, setSites] = useState<SiteInfo[] | null>(null);
   const [error, setError] = useState<MappedError | null>(null);
-  const repair = useNeedsRepair(bridge);
+  const { trust: repair, reload: recheck } = useNeedsRepair(bridge);
 
   useEffect(() => {
     let active = true;
@@ -95,7 +100,9 @@ export function DashboardPage({
   const updates = slots.filter((slot) => slot.action?.kind === 'update');
   const installed = (name: string) => slots.some((slot) => slot.slot === name && slot.current);
   const shortcuts = { phpMyAdmin: installed('phpmyadmin'), inbox: installed('mailpit') };
-  const attention = appUpdate !== null || repair || updates.length > 0;
+  // A runtime action pauses the status poll.
+  const busy = statusState.busy || actions.busy;
+  const attention = appUpdate !== null || repair !== null || updates.length > 0;
   const nothingYet =
     sites !== null &&
     sites.length === 0 &&
@@ -111,8 +118,23 @@ export function DashboardPage({
     }
   };
 
+  const repairNow = async () => {
+    setError(null);
+    const words: { done?: string } = {};
+    try {
+      await statusState.run(async () => {
+        words.done = repairResultText(await runRepair(bridge, repair), true);
+      });
+      if (words.done) toast.show({ kind: 'success', text: words.done });
+    } catch (reason: unknown) {
+      setError(mapError(reason));
+    } finally {
+      recheck();
+    }
+  };
+
   const engine = status?.supervisor;
-  // A site's start-up command is shown on its site.
+  // Start-up commands show on their site.
   const services = runtimeServices(status?.services ?? []);
   const header = (
     <PageHeader
@@ -153,8 +175,12 @@ export function DashboardPage({
           <ListRow
             icon={Wrench}
             title="The hosts file or HTTPS needs repair"
-            subtitle="Repair it under System integration in Settings."
-            href={pageHref('settings')}
+            subtitle={integrationLine('needs_repair', repair)}
+            trailing={
+              <Button size="sm" disabled={busy} onClick={() => void repairNow()}>
+                {repairLabel(repair)}
+              </Button>
+            }
           />
         )}
         {updates.map((slot) => (
@@ -167,16 +193,11 @@ export function DashboardPage({
                 ? undefined
                 : // A rebuild keeps the version; only our build changes.
                   slot.action.update.kind === 'rebuild'
-                  ? `${versionText(slot.current.version)}: a new build`
+                  ? `${versionText(slot.current.version)}: a new build is available`
                   : `${versionText(slot.current.version)} → ${versionText(slot.action.update.newest)}`
             }
             trailing={
-              <SlotActions
-                slot={slot}
-                actions={actions}
-                disabled={statusState.busy}
-                variant="secondary"
-              />
+              <SlotActions slot={slot} actions={actions} disabled={busy} variant="secondary" />
             }
           />
         ))}
@@ -188,6 +209,7 @@ export function DashboardPage({
     return (
       <>
         {header}
+        {error && <ErrorBanner error={error} onDismiss={() => setError(null)} />}
         {attentionCard}
         <EmptyState
           icon={Globe}
@@ -273,16 +295,12 @@ export function DashboardPage({
         <Card title="Shortcuts" aria-label="Shortcuts">
           <div className="dashboard-shortcuts">
             {shortcuts.phpMyAdmin && (
-              <Button
-                icon={TableProperties}
-                disabled={statusState.busy}
-                onClick={actions.openPhpMyAdmin}
-              >
+              <Button icon={TableProperties} disabled={busy} onClick={actions.openPhpMyAdmin}>
                 Open phpMyAdmin
               </Button>
             )}
             {shortcuts.inbox && (
-              <Button icon={Inbox} disabled={statusState.busy} onClick={actions.openMailInbox}>
+              <Button icon={Inbox} disabled={busy} onClick={actions.openMailInbox}>
                 Open mail inbox
               </Button>
             )}

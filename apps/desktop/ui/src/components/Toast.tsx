@@ -28,7 +28,6 @@ import {
 } from './toasts';
 
 interface ToastApi {
-  /** Shows a toast and returns its id. */
   show: (input: ToastInput) => number;
   dismiss: (id: number) => void;
 }
@@ -45,7 +44,7 @@ const ICONS: Record<ToastKind, IconType> = {
 export function ToastProvider({ children }: { children: ReactNode }) {
   const [state, setState] = useState<ToastState>(initialToastState);
 
-  // One timer for the next expiry, re-armed on every change.
+  // One timer, re-armed on every change.
   useEffect(
     () => scheduleExpiry(state, Date.now(), () => setState((s) => expireToasts(s, Date.now()))),
     [state],

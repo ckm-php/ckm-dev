@@ -2,10 +2,8 @@ import { mkdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { expect, test, type Page } from '@playwright/test';
 
-// The visual check: one PNG per state, colour scheme and window size, for a person to read.
-// Not a regression test; it only fails on a page error, a console error or a missing control.
-// By default it shoots the main pages in light at 1100 wide, and the Dashboard at 800 too;
-// CK_SCREENS_ALL=1 shoots every state below in light and dark at both sizes.
+// Visual check, not a regression test: PNGs per state, theme and size. It fails only on errors
+// or a missing control. CK_SCREENS_ALL=1 shoots everything.
 const OUT = resolve(process.env.CK_SCREENS_DIR ?? 'test-results/screens');
 mkdirSync(OUT, { recursive: true });
 const ALL = process.env.CK_SCREENS_ALL === '1';
@@ -16,11 +14,10 @@ const SIZES = [
   { name: '800', width: 800, height: 560 },
 ] as const;
 
-// A long site directory, to see how rows wrap or truncate.
+// Long path, to see wrapping.
 const LONG_ROOT = '/home/you/code/clients/acme-corporation/projects/customer-portal-v2';
 const LONG_SITE = 'customer-portal-v2';
 
-/** Every runtime installed, so the Database, Mail and Dashboard shortcuts have content. */
 const ALL_INSTALLED = '?mock-installed=all';
 
 async function dismissToasts(page: Page) {
@@ -30,7 +27,6 @@ async function dismissToasts(page: Page) {
   }
 }
 
-/** Starts every service from the sidebar's engine switch; `query` holds the mock's switches. */
 async function startEngine(page: Page, query = '') {
   await page.goto(`/${query}#/dashboard`);
   const engine = page.getByRole('switch', { name: /CK Dev engine/ });
@@ -38,13 +34,12 @@ async function startEngine(page: Page, query = '') {
   await expect(engine).toBeChecked();
 }
 
-/** A site whose folder leads outside itself through a link, kept on every page load. */
+/** A folder reaching outside through a link. */
 const LINKS_OUTSIDE = `?mock-folder-missing=${LONG_SITE}&mock-folder-reason=links_outside`;
 
 /**
- * Runs the Add site flow on a long folder path and waits for its Open button. `query` holds the
- * mock's switches; every `goto` keeps it, because a new query string reloads the in-memory mock.
- * With no site yet, Sites shows the form without opening the picker, so the typed path stays.
+ * `query` is kept on every `goto`, as a new query reloads the mock. With no site the form opens
+ * without the picker, so the typed path stays.
  */
 async function runAddSite(page: Page, query = '') {
   await page.goto(`/${query}#/sites`);
@@ -66,7 +61,6 @@ async function addSite(page: Page, query = '') {
   await dismissToasts(page);
 }
 
-/** A site's details on one tab, after adding it. */
 function siteTab(tab: string, ready: (page: Page) => Promise<void>, query = '') {
   return async (page: Page) => {
     await addSite(page, query);
@@ -76,7 +70,6 @@ function siteTab(tab: string, ready: (page: Page) => Promise<void>, query = '') 
   };
 }
 
-/** The PHP page on line 8.5 and one of its tabs, with the engine running. */
 function phpTab(tab: string, ready: (page: Page) => Promise<void>) {
   return async (page: Page) => {
     await startEngine(page);
@@ -87,7 +80,6 @@ function phpTab(tab: string, ready: (page: Page) => Promise<void>) {
   };
 }
 
-/** The Runtimes dialog of `slot` on one tab, with the engine running. */
 function runtimeTab(
   slot: string,
   title: string,
@@ -105,16 +97,15 @@ function runtimeTab(
 
 interface State {
   name: string;
-  /** A second shot scrolled to the bottom. */
+  /** A second shot scrolled down. */
   scrolled?: boolean;
-  /** Shot by default (light, 1100 wide); `wide` also at 800. Every state runs with CK_SCREENS_ALL. */
+  /** Shot by default; `wide` also at 800. */
   main?: 'wide' | true;
   setup: (page: Page) => Promise<void>;
 }
 
 const STATES: State[] = [
   {
-    // Attention (two runtime updates), Sites, Services and the shortcuts.
     name: 'dashboard',
     main: 'wide',
     setup: async (page) => {
@@ -137,7 +128,7 @@ const STATES: State[] = [
     setup: async (page) => {
       await startEngine(page);
       await dismissToasts(page);
-      // Keyboard focus on the first Services row, to see the row link's focus ring.
+      // Focus a row link to see its focus ring.
       await page
         .getByRole('region', { name: 'Services', exact: true })
         .getByRole('link')
@@ -156,7 +147,6 @@ const STATES: State[] = [
     },
   },
   {
-    // The picker's folder.
     name: 'add-site-form',
     scrolled: true,
     setup: async (page) => {
@@ -196,7 +186,6 @@ const STATES: State[] = [
     ),
   },
   {
-    // Overview, Directories and SSL on one page.
     name: 'site-overview',
     scrolled: true,
     setup: siteTab('overview', async (page) => {
@@ -241,7 +230,6 @@ const STATES: State[] = [
     },
   },
   {
-    // The majors, one installed row each way, and the note about another manager.
     name: 'node',
     main: true,
     setup: async (page) => {
@@ -257,7 +245,6 @@ const STATES: State[] = [
     }),
   },
   {
-    // Two problems typed in, scrolled down to the directives, Save and its note.
     name: 'php-settings-invalid',
     setup: phpTab('settings', async (page) => {
       const form = page.getByRole('form', { name: 'PHP 8.5 settings' });
@@ -269,7 +256,6 @@ const STATES: State[] = [
     }),
   },
   {
-    // A save against the mock: the form read again with the value kept, and Saved.
     name: 'php-settings-saved',
     setup: phpTab('settings', async (page) => {
       const form = page.getByRole('form', { name: 'PHP 8.5 settings' });
@@ -327,7 +313,6 @@ const STATES: State[] = [
     },
   },
   {
-    // The password form and the .env lines, with the tabs below.
     name: 'database-postgresql',
     main: true,
     scrolled: true,
@@ -411,8 +396,6 @@ const STATES: State[] = [
     }),
   },
   {
-    // A save whose check failed after the restart: the previous settings are back, and Details
-    // holds the service's last log lines.
     name: 'runtime-nginx-settings-rolled-back',
     setup: async (page) => {
       await page.goto('/?mock-settings-rollback=1#/runtimes/nginx?tab=settings');
@@ -442,8 +425,8 @@ const STATES: State[] = [
     name: 'update-no-notes',
     setup: async (page) => {
       await page.goto('/#/runtimes');
-      await page.getByRole('button', { name: 'Update (build 2)' }).click();
-      await expect(page.getByRole('dialog', { name: 'Update (build 2)?' })).toContainText(
+      await page.getByRole('button', { name: 'Update', exact: true }).click();
+      await expect(page.getByRole('dialog', { name: 'Update?' })).toContainText(
         'No change notes for this update.',
       );
     },
@@ -460,7 +443,6 @@ const STATES: State[] = [
     },
   },
   {
-    // The commands on by default, with composer left alone and another php first on PATH.
     name: 'settings-commands',
     setup: async (page) => {
       await page.goto(
@@ -473,7 +455,6 @@ const STATES: State[] = [
     },
   },
   {
-    // The commands' folder is not on PATH yet.
     name: 'settings-commands-off-path',
     setup: async (page) => {
       await page.goto('/?mock-command-off-path=1#/settings');
@@ -482,7 +463,6 @@ const STATES: State[] = [
     },
   },
   {
-    // No site uses HTTPS, so the CA is not needed yet and the card reads Ready.
     name: 'settings-http-only',
     scrolled: true,
     setup: async (page) => {
@@ -494,7 +474,6 @@ const STATES: State[] = [
     },
   },
   {
-    // The update offer with its notes, before Update.
     name: 'about',
     main: true,
     scrolled: true,
@@ -574,7 +553,6 @@ const STATES: State[] = [
   },
 ];
 
-/** The schemes and sizes `state` is shot in. */
 function shotsOf(state: State) {
   if (ALL) return SCHEMES.flatMap((scheme) => SIZES.map((size) => ({ scheme, size })));
   if (!state.main) return [];

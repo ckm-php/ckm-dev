@@ -1,8 +1,5 @@
-//! T9–T12: archives built byte by byte, so names, types and sizes can break
-//! every rule. A refused archive must leave only the empty staging folder:
-//! the destination and the archive are gone, and nothing was written next to
-//! them. Each builder also has a control archive that unpacks. Nothing
-//! unpacked is ever executed.
+//! Hostile archives built byte by byte. A refused archive leaves only the empty staging folder;
+//! each builder has a control that unpacks. Nothing unpacked is executed.
 
 use std::fs;
 use std::io::Write;
@@ -18,9 +15,8 @@ use crate::download::verified::VerifiedFile;
 use crate::error::{Error, Result};
 use crate::test_support::TempDir;
 
-/// A temporary root holding the archive and `staging/`, the destination's
-/// parent, so a name that climbs one or two levels lands where
-/// [`Fixture::assert_clean`] looks.
+/// The archive and its `staging/` parent, so a climbing name lands where [`Fixture::assert_clean`]
+/// looks.
 struct Fixture(TempDir);
 
 impl Fixture {
@@ -34,7 +30,6 @@ impl Fixture {
         self.0.path().join("staging").join("out")
     }
 
-    /// `name` inside the root, as an absolute archive name with `/`.
     fn absolute(&self, name: &str) -> String {
         let root = self.0.path().display().to_string().replace('\\', "/");
         format!("{root}/{name}")
@@ -55,8 +50,6 @@ impl Fixture {
         assert!(entries_of(&self.0.path().join("staging")).is_empty());
     }
 
-    /// Unpacks `bytes` and checks that `entry` refused the archive for a
-    /// reason that contains `reason`.
     fn assert_entry_refused(&self, bytes: &[u8], format: ArchiveFormat, entry: &str, reason: &str) {
         match self.unpack(bytes, format, Limits::DEFAULT) {
             Err(Error::ArchiveEntryRefused {
@@ -87,9 +80,7 @@ fn assert_archive_refused(bytes: &[u8], format: ArchiveFormat, limits: Limits, r
     fixture.assert_clean();
 }
 
-/// A link that breaks a rule. On Linux and macOS it is refused for that
-/// rule; on Windows any link refuses the archive, so only the refusal is
-/// checked there.
+/// On Windows any link refuses the archive, so only the refusal is checked.
 fn assert_link_refused(bytes: &[u8], format: ArchiveFormat, entry: &str, reason: &str) {
     if cfg!(windows) {
         let fixture = Fixture::new();
@@ -104,7 +95,6 @@ fn assert_link_refused(bytes: &[u8], format: ArchiveFormat, entry: &str, reason:
     }
 }
 
-/// Unpacks `bytes`, which must succeed, and leaves only the result.
 fn unpacked(bytes: &[u8], format: ArchiveFormat) -> Fixture {
     let fixture = Fixture::new();
     fixture.unpack(bytes, format, Limits::DEFAULT).unwrap();
@@ -112,8 +102,7 @@ fn unpacked(bytes: &[u8], format: ArchiveFormat) -> Fixture {
     fixture
 }
 
-/// What the name rules say about an absolute name: a Unix one starts with
-/// `/`, and a Windows one has a drive's `:`.
+/// A Unix absolute name starts with `/`; a Windows one has `:`.
 fn absolute_reason(name: &str) -> &'static str {
     if name.starts_with('/') {
         "absolute path"
@@ -131,12 +120,10 @@ fn entries_of(dir: &Path) -> Vec<String> {
     names
 }
 
-/// A tar archive built header by header. The `tar` crate's builder refuses
-/// hostile names, so each header's fields are written directly.
+/// The `tar` crate refuses hostile names, so headers are written directly.
 #[derive(Default)]
 struct Tar(Vec<u8>);
 
-/// A ustar header with `name` in its 100-byte name field.
 fn ustar(kind: u8, name: &[u8], link: &[u8], mode: u32, size: usize) -> Header {
     let mut header = Header::new_ustar();
     header.as_mut_bytes()[..name.len()].copy_from_slice(name);
@@ -166,7 +153,6 @@ impl Tar {
         self.raw(b'0', name.as_bytes(), b"", mode, data)
     }
 
-    /// A folder, mode 0700 in the archive.
     fn dir(self, name: &str) -> Self {
         self.raw(b'5', name.as_bytes(), b"", 0o700, b"")
     }
@@ -175,14 +161,12 @@ impl Tar {
         self.raw(b'2', name.as_bytes(), target.as_bytes(), 0o777, b"")
     }
 
-    /// A file whose name is split between the ustar prefix and name fields.
     fn prefixed_file(self, prefix: &str, name: &str, data: &[u8]) -> Self {
         let mut header = ustar(b'0', name.as_bytes(), b"", 0o644, data.len());
         header.as_mut_bytes()[345..345 + prefix.len()].copy_from_slice(prefix.as_bytes());
         self.push(header, data)
     }
 
-    /// A PAX header for the next entry.
     fn pax(self, records: &[(&str, &[u8])]) -> Self {
         self.raw(b'x', b"PaxHeader", b"", 0o644, &pax_records(records))
     }
@@ -191,7 +175,6 @@ impl Tar {
         self.raw(b'g', b"GlobalHead", b"", 0o644, &pax_records(records))
     }
 
-    /// A GNU long name (`b'L'`) or long link (`b'K'`) for the next entry.
     fn gnu(self, kind: u8, value: &[u8]) -> Self {
         let mut data = value.to_vec();
         data.push(0);
@@ -206,8 +189,6 @@ impl Tar {
     }
 }
 
-/// `<length> <key>=<value>\n` records, where the length counts the whole
-/// record, its own digits included.
 fn pax_records(records: &[(&str, &[u8])]) -> Vec<u8> {
     let mut data = Vec::new();
     for (key, value) in records {
@@ -223,18 +204,14 @@ fn pax_records(records: &[(&str, &[u8])]) -> Vec<u8> {
     data
 }
 
-/// 1980-01-01, the earliest date a zip can hold.
 const DOS_DATE: u16 = 0x21;
 
-/// One zip entry. Its local and central headers carry the same fields.
 struct ZipEntry {
     name: Vec<u8>,
     flags: u16,
     method: u16,
-    /// The Unix mode; 0 writes a DOS entry with no attributes.
     mode: u32,
     crc: u32,
-    /// The declared uncompressed size.
     size: u32,
     data: Vec<u8>,
 }
@@ -272,8 +249,6 @@ impl ZipEntry {
         Self::stored(name, 0o120777, target.as_bytes())
     }
 
-    /// The fields both headers share, from the flags to the extra field's
-    /// length.
     fn common(&self, out: &mut Vec<u8>) {
         for field in [self.flags, self.method, 0, DOS_DATE] {
             out.extend_from_slice(&field.to_le_bytes());
@@ -287,7 +262,6 @@ impl ZipEntry {
         }
     }
 
-    /// The local header, then the data.
     fn local(&self) -> Vec<u8> {
         let mut out = 0x0403_4b50_u32.to_le_bytes().to_vec();
         out.extend_from_slice(&20_u16.to_le_bytes());
@@ -297,16 +271,14 @@ impl ZipEntry {
         out
     }
 
-    /// The central directory header for a local header at `offset`.
     fn central(&self, offset: u32) -> Vec<u8> {
-        // Made by Unix (3) or DOS (0), spec version 2.0.
+        // Made by Unix (3) or DOS (0), version 2.0.
         let made_by: u16 = if self.mode == 0 { 20 } else { 0x0314 };
         let mut out = 0x0201_4b50_u32.to_le_bytes().to_vec();
         for field in [made_by, 20] {
             out.extend_from_slice(&field.to_le_bytes());
         }
         self.common(&mut out);
-        // Comment length, disk, internal attributes.
         for field in [0_u16, 0, 0] {
             out.extend_from_slice(&field.to_le_bytes());
         }
@@ -328,13 +300,11 @@ fn zip(entries: &[ZipEntry]) -> Vec<u8> {
     end(out, &central, entries.len())
 }
 
-/// Appends the central directory and its end record to the local headers.
 fn end(mut out: Vec<u8>, central: &[u8], count: usize) -> Vec<u8> {
     let offset = len32(&out);
     out.extend_from_slice(central);
     out.extend_from_slice(&0x0605_4b50_u32.to_le_bytes());
     let count = u16::try_from(count).unwrap();
-    // Disk, disk with the directory, entries on this disk, entries.
     for field in [0, 0, count, count] {
         out.extend_from_slice(&field.to_le_bytes());
     }
@@ -348,8 +318,6 @@ fn end(mut out: Vec<u8>, central: &[u8], count: usize) -> Vec<u8> {
 fn len32(bytes: &[u8]) -> u32 {
     u32::try_from(bytes.len()).unwrap()
 }
-
-// T9: tar.gz
 
 #[test]
 fn tar_dot_slash_prefixes_are_dropped_and_long_names_are_honoured() {
@@ -521,7 +489,7 @@ fn tar_names_that_clash_refuse_the_archive() {
 #[test]
 fn tar_links_that_break_a_rule_refuse_the_archive() {
     let cases = [
-        // Rule 1: relative, `..` only as a leading run, then the name rules.
+        // Rule 1.
         (
             Tar::default().symlink("l", "/etc/passwd"),
             "l",
@@ -537,7 +505,7 @@ fn tar_links_that_break_a_rule_refuse_the_archive() {
             "l",
             "has the character",
         ),
-        // Rule 2: resolved from the link's folder, the target stays inside.
+        // Rule 2.
         (
             Tar::default().symlink("l", "../evil"),
             "l",
@@ -548,8 +516,7 @@ fn tar_links_that_break_a_rule_refuse_the_archive() {
             "a/l",
             "leads out of the archive",
         ),
-        // The chain: l2 comes first and is refused for its inner `..`; l1
-        // alone is refused for landing on the top of the archive.
+        // l2 is refused for its inner `..`; l1 alone for landing on the top.
         (
             Tar::default()
                 .dir("a/b/")
@@ -563,7 +530,7 @@ fn tar_links_that_break_a_rule_refuse_the_archive() {
             "a/b/l1",
             "top of the archive",
         ),
-        // Rule 3: no link on the way to the target, or to the link.
+        // Rule 3.
         (
             Tar::default()
                 .dir("d/sub/")
@@ -593,7 +560,6 @@ fn tar_links_that_break_a_rule_refuse_the_archive() {
             "d",
             "is both a folder and a link",
         ),
-        // Extension headers carry targets too.
         (
             Tar::default()
                 .pax(&[("linkpath", b"../evil")])
@@ -631,8 +597,6 @@ fn an_existing_destination_is_refused_and_left_alone() {
     assert_eq!(fs::read(fixture.dest().join("keep")).unwrap(), b"mine");
 }
 
-// T10: zip
-
 #[test]
 fn zip_folders_and_stored_and_deflated_files_unpack() {
     let bytes = zip(&[
@@ -666,7 +630,7 @@ fn zip_names_that_break_a_rule_refuse_the_archive() {
         assert_entry_refused(&bytes, Zip, name, reason);
     }
 
-    // A name in a legacy code page, not UTF-8.
+    // A legacy code page name, not UTF-8.
     let mut legacy = ZipEntry::stored("x", 0o100644, b"evil");
     legacy.name = b"\x81evil".to_vec();
     assert_entry_refused(&zip(&[legacy]), Zip, "\u{FFFD}evil", "not valid UTF-8");
@@ -720,8 +684,7 @@ fn zip_entries_that_break_a_rule_refuse_the_archive() {
     ]);
     assert_archive_refused(&twice, Zip, Limits::DEFAULT, "duplicate file names");
 
-    // b's local header and data sit inside a's data, after a's 30-byte local
-    // header and 1-byte name.
+    // b's header and data sit inside a's data.
     let b = ZipEntry::stored("b", 0o100644, b"bee");
     let a = ZipEntry::stored("a", 0o100644, &b.local());
     let mut central = a.central(0);
@@ -732,8 +695,6 @@ fn zip_entries_that_break_a_rule_refuse_the_archive() {
     let escape = zip(&[ZipEntry::link("l", "../evil")]);
     assert_link_refused(&escape, Zip, "l", "leads out of the archive");
 }
-
-// T11: caps
 
 #[test]
 fn the_entry_cap_counts_entries_and_the_folders_they_imply() {
@@ -779,7 +740,6 @@ fn the_size_cap_counts_the_bytes_produced() {
         .gz();
     assert_archive_refused(&over, TarGz, hundred, "more than 100 bytes");
 
-    // A tar extension header's data counts too.
     let pax = Tar::default()
         .pax(&[("comment", &[b'x'; 100][..])])
         .file("a", 0o644, b"x")
@@ -789,7 +749,6 @@ fn the_size_cap_counts_the_bytes_produced() {
     let zipped = zip(&[ZipEntry::deflated("a", 0o100644, &[b'x'; 101])]);
     assert_archive_refused(&zipped, Zip, hundred, "more than 100 bytes");
 
-    // An extension header over 64 KiB is refused whatever the size cap.
     let huge = Tar::default()
         .pax(&[("comment", &[b'x'; 70_000][..])])
         .file("a", 0o644, b"x")
@@ -799,12 +758,11 @@ fn the_size_cap_counts_the_bytes_produced() {
 
 #[test]
 fn a_zip_entry_must_inflate_to_the_size_it_declares() {
-    // The zip crate fails the read once the data passes the declared size.
     let mut big = ZipEntry::deflated("big", 0o100644, &[b'a'; 1000]);
     big.size = 10;
     assert_entry_refused(&zip(&[big]), Zip, "big", "cannot be read");
 
-    // A stored entry with fewer bytes than it declares, and a matching CRC.
+    // Fewer bytes than declared, with a matching CRC.
     let mut short = ZipEntry::stored("short", 0o100644, b"12345");
     short.size = 10;
     assert_entry_refused(
@@ -814,8 +772,6 @@ fn a_zip_entry_must_inflate_to_the_size_it_declares() {
         "holds 5 bytes, but its header lists 10",
     );
 }
-
-// T12: modes and links
 
 #[cfg(unix)]
 #[test]
@@ -882,13 +838,10 @@ fn windows_refuses_an_archive_with_a_link() {
     assert_entry_refused(&zipped, Zip, "alias", "refused on Windows");
 }
 
-// The shared link rules, used by `ck-release pack` and the unpack alike.
-
 #[test]
 fn the_shared_link_rules_agree_with_the_unpack() {
     use super::link_target;
 
-    // A target the unpack accepts.
     assert_eq!(
         link_target(b"lib/private/libaio.so.1", b"libaio.so.1.0.2").unwrap(),
         (
@@ -896,8 +849,7 @@ fn the_shared_link_rules_agree_with_the_unpack() {
             "lib/private/libaio.so.1.0.2".to_owned()
         )
     );
-    // A target that climbs above the archive root, refused with the
-    // link's own name in the error, exactly as the unpack would.
+    // Refused with the link's own name, as the unpack would.
     let error = link_target(b"lib/up", b"../../evil").unwrap_err();
     assert!(
         matches!(error, Error::ArchiveEntryRefused { ref entry, .. } if entry == "lib/up"),

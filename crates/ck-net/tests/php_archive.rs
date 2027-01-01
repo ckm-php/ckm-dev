@@ -1,22 +1,5 @@
-//! T3 and T4: an archive packed by ck-release, listed in a payload built by
-//! ck-release and signed with a throwaway key, is refreshed and installed
-//! through ck-core over loopback, in an isolated profile.
-//!
-//! - T3 packs a small fixture tree. Nothing installed is run.
-//! - T4 (`#[ignore]`, CI only) installs a real PHP build, named by
-//!   `CK_PHP_ARCHIVE` and `CK_PHP_DESCRIPTOR`, into a path with a space, then
-//!   runs it from there with a cleared environment (`support/php.rs`). Then
-//!   it generates the profile's configs through ck-core and checks that
-//!   `php -c <the generated ini> -m` lists the build's default extensions.
-//!   Then the runtime settings on the real build: the defaults the window
-//!   shows are PHP's own, an extension switched in the PHP settings store
-//!   changes `php -m`, the contract keys win over a directive, and the
-//!   apply check (`php_settings::php_check`) passes a clean ini and fails a
-//!   directive PHP warns about. It refuses to run unless `CI` or
-//!   `GITHUB_ACTIONS` is set.
-//!
-//! Debug builds on Linux and macOS only: the policy of a release build
-//! refuses plain HTTP to loopback, and `pack` runs on Unix only.
+//! Archives packed and signed by ck-release, installed through ck-core over loopback. The
+//! `#[ignore]` test runs a real PHP build, in CI only. Debug Linux and macOS only.
 #![cfg(all(debug_assertions, unix))]
 
 #[path = "support/php.rs"]
@@ -52,11 +35,9 @@ use ck_release::{Descriptor, asset_file_name};
 use server::{Reply, TestServer};
 use signing::TestKey;
 
-/// How long the signed catalog stays valid.
 const VALID_FOR: Duration = Duration::from_secs(90 * 24 * 60 * 60);
 
-/// The fixture tree: path, bytes, the mode it is created with, and the mode
-/// it must land with. The "programs" are inert bytes, never run.
+/// The programs are inert, never run.
 const FILES: [(&str, &[u8], u32, u32); 5] = [
     ("bin/php", b"#!/bin/sh\nexit 1\n", 0o700, 0o755),
     (
@@ -70,10 +51,8 @@ const FILES: [(&str, &[u8], u32, u32); 5] = [
     ("lib/libz.so.1", b"inert bytes\n", 0o644, 0o644),
 ];
 
-/// Every folder the fixture has; `licenses` is empty.
 const FOLDERS: [&str; 6] = ["bin", "etc", "etc/ssl", "ext", "lib", "licenses"];
 
-// T3
 #[test]
 fn a_packed_tree_installs_through_a_signed_catalog_with_normal_modes() {
     let root = TempRoot::create("ck-net-php");
@@ -112,12 +91,10 @@ fn a_packed_tree_installs_through_a_signed_catalog_with_normal_modes() {
     }
 }
 
-// T4
 #[test]
 #[ignore = "CI only: needs a real PHP archive in CK_PHP_ARCHIVE and CK_PHP_DESCRIPTOR"]
 fn a_real_php_archive_installs_into_a_path_with_a_space_and_runs_there() {
-    // First of all, so `--ignored` never runs a downloaded PHP on a
-    // developer machine.
+    // First, so `--ignored` never runs a downloaded PHP on a developer machine.
     php::require_ci();
     let archive = required_path("CK_PHP_ARCHIVE");
     let descriptor = Descriptor::read(&required_path("CK_PHP_DESCRIPTOR")).unwrap();
@@ -138,7 +115,6 @@ fn a_real_php_archive_installs_into_a_path_with_a_space_and_runs_there() {
     let patch = descriptor.version.as_str().split('-').next().unwrap();
     php::check_installed(&dir, patch, env::var_os("CK_PHP_SMOKE").as_deref());
 
-    // The ini the app's PHP-FPM starts with loads the default set alone.
     let paths = profile(root.path());
     let installed = install::installed(&paths).unwrap();
     config::generate(&paths, &installed, &[]).unwrap();
@@ -149,17 +125,12 @@ fn a_real_php_archive_installs_into_a_path_with_a_space_and_runs_there() {
     check_runtime_settings(&paths, &dir, &line);
 }
 
-/// The runtime settings against the real build, in one profile: each case
-/// saves through the PHP settings store, renders through `config::generate`
-/// and runs the line's own binaries.
+/// Each case saves, renders and runs the line's binaries.
 fn check_runtime_settings(paths: &Paths, root: &Path, line: &str) {
-    // (d) Nothing set: the window's defaults are what PHP runs with.
     save_and_render(paths, line, &PhpSettings::default());
     let target = check_target(paths, line);
     check_defaults(root, &target.ini, line);
 
-    // (a) An optional extension on and a default one off show in `php -m`,
-    // and the apply check passes the rendered ini.
     let info = php_settings::info(paths, line).unwrap();
     let pick = |class: ExtensionClass, preferred: &[&str]| -> String {
         let names: Vec<&str> = info
@@ -168,7 +139,7 @@ fn check_runtime_settings(paths: &Paths, root: &Path, line: &str) {
             .filter(|ext| ext.class == class)
             .map(|ext| ext.name.as_str())
             .collect();
-        // A leaf, so no other extension warns that it is missing.
+        // A leaf, so nothing warns it is missing.
         preferred
             .iter()
             .find(|name| names.contains(name))
@@ -199,9 +170,8 @@ fn check_runtime_settings(paths: &Paths, root: &Path, line: &str) {
         "{default} is still loaded: {modules:?}"
     );
 
-    // (c) The contract keys come after the directives, so ours win, also
-    // after the accepted forms of `$` and a trailing comment. The refused
-    // forms would leave a quote open in PHP's scanner and swallow them.
+    // Our contract keys come after the directives; refused forms would leave a quote open and
+    // swallow them.
     for refused in [
         "x = $' '",
         "x = $\" \"",
@@ -243,13 +213,8 @@ fn check_runtime_settings(paths: &Paths, root: &Path, line: &str) {
         panic!("the apply check refused {}: {error}", target.ini.display())
     });
 
-    // (b) PHP exits 0 on a bad value and only warns, so the check must fail
-    // whenever PHP says anything. The CLI prints startup warnings on stdout
-    // (display_errors goes to STDOUT there), so a complaint is either any
-    // stderr or a non-module line on stdout. PHP 8.2 and later warn on an
-    // invalid quantity (`zend_ini_parse_uquantity_warn`); older lines read it
-    // as 0 through `zend_atol`, so there only the check's agreement with
-    // PHP's own output is required.
+    // PHP exits 0 on bad values and only warns (CLI on stdout). PHP 8.2+ warn on an invalid
+    // quantity; older lines read it as 0.
     let warned = PhpSettings {
         directives: "memory_limit = abc".to_owned(),
         ..PhpSettings::default()
@@ -281,13 +246,11 @@ fn check_runtime_settings(paths: &Paths, root: &Path, line: &str) {
     save_and_render(paths, line, &PhpSettings::default());
 }
 
-/// Whether `line` (`major.minor`) is 8.2 or later.
 fn warns_on_bad_quantity(line: &str) -> bool {
     let mut parts = line.split('.').map(|part| part.parse::<u32>().unwrap());
     (parts.next().unwrap(), parts.next().unwrap()) >= (8, 2)
 }
 
-/// Stores `settings` for `line` and renders the profile's configs again.
 fn save_and_render(paths: &Paths, line: &str, settings: &PhpSettings) {
     php_settings::save(paths, line, settings).unwrap();
     let installed = install::installed(paths).unwrap();
@@ -300,12 +263,8 @@ fn check_target(paths: &Paths, line: &str) -> php_settings::PhpCheckTarget {
         .unwrap_or_else(|| panic!("PHP {line} is not installed"))
 }
 
-/// Checks `PhpIni::defaults()`, what the window shows for an unset field,
-/// against the build run on the generated ini with nothing set. FPM is
-/// asked, because the CLI forces `max_execution_time=0` and
-/// `display_errors=1`: `php-fpm -c <ini> -i` prints its settings as text
-/// and exits before it reads a pool. `error_reporting` has no ini value
-/// (`no value`), so the level is read with `error_reporting()`.
+/// Checks the window's defaults against the build. FPM is asked because the CLI forces some values;
+/// `error_reporting()` gives its level.
 fn check_defaults(root: &Path, ini: &Path, line: &str) {
     let output = Command::new(root.join("bin").join("php-fpm"))
         .env_clear()
@@ -318,7 +277,6 @@ fn check_defaults(root: &Path, ini: &Path, line: &str) {
         .unwrap();
     assert_clean(&output, "php-fpm -i");
     let info = String::from_utf8_lossy(&output.stdout);
-    // `key => local value => master value`
     let value = |key: &str| -> String {
         info.lines()
             .find_map(|row| {
@@ -373,15 +331,13 @@ fn check_defaults(root: &Path, ini: &Path, line: &str) {
     let level = String::from_utf8_lossy(&output.stdout);
     assert_eq!(defaults.error_reporting, Some(ErrorReporting::All));
     if line.starts_with("7.") {
-        // PHP 7's built-in level leaves out notices, strict and deprecated
-        // (E_ALL since PHP 8), which the window's one default cannot say.
+        // PHP 7 omits notices from its default level, which the one default cannot say.
         eprintln!("PHP {line}'s built-in error_reporting is {level}, not E_ALL");
     } else {
         assert_eq!(level, "E_ALL", "PHP {line}'s built-in error_reporting");
     }
 }
 
-/// The modules `php -n -c <ini> -m` lists, as the manifest names them.
 fn php_modules(root: &Path, ini: &Path) -> Vec<String> {
     let output = run_php(
         root,
@@ -391,7 +347,6 @@ fn php_modules(root: &Path, ini: &Path) -> Vec<String> {
     module_names(&String::from_utf8_lossy(&output.stdout))
 }
 
-/// `bin/php` from `root`, with an empty environment except `PATH`.
 fn run_php(root: &Path, args: &[&OsStr]) -> Output {
     Command::new(root.join("bin").join("php"))
         .env_clear()
@@ -402,7 +357,6 @@ fn run_php(root: &Path, args: &[&OsStr]) -> Output {
         .unwrap()
 }
 
-/// Exit 0 and nothing on stderr.
 fn assert_clean(output: &Output, what: &str) {
     assert!(
         output.status.success() && output.stderr.is_empty(),
@@ -413,8 +367,6 @@ fn assert_clean(output: &Output, what: &str) {
     );
 }
 
-/// `php -m`'s lines as the smoke test reads them: lower case, opcache by
-/// its module name.
 fn module_names(stdout: &str) -> Vec<String> {
     stdout
         .lines()
@@ -425,9 +377,6 @@ fn module_names(stdout: &str) -> Vec<String> {
         .collect()
 }
 
-/// Runs `bin/php -c <ini> -m` from `root` with an empty environment except
-/// `PATH`, and checks that it starts cleanly and lists every default
-/// extension the build's `ck-runtime.json` names.
 fn check_default_extensions(root: &Path, ini: &Path) {
     let manifest: serde_json::Value =
         serde_json::from_slice(&fs::read(root.join("ck-runtime.json")).unwrap()).unwrap();
@@ -469,14 +418,9 @@ fn check_default_extensions(root: &Path, ini: &Path) {
     }
 }
 
-/// Builds a payload from `descriptor` under a loopback release prefix, signs
-/// the bytes `payload::write` wrote, serves the catalog and `archive`, then
-/// refreshes and installs in an isolated profile under `root`. Returns the
-/// version's folder and how long the install took.
 fn install_packed(root: &Path, archive: &Path, descriptor: &Descriptor) -> (PathBuf, Duration) {
     let paths = profile(root);
     layout::ensure(&paths).unwrap();
-    // `refresh`, `install` and the payload's URL check share this policy.
     let policy = TransportPolicy::current(paths.profile);
 
     let server = TestServer::start();
@@ -535,7 +479,6 @@ fn install_packed(root: &Path, archive: &Path, descriptor: &Descriptor) -> (Path
     (dir, took)
 }
 
-/// The isolated profile under `root` that [`install_packed`] installs into.
 fn profile(root: &Path) -> Paths {
     Paths {
         home: root.to_path_buf(),
@@ -554,16 +497,12 @@ fn mode_of(path: &Path) -> u32 {
     fs::metadata(path).unwrap().permissions().mode() & 0o7777
 }
 
-/// A new private folder under the system temp folder, removed on drop. A
-/// copy of the one in `catalog_install.rs`, with a label so T4 can put a
-/// space in the path.
+/// A copy of `catalog_install.rs`'s, with a label for a space in the path.
 struct TempRoot(PathBuf);
 
 impl TempRoot {
     fn create(label: &str) -> Self {
-        // The time and an in-process counter keep a folder left by an
-        // earlier run of the same pid from being reused, and two tests
-        // starting at once from sharing a name: creating it fails instead.
+        // Keeps folders unique across runs and parallel tests.
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)

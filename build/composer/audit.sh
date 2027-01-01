@@ -1,8 +1,5 @@
 #!/usr/bin/env bash
-# Audits composer.phar statically (nothing is run): a regular file whose
-# first line is the `#!/usr/bin/env php` shebang and that holds the phar
-# stub's `__HALT_COMPILER();`, so it is a PHP archive and not a native
-# binary.
+# Static audit: composer.phar is a PHP archive (shebang and `__HALT_COMPILER();`).
 set -euo pipefail
 
 [[ $# == 1 ]] || { echo 'usage: audit.sh <composer.phar>' >&2; exit 2; }

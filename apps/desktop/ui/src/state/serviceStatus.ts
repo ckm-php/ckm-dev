@@ -1,7 +1,7 @@
 import type { ServiceInfo } from '../bridge';
 import type { Status } from '../components';
 
-/** A core service state as the pill's status. `stopping` shows as in-between, like `starting`. */
+/** `stopping` shows like `starting`. */
 function toStatus(state: string): Status {
   switch (state) {
     case 'running':
@@ -16,12 +16,7 @@ function toStatus(state: string): Status {
   }
 }
 
-/**
- * A service's pill, with what restart on crash makes of its state: a `failed` service whose
- * restart waits is Restarting, one that was restarted and failed again with none waiting is
- * Crashed, and one restarted since the user last started it says how often. No service at all
- * reads as stopped.
- */
+/** Restarting, Crashed or a restart count from restart on crash; none reads as stopped. */
 export function servicePill(
   service: Pick<ServiceInfo, 'state' | 'restarts' | 'restart_at'> | null | undefined,
 ): { status: Status; label?: string } {

@@ -1,14 +1,6 @@
-//! The one elevated call that writes the hosts block and installs the CA
-//! together, so a first site costs the user a single prompt.
-//!
-//! The rule of the two helpers it joins holds unchanged: root reads each
-//! input once, validates the hosts plan and the CA bytes in memory, and only
-//! then writes those exact bytes. When either input is refused, nothing at
-//! all is written.
-//!
-//! The CA is part of the setup only while a site serves HTTPS ([`plan`]):
-//! with every site on HTTP, the window's setup is the hosts block alone,
-//! through the hosts helper, and no trust store is touched.
+//! The one elevated call that writes the hosts block and installs the CA, so a first site costs one
+//! prompt. Both inputs are validated in memory first; a refusal writes nothing. The CA is included
+//! only while a site serves HTTPS.
 
 use std::ffi::OsString;
 use std::fs;
@@ -19,8 +11,7 @@ use crate::hosts::{self, ApplySummary, HostsPlan};
 use crate::site::Site;
 use crate::trust::{self, StoreStatus};
 
-/// Whether the local CA has to be trusted: only while some site serves
-/// HTTPS. It is still generated either way; only its install waits.
+/// The CA is still generated; only its install waits.
 pub fn trust_needed(sites: &[Site]) -> bool {
     sites.iter().any(|site| site.https)
 }
@@ -28,29 +19,21 @@ pub fn trust_needed(sites: &[Site]) -> bool {
 /// The one elevated call the window's setup makes, if any.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Elevate {
-    /// Everything the sites need is in place: no prompt.
     Nothing,
-    /// `hosts-apply`: the hosts block only; the CA is not needed.
     Hosts,
-    /// `setup-apply`: the hosts block and the CA together.
     HostsAndCa,
 }
 
 /// What the window's setup does, decided before anything changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SetupPlan {
-    /// Whether the CA is part of it: imported into the user's browser
-    /// stores and checked in the system store.
+    /// Imported into browser stores and checked in the system store.
     pub trust: bool,
-    /// The one elevated call, if any.
     pub elevate: Elevate,
 }
 
-/// Plans the setup from the saved sites and the two reads it makes without
-/// elevation. With HTTPS on anywhere, the CA joins the hosts block, and only
-/// the system store decides the prompt (an unreadable browser store must
-/// not force one). With every site on HTTP, the system store is not asked:
-/// only a hosts file that would change elevates.
+/// With HTTPS anywhere only the system store decides the prompt (an unreadable browser store must
+/// not force one); with none, only a changed hosts file elevates.
 pub fn plan(sites: &[Site], hosts_current: bool, system_trust_current: bool) -> SetupPlan {
     let trust = trust_needed(sites);
     let elevate = match (trust, hosts_current, system_trust_current) {
@@ -61,8 +44,7 @@ pub fn plan(sites: &[Site], hosts_current: bool, system_trust_current: bool) -> 
     SetupPlan { trust, elevate }
 }
 
-/// The window's one trust word: the stores' own verdict, except that a CA
-/// no site needs yet reads `not_needed` instead of asking for a repair.
+/// An unneeded CA reads `not_needed`.
 pub fn trust_word(overall: StoreStatus, needed: bool) -> &'static str {
     if needed || overall == StoreStatus::Current {
         overall.as_str()
@@ -74,22 +56,16 @@ pub fn trust_word(overall: StoreStatus, needed: bool) -> &'static str {
 /// The three files the helper reads, named on its command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SetupArgs {
-    /// The rendered hosts block the unprivileged side wrote.
     pub rendered: PathBuf,
-    /// The user's site store, which the block must match.
     pub sites: PathBuf,
-    /// The profile's CA certificate.
     pub ca: PathBuf,
 }
 
 /// The one accepted argument form, for the usage message.
 pub const USAGE: &str = "the arguments must be --rendered <path> --sites <path> --ca <path>";
 
-/// Parses the arguments after the `setup-apply` word: each of the three
-/// flags exactly once, in any order, each followed by its path. These name
-/// the files root will read, so anything else — a duplicate, an unknown or
-/// trailing argument, a missing flag or value, a non-Unicode or relative
-/// path — is refused rather than guessed at. The caller exits 2 on any error here.
+/// Each flag exactly once with an absolute path. These name files root reads, so anything else is
+/// refused, never guessed.
 pub fn parse_args(args: &[OsString]) -> Result<SetupArgs> {
     let mut rendered = None;
     let mut sites = None;
@@ -131,8 +107,7 @@ fn usage(reason: String) -> Error {
     Error::Internal(format!("{reason}; {USAGE}"))
 }
 
-/// Everything [`commit`] writes, already validated. Only [`prepare`] makes
-/// one, so validated bytes are the only way into a write.
+/// Only [`prepare`] makes one, so only validated bytes are written.
 #[derive(Debug)]
 pub struct Prepared {
     hosts: HostsPlan,
@@ -146,12 +121,8 @@ impl Prepared {
     }
 }
 
-/// Reads the rendered block, the site store, the CA and the hosts file
-/// once each (the three named files through [`hosts::read_helper_input`]), and
-/// validates all of them before anything is written: the
-/// hosts plan through [`hosts::plan`], the CA through `validate_ca`. The
-/// validator is passed in because the CA profile check lives in `ck-certs`,
-/// which depends on this crate.
+/// Reads and validates all inputs before writing anything. `validate_ca` is passed in because the
+/// profile check lives in `ck-certs`, which depends on this crate.
 pub fn prepare(
     args: &SetupArgs,
     hosts_path: &Path,
@@ -173,14 +144,12 @@ pub fn prepare(
     Ok(Prepared { hosts, ca })
 }
 
-/// Writes the hosts file (only when it changes), then installs the same
-/// CA bytes [`prepare`] validated into the system store.
+/// Writes the hosts file if it changes, then installs the validated CA bytes.
 pub fn commit(prepared: Prepared, hosts_path: &Path) -> Result<ApplySummary> {
     commit_with(prepared, hosts_path, &trust::install)
 }
 
-/// [`commit`] with the system-store install passed in, so tests never
-/// write to the real store.
+/// The store install injected, so tests never touch the real one.
 fn commit_with(
     prepared: Prepared,
     hosts_path: &Path,
@@ -213,8 +182,6 @@ mod tests {
     const FOREIGN: &str = "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost\n";
     const CA: &[u8] = b"-----BEGIN CERTIFICATE-----\nnot parsed here\n-----END CERTIFICATE-----\n";
 
-    /// A profile with one saved site, its rendered block, a CA file and a
-    /// world-readable hosts file holding `hosts`, all in one temp folder.
     struct Fixture {
         dir: TempDir,
         args: SetupArgs,
@@ -267,13 +234,11 @@ mod tests {
         Ok(())
     }
 
-    /// The hosts file is exactly `before`, and no temporary was left.
     fn untouched(fixture: &Fixture, before: &str) {
         assert_eq!(fs::read(&fixture.hosts).unwrap(), before.as_bytes());
         no_temporary(fixture);
     }
 
-    /// No hosts temporary is left in the fixture's folder.
     fn no_temporary(fixture: &Fixture) {
         let prefix = format!(".hosts{}", hosts::TEMP_INFIX);
         for entry in fs::read_dir(fixture.dir.path()).unwrap() {
@@ -301,8 +266,7 @@ mod tests {
         untouched(&fixture, FOREIGN);
     }
 
-    /// The hosts file would change, so an unchanged file proves the CA
-    /// refusal stopped the whole call, not just the trust half.
+    /// An unchanged hosts file proves the CA refusal stopped the whole call.
     #[test]
     fn a_refused_ca_leaves_the_hosts_file_byte_identical() {
         let fixture = fixture(FOREIGN);
@@ -331,7 +295,6 @@ mod tests {
 
     #[test]
     fn an_already_current_hosts_file_is_a_no_op_plan() {
-        // The block depends on the domains alone, so any root spells it.
         let block = render_block(&[Site {
             slug: "myapp".to_owned(),
             root: PathBuf::from("/unused"),
@@ -360,8 +323,6 @@ mod tests {
         assert_eq!(installed.borrow().as_deref(), Some(CA));
     }
 
-    /// Root reads once: the validator sees the file's bytes, and the store
-    /// install receives exactly those bytes, after the hosts write.
     #[test]
     fn commit_writes_the_hosts_file_then_installs_the_validated_bytes() {
         let fixture = fixture(FOREIGN);
@@ -425,8 +386,6 @@ mod tests {
         assert!(trust_needed(&[site_with("a", false), site_with("b", true)]));
     }
 
-    /// Every site on HTTP: the hosts block alone, and the system store's
-    /// verdict never causes a prompt or a CA step.
     #[test]
     fn with_every_site_on_http_the_setup_is_the_hosts_block_alone() {
         let http = [site_with("a", false), site_with("b", false)];
@@ -449,8 +408,6 @@ mod tests {
         assert_eq!(plan(&[], true, false).elevate, Elevate::Nothing);
     }
 
-    /// One HTTPS site brings the CA back in: one `setup-apply` unless both
-    /// halves are already current, as before.
     #[test]
     fn one_https_site_puts_the_ca_in_the_one_prompt() {
         let mixed = [site_with("a", false), site_with("b", true)];
@@ -506,7 +463,6 @@ mod tests {
         );
 
         for refused in [
-            // Duplicate.
             os(&[
                 "--rendered",
                 "/r",
@@ -527,7 +483,6 @@ mod tests {
                 "--ca",
                 "/c",
             ]),
-            // Unknown.
             os(&[
                 "--rendered",
                 "/r",
@@ -539,10 +494,8 @@ mod tests {
                 "/c",
             ]),
             os(&["--rendered", "/r", "--sites", "/s", "--ca=/c"]),
-            // Trailing.
             os(&["--rendered", "/r", "--sites", "/s", "--ca", "/c", "extra"]),
             os(&["--rendered", "/r", "--sites", "/s", "--ca"]),
-            // Missing.
             os(&[]),
             os(&["--rendered", "/r", "--sites", "/s"]),
             os(&["--sites", "/s", "--ca", "/c"]),
@@ -557,7 +510,7 @@ mod tests {
         not_unicode.push(OsString::from_vec(b"/c\xff".to_vec()));
         assert!(parse_args(&not_unicode).is_err());
 
-        // Root resolves nothing against its own working folder.
+        // Root resolves nothing against its working folder.
         for relative in [
             os(&["--rendered", "r", "--sites", "/s", "--ca", "/c"]),
             os(&["--rendered", "/r", "--sites", "./s", "--ca", "/c"]),

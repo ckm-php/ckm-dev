@@ -4,17 +4,10 @@ import { Banner, Button, Card, ErrorBanner, useConfirm } from '../../components'
 import { Power, Trash } from '../../components/icons';
 import { mapError, type MappedError } from '../../state/errorMap';
 
-/**
- * The package removal that finishes the job (`ck_core::uninstall::REMOVE_PACKAGE_COMMAND`); it
- * needs the system password.
- */
+/** Needs the system password. */
 const REMOVE_PACKAGE_COMMAND = 'sudo apt remove ck-dev';
 
-/**
- * "Remove CK Dev from this computer": the user-level half of the uninstall (no system prompt).
- * It stops the engine, takes the local CA out of the browser stores, removes start at login and
- * the terminal commands, and with the box ticked deletes the data folder. Then it shows the package command and quits.
- */
+/** The user half of removal: engine, browser CA, autostart, commands and optionally data. */
 export function RemoveFromComputer({ bridge }: { bridge: Bridge }) {
   const confirm = useConfirm();
   const purge = useRef(false);
@@ -115,10 +108,7 @@ export function RemoveFromComputer({ bridge }: { bridge: Bridge }) {
   );
 }
 
-/**
- * The confirmation's body: what goes, and the choice to delete the data folder too (off at first).
- * The caller keeps the choice and reads it after the dialog closes.
- */
+/** The caller reads the choice after the dialog closes. */
 function RemoveChoice({ onChange }: { onChange: (purge: boolean) => void }) {
   const [checked, setChecked] = useState(false);
   return (

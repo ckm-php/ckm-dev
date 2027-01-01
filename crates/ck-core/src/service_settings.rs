@@ -1,24 +1,6 @@
-//! The Nginx and MySQL basics the runtime dialog edits:
-//! `<data>/state/nginx-settings.json` and `<data>/state/mysql-settings.json`,
-//! and PostgreSQL's login choice, `<data>/state/postgresql-settings.json`
-//! ([`PostgresqlSettings`], set only through `postgresql_auth`).
-//!
-//! ```json
-//! {"client_max_body_size_mb":256,"keepalive_timeout":30}
-//! ```
-//!
-//! - **Only what the user set is stored.** Every field is optional; a field
-//!   left out keeps the generated config's value ([`NginxSettings::defaults`],
-//!   [`MysqlSettings::defaults`]), so a missing file is no change at all.
-//! - **Unknown fields are refused,** and every value is checked on save and
-//!   again on load: a store that does not parse, or whose values break a
-//!   rule, is an error naming the file, never a silent default.
-//! - **Never fields:** the bind address, the ports and the paths. They stay
-//!   fixed by the generated configs (D15, D20).
-//!
-//! The store rules here (bounded no-follow read, atomic private write, the
-//! `<field>: <reason>` error) are shared with the PHP store
-//! (`php_settings`).
+//! The Nginx, MySQL and PostgreSQL settings stores. Only what the user set is stored; unknown
+//! fields and bad values are errors. Bind addresses, ports and paths are never fields (D15, D20).
+//! The store helpers are shared with `php_settings`.
 
 use std::fmt;
 use std::io::Read as _;
@@ -35,22 +17,18 @@ use crate::paths::Paths;
 /// The largest settings store read. A real one is well under 16 KiB.
 const MAX_STORE_BYTES: u64 = 256 * 1024;
 
-/// Nginx's `http` basics. Units are in the field names.
+/// Nginx's `http` basics.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct NginxSettings {
-    /// The largest request body, 1–65536 MB.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_max_body_size_mb: Option<u32>,
-    /// Seconds an idle keep-alive connection stays open, 0–3600 (0 turns
-    /// keep-alive off).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub keepalive_timeout: Option<u32>,
 }
 
 impl NginxSettings {
-    /// What each field is when it is not set: the generated config's
-    /// `client_max_body_size 64m`, and Nginx's own keep-alive (75 s).
+    /// The generated config's `client_max_body_size 64m` and Nginx's 75 s keep-alive.
     pub fn defaults() -> Self {
         Self {
             client_max_body_size_mb: Some(64),
@@ -70,23 +48,20 @@ impl NginxSettings {
     }
 }
 
-/// MySQL's `[mysqld]` basics. Units are in the field names.
+/// MySQL's `[mysqld]` basics.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MysqlSettings {
-    /// 1–100000, MySQL's own range.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_connections: Option<u32>,
-    /// 16–65536 MB.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub innodb_buffer_pool_size_mb: Option<u32>,
-    /// 1–1024 MB, MySQL's own upper limit (1 GB).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_allowed_packet_mb: Option<u32>,
 }
 
 impl MysqlSettings {
-    /// What each field is when it is not set: MySQL 8.4's own defaults.
+    /// MySQL 8.4's defaults.
     pub fn defaults() -> Self {
         Self {
             max_connections: Some(151),
@@ -120,19 +95,13 @@ impl MysqlSettings {
     }
 }
 
-/// Whether PostgreSQL asks for the `postgres` password on 127.0.0.1; the
-/// private socket never does. Only this flag and the major whose cluster
-/// holds the verifier are stored: the password itself never is, and
-/// PostgreSQL keeps only its verifier. `{}` (or no file) is no password.
+/// Whether PostgreSQL asks for the password on 127.0.0.1; it is never stored.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PostgresqlSettings {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub password: bool,
-    /// The PostgreSQL major ("18") the password was set on. Each major has
-    /// its own cluster, so another one's flag does not count. A store
-    /// without it was written before the field existed and counts for
-    /// whichever cluster runs, as it did then.
+    /// A store without it counts for whichever cluster runs.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub major: Option<String>,
 }
@@ -149,15 +118,12 @@ pub fn postgresql_store_path(paths: &Paths) -> PathBuf {
     paths.state_dir().join("postgresql-settings.json")
 }
 
-/// The stored PostgreSQL login choice; no password when the file does not
-/// exist.
+/// The stored PostgreSQL login choice; no password when the file does not exist.
 pub fn load_postgresql(paths: &Paths) -> Result<PostgresqlSettings> {
     read_store(&postgresql_store_path(paths))
 }
 
-/// Stores the PostgreSQL login choice atomically. Only `postgresql_auth`
-/// calls it, after the server took the matching verifier, and a fresh
-/// cluster, which has none.
+/// Only `postgresql_auth` and a fresh cluster call it.
 pub(crate) fn save_postgresql(paths: &Paths, settings: PostgresqlSettings) -> Result<()> {
     write_store(paths, &postgresql_store_path(paths), &settings)
 }
@@ -214,8 +180,7 @@ pub enum ServiceSettingsInfo {
     },
 }
 
-/// One service's settings, as the window sends them:
-/// `{"name":"nginx","settings":{...}}`.
+/// As the window sends them: `{"name":"nginx","settings":{...}}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
     tag = "name",
@@ -266,8 +231,7 @@ pub fn load(paths: &Paths, service: Service) -> Result<ServiceSettings> {
     })
 }
 
-/// The stored Nginx settings, checked; nothing set when the file does not
-/// exist.
+/// The stored Nginx settings, checked; nothing set when the file does not exist.
 pub fn load_nginx(paths: &Paths) -> Result<NginxSettings> {
     let path = Service::Nginx.store_path(paths);
     let settings: NginxSettings = read_store(&path)?;
@@ -277,8 +241,7 @@ pub fn load_nginx(paths: &Paths) -> Result<NginxSettings> {
     Ok(settings)
 }
 
-/// The stored MySQL settings, checked; nothing set when the file does not
-/// exist.
+/// The stored MySQL settings, checked; nothing set when the file does not exist.
 pub fn load_mysql(paths: &Paths) -> Result<MysqlSettings> {
     let path = Service::Mysql.store_path(paths);
     let settings: MysqlSettings = read_store(&path)?;
@@ -288,8 +251,7 @@ pub fn load_mysql(paths: &Paths) -> Result<MysqlSettings> {
     Ok(settings)
 }
 
-/// Checks and stores `settings` atomically; only the fields set are
-/// written.
+/// Only set fields are written.
 pub fn save(paths: &Paths, settings: &ServiceSettings) -> Result<()> {
     settings.validate()?;
     let path = settings.service().store_path(paths);
@@ -299,8 +261,7 @@ pub fn save(paths: &Paths, settings: &ServiceSettings) -> Result<()> {
     }
 }
 
-/// A setting that breaks its rule. It shows as `<field>: <reason>`, the
-/// field being the store's own name for it, so a form can point at it.
+/// Shows as `<field>: <reason>` so a form can point at it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Invalid {
     pub field: String,
@@ -328,8 +289,6 @@ impl From<Invalid> for Error {
     }
 }
 
-/// `value`, when set, within `min..=max` (`unit` names the unit in the
-/// message).
 pub(crate) fn check_range<T>(
     field: &str,
     value: Option<T>,
@@ -349,9 +308,7 @@ where
     }
 }
 
-/// A settings store: `T`'s default when the file does not exist. The file
-/// is opened without following a link and read up to [`MAX_STORE_BYTES`];
-/// anything else, or JSON that is not `T`, is an error naming the file.
+/// The default when missing; read without following links and capped.
 pub(crate) fn read_store<T: DeserializeOwned + Default>(path: &Path) -> Result<T> {
     let Some((file, _)) = layout::open_regular_no_follow(path)? else {
         return Ok(T::default());
@@ -372,8 +329,7 @@ pub(crate) fn read_store<T: DeserializeOwned + Default>(path: &Path) -> Result<T
     })
 }
 
-/// The store's exact bytes, `None` when it does not exist, for
-/// [`restore_store`]: opened and bounded like [`read_store`].
+/// Bytes for [`restore_store`].
 pub(crate) fn snapshot_store(path: &Path) -> Result<Option<Vec<u8>>> {
     let Some((file, _)) = layout::open_regular_no_follow(path)? else {
         return Ok(None);
@@ -391,7 +347,6 @@ pub(crate) fn snapshot_store(path: &Path) -> Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
-/// Puts back a [`snapshot_store`] exactly: its bytes, or no file at all.
 pub(crate) fn restore_store(path: &Path, snapshot: Option<Vec<u8>>) -> Result<()> {
     match snapshot {
         Some(bytes) => layout::write_atomic(path, &bytes),
@@ -403,10 +358,8 @@ pub(crate) fn restore_store(path: &Path, snapshot: Option<Vec<u8>>) -> Result<()
     }
 }
 
-/// A failed change's store rollback: puts `before` back only while the
-/// store still holds what the change wrote (`written`; `Some(None)` when
-/// the write may have stopped halfway, `None` when it never started), so
-/// another change's store is left alone. Returns what went wrong.
+/// Restores `before` only while the store still holds what this change wrote, so another's is left
+/// alone.
 pub(crate) fn restore_own_store(
     path: &Path,
     before: Option<Vec<u8>>,
@@ -422,8 +375,7 @@ pub(crate) fn restore_own_store(
     }
 }
 
-/// Writes `value` to the store at `path` atomically, creating the data
-/// and state folders privately first.
+/// Creates private folders first.
 pub(crate) fn write_store<T: Serialize>(paths: &Paths, path: &Path, value: &T) -> Result<()> {
     layout::ensure_private_dir(&paths.data)?;
     layout::ensure_private_dir(&paths.state_dir())?;
@@ -433,7 +385,6 @@ pub(crate) fn write_store<T: Serialize>(paths: &Paths, path: &Path, value: &T) -
     layout::write_atomic(path, &bytes)
 }
 
-/// A store whose contents break a rule, naming the file to fix or delete.
 pub(crate) fn invalid_store(path: &Path, reason: impl fmt::Display) -> Error {
     Error::Internal(format!("{} is not valid: {reason}", path.display()))
 }
@@ -468,7 +419,7 @@ mod tests {
             f(&mut settings);
             ServiceSettings::Mysql(settings)
         };
-        // (settings, the field refused; None when accepted)
+        // (settings, refused field)
         let cases = [
             (nginx(|_| {}), None),
             (ServiceSettings::Nginx(NginxSettings::defaults()), None),
@@ -515,7 +466,7 @@ mod tests {
             );
         }
 
-        // The window's JSON: unknown fields, such as a port, are refused.
+        // Unknown fields, such as a port, are refused.
         let accepted: ServiceSettings = serde_json::from_value(serde_json::json!(
             {"name": "mysql", "settings": {"max_connections": 300}}
         ))
@@ -541,7 +492,6 @@ mod tests {
     fn only_the_fields_set_are_stored_and_a_bad_store_names_its_file() {
         let (_root, paths) = profile("service-settings");
 
-        // No file: nothing set, and nothing created.
         assert_eq!(
             load(&paths, Service::Mysql).unwrap(),
             ServiceSettings::Mysql(MysqlSettings::default())
@@ -560,7 +510,6 @@ mod tests {
         );
         assert_eq!(load(&paths, Service::Nginx).unwrap(), chosen);
 
-        // A value outside its range is not saved.
         let too_big = ServiceSettings::Nginx(NginxSettings {
             keepalive_timeout: Some(99_999),
             ..NginxSettings::default()
@@ -568,8 +517,7 @@ mod tests {
         assert!(save(&paths, &too_big).is_err());
         assert_eq!(load(&paths, Service::Nginx).unwrap(), chosen);
 
-        // A hand-edited store: an unknown field, a bad value or bad JSON is
-        // an error that names the file.
+        // A bad store is an error naming the file.
         for text in [
             r#"{"keepalive_timeout":30,"listen":"0.0.0.0:80"}"#,
             r#"{"keepalive_timeout":99999}"#,

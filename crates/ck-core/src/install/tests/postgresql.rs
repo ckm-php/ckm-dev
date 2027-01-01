@@ -12,20 +12,9 @@ use crate::service::adapters;
 use crate::service::{Manager, ServiceId, ServiceState, StopMethod, StopSignal};
 use crate::supervisor::registry;
 
-/// Runs the real PostgreSQL candidate end to end in an isolated profile
-/// whose data folder has a space in it, on a free loopback port: the
-/// registry's one-time `initdb` builds `db/postgresql/18` (UTF-8, the
-/// built-in `C.UTF-8` locale), the manager starts the server with the
-/// generated configs, `SELECT 1` answers through the `psql` launcher (our
-/// private socket, port and user, nothing typed), loopback TCP answers too, a
-/// row survives the SIGINT stop and a restart, `ALTER SYSTEM` cannot move
-/// the server off loopback, a password set through `postgresql_auth` is
-/// asked for on 127.0.0.1 only (also after a restart) and a clear takes it
-/// away, the service log holds neither the password nor its statement, a
-/// second start runs no `initdb`, and an uninstall keeps the data.
-///
-/// `#[ignore]` unless `CK_POSTGRESQL_ARCHIVE` names the candidate the build
-/// packed (its descriptor beside it, or `CK_POSTGRESQL_DESCRIPTOR`).
+/// The real PostgreSQL candidate: one-time `initdb`, launcher through the private socket, loopback
+/// TCP, persistence, password set and clear, uninstall keeps data. `#[ignore]` unless
+/// `CK_POSTGRESQL_ARCHIVE` is set.
 #[test]
 #[ignore = "requires a locally built or CI-built PostgreSQL candidate"]
 fn postgresql_candidate_runs_through_the_service_manager() {
@@ -42,8 +31,6 @@ fn postgresql_candidate_runs_through_the_service_manager() {
         .install("postgresql", &version, || at(NOW));
     assert_eq!(outcome.unwrap(), InstallOutcome::Installed(dir.clone()));
 
-    // The registry initializes the data folder once and registers the
-    // protected service; the launchers it writes name the fixed port.
     let specs = registry::load(&standard).unwrap();
     let spec = specs
         .into_iter()
@@ -62,8 +49,7 @@ fn postgresql_candidate_runs_through_the_service_manager() {
             .unwrap()
             .contains(&format!("\n_l_port={}\n", crate::ports::POSTGRESQL))
     );
-    // createdb reads --version only as its first argument, so the launcher
-    // adds nothing before it.
+    // `createdb` reads `--version` only as its first argument.
     let version_out = Command::new(standard.launchers_dir().join("bin").join("createdb"))
         .arg("--version")
         .env_clear()
@@ -76,7 +62,6 @@ fn postgresql_candidate_runs_through_the_service_manager() {
         "{version_out:?}"
     );
 
-    // The same configs and launcher, on a free port.
     let port = free_port();
     layout::write_atomic(
         &config::postgresql_conf_path(&standard),
@@ -110,8 +95,7 @@ fn postgresql_candidate_runs_through_the_service_manager() {
         assert!(output.status.success(), "{text}: {output:?}");
         String::from_utf8(output.stdout).unwrap().trim().to_owned()
     };
-    // Ready means the port accepts; the server may still be finishing its
-    // start, so the first query is retried.
+    // The port accepts before the server has finished starting.
     let first = |text: &str| {
         for _ in 0..50 {
             let output = query(&psql, &[], text);
@@ -143,8 +127,7 @@ fn postgresql_candidate_runs_through_the_service_manager() {
     run(&|| {
         assert_eq!(first("SELECT 1"), "1");
         assert_eq!(sql("SELECT current_user"), "postgres");
-        // The launcher goes through the private socket, which has no
-        // server address.
+        // The private socket has no server address.
         assert_eq!(sql("SELECT inet_server_addr() IS NULL"), "t");
         assert_eq!(sql("SHOW server_encoding"), "UTF8");
         assert_eq!(
@@ -156,7 +139,6 @@ fn postgresql_candidate_runs_through_the_service_manager() {
         );
         assert_eq!(sql("SHOW data_directory"), data.display().to_string());
         assert_eq!(sql("SHOW listen_addresses"), "127.0.0.1");
-        // The generated files are the ones in force, not initdb's.
         assert_eq!(
             sql("SHOW config_file"),
             config::postgresql_conf_path(&standard)
@@ -182,12 +164,10 @@ fn postgresql_candidate_runs_through_the_service_manager() {
         sql("CREATE TABLE kept (v text)");
         sql("INSERT INTO kept VALUES ('survives')");
         sql("ALTER SYSTEM SET listen_addresses = '*'");
-        // Every statement is logged from the next start, so the password
-        // check below proves its own session keeps out of the log.
+        // So the password session proves it is not logged.
         sql("ALTER SYSTEM SET log_statement = 'all'");
     });
-    // The stop was SIGINT, PostgreSQL's fast shutdown, and clean: no pid
-    // file is left.
+    // SIGINT is PostgreSQL's fast shutdown; no pid file is left.
     assert!(
         fs::read_to_string(standard.service_log(&ServiceId::new("postgresql").unwrap()))
             .unwrap()
@@ -201,7 +181,6 @@ fn postgresql_candidate_runs_through_the_service_manager() {
         assert_eq!(first("SELECT v FROM kept"), "survives");
         // The command line outranks ALTER SYSTEM.
         assert_eq!(sql("SHOW listen_addresses"), "127.0.0.1");
-        // Loopback TCP answers too, with no password.
         let output = query(
             &client,
             &["-h", "127.0.0.1", "-p", &port.to_string(), "-U", "postgres"],
@@ -214,8 +193,6 @@ fn postgresql_candidate_runs_through_the_service_manager() {
         );
     });
 
-    // A password: 127.0.0.1 asks for it after a reload, the socket still
-    // needs none, a restart keeps it, and a clear takes it away.
     let server = Psql::on(&standard, &dir, port).unwrap();
     let password = "pencil-Pencil-42";
     let set = || Change::Set(Password::new(password.to_owned()).unwrap());
@@ -268,7 +245,6 @@ fn postgresql_candidate_runs_through_the_service_manager() {
             "the socket asks nothing"
         );
     });
-    // The next start renders the same logins from the stored flag.
     registry::load(&standard).unwrap();
     assert_eq!(
         fs::read_to_string(config::postgresql_hba_path(&standard)).unwrap(),
@@ -296,7 +272,7 @@ fn postgresql_candidate_runs_through_the_service_manager() {
         assert!(!log.contains(secret), "the log holds {secret}:\n{log}");
     }
 
-    // A second start runs no initdb: one that cannot run changes nothing.
+    // A second start runs no `initdb`.
     let initdb = dir.join("bin").join("initdb");
     fs::set_permissions(&initdb, fs::Permissions::from_mode(0o644)).unwrap();
     assert!(
@@ -306,7 +282,6 @@ fn postgresql_candidate_runs_through_the_service_manager() {
             .any(|spec| spec.id.as_str() == "postgresql")
     );
 
-    // The data lives outside runtimes/, so an uninstall keeps it.
     runtime::uninstall(&standard, "postgresql", &version).unwrap();
     assert!(!dir.exists());
     assert!(data.join("PG_VERSION").is_file(), "the data survives");
@@ -314,7 +289,6 @@ fn postgresql_candidate_runs_through_the_service_manager() {
     assert!(registry::load(&standard).unwrap().is_empty());
 }
 
-/// The tail of the postgresql service log, for failure messages.
 fn log_tail(standard: &Paths) -> String {
     let path = standard.service_log(&ServiceId::new("postgresql").unwrap());
     match fs::read_to_string(&path) {

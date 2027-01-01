@@ -1,31 +1,20 @@
-//! Restart on crash (D39): whether a crashed service is started again, and
-//! after how long.
-//!
-//! This module is the pure policy. The manager decides what counts as a
-//! crash (an owned child that ran at least [`RestartPolicy::min_uptime`],
-//! exited non-zero or by a signal, with no stop in progress, while the user
-//! wants it running) and asks [`RestartPolicy::decide`] what to do.
+//! Restart on crash (D39): the pure policy. The manager decides what counts as a crash.
 
 use std::time::{Duration, Instant};
 
-/// How a service is restarted after a crash. Carried by each
-/// [`ServiceSpec`](super::spec::ServiceSpec).
+/// How a service is restarted after a crash.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RestartPolicy {
-    /// A service must have been `running` this long for its exit to count
-    /// as a crash; an earlier exit is a broken service, not a crash.
+    /// A shorter run is a broken service, not a crash.
     pub min_uptime: Duration,
-    /// The delay before the first restart in the window; each further one
-    /// doubles it.
+    /// Doubles each restart.
     pub first_delay: Duration,
-    /// The most restarts in any `window`; the next crash gives up.
     pub max_in_window: u32,
     pub window: Duration,
 }
 
 impl RestartPolicy {
-    /// 10 s of uptime; restarts after 1, 2, 4, 8 and 16 s; at most 5 in any
-    /// 10 minutes.
+    /// Delays 1 to 16 s; at most 5 per 10 minutes.
     pub const PRODUCTION: Self = Self {
         min_uptime: Duration::from_secs(10),
         first_delay: Duration::from_secs(1),
@@ -33,9 +22,8 @@ impl RestartPolicy {
         window: Duration::from_secs(10 * 60),
     };
 
-    /// What to do after a crash at `now`. `history` holds when each earlier
-    /// restart since the user last started or stopped the service was
-    /// scheduled; only those inside the window count.
+    /// `history` is the earlier restarts since the last user action; only those in the window
+    /// count.
     pub fn decide(&self, history: &[Instant], now: Instant) -> Decision {
         let recent = self.recent(history, now);
         if recent >= self.max_in_window {
@@ -54,8 +42,7 @@ impl RestartPolicy {
         u32::try_from(count).unwrap_or(u32::MAX)
     }
 
-    /// Why the policy cannot be used, if it cannot: a zero delay or window
-    /// would restart without pause.
+    /// A zero delay or window would restart without pause.
     pub fn problem(&self) -> Option<&'static str> {
         if self.first_delay.is_zero() {
             Some("the first restart delay is 0")
@@ -76,14 +63,11 @@ impl Default for RestartPolicy {
 /// What [`RestartPolicy::decide`] says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decision {
-    /// Start it again after this delay.
     Wait(Duration),
-    /// Too many crashes in the window: leave it `failed`.
     GiveUp,
 }
 
-/// A duration as the log and the give-up reason show it: whole minutes as
-/// `10 minutes`, anything else in seconds (`16 s`, `0.2 s`).
+/// Whole minutes, else seconds.
 pub fn describe(duration: Duration) -> String {
     let seconds = duration.as_secs();
     if seconds >= 60 && seconds.is_multiple_of(60) && duration.subsec_nanos() == 0 {
@@ -128,12 +112,10 @@ mod tests {
         let policy = RestartPolicy::PRODUCTION;
         let start = Instant::now();
         let history: Vec<_> = (0..5).map(|n| start + SECOND * n).collect();
-        // The first restart leaves the window: one slot is free again, at
-        // the delay of the fifth.
+        // The first restart left the window: one slot free.
         let later = start + policy.window;
         assert_eq!(policy.recent(&history, later), 4);
         assert_eq!(policy.decide(&history, later), Decision::Wait(SECOND * 16));
-        // All of them left it: the backoff starts again at 1 s.
         let much_later = start + policy.window + SECOND * 5;
         assert_eq!(policy.decide(&history, much_later), Decision::Wait(SECOND));
     }

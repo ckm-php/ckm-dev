@@ -1,7 +1,4 @@
-//! The optional database password's shared rules: what a password may be,
-//! the generated one, and the change and status the window and the CLI
-//! use for PostgreSQL ([`crate::postgresql_auth`]) and MySQL
-//! ([`crate::mysql_auth`]).
+//! Shared rules for the optional database password (PostgreSQL and MySQL).
 
 use std::fmt;
 
@@ -14,13 +11,11 @@ use crate::service_settings::Invalid;
 pub const MIN_LEN: usize = 8;
 /// The longest password taken.
 pub const MAX_LEN: usize = 128;
-/// The length of a generated password: about 143 bits.
+/// About 143 bits.
 const GENERATED_LEN: usize = 24;
 
-/// A password that follows the rule: 8 to 128 printable ASCII characters,
-/// no space. Printable ASCII is what SCRAM's SASLprep leaves unchanged, and
-/// it holds no control character a client or option file could misread.
-/// It never prints itself.
+/// 8 to 128 printable ASCII, no space: SASLprep leaves it unchanged and no option file misreads it.
+/// Never printed.
 pub struct Password(String);
 
 impl Password {
@@ -41,12 +36,10 @@ impl Password {
         Ok(Self(text))
     }
 
-    /// A new random password of letters and digits, which every `.env`
-    /// file and connection URL takes as it is.
+    /// Letters and digits, safe in `.env` files and URLs.
     pub fn generate() -> Result<Self> {
         const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-        // The largest multiple of the alphabet's size below 256: a byte at
-        // or above it is skipped, so every character is equally likely.
+        // Rejection sampling keeps characters equally likely.
         const LIMIT: u8 = (256 / ALPHABET.len() * ALPHABET.len()) as u8;
         let mut text = String::with_capacity(GENERATED_LEN);
         while text.len() < GENERATED_LEN {
@@ -77,19 +70,15 @@ impl fmt::Debug for Password {
 /// What a change asks for.
 #[derive(Debug)]
 pub enum Change {
-    /// 127.0.0.1 asks for this password.
     Set(Password),
-    /// 127.0.0.1 asks for none, and the account has none.
     Clear,
 }
 
 /// The password choice, as the window shows it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PasswordStatus {
-    /// Whether 127.0.0.1 asks for a password.
     pub password: bool,
-    /// Why a password cannot be set or removed on this computer; `None`
-    /// when it can.
+    /// Why a password cannot be set here, if so.
     pub unavailable: Option<String>,
 }
 
@@ -97,7 +86,6 @@ pub struct PasswordStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Login {
     Accepted,
-    /// Refused for its password: none given, or a wrong one.
     Refused,
 }
 

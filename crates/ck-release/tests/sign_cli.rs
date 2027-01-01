@@ -1,10 +1,9 @@
-//! The built `ck-release` binary: `sign` and `key check` refuse to run in CI
-//! before they read a key (T2), and `key check` reads a key from stdin.
+//! The built `ck-release`: `sign` and `key check` refuse in CI before reading a key (T2), and
+//! `key check` reads stdin.
 
 use std::env;
 use std::process::{Command, Stdio};
 
-/// The binary with neither CI variable set, run in the temp folder.
 fn ck_release() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_ck-release"));
     command
@@ -14,7 +13,6 @@ fn ck_release() -> Command {
     command
 }
 
-// T2
 #[test]
 fn sign_and_key_check_refuse_in_ci_before_reading_the_key() {
     let sign: &[&str] = &[
@@ -37,7 +35,7 @@ fn sign_and_key_check_refuse_in_ci_before_reading_the_key() {
             .unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(1), "{variable}: {stderr}");
-        // Missing files fail with exit code 1 too, so the message is checked.
+        // A missing file also exits 1, so check the message.
         assert!(
             stderr.contains(&format!("{variable} is set")) && stderr.contains("offline only"),
             "{variable}: {stderr}"
@@ -50,7 +48,7 @@ fn sign_and_key_check_refuse_in_ci_before_reading_the_key() {
 fn key_check_reads_the_key_from_stdin() {
     use std::io::Write as _;
 
-    // RFC 8032, section 7.1, test 1, as `openssl pkey` prints it.
+    // RFC 8032 7.1 test 1.
     const PEM: &str = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIJ1hsZ3v/VpguoRK9JLsLMREScVpezJpGXA7rAMcrn9g\n-----END PRIVATE KEY-----\n";
 
     let mut child = ck_release()

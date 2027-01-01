@@ -1,8 +1,5 @@
-//! A site's URL rewrite (D51): a preset, or the user's own Nginx rules. The
-//! rules go inside the site's own server block, after the rules CK Dev keeps.
-//!
-//! [`check`] catches mistakes and keeps custom text inside that block. It is
-//! not a sandbox: the rules are the user's own Nginx config.
+//! A site's URL rewrite (D51): a preset or custom Nginx rules inside its server block. [`check`]
+//! keeps them inside that block; it is not a sandbox.
 
 use std::str::Chars;
 
@@ -10,10 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result, escape_untrusted};
 
-/// Extensionless URLs (Apache MultiViews or an .htaccess rewrite): a path
-/// that would answer 404 is the same path plus `.php`, which the PHP
-/// location runs only when that file exists. Files, folder indexes and the
-/// redirect of a folder without its slash stay as Nginx serves them.
+/// Extensionless URLs: a would-be 404 is retried with `.php`.
 const CLEAN_URLS: &str = "\
 location / {
     error_page 404 = @php_extensionless;
@@ -24,15 +18,13 @@ location @php_extensionless {
 }
 ";
 
-/// The front-controller convention (Laravel, Symfony, WordPress): unknown
-/// paths are the app's `index.php` with the query string.
+/// The front-controller convention: unknown paths go to `index.php`.
 const FRONT_CONTROLLER: &str = "\
 location / {
     try_files $uri $uri/ /index.php?$query_string;
 }
 ";
 
-/// The most custom rules a site may hold, in bytes.
 const MAX_BYTES: usize = 16 * 1024;
 
 /// What a site does with a request's URL.
@@ -45,9 +37,7 @@ pub enum Rewrite {
     Custom { rules: String },
 }
 
-/// [`Rewrite`] as it is read. serde skips unknown keys in a tagged enum's
-/// unit variant even with `deny_unknown_fields`, so here each preset is a
-/// variant with no fields.
+/// serde accepts unknown keys in a unit variant, so each preset is a field-less struct variant.
 #[derive(Deserialize)]
 #[serde(tag = "preset", rename_all = "snake_case", deny_unknown_fields)]
 enum Stored {
@@ -89,8 +79,7 @@ impl Rewrite {
         }
     }
 
-    /// The rewrite `id` names. `custom` needs `rules`, which pass [`check`];
-    /// a preset takes none.
+    /// `custom` needs `rules` that pass [`check`]; presets take none.
     pub fn from_preset(id: &str, rules: Option<String>) -> Result<Self> {
         let preset = match id {
             "clean_urls" => Self::CleanUrls,
@@ -146,9 +135,7 @@ pub const PRESETS: [Preset; 3] = [
     },
 ];
 
-/// Refuses custom rules that are too long, hold a control character, leave
-/// a quote, a brace or the last statement open, close the site's block, or
-/// use a directive that is CK Dev's to set.
+/// Refuses rules that are too long, unbalanced, close the site block or use CK Dev's directives.
 pub fn check(rules: &str) -> Result<()> {
     if rules.len() > MAX_BYTES {
         return Err(Error::Internal(format!(
@@ -169,30 +156,20 @@ pub fn check(rules: &str) -> Result<()> {
     Lexer::new(rules).run().map_err(Error::Internal)
 }
 
-/// The lines of checked `rules` (1-based, ascending) that start inside a
-/// quoted string or right after an escaped line break, so an indent put in
-/// front of one would change the word it continues.
+/// Lines of checked `rules` that start inside a quoted word, where indenting would change it.
 pub(crate) fn continued_lines(rules: &str) -> Vec<usize> {
     let mut lexer = Lexer::new(rules);
-    // Rules that passed `check` always read to the end.
+    // Checked rules always lex to the end.
     let _ = lexer.run();
     lexer.continued
 }
 
-/// Splits the rules into words and punctuation the way Nginx's
-/// `ngx_conf_read_token` does: a quote, `#` or `}` means something only
-/// where a word can start, `\` takes the next character literally, and a
-/// `{` straight after `$` belongs to the word (`${name}`). Reading it any
-/// other way would let a brace count differently here and in Nginx.
+/// Splits words the way `ngx_conf_read_token` does, so braces count the same here and in Nginx.
 struct Lexer<'a> {
     chars: Chars<'a>,
     line: usize,
-    /// Open `{` blocks inside the rules.
     depth: usize,
-    /// The line that named the current statement's directive, while one is
-    /// open.
     statement: Option<usize>,
-    /// The lines that start inside a word.
     continued: Vec<usize>,
 }
 
@@ -252,7 +229,6 @@ impl<'a> Lexer<'a> {
         Ok(())
     }
 
-    /// The character after a `\`, as Nginx stores it in the word.
     fn escaped(&mut self, word: &mut String) {
         match self.bump() {
             Some(c @ ('"' | '\'' | '\\')) => word.push(c),
@@ -270,7 +246,6 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    /// An unquoted word starting with `first`, and what ends it.
     fn word(&mut self, first: char) -> std::result::Result<(), String> {
         let line = self.line;
         let mut word = String::new();
@@ -302,7 +277,6 @@ impl<'a> Lexer<'a> {
         self.directive(&word, line)
     }
 
-    /// A quoted word, and the character that must follow it.
     fn quoted(&mut self, quote: char) -> std::result::Result<(), String> {
         let line = self.line;
         let mut word = String::new();
@@ -330,7 +304,7 @@ impl<'a> Lexer<'a> {
                 self.open();
                 Ok(())
             }
-            // `if ($a = "b")`: the `)` starts the next word.
+            // `if ($a = "b")`: `)` starts the next word.
             Some(')') => self.word(')'),
             Some(c) => Err(format!(
                 "line {} has '{}' right after a closing quote",
@@ -340,8 +314,7 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    /// Takes one finished word: the first of a statement names the
-    /// directive.
+    /// The first word of a statement names the directive.
     fn directive(&mut self, word: &str, line: usize) -> std::result::Result<(), String> {
         if self.statement.is_some() {
             return Ok(());
@@ -357,8 +330,7 @@ impl<'a> Lexer<'a> {
     }
 }
 
-/// Directives that would change what is served, read other files, run code
-/// inside Nginx or take over what CK Dev writes into the block.
+/// Directives that change what is served, read files, run code or override CK Dev's.
 fn refused(name: &str) -> bool {
     matches!(
         name,
@@ -410,7 +382,6 @@ mod tests {
             assert!(error.starts_with("line 2: "), "{error}");
             assert!(error.contains(&format!("'{name}'")), "{error}");
         }
-        // Wherever a statement starts, and however the name is spelled.
         for rules in [
             "location /a {\n    if ($uri) { root /etc; }\n}",
             "\"root\" /etc;",
@@ -427,30 +398,30 @@ mod tests {
     #[test]
     fn braces_and_quotes_are_read_as_nginx_reads_them() {
         for rules in [
-            // Would close the server block and open another.
+            // Would close the server block.
             "}\nserver {",
             "location / { } }",
-            // `#`, a quote and `}` inside a word are ordinary characters.
+            // Ordinary characters inside a word.
             "set $a b#; }",
             "set $a b\"; }",
-            // An escaped quote does not open or close one.
+            // An escaped quote does not open one.
             "set $a \\\"; }",
             "set $a \"b\\\"; location / {",
             "location / {",
             "return 200 \"never closed;",
             "set $a 'b'c;",
-            // Not after `$`, so this `{` opens a block.
+            // Not after `$`, so `{` opens a block.
             "location /a$b{",
         ] {
             refusal(rules);
         }
         for rules in [
-            // Not directives: a comment, a quoted argument, a later word.
+            // Not directives.
             "# root /etc; }\n",
             "return 200 \"root } include\";",
             "add_header X-Note 'access_log off; {';",
             "set $a root;",
-            // `{` straight after `$` is part of the word.
+            // `{` after `$` is part of the word.
             "set $a ${host}x;",
             "set $a b\\}\\{;",
         ] {

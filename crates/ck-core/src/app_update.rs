@@ -1,33 +1,6 @@
-//! The app's own update offer, read from the signed catalog's `app` entry
-//! (see `catalog::schema::App`), so it shares the catalog's keys, sequence
-//! floor and expiry. No other source is asked: the offer comes from the
-//! catalog refresh every app start already makes.
-//!
-//! [`offer`] is the one rule: the entry's version is newer than this build,
-//! it has a package of this platform's kind (a `deb` on Linux; macOS and
-//! Windows have no package kind yet, so they are never offered one), and the
-//! catalog has not expired. The release page is rebuilt from the parsed
-//! version, never taken from the catalog's URL.
-//!
-//! Installing it takes two halves:
-//!
-//! - **The user's side** ([`download`]) fetches the package into
-//!   `downloads/` (a 0600 file in the 0700 folder), checked against the
-//!   catalog's size and SHA-256 pins, and keeps it while the window
-//!   elevates once: `app-update-apply --catalog <file> --deb <file>`
-//!   ([`APPLY_WORD`], [`parse_apply_args`]).
-//! - **The root side** ([`apply`], Linux only) trusts nothing the caller
-//!   says. It reads the catalog file once and checks it under the built-in
-//!   keys, floor and expiry ([`plan_install`]); the version must be newer
-//!   than the helper's own. Root keeps no sequence state, so this rule
-//!   refuses a downgrade and any replayed catalog that offers nothing newer,
-//!   but an older, unexpired signed catalog at or above the floor whose
-//!   entry is still newer than the installed app is accepted. It then
-//!   copies the package, without following a link and hashing as it copies,
-//!   into a fresh root-owned folder under `/run` (`stage`), installs only
-//!   that copy with apt, checks that dpkg reports the new version
-//!   (`install_with`), and removes the folder either way. On macOS and
-//!   Windows [`apply`] answers "Linux only": no installer exists there yet.
+//! The app's own update, from the signed catalog's `app` entry. [`offer`] decides, [`download`]
+//! fetches on the user's side, and [`apply`] installs as root (Linux only), trusting nothing the
+//! caller says (D40).
 
 use std::ffi::OsString;
 use std::fs;
@@ -49,18 +22,16 @@ use crate::error::{Error, Result};
 use crate::layout;
 use crate::paths::Paths;
 
-/// What a release page's address starts with; the tag follows.
+/// The release page prefix; the tag follows.
 pub const RELEASE_TAG_URL: &str = "https://github.com/ckm-php/ckm-dev/releases/tag/";
 
-/// The package kind of a Linux build: what the deb installs from.
+/// The Linux package kind.
 pub const DEB: &str = "deb";
 
-/// The Debian package the app ships as (D29): what apt installs and what
-/// dpkg is asked about afterwards.
+/// The Debian package name (D29).
 pub const PACKAGE: &str = "ck-dev";
 
-/// The word that runs the root side: `ck-desktop app-update-apply
-/// --catalog <file> --deb <file>`.
+/// The word that runs the root side.
 pub const APPLY_WORD: &str = "app-update-apply";
 
 /// The one accepted argument form, for the usage message.
@@ -73,14 +44,13 @@ pub struct AppUpdate {
     pub version: String,
     /// The release page, rebuilt from `version`.
     pub url: String,
-    /// What changed, as signed; shown before the update.
+    /// Release notes, as signed.
     pub notes: String,
     /// The package's exact size in bytes.
     pub size: u64,
 }
 
-/// The package kind this app installs on `os`; `None` where no installer
-/// exists yet.
+/// The package kind installed on `os`; `None` where there is no installer.
 pub const fn package_kind(os: Os) -> Option<&'static str> {
     match os {
         Os::Linux => Some(DEB),
@@ -88,8 +58,7 @@ pub const fn package_kind(os: Os) -> Option<&'static str> {
     }
 }
 
-/// The entry's package for `platform`: same OS and CPU, and the kind this
-/// app installs there. Any other kind is skipped, never an error.
+/// The package for this OS, CPU and kind.
 pub fn package_for(app: &App, platform: Platform) -> Option<&AppArtifact> {
     let kind = package_kind(platform.os)?;
     app.artifacts.iter().find(|artifact| {
@@ -97,9 +66,7 @@ pub fn package_for(app: &App, platform: Platform) -> Option<&AppArtifact> {
     })
 }
 
-/// Whether `version` is strictly newer than `current`; `false` when either
-/// is not exactly `X.Y.Z`, so a build with another version shape is never
-/// offered anything.
+/// Strictly newer; `false` unless both are `X.Y.Z`.
 pub fn is_newer(version: &str, current: &str) -> bool {
     match (parse_app_version(version), parse_app_version(current)) {
         (Some(version), Some(current)) => version > current,
@@ -107,9 +74,7 @@ pub fn is_newer(version: &str, current: &str) -> bool {
     }
 }
 
-/// The offer for an app at version `current` on `platform` (`None` off the
-/// v1 computers): `None` unless the catalog's `app` entry is newer, has a
-/// package for this platform, and the catalog is not `expired`.
+/// The offer for `current` on `platform`: a newer entry with a package, in an unexpired catalog.
 pub fn offer(
     app: Option<&App>,
     current: &str,
@@ -130,8 +95,7 @@ pub fn offer(
     })
 }
 
-/// The entry's package for `platform` when the entry is newer than
-/// `current`: the rule [`offer`], [`download`] and [`plan_install`] share.
+/// The package of a newer entry; shared by [`offer`], [`download`] and [`plan_install`].
 fn newer_package<'a>(app: &'a App, current: &str, platform: Platform) -> Option<&'a AppArtifact> {
     if !is_newer(&app.version, current) {
         return None;
@@ -139,9 +103,7 @@ fn newer_package<'a>(app: &'a App, current: &str, platform: Platform) -> Option<
     package_for(app, platform)
 }
 
-/// Whether the catalog has expired at `now`: the same rule as the
-/// catalog's own, nothing at or after `expires`, and a clock set before
-/// 1970 reads as 1970.
+/// Same rule as the catalog: expired at `expires`.
 fn expired(expires: u64, now: SystemTime) -> bool {
     let now = now
         .duration_since(UNIX_EPOCH)
@@ -149,9 +111,7 @@ fn expired(expires: u64, now: SystemTime) -> bool {
     now >= expires
 }
 
-/// The app's package, downloaded and checked against the catalog's pins.
-/// It is removed when this drops, so hold it until the elevated install has
-/// returned: root reads it by [`Self::path`], then copies and checks it
+/// A checked download, removed on drop. Keep it until the elevated install returns; root checks it
 /// again.
 #[derive(Debug)]
 pub struct DownloadedPackage {
@@ -171,12 +131,8 @@ impl DownloadedPackage {
     }
 }
 
-/// Downloads the package [`offer`] offers to an app at version `current`:
-/// the catalog must not have expired at `now`, and its entry must be newer
-/// with a package for this computer. The file is a new 0600 file in the
-/// private `downloads/` folder, kept only once its size and SHA-256 match
-/// the catalog's pins; any failure removes it. App packages that an earlier
-/// window left behind are removed first: only the one window downloads them.
+/// Downloads the offered package into a new 0600 file, kept only if size and SHA-256 match.
+/// Leftovers from earlier windows are removed first.
 pub fn download(
     paths: &Paths,
     transport: &dyn Transport,
@@ -213,10 +169,7 @@ pub fn download(
     })
 }
 
-/// Removes every app package left in `downloads/` by a window that ended
-/// before its install returned. Only files (or links) are removed: a folder
-/// with such a name was never a download, and refusing on it would stop
-/// every later one.
+/// Only files and links: a folder with such a name was never ours.
 fn remove_leftover_packages(paths: &Paths) -> Result<()> {
     let dir = paths.downloads_dir();
     let entries = fs::read_dir(&dir).map_err(|e| Error::io("read", &dir, e))?;
@@ -240,12 +193,8 @@ pub struct ApplyArgs {
     pub deb: PathBuf,
 }
 
-/// Parses the arguments after [`APPLY_WORD`]: each of the two flags exactly
-/// once, in any order, each followed by its absolute path. These name the
-/// files root will read, so anything else (a duplicate, an unknown or
-/// trailing argument, a missing flag or value, a non-Unicode or relative
-/// path) is refused rather than guessed at. The caller exits 2 on any error
-/// here.
+/// Each flag exactly once with an absolute path. These name files root reads, so anything else is
+/// refused, never guessed.
 pub fn parse_apply_args(args: &[OsString]) -> Result<ApplyArgs> {
     let mut catalog = None;
     let mut deb = None;
@@ -281,9 +230,7 @@ fn usage(reason: String) -> Error {
     Error::Internal(format!("{reason}; {APPLY_USAGE}"))
 }
 
-/// What root installs, read from a catalog it checked itself. Only
-/// [`plan_install`] makes one, so checked values are the only way into a
-/// copy or an install.
+/// What root installs. Only [`plan_install`] makes one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstallPlan {
     current: String,
@@ -314,8 +261,7 @@ impl InstallPlan {
         &self.sha256
     }
 
-    /// The name of root's copy, `ck-dev_<version>_<arch>.deb`, as Debian
-    /// names a package file.
+    /// `ck-dev_<version>_<arch>.deb`.
     pub fn package_file_name(&self) -> String {
         let arch = match self.arch {
             Arch::X86_64 => "amd64",
@@ -325,19 +271,9 @@ impl InstallPlan {
     }
 }
 
-/// Checks `catalog` (a whole envelope, as read once) and picks what to
-/// install, trusting nothing else: the signature under `trust`'s keys, the
-/// payload, a sequence no lower than `trust.min_sequence()`, and `now`
-/// before its expiry. Its `app` entry must be strictly newer than `own`, the
-/// running helper's version, with a package for `platform`.
-///
-/// Root keeps no sequence state. The newer rule refuses a downgrade and a
-/// replayed catalog that offers nothing newer; an older catalog that still
-/// verifies, is unexpired, is at or above the floor and offers a version
-/// newer than `own` is accepted (the floor and the expiry bound it). The
-/// root side
-/// passes [`Trust::release`], its own version and the real clock; tests
-/// pass throwaway keys.
+/// Checks a whole catalog envelope (signature, sequence floor, expiry) and requires an entry newer
+/// than `own`. Root keeps no sequence state, so an older unexpired catalog that still offers
+/// something newer is accepted.
 pub fn plan_install(
     catalog: &[u8],
     trust: &Trust,
@@ -394,12 +330,27 @@ pub struct Installed {
     pub version: String,
 }
 
+/// In the root error when apt outlasted its limit; the window then keeps its marker.
+pub const STILL_INSTALLING: &str = "is still being installed";
+
+/// In the root error when dpkg did not answer in time; the marker stays too.
+pub const NOT_YET_CHECKED: &str = "could not be checked yet";
+
+/// What the runner says of a program it left running.
+#[cfg(target_os = "linux")]
+const LEFT_RUNNING: &str = "was left running";
+
+/// Prefix of root's folder under `/run`.
+pub fn staging_prefix() -> String {
+    format!("{PACKAGE}-update.")
+}
+
 #[cfg(target_os = "linux")]
 pub use self::linux::{
     APT_GET, DPKG_QUERY, Ran, Staged, apply, apt_arguments, install_with, stage,
 };
 
-/// The root side: Linux only, like the deb it installs.
+/// The root side: Linux only.
 #[cfg(not(target_os = "linux"))]
 pub fn apply(_args: &ApplyArgs) -> Result<Installed> {
     Err(Error::Internal(
@@ -407,7 +358,6 @@ pub fn apply(_args: &ApplyArgs) -> Result<Installed> {
     ))
 }
 
-/// The root side on Linux: the copy, the install and its check.
 #[cfg(target_os = "linux")]
 mod linux {
     use std::ffi::OsString;
@@ -416,40 +366,47 @@ mod linux {
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
-    use std::time::SystemTime;
+    use std::thread;
+    use std::time::{Duration, Instant, SystemTime};
 
     use sha2::{Digest, Sha256};
 
-    use super::{ApplyArgs, InstallPlan, Installed, PACKAGE, plan_install};
+    use super::{
+        ApplyArgs, InstallPlan, Installed, LEFT_RUNNING, NOT_YET_CHECKED, PACKAGE,
+        STILL_INSTALLING, plan_install, staging_prefix,
+    };
     use crate::catalog::schema::{Platform, Sha256Digest};
     use crate::catalog::trust::Trust;
     use crate::error::{Error, Result};
     use crate::hosts;
     use crate::layout;
 
-    /// apt, by absolute path: root's environment is cleared.
+    /// Absolute path: root's environment is cleared.
     pub const APT_GET: &str = "/usr/bin/apt-get";
 
     /// dpkg's query tool, by absolute path, for the check after the install.
     pub const DPKG_QUERY: &str = "/usr/bin/dpkg-query";
 
-    /// The folder root's copy goes in: root-only, and cleared at boot.
+    /// Root-only and cleared at boot.
     const RUN_DIR: &str = "/run";
 
-    /// The only `PATH` apt and dpkg see. A stripped root environment (pkexec)
-    /// has none, and the maintainer scripts dpkg runs need the system tools.
+    /// pkexec gives no `PATH`, and dpkg's maintainer scripts need one.
     const ROOT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+    /// apt is waited for this long, then left running.
+    const INSTALL_LIMIT: Duration = Duration::from_secs(10 * 60);
+
+    /// How often the wait looks whether the program ended.
+    const WAIT_STEP: Duration = Duration::from_millis(100);
 
     /// Bytes copied at a time.
     const CHUNK_BYTES: usize = 64 * 1024;
 
-    /// The longest error message the root side gives: the window shows only
-    /// the first [`hosts::HELPER_OUTPUT_LIMIT`] characters of the helper's
-    /// error output, which starts `ck <APPLY_WORD>: `.
+    /// The window shows only the first [`hosts::HELPER_OUTPUT_LIMIT`] characters of the helper's
+    /// error.
     const MESSAGE_LIMIT: usize = hosts::HELPER_OUTPUT_LIMIT - super::APPLY_WORD.len() - 5;
 
-    /// How one program run ended: whether it succeeded, its exit code, and
-    /// its standard and error output, kept apart.
+    /// Outcome of one program run.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct Ran {
         pub success: bool,
@@ -459,8 +416,7 @@ mod linux {
     }
 
     impl Ran {
-        /// Both outputs, standard first, so apt's closing `E:` line comes
-        /// last.
+        /// stdout first, so apt's closing `E:` line comes last.
         fn output(&self) -> Vec<u8> {
             let mut text = self.stdout.clone();
             text.extend_from_slice(&self.stderr);
@@ -468,9 +424,7 @@ mod linux {
         }
     }
 
-    /// Root's copy of the package in its own fresh folder. Only [`stage`]
-    /// makes one, after the copy matched the plan; the folder and everything
-    /// in it are removed when this drops.
+    /// Root's checked copy of the package; removed on drop.
     #[derive(Debug)]
     pub struct Staged {
         dir: PathBuf,
@@ -491,15 +445,12 @@ mod linux {
 
     impl Drop for Staged {
         fn drop(&mut self) {
-            // Best effort: under `/run` a folder left behind is gone at the
-            // next boot.
+            // A leftover under `/run` is gone at reboot.
             let _ = fs::remove_dir_all(&self.dir);
         }
     }
 
-    /// Runs the root side: refuses unless it runs as root, reads the catalog
-    /// once and plans under the built-in trust, this build's version and
-    /// the real clock, stages the package under `/run`, then installs it.
+    /// Requires root; plans under the built-in trust, stages under `/run` and installs.
     pub fn apply(args: &ApplyArgs) -> Result<Installed> {
         if ck_sys::unix::effective_uid() != 0 {
             return Err(Error::Internal(
@@ -515,19 +466,15 @@ mod linux {
             SystemTime::now(),
         )?;
         let staged = stage(&plan, &args.deb, Path::new(RUN_DIR))?;
-        install_with(staged, &plan, &run)
+        let output = staged.dir().to_path_buf();
+        install_with(staged, &plan, &|program, args| {
+            run_within(program, args, &output, INSTALL_LIMIT)
+        })
     }
 
-    /// Copies the package at `deb` into a new folder under `parent`,
-    /// hashing as it copies, and keeps the copy only when it is exactly the
-    /// plan's size and SHA-256.
-    ///
-    /// `deb` is opened once, without following a link as its last component
-    /// and without waiting on a FIFO; anything but a regular file of the
-    /// signed length is refused before a folder is made. The folder (0700)
-    /// and the copy (0600) are created new, never reused, so under `/run`
-    /// they belong to root and nobody else can change the copy between the
-    /// check and the install. Any failure removes the folder.
+    /// Copies `deb` into a new 0700 folder while hashing, keeping only an exact size and digest
+    /// match. Opened once, without following links or waiting on a FIFO, so nobody can swap it
+    /// before the install.
     pub fn stage(plan: &InstallPlan, deb: &Path, parent: &Path) -> Result<Staged> {
         let refuse = |why: String| Error::Internal(format!("{} is refused: {why}", deb.display()));
         if !deb.is_absolute() {
@@ -543,12 +490,12 @@ mod linux {
             )));
         }
 
-        let dir = parent.join(format!("{PACKAGE}-update.{}", random_hex()?));
+        let dir = parent.join(format!("{}{}", staging_prefix(), random_hex()?));
         DirBuilder::new()
             .mode(0o700)
             .create(&dir)
             .map_err(|e| Error::io("create", &dir, e))?;
-        // From here on, dropping it removes the folder.
+        // Dropping it now removes the folder.
         let staged = Staged {
             deb: dir.join(plan.package_file_name()),
             dir,
@@ -563,9 +510,7 @@ mod linux {
         Ok(staged)
     }
 
-    /// Streams at most one byte more than the plan's size from `source`
-    /// into `copy`, hashing what is written, then checks the size and the
-    /// digest and flushes the copy to disk.
+    /// Reads at most one byte past the size, checks size and digest, and syncs.
     fn copy_checked(
         source: File,
         mut copy: File,
@@ -601,7 +546,7 @@ mod linux {
                 detail: "it changed while it was copied".to_owned(),
             });
         }
-        // Both digests are public, so a plain comparison is enough.
+        // Both digests are public, so a plain compare is fine.
         let actual: [u8; 32] = hasher.finalize().into();
         if actual != *plan.sha256().as_bytes() {
             return Err(Error::ChecksumMismatch {
@@ -621,11 +566,7 @@ mod linux {
         Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
     }
 
-    /// apt's arguments for installing `deb`, a local file, and nothing else:
-    /// no recommended package is added, no installed package is removed (a
-    /// conflict fails instead), and another apt holding the lock is waited
-    /// for once, up to 60 seconds. A new `Depends` is fetched from the
-    /// system's own sources.
+    /// Install only this file: no recommends, no removals, wait up to 60 s for the apt lock.
     pub fn apt_arguments(deb: &Path) -> Vec<OsString> {
         let mut args: Vec<OsString> = [
             "install",
@@ -642,8 +583,7 @@ mod linux {
         args
     }
 
-    /// The query whose output must read `install ok installed`, a tab, then
-    /// the new version.
+    /// Must read `install ok installed`, a tab, the new version.
     fn dpkg_query_arguments() -> Vec<OsString> {
         ["--show", "--showformat=${Status}\t${Version}", PACKAGE]
             .into_iter()
@@ -651,19 +591,26 @@ mod linux {
             .collect()
     }
 
-    /// Installs `staged` with apt, then asks dpkg which version is
-    /// installed: it must be the plan's, fully installed. `run` runs one
-    /// program by absolute path with its arguments; the root side passes
-    /// the real runner, tests a fake. The folder is removed either way.
+    /// Installs with apt and confirms the version with dpkg. The folder is removed unless apt is
+    /// still running.
     pub fn install_with(
         staged: Staged,
         plan: &InstallPlan,
         run: &dyn Fn(&str, &[OsString]) -> Result<Ran>,
     ) -> Result<Installed> {
-        let installed = run(APT_GET, &apt_arguments(staged.deb()))?;
+        let installed = match run(APT_GET, &apt_arguments(staged.deb())) {
+            // apt still reads the copy; `/run` is cleared at boot.
+            Err(error) if error.to_string().contains(LEFT_RUNNING) => {
+                std::mem::forget(staged);
+                return Err(Error::Internal(format!(
+                    "CK Dev {} {STILL_INSTALLING}: {error}",
+                    plan.version()
+                )));
+            }
+            ran => ran?,
+        };
         if !installed.success {
-            // apt may have unpacked part of it, so the old version is only
-            // expected, not checked.
+            // apt may have half-installed, so the old version is not confirmed.
             let head = format!(
                 "CK Dev {} should still be installed: apt-get could not install CK Dev {} ({}): ",
                 plan.current(),
@@ -672,10 +619,16 @@ mod linux {
             );
             return Err(with_tail(head, &installed.output()));
         }
-        drop(staged);
-
-        let queried = run(DPKG_QUERY, &dpkg_query_arguments())?;
-        // Only the answer itself: a warning on the error output is not one.
+        let queried = match run(DPKG_QUERY, &dpkg_query_arguments()) {
+            Err(error) if error.to_string().contains(LEFT_RUNNING) => {
+                return Err(Error::Internal(format!(
+                    "apt-get finished, but CK Dev {} {NOT_YET_CHECKED}: {error}",
+                    plan.version()
+                )));
+            }
+            queried => queried?,
+        };
+        // stdout only: a warning on stderr is not an answer.
         let reported = String::from_utf8_lossy(&queried.stdout);
         let expected = format!("install ok installed\t{}", plan.version());
         if !queried.success || reported.trim() != expected {
@@ -696,8 +649,7 @@ mod linux {
         code.map_or_else(|| "a signal".to_owned(), |code| format!("exit {code}"))
     }
 
-    /// `head` followed by as much of the end of `output`, on one line, as
-    /// keeps the whole within [`MESSAGE_LIMIT`] characters.
+    /// `head` plus the tail of `output`, within [`MESSAGE_LIMIT`].
     fn with_tail(head: String, output: &[u8]) -> Error {
         let text = String::from_utf8_lossy(output);
         let line: String = text
@@ -713,31 +665,64 @@ mod linux {
         Error::Internal(format!("{head}{tail}"))
     }
 
-    /// Runs `program` with `args`, a cleared environment and a fixed `PATH`,
-    /// no input, and its output captured. The front end is non-interactive,
-    /// so no package question can wait for an answer nobody can give.
-    fn run(program: &str, args: &[OsString]) -> Result<Ran> {
-        let output = Command::new(program)
+    /// Runs with a clean environment and no input, waiting at most `limit`. It is never killed: a
+    /// half-run dpkg can break the system. Output goes to files, not pipes, so a program left
+    /// running does not die on a closed pipe.
+    pub(super) fn run_within(
+        program: &str,
+        args: &[OsString],
+        output_dir: &Path,
+        limit: Duration,
+    ) -> Result<Ran> {
+        let failed =
+            |e: std::io::Error| Error::Internal(format!("{program} could not be run: {e}"));
+        let name = Path::new(program)
+            .file_name()
+            .ok_or_else(|| Error::Internal(format!("{program} is not a program")))?;
+        let stdout = output_dir.join(name).with_extension("out");
+        let stderr = output_dir.join(name).with_extension("err");
+        let create = |path: &Path| {
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+                .map_err(|e| Error::io("create", path, e))
+        };
+        let mut child = Command::new(program)
             .args(args)
             .env_clear()
             .env("PATH", ROOT_PATH)
             .env("DEBIAN_FRONTEND", "noninteractive")
             .env("LC_ALL", "C")
             .stdin(Stdio::null())
-            .output()
-            .map_err(|e| Error::Internal(format!("{program} could not be run: {e}")))?;
+            .stdout(create(&stdout)?)
+            .stderr(create(&stderr)?)
+            .spawn()
+            .map_err(failed)?;
+        let started = Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().map_err(failed)? {
+                break status;
+            }
+            if started.elapsed() >= limit {
+                return Err(Error::Internal(format!(
+                    "{program} {LEFT_RUNNING}. Check again later."
+                )));
+            }
+            thread::sleep(WAIT_STEP);
+        };
+        let read = |path: &Path| fs::read(path).map_err(|e| Error::io("read", path, e));
         Ok(Ran {
-            success: output.status.success(),
-            code: output.status.code(),
-            stdout: output.stdout,
-            stderr: output.stderr,
+            success: status.success(),
+            code: status.code(),
+            stdout: read(&stdout)?,
+            stderr: read(&stderr)?,
         })
     }
 }
 
-/// The release page of `version` (`X.Y.Z`), rebuilt from its parsed
-/// numbers; `None` when `version` is not exactly that form. What the
-/// window and the tray open.
+/// The release page for an `X.Y.Z` version, rebuilt from its numbers.
 pub fn release_url(version: &str) -> Option<String> {
     parse_app_version(version).map(page)
 }
@@ -758,18 +743,15 @@ mod tests {
 
     const CURRENT: &str = "1.2.3";
 
-    /// The time every catalog check runs at; catalogs expire 90 days later.
     const NOW: u64 = 1_800_000_000;
     const EXPIRES: u64 = NOW + 90 * 24 * 60 * 60;
 
-    /// What the signed entry's package pins.
     const DEB_BYTES: &[u8] = b"a package, never installed";
 
     fn at(seconds: u64) -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(seconds)
     }
 
-    /// An `app` entry at `version` with one Linux x86_64 deb pinning `bytes`.
     fn app_entry(version: &str, bytes: &[u8]) -> Value {
         json!({
             "version": version,
@@ -785,8 +767,6 @@ mod tests {
         })
     }
 
-    /// A catalog at `sequence` with no runtimes and `app` as its entry,
-    /// signed by `key`.
     fn app_catalog(key: &TestKey, sequence: u64, app: Option<Value>) -> Vec<u8> {
         let mut payload: Value =
             serde_json::from_slice(&test_signing::payload(sequence, EXPIRES, json!([]))).unwrap();
@@ -897,8 +877,7 @@ mod tests {
         }
     }
 
-    /// Only files are leftovers: a folder with a leftover's name must not
-    /// make every later download fail.
+    /// A folder named like a leftover must not block later downloads.
     #[test]
     fn only_leftover_package_files_are_removed_before_a_download() {
         let root = crate::test_support::TempDir::new("app-leftover");
@@ -966,8 +945,7 @@ mod tests {
         }
     }
 
-    /// `stage` and `install_with` in a temporary folder that stands in for
-    /// `/run`, with a fake apt and dpkg: nothing here runs as root.
+    /// The root side against a fake `/run`, apt and dpkg; nothing runs as root.
     #[cfg(target_os = "linux")]
     mod root_side {
         use std::cell::RefCell;
@@ -976,9 +954,9 @@ mod tests {
         use std::process::Command;
 
         use super::*;
+        use crate::app_update::linux::run_within;
         use crate::test_support::{TempDir, spawn_guard};
 
-        /// A user's downloaded package and an empty stand-in for `/run`.
         struct Fixture {
             _root: TempDir,
             deb: PathBuf,
@@ -1075,9 +1053,7 @@ mod tests {
 
         type Calls = RefCell<Vec<(String, Vec<OsString>)>>;
 
-        /// A fake runner: apt answers `apt`, dpkg-query answers `dpkg`. Each
-        /// call is recorded; apt's also records whether the copy it was
-        /// handed held the package's bytes at that moment.
+        /// A fake apt and dpkg-query that record each call.
         fn fake<'a>(
             calls: &'a Calls,
             copy_seen: &'a RefCell<bool>,
@@ -1095,7 +1071,7 @@ mod tests {
                     success: true,
                     code: Some(0),
                     stdout: dpkg.as_bytes().to_vec(),
-                    // A warning on the error output never decides the check.
+                    // A stderr warning never decides the check.
                     stderr: b"dpkg-query: warning: files list file for package 'x' missing\n"
                         .to_vec(),
                 })
@@ -1148,7 +1124,7 @@ mod tests {
                 ]
                 .map(OsString::from)
             );
-            // The copy under the stand-in for `/run`, never the user's file.
+            // The copy, never the user's file.
             assert!(copy.starts_with(&fixture.run) && copy != fixture.deb);
             assert!(seen.into_inner(), "apt was handed the checked copy");
             assert_eq!(calls[1].0, DPKG_QUERY);
@@ -1207,9 +1183,52 @@ mod tests {
             }
         }
 
-        /// The window shows only the first part of the helper's error output,
-        /// so a long apt failure still names the installed version and ends
-        /// with apt's last line once the caller has cut it.
+        #[test]
+        fn apt_past_its_limit_is_left_running_and_keeps_its_copy() {
+            let fixture = fixture(DEB_BYTES);
+            let plan = plan();
+            let staged = stage(&plan, &fixture.deb, &fixture.run).unwrap();
+            let folder = staged.dir().to_path_buf();
+            let copy = staged.deb().to_path_buf();
+
+            // A slow program is not killed.
+            let sleep_in = |folder: &Path| {
+                let _spawns = spawn_guard();
+                run_within(
+                    "/bin/sleep",
+                    &[OsString::from("2")],
+                    folder,
+                    Duration::from_millis(200),
+                )
+            };
+            let slow = |_: &str, _: &[OsString]| sleep_in(&folder);
+            let error = install_with(staged, &plan, &slow).unwrap_err().to_string();
+            assert!(error.contains(STILL_INSTALLING), "{error}");
+            assert_eq!(fs::read(copy).unwrap(), DEB_BYTES);
+
+            // A slow dpkg-query after a finished apt is not "still installing".
+            let again = stage(&plan, &fixture.deb, &fixture.run).unwrap();
+            let second = again.dir().to_path_buf();
+            let unanswered = |program: &str, _: &[OsString]| {
+                if program == APT_GET {
+                    return Ok(Ran {
+                        success: true,
+                        code: Some(0),
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                    });
+                }
+                sleep_in(&second)
+            };
+            let error = install_with(again, &plan, &unanswered)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(NOT_YET_CHECKED), "{error}");
+            assert!(!error.contains(STILL_INSTALLING), "{error}");
+            assert!(!second.exists());
+        }
+
+        /// The window cuts long errors, so the version and apt's last line must survive.
         #[test]
         fn a_long_apt_failure_fits_the_window_and_ends_with_apts_last_line() {
             let plan = plan();
@@ -1284,7 +1303,6 @@ mod tests {
                 "{version}"
             );
         }
-        // The deb is picked among packages for other platforms and kinds.
         let mixed = app(
             "2.0.0",
             vec![
@@ -1306,7 +1324,6 @@ mod tests {
 
     #[test]
     fn nothing_is_offered_unless_newer_for_this_platform_and_unexpired() {
-        // Not newer: the same version, older ones.
         for version in ["1.2.3", "1.2.2", "0.9.9"] {
             assert_eq!(
                 offer(Some(&linux_deb(version)), CURRENT, Some(LINUX), false),
@@ -1314,21 +1331,17 @@ mod tests {
                 "{version}"
             );
         }
-        // An expired catalog, or no entry at all.
         assert_eq!(
             offer(Some(&linux_deb("9.0.0")), CURRENT, Some(LINUX), true),
             None
         );
         assert_eq!(offer(None, CURRENT, Some(LINUX), false), None);
-        // A computer that is not a v1 one.
         assert_eq!(offer(Some(&linux_deb("9.0.0")), CURRENT, None, false), None);
-        // A build whose own version is not plain `X.Y.Z`.
         assert_eq!(
             offer(Some(&linux_deb("9.0.0")), "1.2.3-dev", Some(LINUX), false),
             None
         );
 
-        // Linux on another CPU, or only another kind for this one.
         let arm = Platform {
             os: Os::Linux,
             arch: Arch::Aarch64,
@@ -1343,7 +1356,6 @@ mod tests {
         );
         assert_eq!(offer(Some(&appimage), CURRENT, Some(LINUX), false), None);
 
-        // macOS and Windows have no package kind, whatever the entry holds.
         let others = app(
             "9.0.0",
             vec![

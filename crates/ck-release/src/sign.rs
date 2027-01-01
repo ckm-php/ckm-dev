@@ -1,8 +1,5 @@
-//! Signs a payload into a format-1 envelope (`ck_core::catalog::envelope`),
-//! and verifies an envelope (D25).
-//!
-//! The CLI passes `Trust::release()`, the keys compiled into `ck-core`, and
-//! the current time. Tests pass a trust of throwaway keys.
+//! Signs a payload into a format-1 envelope and verifies one (D25).
+//! The CLI passes the compiled release trust; tests pass throwaway keys.
 
 use std::fs;
 use std::io;
@@ -21,31 +18,27 @@ use serde::{Deserialize, Serialize};
 use crate::key::SecretKey;
 use crate::{Error, Result, lock, payload, release_prefix, rfc3339, to_pretty_json, version};
 
-/// The shortest lifetime `sign` accepts: the payload must expire at least
-/// this long after now.
+/// The shortest lifetime `sign` accepts: the payload must expire at least this long after now.
 pub const MIN_LIFETIME: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
-/// The longest lifetime `sign` accepts. A catalog lives 90 days and is
-/// re-signed at least every 60.
+/// Catalogs live 90 days and are re-signed at least every 60.
 pub const MAX_LIFETIME: Duration = Duration::from_secs(100 * 24 * 60 * 60);
 
 /// What the new sequence must be higher than.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Previous<'a> {
-    /// `--first`: no catalog was published before, and the output must not
-    /// exist yet.
+    /// `--first`: nothing published yet; the output must not exist.
     First,
-    /// `--previous <envelope>`: the last published envelope. Its signature
-    /// must verify under the trust, and the new sequence must be higher.
+    /// `--previous`: must verify, and the new sequence be higher.
     Envelope(&'a Path),
 }
 
 /// The files `sign` reads and writes.
 #[derive(Debug, Clone, Copy)]
 pub struct SignRequest<'a> {
-    /// The payload file, in the canonical form `payload build` writes.
+    /// In canonical form.
     pub payload: &'a Path,
-    /// Where the envelope goes. It may be the `--previous` file.
+    /// May be the `--previous` file.
     pub out: &'a Path,
     pub previous: Previous<'a>,
 }
@@ -55,11 +48,8 @@ pub struct SignRequest<'a> {
 pub struct Summary {
     pub key_id: String,
     pub sequence: u64,
-    /// Unix seconds.
     pub expires: u64,
-    /// Entries in `runtimes`.
     pub runtimes: usize,
-    /// Artifacts in all runtimes.
     pub artifacts: usize,
 }
 
@@ -79,15 +69,7 @@ impl Summary {
         }
     }
 
-    /// `key<TAB>value` lines, in this order, with `expires` in RFC 3339:
-    ///
-    /// ```text
-    /// key_id     <16 hex>
-    /// sequence   <n>
-    /// expires    2027-02-17T00:00:00Z
-    /// runtimes   <n>
-    /// artifacts  <n>
-    /// ```
+    /// `key<TAB>value` lines in a fixed order.
     pub fn render(&self) -> Result<String> {
         let expires = rfc3339(self.expires).ok_or_else(|| {
             Error::Invalid(format!("the expiry {} is out of range", self.expires))
@@ -99,35 +81,9 @@ impl Summary {
     }
 }
 
-/// Signs the payload into an envelope at `request.out`, and returns its
-/// summary. In order, and nothing is written unless every step passes:
-///
-/// 1. The payload: read with `payload::read` (canonical form, and no field
-///    `payload build` never writes, though the app would ignore one), every URL
-///    exactly where `payload::check_urls` puts it under
-///    `crate::release_prefix()` with the release transport policy (an `app`
-///    entry's deb only on the app's own `v<X.Y.Z>` release there), and its
-///    expiry between [`MIN_LIFETIME`] and [`MAX_LIFETIME`] after `now`.
-/// 2. The sequence: at least `trust.min_sequence()`, the floor the app
-///    refuses below. With [`Previous::Envelope`], that envelope must verify
-///    under `trust` and the new sequence must be higher than its sequence;
-///    with [`Previous::First`], `request.out` must not exist.
-/// 3. The versions: every runtime version is one the app can order, the
-///    first dated build waits for an app entry that reads it, the first
-///    Node or PostgreSQL runtime for an app entry that runs it, and the app
-///    entry is not older than the previous one (`version::check_orderable`,
-///    `version::check_dated_guard`, `version::check_new_runtimes_guard` and
-///    `version::check_app_forward` against the previous envelope's payload;
-///    with [`Previous::First`] there is none).
-/// 4. The signature: `key` signs `SIGNING_CONTEXT` followed by the payload
-///    bytes, into envelope format 1.
-/// 5. The self-check: the envelope must pass
-///    `ck_core::catalog::envelope::verify` with `trust.keys()` and give back
-///    the same payload bytes. A key that `trust` does not hold fails here.
-/// 6. The envelope is written atomically.
-///
-/// It runs anywhere; the CLI adds the CI and platform refusals before it
-/// reads the key.
+/// Nothing is written unless every check passes: payload form and URLs, lifetime, sequence
+/// (above the floor and the previous), version rules, and a self-verify with the app's keys.
+/// CI and platform refusals are the CLI's, before it reads the key.
 pub fn sign(
     request: &SignRequest<'_>,
     key: &SecretKey,
@@ -141,7 +97,7 @@ pub fn sign(
         &TransportPolicy::current(Profile::Standard),
     )?;
     check_lifetime(payload.expires, now)?;
-    // The app refuses a sequence below the floor it was built with.
+    // The app refuses below its compiled floor.
     if payload.sequence < trust.min_sequence() {
         return Err(Error::Invalid(format!(
             "the payload's sequence {} is below {}, the compiled MIN_SEQUENCE, so the app \
@@ -164,8 +120,7 @@ pub fn sign(
             Err(e) => return Err(Error::io("inspect", request.out, e)),
         },
         Previous::Envelope(path) => {
-            // Only the signature and the sequence: an expired previous
-            // catalog can still be followed by a new one.
+            // Only signature and sequence: an expired previous catalog can be followed.
             let previous = fs::read(path).map_err(|e| Error::io("read", path, e))?;
             let previous = envelope::verify(&previous, trust.keys())
                 .and_then(|bytes| schema::parse(&bytes))
@@ -196,7 +151,7 @@ pub fn sign(
         signature: STANDARD.encode(signature.to_bytes()),
     })?;
 
-    // The self-check: the app's own envelope check, with the same keys.
+    // The app's own check, with the same keys.
     if !trust.keys().contains(&public) {
         return Err(Error::Invalid(format!(
             "key {id} is not a compiled release key, so the app would refuse this \
@@ -218,12 +173,7 @@ pub fn sign(
     Ok(Summary::new(id, &payload))
 }
 
-/// Checks the envelope file `envelope` with `trust`: its signature, then its
-/// payload with `ck_core::catalog::schema::parse`, and refuses one that is
-/// expired at `now`, as the app does. Unlike the app, it also refuses a
-/// payload field `payload build` never writes
-/// (`payload::check_known_fields`). With `payload`, the signed bytes must
-/// equal that file's bytes exactly. Returns its summary.
+/// Signature, schema and expiry as the app checks, plus no unknown fields.
 pub fn verify(
     envelope: &Path,
     payload: Option<&Path>,
@@ -234,7 +184,7 @@ pub fn verify(
     let signed = envelope::verify(&bytes, trust.keys())?;
     let parsed = schema::parse(&signed)?;
     payload::check_known_fields(&signed)?;
-    // The app's rule: a catalog is refused at or after its expiry.
+    // Refused at or after expiry, as the app does.
     let now = now
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_secs());
@@ -253,31 +203,28 @@ pub fn verify(
             )));
         }
     }
-    // The signature passed, so the id names the trusted key that made it.
+    // The signature passed, so the id is a trusted key's.
     let EnvelopeKeyId { key_id: id } = serde_json::from_slice(&bytes)
         .map_err(|_| Error::Invalid(format!("{} has no readable key id", envelope.display())))?;
     Ok(Summary::new(id, &parsed))
 }
 
-/// Envelope format 1 as `sign` writes it, in the field order
-/// `ck_core::catalog::envelope` documents.
+/// Fields in `ck_core::catalog::envelope` order.
 #[derive(Serialize)]
 struct EnvelopeOut<'a> {
     format: u32,
     key_id: &'a str,
-    /// Standard base64 with padding.
+    /// Standard base64, padded.
     payload: String,
-    /// Standard base64 with padding.
+    /// Standard base64, padded.
     signature: String,
 }
 
-/// The one field `verify` reads itself, after `envelope::verify` passed.
 #[derive(Deserialize)]
 struct EnvelopeKeyId {
     key_id: String,
 }
 
-/// [`MIN_LIFETIME`] <= `expires` - `now` <= [`MAX_LIFETIME`].
 fn check_lifetime(expires: u64, now: SystemTime) -> Result<()> {
     let now = now
         .duration_since(UNIX_EPOCH)
@@ -297,7 +244,6 @@ fn check_lifetime(expires: u64, now: SystemTime) -> Result<()> {
     }
 }
 
-/// Seconds in a day.
 const DAY: u64 = 24 * 60 * 60;
 
 #[cfg(test)]
@@ -317,16 +263,13 @@ mod tests {
     use crate::test_support::TempDir;
     use crate::{APP_PLATFORM, DESCRIPTOR_SCHEMA, Descriptor, asset_file_name};
 
-    /// 2100-01-01T00:00:00Z: far enough ahead for `payload::assemble`, which
-    /// reads the real clock. Each test picks `now` relative to it.
+    /// Far ahead because `assemble` reads the real clock.
     const EXPIRES: u64 = 4_102_444_800;
 
-    /// `days` before [`EXPIRES`].
     fn days_before_expiry(days: u64) -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(EXPIRES - days * DAY)
     }
 
-    /// A throwaway key, read the way `load` reads one.
     fn new_key() -> SecretKey {
         SecretKey::from_pem(SecretKey::random_pem().as_bytes()).unwrap()
     }
@@ -335,13 +278,10 @@ mod tests {
         Trust::new(vec![key.verifying_key()], 0).unwrap()
     }
 
-    /// Writes the canonical payload of one PHP build, with its URL under
-    /// `prefix`, to `dir/payload-<sequence>.json`.
     fn write_payload(dir: &Path, sequence: u64, prefix: &str) -> PathBuf {
         write_payload_with_notes(dir, sequence, prefix, None)
     }
 
-    /// [`write_payload`], reading notes from `notes`.
     fn write_payload_with_notes(
         dir: &Path,
         sequence: u64,
@@ -351,8 +291,6 @@ mod tests {
         write_built(dir, sequence, prefix, notes, None)
     }
 
-    /// [`write_payload`] with the app entry of release 0.3.0, its URL under
-    /// `prefix`, and its notes in `dir/app-notes`.
     fn write_payload_with_app(dir: &Path, sequence: u64, prefix: &str) -> PathBuf {
         let notes = dir.join("app-notes");
         fs::create_dir_all(&notes).unwrap();
@@ -426,7 +364,6 @@ mod tests {
         catalog::accept(&paths, trust, bytes, now)
     }
 
-    // T1
     #[test]
     fn a_signed_envelope_is_accepted_by_the_app_and_refused_after_one_flipped_byte() {
         let temp = TempDir::new();
@@ -463,7 +400,7 @@ mod tests {
             1
         );
 
-        // One base64 character of the payload changed, so one payload byte.
+        // One payload byte changed.
         let field = b"\"payload\": \"";
         let at = signed
             .windows(field.len())
@@ -492,7 +429,6 @@ mod tests {
         );
     }
 
-    // T1
     #[test]
     fn a_key_the_trust_does_not_hold_writes_nothing() {
         let temp = TempDir::new();
@@ -516,7 +452,6 @@ mod tests {
         assert!(fs::symlink_metadata(&out).is_err());
     }
 
-    // T2
     #[test]
     fn sign_refuses_a_bad_sequence_lifetime_or_payload_and_writes_nothing() {
         let temp = TempDir::new();
@@ -533,7 +468,7 @@ mod tests {
         sign(&first, &key, &trust, now).unwrap();
         let published = fs::read(&out).unwrap();
 
-        // An envelope by a key the trust does not hold.
+        // A key the trust does not hold.
         let stranger = new_key();
         let foreign = temp.0.join("foreign.json");
         let request = SignRequest {
@@ -624,8 +559,7 @@ mod tests {
             assert_eq!(fs::read(&out).unwrap(), published, "{case}");
         }
 
-        // Higher than the previous envelope, but below the compiled floor:
-        // the app would refuse it as outdated.
+        // Above the previous envelope but below the floor.
         let floor = Trust::new(vec![key.verifying_key()], 4).unwrap();
         let request = SignRequest {
             payload: &next,
@@ -636,8 +570,6 @@ mod tests {
         assert!(error.contains("MIN_SEQUENCE"), "{error}");
         assert_eq!(fs::read(&out).unwrap(), published);
 
-        // A higher sequence replaces its own previous envelope, at both ends
-        // of the lifetime.
         for at in [days_before_expiry(7), days_before_expiry(100)] {
             fs::write(&out, &published).unwrap();
             let request = SignRequest {
@@ -663,7 +595,7 @@ mod tests {
         let now = days_before_expiry(90);
         let notes = temp.0.join("notes");
         fs::create_dir(&notes).unwrap();
-        // An inner line feed and non-ASCII text, so JSON escaping is covered.
+        // Line feed and non-ASCII cover JSON escaping.
         let note = "Security fixes.\nCurl 8.18 \u{2014} na\u{ef}ve \u{201c}quotes\u{201d}.";
         fs::write(notes.join("php-8.5.12-ck1.txt"), format!("{note}\n")).unwrap();
         let payload = write_payload_with_notes(&temp.0, 1, release_prefix().unwrap(), Some(&notes));
@@ -711,9 +643,7 @@ mod tests {
             format!("{prefix}v0.3.0/ck-dev_0.3.0_amd64.deb")
         );
 
-        // The runtimes stay on our release; only the app's URL moves, to
-        // another repository (which the app's download policy allows) or to
-        // a runtime's release.
+        // Only the app's URL moves, which the download policy would allow.
         let moved = |name: &str, url: String| {
             let (_, mut changed) = payload::read(&payload).unwrap();
             changed.app.as_mut().unwrap().artifacts[0].url = url;
@@ -785,7 +715,7 @@ mod tests {
             );
             assert!(fs::symlink_metadata(&out).is_err(), "{at:?}");
 
-            // Signed by hand, `verify` refuses it too.
+            // Signed by hand: `verify` refuses too.
             let signature = key
                 .sign(&[SIGNING_CONTEXT, bytes.as_slice()].concat())
                 .unwrap();
@@ -804,8 +734,6 @@ mod tests {
         }
     }
 
-    /// Writes the canonical payload `dir/<file>` of PHP builds `versions`
-    /// on Linux x86_64, with the app entry of release `app` when given.
     fn write_versions(
         dir: &Path,
         file: &str,
@@ -942,8 +870,7 @@ mod tests {
             assert!(fs::symlink_metadata(temp.0.join(&out)).is_err(), "{case}");
         }
 
-        // A version the app cannot order, at the URL its name and version
-        // give it.
+        // A version the app cannot order.
         let (_, mut unorderable) = payload::read(&ck_next).unwrap();
         let runtime = &mut unorderable.runtimes[0];
         runtime.version = RuntimeVersion::new("8.5-ck1").unwrap();
@@ -976,8 +903,7 @@ mod tests {
         let key = new_key();
         let trust = trusting(&key);
         let now = days_before_expiry(90);
-        // A PHP payload whose one runtime is renamed to Node, at the URL
-        // its new name and version give it.
+        // Renamed to Node, with its matching URL.
         let with_node = |app: &str, file: &str| {
             let php = write_versions(
                 &temp.0,

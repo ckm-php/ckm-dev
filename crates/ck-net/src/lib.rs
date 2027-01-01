@@ -1,21 +1,6 @@
-//! HTTPS for the downloader: [`HttpTransport`], ck-core's
-//! [`Transport`](ck_core::download::transport::Transport) on ureq and rustls.
-//!
-//! It holds no policy of its own. ck-core checks every URL and redirect, caps
-//! the bytes and checks the hashes; this crate sends one request at a time
-//! and returns the response as received. It is the only crate that links TLS
-//! (`ring` compiles C).
-//!
-//! The agent follows no redirect, uses no proxy, keeps no cookies, asks for
-//! `Accept-Encoding: identity` and decodes nothing. Certificates are checked
-//! against the OS trust store (`rustls-platform-verifier`), and the `ring`
-//! provider is set on this agent only, never installed process-wide.
-//!
-//! No error carries ureq's own message: some print the whole URL, query
-//! included, and others the server's text. A failed request gives a fixed
-//! reason with the URL redacted, and a failed body read keeps only its
-//! [`io::ErrorKind`]. A TLS failure keeps rustls's text, escaped: it can
-//! quote names from the server's certificate.
+//! HTTPS for the downloader, [`HttpTransport`]: no redirects, proxy, cookies or decoding, OS trust
+//! store; ck-core holds all policy. No error carries ureq's message, which may contain the full
+//! URL.
 
 use std::io::{self, Read};
 use std::sync::Arc;
@@ -32,23 +17,19 @@ use ureq::http::header::LOCATION;
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 use ureq::{Agent, BodyReader};
 
-/// [`Transport`] over HTTPS, and plain HTTP to loopback when the policy
-/// allows it.
+/// HTTPS, plus loopback HTTP when the policy allows.
 #[derive(Debug, Clone)]
 pub struct HttpTransport {
     agent: Agent,
 }
 
 impl HttpTransport {
-    /// An agent with the timeouts of `ck_core::download::transport`, and
-    /// `https_only` unless `policy` allows loopback HTTP.
+    /// An agent with ck-core's timeouts, HTTPS only unless `policy` allows loopback HTTP.
     pub fn new(policy: &TransportPolicy) -> Self {
         Self::with_read_timeout(policy, READ_TIMEOUT)
     }
 
-    /// [`HttpTransport::new`] with another limit on each read. Private, so
-    /// only the tests change it: they stall a body without waiting
-    /// [`READ_TIMEOUT`].
+    /// Private so only tests shorten the read limit.
     fn with_read_timeout(policy: &TransportPolicy, read_timeout: Duration) -> Self {
         let tls = TlsConfig::builder()
             .provider(TlsProvider::Rustls)
@@ -74,23 +55,15 @@ impl HttpTransport {
 }
 
 impl Transport for HttpTransport {
-    /// One GET, as received: a redirect comes back as it is, and the body is
-    /// streamed undecoded. `total_timeout` is ureq's global timeout, so it
-    /// covers reading the body too.
-    ///
-    /// `content_length` is the length ureq frames the body by. ureq parses
-    /// the header strictly (digits with optional spaces around them, and
-    /// repeats must agree), and a malformed one fails the request. A chunked
-    /// body, or one that ends when the connection closes, gives `None`. More
-    /// than one `Location`, or one that is not visible ASCII, fails too.
+    /// One GET: redirects are returned, the body is streamed undecoded, `total_timeout` covers the
+    /// body. Malformed `Content-Length` or `Location` fails.
     fn get(&self, request: &Request<'_>) -> Result<Response> {
         let url = request.url;
         let failed = |why: &str| Error::DownloadFailed {
             url: redact(url),
             reason: why.to_owned(),
         };
-        // ureq sends a user name or password in the URL as an `Authorization`
-        // header. The policy refuses such URLs before they get here.
+        // ureq would send URL credentials as `Authorization`; the policy refuses them earlier.
         if !url.username().is_empty() || url.password().is_some() {
             return Err(failed("the URL carries a user name or password"));
         }
@@ -112,7 +85,7 @@ impl Transport for HttpTransport {
     }
 }
 
-/// The `Location` header: at most one, in visible ASCII.
+/// At most one, in visible ASCII.
 fn location(headers: &HeaderMap) -> std::result::Result<Option<String>, &'static str> {
     let mut values = headers.get_all(LOCATION).iter();
     let Some(value) = values.next() else {
@@ -127,8 +100,7 @@ fn location(headers: &HeaderMap) -> std::result::Result<Option<String>, &'static
         .map_err(|_| "the server sent a Location that is not visible ASCII")
 }
 
-/// Why a request failed, in fixed words. `RequireHttpsOnly` and `BadUri`
-/// print the whole URL, and some `Protocol` errors print header values.
+/// Fixed words: some ureq errors print the URL or header values.
 fn reason(error: &ureq::Error) -> String {
     match error {
         ureq::Error::Timeout(phase) => format!("it timed out ({phase})"),
@@ -148,20 +120,17 @@ fn reason(error: &ureq::Error) -> String {
     }
 }
 
-/// A certificate name in the text is the server's choice.
+/// The certificate name is the server's choice.
 fn tls_failed(error: &dyn std::fmt::Display) -> String {
     format!("TLS failed: {}", escape_untrusted(&error.to_string()))
 }
 
-/// The rustls error inside an io error: rustls reports a failed handshake as
-/// `InvalidData` wrapping its own error, which names the TLS problem and
-/// never the URL.
+/// rustls's error inside an io error names the TLS problem, never the URL.
 fn tls_error(error: &io::Error) -> Option<&rustls::Error> {
     error.get_ref()?.downcast_ref::<rustls::Error>()
 }
 
-/// The body as ck-core reads it. A failed read keeps only its kind, and a
-/// ureq timeout, which ureq reports as `Other`, becomes `TimedOut`.
+/// A failed read keeps only its kind; ureq timeouts become `TimedOut`.
 struct ResponseBody(BodyReader<'static>);
 
 impl Read for ResponseBody {
@@ -173,7 +142,7 @@ impl Read for ResponseBody {
 }
 
 fn read_error_kind(error: io::Error) -> io::ErrorKind {
-    // Unwraps a ureq error that ureq put inside the io error.
+    // Unwraps a ureq error inside the io error.
     match ureq::Error::from(error) {
         ureq::Error::Timeout(_) => io::ErrorKind::TimedOut,
         ureq::Error::Io(error) => error.kind(),

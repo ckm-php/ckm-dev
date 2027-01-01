@@ -1,8 +1,5 @@
-//! Runs an installed PHP the way the relocation contract
-//! (`build/php/README.md`) says the app does, and the CI guard every test
-//! that runs a downloaded PHP calls first.
-//!
-//! Shared by `#[path]`: `php_archive.rs` and `published.rs`, on Unix only.
+//! Runs an installed PHP as the relocation contract (`build/php/README.md`) says, with the CI
+//! guard. Shared by `#[path]`, Unix only.
 
 use std::env;
 use std::ffi::{OsStr, OsString};
@@ -12,9 +9,7 @@ use std::process::{Command, Output};
 
 use ck_release::key::CI_VARIABLES;
 
-/// Fails unless one of [`CI_VARIABLES`] is set, to any value: a test that
-/// runs a downloaded PHP never does so on a developer machine, even under
-/// `--ignored`. Call it before anything else.
+/// Fails outside CI, so a downloaded PHP never runs on a developer machine. Call it first.
 pub fn require_ci() {
     assert!(
         CI_VARIABLES.iter().any(|name| env::var_os(name).is_some()),
@@ -23,9 +18,8 @@ pub fn require_ci() {
     );
 }
 
-/// Checks the PHP installed in `root`: `php -v` names `patch`, `ext/` holds
-/// shared extensions, `smoke` (an absolute path, when given) passes with
-/// every one of them loaded, and each loads on its own.
+/// Checks `php -v`, the shared extensions and the optional `smoke` script, and loads each extension
+/// alone.
 pub fn check_installed(root: &Path, patch: &str, smoke: Option<&OsStr>) {
     let php = Php {
         root: root.to_path_buf(),
@@ -38,8 +32,7 @@ pub fn check_installed(root: &Path, patch: &str, smoke: Option<&OsStr>) {
     let extensions = php.shared_extensions();
     assert!(!extensions.is_empty(), "ext/ holds no shared extensions");
 
-    // The smoke script runs with every shared extension loaded. PHP runs
-    // from its own folder, so a relative path would be read from there.
+    // PHP runs from its own folder, so the script path must be absolute.
     if let Some(smoke) = smoke {
         assert!(
             Path::new(smoke).is_absolute(),
@@ -59,25 +52,19 @@ pub fn check_installed(root: &Path, patch: &str, smoke: Option<&OsStr>) {
     }
 }
 
-/// One shared extension in `ext/`.
 struct Extension {
-    /// The file name without `.so`.
     name: String,
-    /// The name `extension_loaded` knows it by.
     module: String,
     path: PathBuf,
     zend: bool,
 }
 
-/// The installed PHP, run only from its folder in the test profile.
 struct Php {
     root: PathBuf,
 }
 
 impl Php {
-    /// `bin/php` with an empty environment except a fixed `PATH`, from its
-    /// own folder, with no ini file and the settings the relocation contract
-    /// says the app passes, then `args`.
+    /// An empty environment but `PATH`, no ini file, then `args`.
     fn run(&self, args: &[OsString]) -> Output {
         let cert = self.root.join("etc").join("ssl").join("cert.pem");
         Command::new(self.root.join("bin").join("php"))
@@ -97,8 +84,7 @@ impl Php {
             .unwrap()
     }
 
-    /// Every `ext/*.so`, sorted by name. opcache is the only Zend extension
-    /// built so far, and it registers as "Zend OPcache".
+    /// opcache is the only Zend extension.
     fn shared_extensions(&self) -> Vec<Extension> {
         let mut extensions: Vec<Extension> = fs::read_dir(self.root.join("ext"))
             .unwrap()
@@ -123,7 +109,7 @@ impl Php {
         extensions
     }
 
-    /// The `-d` arguments that load `ext`: a Zend extension by its path.
+    /// A Zend extension loads by its path.
     fn load(&self, ext: &Extension) -> [OsString; 2] {
         let setting = if ext.zend {
             setting("zend_extension", &ext.path)
@@ -134,16 +120,13 @@ impl Php {
     }
 }
 
-/// `<key>=<path>` for `-d`. PHP quotes a value that starts with `/`, so a
-/// path with a space stays one value.
+/// PHP quotes a leading-`/` value, so spaces are safe.
 fn setting(key: &str, path: &Path) -> OsString {
     let mut setting = OsString::from(format!("{key}="));
     setting.push(path);
     setting
 }
 
-/// The run exited 0 and printed no startup error, such as a library or an
-/// extension that failed to load.
 fn assert_clean(output: &Output, what: &str) {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);

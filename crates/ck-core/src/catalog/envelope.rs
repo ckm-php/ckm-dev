@@ -1,15 +1,6 @@
-//! The signed envelope, format 1: one JSON file, with no detached signature,
-//! because two release assets cannot be replaced at once.
-//!
-//! ```json
-//! {"format": 1, "key_id": "<16 hex>", "payload": "<base64>", "signature": "<base64>"}
-//! ```
-//!
-//! `payload` and `signature` use standard base64 with padding (RFC 4648,
-//! section 4); the signature is 64 bytes. The signature covers
-//! [`SIGNING_CONTEXT`](super::trust::SIGNING_CONTEXT) followed by the decoded
-//! payload bytes, and is checked with `verify_strict`. The payload is parsed
-//! only after the signature passes.
+//! The signed envelope, format 1: JSON with `key_id`, base64 `payload` and `signature`. The
+//! signature covers `SIGNING_CONTEXT` plus the payload bytes; the payload is parsed only after it
+//! passes.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -25,7 +16,6 @@ pub const FORMAT: u32 = 1;
 /// The largest envelope accepted, checked before any parsing.
 pub const MAX_CATALOG_BYTES: usize = 1024 * 1024;
 
-/// The envelope's fields as written, before any is checked.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawEnvelope {
@@ -35,17 +25,9 @@ struct RawEnvelope {
     signature: String,
 }
 
-/// Checks `bytes` as a format-1 envelope signed by one of `keys`, and returns
-/// the decoded payload bytes.
-///
-/// In order: the size cap, the envelope JSON (unknown fields refused), the
-/// format, the base64 fields, then the signature by each key in `keys` whose
-/// [`key_id`](super::trust::key_id) is the envelope's. A malformed envelope
-/// gives [`Error::CatalogInvalid`]; no matching key, a failed signature or an
-/// empty `keys` gives [`Error::CatalogUntrusted`].
-///
-/// Nothing compared here is secret (key ids, public keys and signatures are
-/// all public), so plain comparisons are used.
+/// Verifies a format-1 envelope against `keys` and returns the payload.
+/// Errors: [`Error::CatalogInvalid`] if malformed, [`Error::CatalogUntrusted`] if no key verifies
+/// it.
 pub fn verify(bytes: &[u8], keys: &[VerifyingKey]) -> Result<Vec<u8>> {
     if bytes.len() > MAX_CATALOG_BYTES {
         return Err(invalid(format!(
@@ -54,8 +36,7 @@ pub fn verify(bytes: &[u8], keys: &[VerifyingKey]) -> Result<Vec<u8>> {
         )));
     }
     let envelope: RawEnvelope = serde_json::from_slice(bytes).map_err(|error| {
-        // The text can quote the unsigned bytes, such as an unknown field's
-        // name.
+        // The error text may quote the unsigned bytes.
         invalid(format!(
             "the envelope: {}",
             escape_untrusted(&error.to_string())
@@ -86,8 +67,7 @@ pub fn verify(bytes: &[u8], keys: &[VerifyingKey]) -> Result<Vec<u8>> {
     if keys.is_empty() {
         return Err(untrusted("this build trusts no catalog key".to_owned()));
     }
-    // The id only picks which keys to try; a key whose id does not match is
-    // never tried.
+    // The id only picks which keys to try.
     let mut candidates = keys
         .iter()
         .filter(|key| trust::key_id(key) == envelope.key_id)
@@ -109,7 +89,7 @@ pub fn verify(bytes: &[u8], keys: &[VerifyingKey]) -> Result<Vec<u8>> {
     }
 }
 
-/// 16 lower-case hex characters, as [`trust::key_id`] writes them.
+/// 16 lower-case hex, as [`trust::key_id`] writes them.
 fn is_key_id(text: &str) -> bool {
     text.len() == 16
         && text
@@ -149,7 +129,6 @@ mod tests {
         let payload = test_signing::payload(1, 2, json!([]));
         let good = signer.sign(SIGNING_CONTEXT, &payload).to_bytes();
 
-        // The signer is found by its id, not by its place in the list.
         assert_eq!(verify(&good, &trusted).unwrap(), payload);
 
         let mut at_cap = good.clone();

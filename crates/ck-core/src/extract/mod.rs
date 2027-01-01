@@ -1,28 +1,6 @@
-//! Safe extraction of tar.gz and zip archives.
-//!
-//! The crates' own unpack helpers are never called: the entries are read one
-//! by one and each file is written here, under the name rules of [`names`].
-//! Any broken rule refuses the whole archive.
-//!
-//! - **Entries:** regular files and folders. Symlinks only on Linux and macOS,
-//!   under the link rules; on Windows any link refuses the archive. Hard links,
-//!   devices, fifos, sparse entries, and encrypted zip entries or methods other
-//!   than Stored and Deflate are refused. PAX global headers are skipped.
-//! - **Names:** besides the rules of [`names`], no two entries, and no entry
-//!   and a folder another entry implies, are equal after case folding, and
-//!   nothing sits inside a file or a link. Nothing is ever overwritten, so two
-//!   names that the file system treats as one refuse the archive too.
-//! - **Links:** the target is relative, passes the name rules after a leading
-//!   run of `..`, and, resolved from the link's folder, stays inside the
-//!   archive below its top. No folder on the way to the link or to its target
-//!   is a link in the archive. Links are created last.
-//! - **Caps:** [`MAX_ENTRIES`] entries, where each folder that only an entry
-//!   implies counts as one too, and [`MAX_UNPACKED_BYTES`], counting the bytes
-//!   actually produced (tar's extension headers included), not the sizes the
-//!   headers declare. A file must hold exactly the bytes its header lists.
-//! - **Modes (Unix):** files 0755 when any execute bit is set, else 0644;
-//!   folders 0755, whatever the umask. No setuid, setgid or sticky bit, owner
-//!   or mtime is kept.
+//! Safe tar.gz and zip extraction. Entries are written one by one under [`names`]' rules, never
+//! with the crates' unpack helpers; any broken rule (links escaping the top, hard links, devices,
+//! size caps, duplicate names) refuses the whole archive.
 
 pub mod names;
 mod tar_gz;
@@ -44,17 +22,10 @@ pub const MAX_ENTRIES: u64 = 100_000;
 /// The most bytes one archive may unpack to.
 pub const MAX_UNPACKED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
-/// The copy buffer, allocated once per unpack.
 const COPY_BUFFER_BYTES: usize = 64 * 1024;
 
-/// Unpacks `archive` into `dest`, a folder that must not exist yet (its
-/// parent must), reading through the archive's own handle.
-///
-/// Files are created with `create_new` and synced (`sync_data`); links are
-/// created last. On Unix, `dest` itself is synced too, after every folder
-/// inside it. On any failure `dest` is removed, and nothing is written outside
-/// it. `archive` is dropped either way, which removes its file. A broken rule
-/// gives [`Error::ArchiveEntryRefused`] or [`Error::ArchiveRefused`].
+/// Unpacks into `dest`, which must not exist, writing nothing outside it. On failure `dest` is
+/// removed; `archive` is dropped either way.
 pub(crate) fn unpack(archive: VerifiedFile, dest: &Path) -> Result<()> {
     unpack_with(archive, dest, Limits::DEFAULT)
 }
@@ -74,8 +45,7 @@ impl Limits {
 }
 
 fn unpack_with(mut archive: VerifiedFile, dest: &Path, limits: Limits) -> Result<()> {
-    // `dest` is not ours until this call creates it, so a failure here must
-    // leave an existing folder alone.
+    // A failure here must leave an existing folder alone.
     sys::create_dir(dest).map_err(|e| Error::io("create", dest, e))?;
     let format = archive.format();
     let result = archive.reader().and_then(|file| {
@@ -87,14 +57,12 @@ fn unpack_with(mut archive: VerifiedFile, dest: &Path, limits: Limits) -> Result
         tree.finish()
     });
     if result.is_err() {
-        // Best effort: the unpack error is the one worth reporting, and the
-        // next install of this version removes a staging folder left behind.
+        // Best effort: the unpack error matters more.
         let _ = fs::remove_dir_all(dest);
     }
     result
 }
 
-/// What an entry, or a folder an entry implies, is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Folder,
@@ -112,29 +80,23 @@ impl Kind {
     }
 }
 
-/// A name taken in the archive, keyed by its case-folded path.
 struct Name {
     path: String,
     kind: Kind,
-    /// Listed as an entry, not only implied by one inside it.
     listed: bool,
 }
 
-/// A link waiting to be created, after every file.
 struct Link {
     path: EntryPath,
     /// The target as it is written to disk: the leading `..` run, then the
     /// rest of the target as [`EntryPath::parse`] left it.
     target: String,
-    /// The target resolved from the link's folder, relative to the root.
     resolved: String,
 }
 
 impl Link {
-    /// Link rules 1 and 2: the target is relative, has `..` only as a leading
-    /// run and passes the name rules after it, and, resolved from the link's
-    /// folder, stays inside the archive. A target that resolves to the top of
-    /// the archive is refused too.
+    /// Link rules 1 and 2: relative, `..` only leading, and resolved it stays inside the archive,
+    /// below its top.
     fn new(path: EntryPath, raw: &[u8]) -> Result<Self> {
         let refuse = |why: &str| {
             refused(
@@ -202,8 +164,6 @@ impl Link {
     }
 }
 
-/// The unpack in progress: the caps' counters, every name taken, the links
-/// still to create, and the folders to sync.
 struct Tree<'a> {
     root: &'a Path,
     limits: Limits,
@@ -211,16 +171,12 @@ struct Tree<'a> {
     bytes: u64,
     names: HashMap<String, Name>,
     links: Vec<Link>,
-    /// Every folder created, the root first.
     dirs: Vec<PathBuf>,
     buffer: Vec<u8>,
 }
 
-/// The link rules as one function, so a packer outside this crate produces
-/// exactly what the unpack accepts: validates `target` for the archive entry
-/// `name` and returns the target as it is written to disk, plus the path it
-/// resolves to under the archive root. Rules 1 and 2 of the module doc; rule
-/// 3 (no link on the way) is the caller's to check over its full entry set.
+/// The link rules for packers outside this crate, so they match the unpack. Returns the written
+/// target and the resolved path.
 pub fn link_target(name: &[u8], target: &[u8]) -> Result<(String, String)> {
     let path = match names::EntryPath::parse(name) {
         Ok(Some(path)) => path,
@@ -249,13 +205,11 @@ impl<'a> Tree<'a> {
         }
     }
 
-    /// Counts one more entry against the entry cap.
     fn count_entry(&mut self) -> Result<()> {
         self.entries += 1;
         self.check_entries(self.entries)
     }
 
-    /// Refuses `entries` over the entry cap, before any is read.
     fn check_entries(&self, entries: u64) -> Result<()> {
         if entries > self.limits.entries {
             return Err(archive_refused(format!(
@@ -266,7 +220,6 @@ impl<'a> Tree<'a> {
         Ok(())
     }
 
-    /// Counts `bytes` more against the size cap.
     fn add_bytes(&mut self, bytes: u64) -> Result<()> {
         self.bytes = self.bytes.saturating_add(bytes);
         if self.bytes > self.limits.bytes {
@@ -282,12 +235,10 @@ impl<'a> Tree<'a> {
         ))
     }
 
-    /// A folder entry.
     fn dir(&mut self, path: &EntryPath) -> Result<()> {
         self.claim(path, Kind::Folder)
     }
 
-    /// A regular file entry holding `size` bytes, read from `data`.
     fn file(
         &mut self,
         path: &EntryPath,
@@ -318,9 +269,7 @@ impl<'a> Tree<'a> {
         file.sync_data().map_err(|e| Error::io("flush", target, e))
     }
 
-    /// The counting writer: copies `data` into `file`, at most one byte past
-    /// `size`, counting each byte against the size cap before it is written.
-    /// Returns the bytes copied.
+    /// Copies at most one byte past `size`, counting against the size cap before writing.
     fn copy(
         &mut self,
         path: &EntryPath,
@@ -350,8 +299,7 @@ impl<'a> Tree<'a> {
         }
     }
 
-    /// A symbolic link entry. Rules 1 and 2 are checked here, rule 3 once
-    /// every entry is known. On Windows any link refuses the archive.
+    /// Rule 3 is checked once every entry is known. Windows refuses any link.
     fn symlink(&mut self, path: EntryPath, target: &[u8]) -> Result<()> {
         let link = Link::new(path, target)?;
         self.claim(&link.path, Kind::Link)?;
@@ -368,10 +316,8 @@ impl<'a> Tree<'a> {
         Ok(())
     }
 
-    /// Records `path` as a `kind`, and each folder above it as a folder,
-    /// creating the folders that are new. Refuses a name taken before, or one
-    /// equal to a taken name after case folding, and anything inside a file or
-    /// a link. Each folder that only an entry implies counts as an entry.
+    /// Records `path` and its parent folders, refusing names equal after case folding and anything
+    /// inside a file or link.
     fn claim(&mut self, path: &EntryPath, kind: Kind) -> Result<()> {
         let full = path.as_str();
         let refuse = |why: String| refused(full.as_bytes(), why);
@@ -433,7 +379,6 @@ impl<'a> Tree<'a> {
         Ok(())
     }
 
-    /// Creates the folder `name`, a `/`-separated path under the root.
     fn make_dir(&mut self, name: &str) -> Result<()> {
         let path = name
             .split('/')
@@ -445,9 +390,7 @@ impl<'a> Tree<'a> {
         Ok(())
     }
 
-    /// Link rule 3 for the target: the first folder on the way to it that is
-    /// a link in the archive. [`Tree::claim`] refuses a link on the way to the
-    /// link itself.
+    /// Link rule 3: a folder on the way to the target that is itself a link.
     fn link_on_the_way<'l>(&self, link: &'l Link) -> Option<&'l str> {
         link.resolved
             .match_indices('/')
@@ -459,8 +402,7 @@ impl<'a> Tree<'a> {
             })
     }
 
-    /// Checks link rule 3, creates the links, then syncs every folder, the
-    /// root last (on Unix; Windows has no folder sync).
+    /// Checks rule 3, creates links, then syncs folders, root last.
     fn finish(self) -> Result<()> {
         for link in &self.links {
             if let Some(folder) = self.link_on_the_way(link) {
@@ -486,15 +428,11 @@ impl<'a> Tree<'a> {
     }
 }
 
-/// The key that finds names equal after case folding. Best effort: file
-/// systems fold case (and Unicode forms) their own way, and since nothing is
-/// ever overwritten, a create refuses whatever this misses.
+/// Best effort: `create_new` refuses whatever folding misses.
 fn fold(name: &str) -> String {
     name.to_lowercase()
 }
 
-/// An entry that breaks a rule. Its name is shown as it is in the archive,
-/// lossily when it is not UTF-8.
 fn refused(entry: &[u8], reason: impl Into<String>) -> Error {
     Error::ArchiveEntryRefused {
         entry: String::from_utf8_lossy(entry).into_owned(),
@@ -502,15 +440,13 @@ fn refused(entry: &[u8], reason: impl Into<String>) -> Error {
     }
 }
 
-/// An archive that breaks a whole-archive rule, or cannot be read.
 fn archive_refused(reason: impl Into<String>) -> Error {
     Error::ArchiveRefused {
         reason: reason.into(),
     }
 }
 
-/// A failed create. Nothing is ever overwritten, so "already exists" means
-/// two entries that this file system treats as one name.
+/// "Already exists" means two entries this file system treats as one name.
 fn create_error(entry: &str, path: &Path, error: io::Error) -> Error {
     if error.kind() == io::ErrorKind::AlreadyExists {
         refused(
@@ -533,15 +469,13 @@ mod sys {
     const EXECUTABLE_MODE: u32 = 0o755;
     const FILE_MODE: u32 = 0o644;
 
-    /// A new folder, mode 0755. The mode is set again after the create, so
-    /// the umask does not change it.
+    /// The mode is set again so the umask cannot change it.
     pub(super) fn create_dir(path: &Path) -> io::Result<()> {
         DirBuilder::new().mode(DIR_MODE).create(path)?;
         fs::set_permissions(path, Permissions::from_mode(DIR_MODE))
     }
 
-    /// A new file, never an existing one or a link, mode 0755 or 0644 whatever
-    /// the umask.
+    /// Never overwrites or follows a link.
     pub(super) fn create_file(path: &Path, executable: bool) -> io::Result<File> {
         let mode = if executable {
             EXECUTABLE_MODE
@@ -572,17 +506,16 @@ mod sys {
     use std::io;
     use std::path::Path;
 
-    /// A new folder; it inherits the data folder's DACL.
+    /// Inherits the data folder's DACL.
     pub(super) fn create_dir(path: &Path) -> io::Result<()> {
         fs::create_dir(path)
     }
 
-    /// A new file, never an existing one. Windows has no mode bits to set.
     pub(super) fn create_file(path: &Path, _executable: bool) -> io::Result<File> {
         OpenOptions::new().write(true).create_new(true).open(path)
     }
 
-    /// Nothing to do: Windows cannot sync a folder, and every file is synced.
+    /// Windows cannot sync a folder.
     pub(super) fn sync_dir(_path: &Path) -> io::Result<()> {
         Ok(())
     }

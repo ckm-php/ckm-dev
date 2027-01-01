@@ -4,35 +4,23 @@ import { mapError, type MappedError } from './errorMap';
 
 export interface CatalogState {
   listing: CatalogListing | null;
-  /** True until the start-up refresh has settled. */
   loading: boolean;
   refreshing: boolean;
-  /** The last network refresh failed; the cached rows are shown. */
+  /** Cached rows are shown. */
   offline: boolean;
-  /** When the last network refresh of this window run succeeded (ms since the epoch). */
+  /** Milliseconds since the epoch. */
   checkedAt: number | null;
-  /** Why the last network refresh failed; null when it did not. */
   checkError: MappedError | null;
-  /** The verified cache could not be read (for example it failed verification). */
+  /** The verified cache could not be read. */
   error: MappedError | null;
   clearError: () => void;
-  /** Reads the verified cache again (after an action); rejects with the bridge's error. */
   reload: () => Promise<void>;
-  /** Fetches the catalog over the network; rejects with the bridge's error. */
   refresh: () => Promise<void>;
-  /**
-   * Reads the cache again on a page change, so an install made elsewhere (Add site, the
-   * launch's switch, `ck install`) shows; skipped while a refresh is in flight, which brings
-   * a newer listing anyway.
-   */
+  /** Rereads the cache on page change; skipped while a refresh runs. */
   revisit: () => void;
 }
 
-/**
- * The one catalog state, hoisted to App and shared by the Dashboard, the
- * Runtimes page and the sidebar badge: the cached listing first (instant,
- * offline-safe), then the one network check per app start (D10).
- */
+/** Held by App: cached listing first, then one network check per start (D10). */
 export function useCatalog(bridge: Bridge): CatalogState {
   const [listing, setListing] = useState<CatalogListing | null>(null);
   const [loading, setLoading] = useState(true);
@@ -44,8 +32,7 @@ export function useCatalog(bridge: Bridge): CatalogState {
   const requestRef = useRef(0);
   const refreshingRef = useRef(false);
 
-  // Only the newest reply is applied, so a refresh still in flight cannot overwrite the list
-  // an action just changed.
+  // Only the newest reply is applied.
   const reload = useCallback(async (): Promise<void> => {
     const request = ++requestRef.current;
     try {

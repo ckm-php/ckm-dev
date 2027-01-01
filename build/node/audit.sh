@@ -1,10 +1,6 @@
 #!/usr/bin/env bash
-# Audits one unpacked Node.js tree statically (readelf and grep only, nothing
-# is run): the top-level entries upstream ships and nothing else, exactly the
-# known launcher links, bin/node the only ELF file, and bin/node an x86-64
-# ELF with the standard loader, no RPATH or RUNPATH, and only glibc, libstdc++
-# and libgcc libraries (26 also libatomic). Prints the libraries and the
-# glibc floor.
+# Static audit of a Node tree: expected entries and links, bin/node the only ELF, x86-64 with no
+# RPATH and only glibc, libstdc++ and libgcc (26 also libatomic).
 set -euo pipefail
 
 [[ $# == 2 ]] || { echo 'usage: audit.sh <runtime root> <major>' >&2; exit 2; }
@@ -25,7 +21,7 @@ top=$(find "$root" -mindepth 1 -maxdepth 1 -printf '%f\n' | LC_ALL=C sort)
 special=$(find "$root" ! -type f ! -type d ! -type l -printf '%P\n')
 [[ -z $special ]] || fail "special files: $(tr '\n' ' ' <<<"$special")"
 
-# The launcher links, as upstream ships them; 26 has no corepack.
+# As upstream ships them; 26 has no corepack.
 expected='bin/npm -> ../lib/node_modules/npm/bin/npm-cli.js
 bin/npx -> ../lib/node_modules/npm/bin/npx-cli.js'
 if [[ $major != 26 ]]; then
@@ -43,8 +39,7 @@ while IFS= read -r link; do
   [[ $resolved == "$real"/* ]] || fail "${link%% -> *} points outside the tree"
 done <<<"$links"
 
-# A superset of the ELF files (the magic at any line start), so a false hit
-# fails the audit and never hides a binary.
+# A superset match, so a false hit fails rather than hides a binary.
 elf=$(cd "$root" && { LC_ALL=C grep -rlaP '^\x7fELF' . || true; } | sed 's#^\./##' | LC_ALL=C sort)
 [[ $elf == bin/node ]] || fail "ELF files other than bin/node: $(tr '\n' ' ' <<<"$elf")"
 
@@ -67,7 +62,7 @@ fi
 needed=$(awk '/\(NEEDED\)/ { gsub(/[][]/, "", $NF); print $NF }' <<<"$dynamic")
 grep -qxF 'libc.so.6' <<<"$needed" || fail 'bin/node does not link libc.so.6'
 while IFS= read -r lib; do
-  # 26 also links GCC's libatomic, which the deb depends on (libatomic1).
+  # 26 links libatomic, which the deb depends on.
   [[ -z $lib || $lib =~ $ALLOWED || ($major == 26 && $lib == libatomic.so.1) ]] ||
     fail "bin/node links $lib, which is not glibc, libstdc++ or libgcc"
 done <<<"$needed"

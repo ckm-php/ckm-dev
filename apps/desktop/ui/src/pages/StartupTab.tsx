@@ -6,7 +6,6 @@ import { mapError } from '../state/errorMap';
 import type { StatusState } from '../state/useStatus';
 import { ServiceControls, ServiceFacts, ServiceLog } from './RuntimeDialog';
 
-/** The core's limits for a start-up command. */
 const MAX_SCRIPT_BYTES = 4096;
 const MIN_PORT = 1024;
 const MAX_PORT = 65535;
@@ -15,17 +14,13 @@ interface StartupTabProps {
   bridge: Bridge;
   site: SiteInfo;
   statusState: StatusState;
-  /** The page is busy with a change. */
   busy: boolean;
-  /** Runs one action with the whole page busy; the text it returns is toasted. */
+  /** The returned text is toasted. */
   onRun: (action: () => Promise<string | null>) => Promise<void>;
   onServicesChanged: () => void;
 }
 
-/**
- * The site's start-up command: the script CK Dev runs beside the services, then its state,
- * controls and log. A save restarts the engine and starts the command.
- */
+/** A save restarts the engine and starts the command. */
 export function StartupTab({
   bridge,
   site,

@@ -16,16 +16,11 @@ interface AboutPageProps {
   info: AppInfo | null;
   status: StatusInfo | null;
   catalog: CatalogState;
-  /** The app's own update; null while there is none. */
   appUpdate: AppUpdate | null;
-  /** A runtime install or update runs. */
   installing?: boolean;
 }
 
-/**
- * The app itself: its version and update, build details, licences with the third-party notices,
- * docs and "Remove CK Dev from this computer".
- */
+/** The app's version, update, licences, docs and removal. */
 export function AboutPage({
   bridge,
   info,

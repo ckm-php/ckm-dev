@@ -6,6 +6,24 @@ export function operationLabel(verb: OperationVerb, name: string, version: strin
   return `${verb} ${name} ${version}…`;
 }
 
+/** `run` answers `false` while another runs, so the caller must not report it done. */
+export function singleRunner() {
+  let running = false;
+  return {
+    busy: () => running,
+    run: async (action: () => Promise<void>): Promise<boolean> => {
+      if (running) return false;
+      running = true;
+      try {
+        await action();
+        return true;
+      } finally {
+        running = false;
+      }
+    },
+  };
+}
+
 /** `34 s`, then `1 m 05 s` from the first minute on. */
 export function formatElapsed(seconds: number): string {
   const whole = Math.max(0, Math.floor(seconds));
@@ -33,16 +51,14 @@ export function catalogAgeText(seconds: number | null): string {
   return `${hours} hour${hours === 1 ? '' : 's'} old`;
 }
 
-/** Our build tag after the upstream version: `-ck<N>`, or `-YYYYMMDD-NN`. */
 type VersionBuild =
   { kind: 'ck'; number: number } | { kind: 'dated'; date: string; number: number };
 
-// The core's rules (`ck_core::version`): the build starts at the first `-`, and `ck` from 1 with no
-// leading zero.
+// As `ck_core::version`: the build starts at the first `-`; `ck` from 1, no leading zero.
 const CK_BUILD = /^([^-]*)-ck([1-9]\d*)$/;
 const DATED_BUILD = /^([^-]*)-(\d{4}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01]))-(0[1-9]|[1-9]\d)$/;
 
-/** Splits a version at its build tag; any other text stays in `upstream`. */
+/** Other text stays in `upstream`. */
 export function parseVersion(version: string): { upstream: string; build: VersionBuild | null } {
   const ck = CK_BUILD.exec(version);
   if (ck) {
@@ -56,7 +72,6 @@ export function parseVersion(version: string): { upstream: string; build: Versio
   return { upstream: version, build: null };
 }
 
-/** No tag, then every `ck<N>`, then every dated build. */
 function buildRank(build: VersionBuild | null): [number, number, number] {
   if (build === null) {
     return [0, 0, 0];
@@ -64,7 +79,7 @@ function buildRank(build: VersionBuild | null): [number, number, number] {
   return build.kind === 'ck' ? [1, 0, build.number] : [2, Number(build.date), build.number];
 }
 
-/** Dotted numbers first, then the build tag, as the core orders versions. */
+/** Dotted numbers, then the build tag, as the core does. */
 export function compareVersions(a: string, b: string): number {
   const parsedA = parseVersion(a);
   const parsedB = parseVersion(b);

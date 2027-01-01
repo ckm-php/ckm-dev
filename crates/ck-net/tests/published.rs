@@ -1,35 +1,6 @@
-//! What is published on GitHub Releases, fetched over real HTTPS through
-//! [`HttpTransport`] and the same ck-core calls the app makes
-//! (`catalog::refresh`, `install::install`), into a temporary data folder.
-//!
-//! `#[ignore]`: it needs the network, and `catalog-check.yml` runs it. The
-//! mode comes from `CK_PUBLISHED_CHECK`; an unset or unknown mode fails.
-//!
-//! - `probe`: refreshes from `transport-probe.txt` on the `catalog-v1`
-//!   release, and expects [`Error::CatalogInvalid`], which means the bytes
-//!   arrived: the TLS handshake, GitHub's redirect and the strict parsing of
-//!   its `Location` all passed.
-//! - `fetch`: refreshes from [`CATALOG_URL`] with [`Trust::release`], prints
-//!   the sequence, expiry and signing key id, and fails when fewer than
-//!   `CK_PUBLISHED_MIN_DAYS` days are left, when that is set. It prints the
-//!   app's release entry too, when there is one, and checks that each
-//!   package is an asset of that version's own release.
-//! - `install`: `fetch`, then downloads this computer's app package and
-//!   checks it against its pins, plans from the catalog and (Linux) copies
-//!   it as the root side would, but never installs it; then installs every
-//!   version this computer has an artifact for. Nothing is run, so it may
-//!   run anywhere.
-//! - `run`: `install`, then runs each PHP with the relocation contract
-//!   (`support/php.rs`) and the smoke script named by `CK_PHP_SMOKE`. It
-//!   runs a downloaded PHP, so it refuses unless `CI` or `GITHUB_ACTIONS`
-//!   is set. On Windows nothing is run, so it is `install`.
-//!
-//! The data folder is built by hand under a temporary folder and removed on
-//! drop, never the user's. Its profile is [`Profile::Standard`], because
-//! `refresh` and `install` take their policy from the profile: this gives the
-//! rules of a release build (HTTPS only, GitHub's hosts only) in a debug
-//! build too, where an isolated profile would also allow plain HTTP to
-//! loopback.
+//! The published GitHub releases over real HTTPS, through the app's own calls. `#[ignore]`;
+//! `catalog-check.yml` runs it with `CK_PUBLISHED_CHECK` (probe, fetch, install, run). The profile
+//! is `Standard` so release rules apply; `run` executes PHP in CI only.
 
 #[cfg(unix)]
 #[path = "support/php.rs"]
@@ -58,7 +29,6 @@ const MIN_DAYS_VAR: &str = "CK_PUBLISHED_MIN_DAYS";
 #[cfg(unix)]
 const SMOKE_VAR: &str = "CK_PHP_SMOKE";
 
-/// The probe asset, under the release download prefix.
 const PROBE: &str = "catalog-v1/transport-probe.txt";
 
 const DAY_SECONDS: u64 = 24 * 60 * 60;
@@ -72,8 +42,7 @@ enum Check {
 }
 
 impl Check {
-    /// The mode in [`CHECK_VAR`]. Nothing has a default, so a typo never
-    /// passes by checking less.
+    /// No default, so a typo never checks less.
     fn from_env() -> Self {
         let value = env::var(CHECK_VAR).unwrap_or_default();
         match value.as_str() {
@@ -90,12 +59,10 @@ impl Check {
 #[ignore = "network: GitHub Releases; catalog-check.yml runs it with CK_PUBLISHED_CHECK"]
 fn the_published_catalog_and_runtimes_fetch_and_install_over_https() {
     let check = Check::from_env();
-    // Before any request, so `--ignored` never runs a downloaded PHP on
-    // a developer machine.
+    // Before any request, so `--ignored` never runs PHP on a developer machine.
     let runner = (check == Check::Run).then(Runner::prepare);
     let min_days = min_days();
 
-    // A space in the path, as a user's data folder may have.
     let root = TempRoot::create("ck net-published");
     let paths = Paths {
         home: root.path().to_path_buf(),
@@ -103,7 +70,6 @@ fn the_published_catalog_and_runtimes_fetch_and_install_over_https() {
         profile: Profile::Standard,
     };
     layout::ensure(&paths).unwrap();
-    // The transport and `refresh` take the same policy, as in the app.
     let transport = HttpTransport::new(&TransportPolicy::current(paths.profile));
     let trust = Trust::release().unwrap();
 
@@ -127,10 +93,8 @@ fn the_published_catalog_and_runtimes_fetch_and_install_over_https() {
     }
 }
 
-/// One installed version: its name, version and folder in the data folder.
 type Installed = (RuntimeName, RuntimeVersion, PathBuf);
 
-/// `run`: runs each installed PHP from its folder.
 #[cfg(unix)]
 struct Runner {
     smoke: PathBuf,
@@ -138,8 +102,7 @@ struct Runner {
 
 #[cfg(unix)]
 impl Runner {
-    /// Called before any request: refuses outside CI, and needs the
-    /// smoke script.
+    /// Refuses outside CI.
     fn prepare() -> Self {
         php::require_ci();
         let smoke = env::var_os(SMOKE_VAR)
@@ -167,8 +130,6 @@ impl Runner {
     }
 }
 
-/// Nothing is run on Windows, which has no PHP archives yet (M2c), so `run`
-/// is `install` there.
 #[cfg(not(unix))]
 struct Runner;
 
@@ -186,8 +147,7 @@ impl Runner {
     }
 }
 
-/// `probe`: the probe file reaches the catalog checks, so every transport
-/// step before them passed.
+/// The probe reaching the catalog checks proves the transport steps.
 fn probe(paths: &Paths, trust: &Trust, transport: &HttpTransport) {
     let prefix = release_download_prefix().expect("CATALOG_URL is a release download URL");
     let url = format!("{prefix}{PROBE}");
@@ -204,7 +164,6 @@ fn probe(paths: &Paths, trust: &Trust, transport: &HttpTransport) {
     );
 }
 
-/// `fetch`: the published catalog, accepted under the built-in trust.
 fn fetch(
     paths: &Paths,
     trust: &Trust,
@@ -237,9 +196,7 @@ fn fetch(
     catalog
 }
 
-/// Prints the app's release entry, when the catalog has one, and checks
-/// that each package is an asset of the entry's own `v<version>` release.
-/// Whether there is one.
+/// Each package must be an asset of its own `v<version>` release.
 fn print_app(catalog: &Catalog) -> bool {
     let Some(app) = catalog.app() else {
         eprintln!("app: the catalog has no app entry");
@@ -272,11 +229,7 @@ fn print_app(catalog: &Catalog) -> bool {
     true
 }
 
-/// `install` and `run`: downloads this computer's app package, when the
-/// entry has one, through the window's own call, which keeps it only once
-/// its size and SHA-256 match the pins. Then plans from the stored catalog
-/// and, on Linux, copies the package as the root side does, into a folder
-/// under `scratch` in place of `/run`. Nothing is installed.
+/// Downloads, plans and (Linux) copies the package like root would. Nothing is installed.
 fn check_app_package(
     paths: &Paths,
     trust: &Trust,
@@ -284,7 +237,7 @@ fn check_app_package(
     catalog: &Catalog,
     scratch: &Path,
 ) {
-    // Below every release, so the published entry is always newer.
+    // Below every release.
     const OLDEST: &str = "0.0.0";
 
     let platform = Platform::current().expect("a v1 computer");
@@ -321,11 +274,9 @@ fn check_app_package(
     let _ = (plan, scratch);
 }
 
-/// `install`: every version this computer has an artifact for, each into its
-/// own folder.
 fn install_all(paths: &Paths, catalog: &Catalog, transport: &HttpTransport) -> Vec<Installed> {
     let platform = Platform::current().expect("a v1 computer");
-    // One version may be split over several entries; it installs once.
+    // A version may span several entries.
     let mut versions: Vec<(RuntimeName, RuntimeVersion)> = Vec::new();
     for runtime in catalog.runtimes() {
         let here = runtime
@@ -337,7 +288,7 @@ fn install_all(paths: &Paths, catalog: &Catalog, transport: &HttpTransport) -> V
             versions.push(version);
         }
     }
-    // Windows gets its archives later (M2c); Linux and macOS must have some.
+    // Windows archives come later (M2c).
     if cfg!(unix) {
         assert!(
             !versions.is_empty(),
@@ -366,7 +317,6 @@ fn install_all(paths: &Paths, catalog: &Catalog, transport: &HttpTransport) -> V
     installed
 }
 
-/// [`MIN_DAYS_VAR`], when set: a whole number of days.
 fn min_days() -> Option<u64> {
     let value = env::var(MIN_DAYS_VAR).ok()?;
     Some(
@@ -376,8 +326,7 @@ fn min_days() -> Option<u64> {
     )
 }
 
-/// The key id of the envelope `refresh` stored. Only an id the signature
-/// was verified against reaches the cache.
+/// Only a verified envelope reaches the cache.
 fn stored_key_id(paths: &Paths) -> String {
     let bytes = fs::read(paths.catalog_file()).unwrap();
     let envelope: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
@@ -387,14 +336,11 @@ fn stored_key_id(paths: &Paths) -> String {
         .to_owned()
 }
 
-/// A new private folder under the system temp folder, removed on drop.
 struct TempRoot(PathBuf);
 
 impl TempRoot {
     fn create(label: &str) -> Self {
-        // The time and an in-process counter keep a folder left by an
-        // earlier run of the same pid from being reused, and two tests
-        // starting at once from sharing a name: creating it fails instead.
+        // Keeps folders unique across runs and parallel tests.
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -421,8 +367,6 @@ fn private_dir_builder() -> DirBuilder {
     builder
 }
 
-/// The user's temporary folder on Windows already admits only this user,
-/// SYSTEM and Administrators.
 #[cfg(windows)]
 fn private_dir_builder() -> DirBuilder {
     DirBuilder::new()

@@ -1,17 +1,7 @@
 # shellcheck shell=bash
-# libxml2: shared, linked by PHP (libxml, dom, xml, SimpleXML, xmlreader,
-# xmlwriter, soap). The legacy stack pins the 2.11 series, the current stack
-# 2.15 (catalog/php-lines.json); the soname differs (libxml2.so.2 before
-# 2.14, libxml2.so.16 after). Sourced by deps/all.sh.
+# Shared libxml2 for PHP: 2.11 legacy, 2.15 current (different sonames).
 
-# ck_dep_libxml2: the flags cover both series; autoconf only warns about an
-# option a series no longer has (lzma and ftp are gone in 2.15).
-#
-# - zlib: ours, named explicitly; 2.13 and later leave it off by default.
-# - iconv: the system's, which is glibc on Linux and /usr/lib/libiconv on
-#   macOS; the hermetic environment keeps Homebrew's out.
-# - Off: Python bindings, lzma, ICU, readline and history (xmllint only),
-#   and the HTTP and FTP clients.
+# The flags cover both series. Our zlib, the system iconv; no Python, ICU, readline or network.
 ck_dep_libxml2() {
   local version src jobs
   version=$(ck_dep_version libxml2)

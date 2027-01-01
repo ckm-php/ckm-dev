@@ -1,6 +1,4 @@
-//! The verified base of an incremental payload: the served catalog
-//! envelope, checked here so that the entries carried from it are signed
-//! ones.
+//! The verified base of an incremental payload, so carried entries are signed ones.
 
 use std::fs;
 use std::path::Path;
@@ -19,14 +17,8 @@ pub struct Base {
     pub payload: Payload,
 }
 
-/// Reads the envelope file `envelope`, checks its signature with
-/// `trust.keys()`, parses its payload as the app does, refuses a field
-/// `payload build` never writes, and refuses it once expired at `now`. The
-/// CLI passes `Trust::release()`.
-///
-/// `trust.min_sequence()` is not applied: the floor is for the new payload,
-/// which `sign` checks, and an app release sets the floor to the very
-/// catalog that becomes the next base.
+/// Signature, schema, no unknown fields, not expired. `min_sequence` is the new payload's rule,
+/// not the base's.
 pub fn load(envelope: &Path, trust: &Trust, now: SystemTime) -> Result<Base> {
     let bytes = fs::read(envelope).map_err(|e| Error::io("read", envelope, e))?;
     let what = |error: &dyn std::fmt::Display| {
@@ -70,7 +62,6 @@ mod tests {
     use crate::test_support::TempDir;
     use crate::{DESCRIPTOR_SCHEMA, Descriptor, asset_file_name, release_prefix};
 
-    /// 2100-01-01T00:00:00Z.
     const EXPIRES: u64 = 4_102_444_800;
     const DAY: u64 = 24 * 60 * 60;
 
@@ -82,13 +73,11 @@ mod tests {
         Trust::new(vec![key.verifying_key()], min_sequence).unwrap()
     }
 
-    /// 90 days before [`EXPIRES`], inside `sign`'s lifetime window.
+    /// Inside `sign`'s lifetime window.
     fn now() -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(EXPIRES - 90 * DAY)
     }
 
-    /// Signs a payload of one PHP build at `sequence` with `key`, and
-    /// returns the envelope's path.
     fn envelope(dir: &Path, sequence: u64, key: &SecretKey) -> PathBuf {
         let name = RuntimeName::new("php").unwrap();
         let version = RuntimeVersion::new("8.5.13-ck3").unwrap();
@@ -149,7 +138,7 @@ mod tests {
         assert_eq!(base.payload.sequence, 13);
         assert_eq!(base.payload.runtimes[0].version.as_str(), "8.5.13-ck3");
 
-        // The floor is the new payload's rule: a base at or below it loads.
+        // A base at or below the floor loads.
         for floor in [13, 14] {
             assert_eq!(load(&path, &trusting(&key, floor), now()).unwrap(), base);
         }
@@ -160,7 +149,7 @@ mod tests {
             "an untrusted key",
         );
 
-        // One base64 character of the payload changed, so one payload byte.
+        // One payload byte changed.
         let signed = fs::read(&path).unwrap();
         let field = b"\"payload\": \"";
         let at = signed

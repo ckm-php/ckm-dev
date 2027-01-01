@@ -9,13 +9,12 @@ export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   variant?: ButtonVariant;
   size?: 'sm' | 'md';
   icon?: IconType;
-  /** Shows a spinner, disables the button and sets `aria-busy`. */
   loading?: boolean;
   children?: ReactNode;
   ref?: Ref<HTMLButtonElement>;
 }
 
-/** A button. Icon-only buttons must pass `aria-label`. */
+/** Icon-only buttons need `aria-label`. */
 export function Button({
   variant = 'secondary',
   size = 'md',

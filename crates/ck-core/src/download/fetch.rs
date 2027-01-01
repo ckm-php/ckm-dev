@@ -1,30 +1,5 @@
-//! Fetching: the redirect loop, the size caps, and hashing to a `.part` file,
-//! either a runtime archive read back through its handle ([`VerifiedFile`])
-//! or a file another process reads by its path ([`PinnedFile`]).
-//!
-//! Redirects are followed here, not by the transport: each hop is checked by
-//! the policy before it is requested. 301, 302, 303, 307 and 308 are
-//! redirects; only 200 succeeds, and any other status fails.
-//!
-//! A runtime or app download whose redirect chain fails, before any file is
-//! written (a network error or timeout, or a status other than 200 or a
-//! redirect), is tried once more, from the first URL. The catalog fetch is
-//! not.
-//!
-//! Errors name URLs only through [`policy::redact`](super::policy::redact):
-//!
-//! - a URL or redirect the policy refuses: [`Error::UrlRefused`];
-//! - another status, a redirect without `Location`, more than
-//!   [`MAX_REDIRECTS`](super::policy::MAX_REDIRECTS) redirects, a transport
-//!   or read error, or more bytes than a `max_bytes` cap:
-//!   [`Error::DownloadFailed`];
-//! - an artifact that is not its pinned size: [`Error::SizeMismatch`]; not
-//!   its pinned digest: [`Error::ChecksumMismatch`].
-//!
-//! URLs are parsed strictly: a URL that the `url` crate parses only by
-//! correcting it (a backslash, a space, a tab, credentials) is refused. What
-//! it still normalises (host case, IDNA, short IPv4 forms, a `:443` port) is
-//! checked, and requested, in its normalised form.
+//! Fetching with redirect checks, size caps and hashing to a `.part` file. Redirects are followed
+//! here so each hop passes the policy; errors show only redacted URLs.
 
 use std::cell::Cell;
 use std::fs::File;
@@ -38,37 +13,22 @@ use url::{SyntaxViolation, Url};
 
 use crate::catalog::schema::{Artifact, RuntimeName, RuntimeVersion, Sha256Digest};
 use crate::download::policy::{MAX_REDIRECTS, TransportPolicy, redact};
-use crate::download::transport::{Request, Response, Transport};
+use crate::download::transport::{Request, Response, Transport, artifact_timeout};
 use crate::download::verified::{PartFile, VerifiedFile};
 use crate::error::{Error, Result};
 use crate::layout;
 use crate::paths::Paths;
 
-/// Bytes read from a body at a time.
 const CHUNK_BYTES: usize = 64 * 1024;
 
-/// The wait before a download's one retry.
 const RETRY_PAUSE: Duration = if cfg!(test) {
     Duration::ZERO
 } else {
     Duration::from_secs(2)
 };
 
-/// Downloads `artifact` of `name` `version` into a new
-/// [`Paths::new_part_file`] (created 0600), hashing as it streams, and
-/// returns it once its SHA-256 and size match the pins.
-///
-/// The file is created with `create_new` and opened for reading as well as
-/// writing: the returned [`VerifiedFile`] reads the checked bytes back
-/// through that same handle.
-///
-/// A `Content-Length` other than the pinned size fails before the body is
-/// read; one byte over the size, or a body cut short, fails too
-/// ([`Error::SizeMismatch`]). Another digest gives [`Error::ChecksumMismatch`].
-/// Any failure removes the file. On Unix, `downloads/` must be a private
-/// folder ([`Error::NotPrivate`]).
-///
-/// The caller holds the version's lock (`Paths::runtime_lock_file`).
+/// Downloads `artifact` into a new 0600 file and returns it once SHA-256 and size match the pins;
+/// any failure removes it. The caller holds the version's lock.
 pub(crate) fn fetch_artifact(
     transport: &dyn Transport,
     policy: &TransportPolicy,
@@ -91,10 +51,7 @@ pub(crate) fn fetch_artifact(
     })
 }
 
-/// A download that matched its pins and stays on disk, at [`Self::path`],
-/// until this drops: for a file another process reads by its path, such as
-/// the app's own package, which the elevated installer copies and checks
-/// again.
+/// A checked download kept until dropped, for a file another process reads by path.
 #[derive(Debug)]
 pub struct PinnedFile {
     part: PartFile,
@@ -106,10 +63,7 @@ impl PinnedFile {
     }
 }
 
-/// [`fetch_artifact`]'s download, for a file that is not a runtime archive:
-/// `url` into `path`, a new 0600 file in `downloads/`, kept only once its
-/// size is `size` and its SHA-256 is `sha256`. The same rules and errors
-/// apply; any failure removes the file. The handle is closed on return.
+/// Like [`fetch_artifact`], for a file that is not a runtime archive.
 pub(crate) fn fetch_pinned(
     transport: &dyn Transport,
     policy: &TransportPolicy,
@@ -125,19 +79,14 @@ pub(crate) fn fetch_pinned(
     Ok(PinnedFile { part })
 }
 
-/// What a download must match.
 struct Pin<'a> {
     url: &'a str,
     sha256: &'a Sha256Digest,
     size: u64,
 }
 
-/// The download both fetches share: checks `downloads/`, follows the
-/// redirects, creates the file at `path` with `create_new` (0600, read and
-/// write) and streams the body into it while hashing. The file is removed
-/// on any failure. A [`Error::DownloadFailed`] from the redirect chain
-/// (a transport error or a bad status) is retried once; nothing after the
-/// 200 response is.
+/// Shared by both fetches. A failure before the 200 response is retried once; the file is removed
+/// on any failure.
 fn fetch_to(
     transport: &dyn Transport,
     policy: &TransportPolicy,
@@ -145,8 +94,7 @@ fn fetch_to(
     pin: &Pin<'_>,
     path: PathBuf,
 ) -> Result<(File, PartFile)> {
-    // Before anything is requested or written. On Windows `downloads/`
-    // inherits the data folder's protected DACL.
+    // Check before anything is written; on Windows the data folder's DACL applies.
     #[cfg(unix)]
     layout::check_private_dir(&paths.downloads_dir())?;
     #[cfg(not(unix))]
@@ -154,10 +102,14 @@ fn fetch_to(
 
     let first = parse_strict_url(pin.url)?;
     let shown = redact(&first);
-    let (_, response) = match follow(transport, policy, &first, None) {
+    let budget = Budget {
+        started: Instant::now(),
+        total: artifact_timeout(pin.size),
+    };
+    let (_, response) = match follow(transport, policy, &first, budget) {
         Err(Error::DownloadFailed { .. }) => {
             thread::sleep(RETRY_PAUSE);
-            follow(transport, policy, &first, None)
+            follow(transport, policy, &first, budget)
         }
         outcome => outcome,
     }?;
@@ -177,13 +129,12 @@ fn fetch_to(
         .create_new(true)
         .open(&path)
         .map_err(|e| Error::io("create", &path, e))?;
-    // Only once `create_new` has succeeded, so the guard never removes a
-    // file this call did not create.
+    // Only after `create_new`, so the guard never removes a file we did not create.
     let part = PartFile { path };
     match write_checked(response.body, &mut file, &part, pin, &shown) {
         Ok(()) => Ok((file, part)),
         Err(error) => {
-            // The handle closes before the file is removed, which Windows needs.
+            // The handle closes first, which Windows needs.
             drop(file);
             drop(part);
             Err(error)
@@ -191,9 +142,8 @@ fn fetch_to(
     }
 }
 
-/// Fetches `url` into memory: at most `max_bytes`, and within
-/// `total_timeout` for all hops together. For the catalog, whose signature is
-/// checked afterwards instead of a pin. More bytes than `max_bytes` fails.
+/// Fetches into memory, capped at `max_bytes` and `total_timeout`. For the catalog, which is
+/// signature-checked instead of pinned.
 pub(crate) fn fetch_bytes(
     transport: &dyn Transport,
     policy: &TransportPolicy,
@@ -206,7 +156,7 @@ pub(crate) fn fetch_bytes(
         started: Instant::now(),
         total: total_timeout,
     };
-    let (last, response) = follow(transport, policy, &first, Some(budget))?;
+    let (last, response) = follow(transport, policy, &first, budget)?;
     let shown = redact(&last);
     let too_big = || Error::DownloadFailed {
         url: shown.clone(),
@@ -220,7 +170,7 @@ pub(crate) fn fetch_bytes(
     {
         return Err(too_big());
     }
-    // One byte over the cap is enough to refuse the body.
+    // One byte over the limit is enough to refuse.
     let mut body = response.body.take(limit.saturating_add(1));
     let mut bytes = Vec::new();
     body.read_to_end(&mut bytes)
@@ -231,23 +181,20 @@ pub(crate) fn fetch_bytes(
     Ok(bytes)
 }
 
-/// Requests `first`, then each redirect the policy allows, and returns the
-/// 200 response with the URL that gave it. Every URL is checked before it is
-/// requested. With a `budget`, each request gets what is left of it.
+/// Follows allowed redirects, checking each URL before requesting it.
 fn follow(
     transport: &dyn Transport,
     policy: &TransportPolicy,
     first: &Url,
-    budget: Option<Budget>,
+    budget: Budget,
 ) -> Result<(Url, Response)> {
     policy.check_first(first)?;
     let mut current = first.clone();
     let mut redirects = 0;
     loop {
-        let total_timeout = budget.map(|budget| budget.left(first)).transpose()?;
         let response = transport.get(&Request {
             url: &current,
-            total_timeout,
+            total_timeout: Some(budget.left(first)?),
         })?;
         let status = response.status;
         if status == 200 {
@@ -275,8 +222,6 @@ fn follow(
     }
 }
 
-/// Streams `body` into `file` while hashing it, then checks the pinned size
-/// and digest. `shown` is the redacted URL for errors.
 fn write_checked(
     body: Box<dyn Read>,
     file: &mut File,
@@ -291,7 +236,7 @@ fn write_checked(
         detail,
     };
 
-    // One byte over the pin is enough to refuse the body.
+    // One byte over the limit is enough to refuse.
     let mut body = body.take(expected.saturating_add(1));
     let mut hasher = Sha256::new();
     let mut chunk = vec![0; CHUNK_BYTES];
@@ -318,7 +263,7 @@ fn write_checked(
         )));
     }
 
-    // Both digests are public, so a plain comparison is enough.
+    // Both digests are public, so a plain compare is fine.
     let actual: [u8; 32] = hasher.finalize().into();
     if actual != *pin.sha256.as_bytes() {
         return Err(Error::ChecksumMismatch {
@@ -330,7 +275,7 @@ fn write_checked(
     Ok(())
 }
 
-/// A limit on all the hops of one fetch together.
+/// A time limit across all hops.
 #[derive(Clone, Copy)]
 struct Budget {
     started: Instant,
@@ -353,15 +298,13 @@ impl Budget {
     }
 }
 
-/// A URL the `url` crate refused, or parsed only by correcting it.
 enum Unparsed {
     Invalid(url::ParseError),
     Corrected(Url, SyntaxViolation),
 }
 
 impl Unparsed {
-    /// The refusal. A URL that does not parse is never echoed, since it may
-    /// hold a token: `unreadable` names it instead.
+    /// The URL is never echoed: it may hold a token.
     fn refused(self, unreadable: String) -> Error {
         match self {
             Self::Invalid(error) => Error::UrlRefused {
@@ -376,8 +319,7 @@ impl Unparsed {
     }
 }
 
-/// `text`, resolved against `base` when given, refusing any syntax the
-/// `url` crate would have to correct.
+/// Refuses any syntax the `url` crate would have to correct.
 fn parse_strict(text: &str, base: Option<&Url>) -> Result<Url, Unparsed> {
     let violation = Cell::new(None);
     let record = |found: SyntaxViolation| {
@@ -396,14 +338,11 @@ fn parse_strict(text: &str, base: Option<&Url>) -> Result<Url, Unparsed> {
     }
 }
 
-/// A first URL, parsed as strictly as every hop: the catalog checks its
-/// artifact URLs with this when it is parsed. [`Error::UrlRefused`] names it
-/// only by its redacted form.
+/// Strict parse of a first URL, also used when parsing the catalog.
 pub(crate) fn parse_strict_url(text: &str) -> Result<Url> {
     parse_strict(text, None).map_err(|unparsed| unparsed.refused("the download URL".to_owned()))
 }
 
-/// A redirect's `Location`, which may be relative to `current`.
 fn parse_location(current: &Url, location: &str) -> Result<Url> {
     parse_strict(location, Some(current))
         .map_err(|unparsed| unparsed.refused(format!("the redirect from {}", redact(current))))
@@ -416,8 +355,7 @@ fn failed(url: &Url, reason: String) -> Error {
     }
 }
 
-/// Keeps only the error's kind: the transport's message could hold the full
-/// URL.
+/// Keeps only the error kind: the message could hold the full URL.
 fn read_failed(shown: &str, error: &io::Error) -> Error {
     Error::DownloadFailed {
         url: shown.to_owned(),
@@ -440,7 +378,7 @@ mod tests {
     const CATALOG: &str =
         "https://github.com/o/r/releases/download/catalog/catalog-v1.json?token=SECRET";
     const ASSET: &str = "https://github.com/o/r/releases/download/v8.4.3/php.tar.gz?token=SECRET";
-    // Shaped like GitHub's signed asset URLs, which must pass strict parsing.
+    // Shaped like GitHub's signed asset URLs.
     const SIGNED: &str = "https://release-assets.githubusercontent.com/github-production-release-asset/1/2?sp=r&sv=2018-11-09&se=2026-11-19T10%3A00%3A00Z&rscd=attachment%3B+filename%3Dphp.tar.gz&sig=SECRET%2Bx%3D&jwt=SECRET.part_two-three";
     const CATALOG_CAP: usize = 64;
 
@@ -480,13 +418,10 @@ mod tests {
         let refused = [
             "https://evil.example/catalog-v1.json?token=SECRET",
             "//evil.example/catalog-v1.json?token=SECRET",
-            // Relative, so back to github.com: a first hop only.
             "/o/r/releases/download/catalog/other.json?token=SECRET",
             "https://objects.githubusercontent.com:8443/c?sig=SECRET",
             "https://SECRET@objects.githubusercontent.com/c?sig=SECRET",
-            // Does not parse: only the hop it came from is named.
             "https://objects.githubusercontent.com:99999/c?sig=SECRET",
-            // Parses only by turning `\` into `/`.
             "https://objects.githubusercontent.com\\c?sig=SECRET",
         ];
         for location in refused {
@@ -496,8 +431,7 @@ mod tests {
             assert_eq!(requested(&transport), [CATALOG], "{location}");
         }
 
-        // In the debug test profile the loopback server is allowed, but never
-        // as a redirect from HTTPS.
+        // The loopback server is allowed only in the test profile, never from HTTPS.
         let test_profile = TransportPolicy::for_build(BuildKind::Debug, Profile::Isolated);
         let local = "http://127.0.0.1:8080/catalog-v1.json?token=SECRET";
         let local_v6 = "http://[::1]:8080/catalog-v1.json?token=SECRET";
@@ -537,8 +471,6 @@ mod tests {
         format!("https://objects.githubusercontent.com/hop/{n}?sig=SECRET")
     }
 
-    /// CATALOG redirects to hop 1, and so on to hop 5, once with each
-    /// redirect status; hop 5 answers `last`.
     fn five_redirects(last: FakeReply) -> FakeTransport {
         let statuses: [u16; MAX_REDIRECTS] = [301, 302, 303, 307, 308];
         let transport = FakeTransport::new();
@@ -559,7 +491,6 @@ mod tests {
         let transport = five_redirects(FakeReply::ok(b"catalog".to_vec()));
         assert_eq!(get_catalog(&transport, &release()).unwrap(), b"catalog");
         assert_eq!(requested(&transport), expected);
-        // Every hop shares the one total timeout.
         assert!(transport.requests().iter().all(|request| {
             request
                 .total_timeout
@@ -659,7 +590,6 @@ mod tests {
             .collect()
     }
 
-    /// Several reads of the copy loop, the last one short.
     fn archive_bytes() -> Vec<u8> {
         (0..2 * CHUNK_BYTES + 123)
             .map(|i| (i % 251) as u8)
@@ -677,7 +607,6 @@ mod tests {
         }
     }
 
-    /// GitHub's shape: ASSET redirects to SIGNED, which answers `reply`.
     fn github(reply: FakeReply) -> FakeTransport {
         let transport = FakeTransport::new();
         transport.reply(ASSET, FakeReply::redirect(302, SIGNED));
@@ -773,7 +702,7 @@ mod tests {
             };
             assert_eq!(actual, kind, "{case}: {error:?}");
             assert_hides_secrets(&error);
-            // The 200 response arrived, so nothing after it is retried.
+            // Nothing is retried after the 200 response.
             assert_eq!(requested(&transport), [ASSET, SIGNED], "{case}");
             assert_eq!(leftovers(&paths), Vec::<PathBuf>::new(), "{case}");
         }
@@ -794,7 +723,6 @@ mod tests {
         assert_eq!(requested(&transport), [ASSET, SIGNED, ASSET, SIGNED]);
         drop(verified);
 
-        // The second failure is the one reported.
         let transport = FakeTransport::new();
         transport.fail(ASSET, 1);
         let error = download(&transport, &paths, &pinned(&body)).unwrap_err();
@@ -808,6 +736,15 @@ mod tests {
     }
 
     #[test]
+    fn a_downloads_limit_grows_with_its_pinned_size() {
+        assert_eq!(artifact_timeout(0), Duration::from_secs(600));
+        assert_eq!(
+            artifact_timeout(150_000_000),
+            Duration::from_secs(600 + 3000)
+        );
+    }
+
+    #[test]
     fn a_matching_download_is_a_private_file_read_through_its_own_handle() {
         let root = TempDir::new("fetch");
         let paths = data_folder(&root);
@@ -816,16 +753,11 @@ mod tests {
 
         let mut verified = download(&transport, &paths, &pinned(&body)).unwrap();
         assert_eq!(verified.format(), ArchiveFormat::TarGz);
-        // Artifacts have no total timeout: the pinned size bounds them.
-        let requests: Vec<_> = transport
-            .requests()
-            .into_iter()
-            .map(|request| (request.url, request.total_timeout))
-            .collect();
-        assert_eq!(
-            requests,
-            [(ASSET.to_owned(), None), (SIGNED.to_owned(), None)]
-        );
+        assert_eq!(requested(&transport), [ASSET, SIGNED]);
+        for request in transport.requests() {
+            let left = request.total_timeout.expect("a total timeout");
+            assert!(left <= artifact_timeout(body.len() as u64), "{left:?}");
+        }
         let path = verified.part.path().to_path_buf();
         assert_eq!(leftovers(&paths), [path.as_path()]);
 
@@ -835,8 +767,7 @@ mod tests {
 
             let mode = fs::metadata(&path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
-            // A file swapped in at the path is never read: the bytes come
-            // through the handle that hashed them.
+            // A file swapped in at the path is never read: bytes come through the hashing handle.
             fs::remove_file(&path).unwrap();
             fs::write(&path, b"swapped").unwrap();
         }

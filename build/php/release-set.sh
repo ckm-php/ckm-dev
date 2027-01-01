@@ -1,46 +1,26 @@
 #!/usr/bin/env bash
-# Lays out and checks a release set: one folder per runtime release, named by
-# its tag `<name>-<version>` (D25), as `ck-release payload build --releases`
-# reads it and as the publish workflow uploads it.
+# Lays out and checks a release set: one folder per tag `<name>-<version>` (D25).
 #
 #   release-set.sh [--allow-partial | --scope <lines> <oses>] <artifacts-dir> <out-dir>
-#       <artifacts-dir> holds the "PHP build" run's `php-<os>-<X.Y>`
-#       artifacts merged into one flat folder (actions/download-artifact
-#       with `merge-multiple`, which also gives the same layout for one
-#       artifact as for several): each archive
-#       `php-<version>-<os>-<cpu>.tar.gz` (`.zip` on Windows) with its
-#       descriptor `.json`, and nothing else. Writes <out-dir> (which must not
-#       exist) with one folder per version holding every required platform's
-#       archive and descriptor plus SHA256SUMS, then checks it as `--check`
-#       does.
+#       <artifacts-dir> is the "PHP build" run's merged flat artifacts. Writes <out-dir>,
+#       one folder per version with archives, descriptors and SHA256SUMS, then checks it.
 #
 #   release-set.sh [--allow-partial | --scope <lines> <oses>] --check <dir>
-#       Checks a release set: each folder holds exactly the archive and the
-#       descriptor of each platform the plan requires for that version and
-#       SHA256SUMS; each descriptor names its archive, version and platform,
-#       and its SHA256 and size equal the archive's; SHA256SUMS is byte for
-#       byte what `sha256sum` writes for the archives in name order, and lists
-#       nothing else.
+#       Each folder holds exactly the planned platforms' archives and descriptors and an
+#       exact SHA256SUMS.
 #
-# The expected tags, versions and platforms come from `plan-matrix.sh`, which
-# reads the same manifest and lock as the build planner. `--scope` replays the
-# clean dispatch's recorded `lines` and `oses`, so a first catalog can contain
-# one line while later catalogs can contain more. The default `release` plan
-# covers every non-CI-only line on its active platforms. Both require exactly
-# the active platforms of catalog/platforms.json (D37), so an archive for a
-# paused OS is refused. `--allow-partial` uses `push` (all lines, every built
-# platform) and accepts a version with only some of its platforms, for test
-# builds of one OS.
+# Versions and platforms come from plan-matrix.sh. `--scope` replays a clean dispatch's
+# lines and oses. Releases need exactly the active platforms (D37); `--allow-partial` is
+# for test builds.
 
 RS_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 # shellcheck source=lib/common.sh
 . "$RS_DIR/lib/common.sh"
 
-# Glob order is byte order, as `ck-release` and SHA256SUMS sort names.
+# Byte order, as ck-release and SHA256SUMS sort.
 export LC_ALL=C
 
-# The version pattern holds groups: take a stem's parts with parameter
-# expansion, never BASH_REMATCH.
+# The pattern has groups: split stems by parameter expansion, not BASH_REMATCH.
 RS_VERSION_RE=$(ck_release_version_re 3)
 RS_TAG_RE="^php-$RS_VERSION_RE"'$'
 RS_STEM_RE="^php-$RS_VERSION_RE-(linux|macos|windows)-(x86_64|aarch64)"'$'
@@ -63,8 +43,7 @@ EOF
   exit 2
 }
 
-# plan-matrix.sh is the one reader of line/platform eligibility. Keep its
-# refusal text but give every planner failure this script's exit code.
+# plan-matrix.sh is the one reader of eligibility; its failures get our exit code.
 rs_plan() {
   local err
   if ! RS_POLICY_JSON=$(bash "$RS_DIR/plan-matrix.sh" "$@" 2>"$RS_TMP/plan.err"); then
@@ -87,12 +66,10 @@ rs_load_policy() {
   [ -n "$RS_EXPECTED" ] || ck_die "release-set: the matrix planner has no expected releases"
 }
 
-# rs_platforms_of <tag>: the required platforms as <os>-<cpu>, byte order.
 rs_platforms_of() {
   awk -F '\t' -v tag="$1" '$1 == tag {print $2; exit}' <<<"$RS_EXPECTED"
 }
 
-# rs_format_of <os>: the archive format the release tool uses for that OS.
 rs_format_of() {
   case "$1" in
     windows) echo zip ;;
@@ -100,7 +77,6 @@ rs_format_of() {
   esac
 }
 
-# rs_cpu_of <os>: the one CPU each OS is built for.
 rs_cpu_of() {
   case "$1" in
     linux | windows) echo x86_64 ;;
@@ -109,7 +85,6 @@ rs_cpu_of() {
   esac
 }
 
-# rs_sha256 <file>: prints the file's SHA256 in lower-case hex.
 rs_sha256() {
   local out
   if command -v sha256sum >/dev/null 2>&1; then
@@ -120,29 +95,24 @@ rs_sha256() {
   printf '%s\n' "${out%% *}"
 }
 
-# rs_size <file>: prints the file's size in bytes.
 rs_size() {
   local size
   size=$(wc -c <"$1")
   printf '%s\n' "$((size + 0))"
 }
 
-# rs_real_dir <path>: dies unless the path is a folder and not a link.
 rs_real_dir() {
   if [ -L "$1" ] || [ ! -d "$1" ]; then
     ck_die "release-set: $1 is not a folder (links are refused)"
   fi
 }
 
-# rs_real_file <path>: dies unless the path is a regular file and not a link.
 rs_real_file() {
   if [ -L "$1" ] || [ ! -f "$1" ]; then
     ck_die "release-set: $1 is not a regular file (links are refused)"
   fi
 }
 
-# rs_descriptor <descriptor> <archive> <tag> <platform>: checks both files
-# against the tag, platform, format and measured bytes.
 rs_descriptor() {
   local descriptor=$1 archive=$2 tag=$3 platform=$4
   local os=${platform%-*} cpu=${platform#*-} format stem suffix fields expected
@@ -158,7 +128,7 @@ rs_descriptor() {
     ck_die "release-set: $descriptor is not named $stem.json"
   [ "$(basename "$archive")" = "$stem$suffix" ] ||
     ck_die "release-set: $archive is not named $stem$suffix"
-  # Every field, in a fixed order; a missing, extra or mistyped field fails.
+  # Every field in a fixed order; missing or extra fails.
   fields=$(jq -er '
     if type == "object"
        and (keys == ["cpu", "file", "format", "license", "name", "os", "schema", "sha256", "size", "version"])
@@ -177,7 +147,6 @@ rs_descriptor() {
     ck_die "release-set: $descriptor does not describe $archive (name, version, platform, file, format, SHA256 or size differ)"
 }
 
-# rs_check <dir>: checks a release set (see the header).
 rs_check() {
   local dir=$1 folder tag entry platforms platform os cpu stem suffix found sums count want
   local folders=0
@@ -213,7 +182,7 @@ rs_check() {
     done
     [ "$found" -gt 0 ] || ck_die "release-set: $folder holds no archive"
 
-    # Nothing besides the pairs found and SHA256SUMS.
+    # Nothing else beside the pairs and SHA256SUMS.
     count=0
     for entry in "$folder"/* "$folder"/.[!.]* "$folder"/..?*; do
       [ -e "$entry" ] || [ -L "$entry" ] || continue
@@ -237,7 +206,6 @@ rs_check() {
   fi
 }
 
-# rs_build <artifacts-dir> <out-dir>: lays out the artifacts (see the header).
 rs_build() {
   local artifacts=$1 out=$2 entry name stem tag os cpu format suffix archive matched platforms
   rs_real_dir "$artifacts"
@@ -246,8 +214,7 @@ rs_build() {
   fi
   mkdir "$out"
 
-  # Every entry is an archive or a descriptor; each archive has its
-  # descriptor, and each descriptor its archive.
+  # Each archive has its descriptor and vice versa.
   for entry in "$artifacts"/* "$artifacts"/.[!.]* "$artifacts"/..?*; do
     [ -e "$entry" ] || [ -L "$entry" ] || continue
     name=$(basename "$entry")
@@ -305,7 +272,7 @@ rs_build() {
   done
   [ "$matched" -gt 0 ] || ck_die "release-set: $artifacts holds no archive"
 
-  # SHA256SUMS lists the archives in name order, as sha256sum writes them.
+  # Name order, as sha256sum writes.
   for tag in "$out"/*; do
     : >"$tag/SHA256SUMS"
     : >"$RS_TMP/names"

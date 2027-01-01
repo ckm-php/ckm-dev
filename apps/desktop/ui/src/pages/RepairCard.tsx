@@ -16,7 +16,9 @@ import {
   integrationLine,
   integrationPill,
   integrationState,
+  repairLabel,
   repairResultText,
+  runRepair,
   trustDetails,
   trustNeedDetail,
   trustRemovable,
@@ -27,17 +29,14 @@ interface RepairCardProps {
   bridge: Bridge;
 }
 
-/**
- * "System integration": the hosts file and the local CA as one status, each store behind
- * Details, one Repair (the site setup: at most one system prompt) and Remove CA.
- */
+/** Hosts file and local CA as one status, with one Repair (one prompt at most) and Remove CA. */
 export function RepairCard({ bridge }: RepairCardProps) {
   const toast = useToast();
   const confirm = useConfirm();
   const [hosts, setHosts] = useState<string | null>(null);
   const [trust, setTrust] = useState<TrustInfo | null>(null);
   const [error, setError] = useState<MappedError | null>(null);
-  // What the last Repair could not change, shown beside each store in Details.
+  // Shown per store.
   const [failed, setFailed] = useState<StoreFailure[]>([]);
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false);
@@ -147,13 +146,13 @@ export function RepairCard({ bridge }: RepairCardProps) {
                 onClick={() => {
                   const neededRepair = state === 'needs_repair';
                   void run(async () => {
-                    const result = await bridge.systemSetup();
+                    const result = await runRepair(bridge, trust);
                     setFailed(result.failed);
                     return repairResultText(result, neededRepair);
                   });
                 }}
               >
-                Repair
+                {repairLabel(trust)}
               </Button>
             </>
           }

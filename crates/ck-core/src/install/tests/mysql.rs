@@ -17,17 +17,9 @@ use crate::service::{Manager, ServiceId, ServiceState};
 use crate::service_settings::MysqlSettings;
 use crate::supervisor::registry;
 
-/// Runs the real MySQL candidate end to end through the supervisor, in an
-/// isolated profile on the fixed loopback port: the registry initializes
-/// the empty datadir once with `--initialize-insecure` (a one-time
-/// `root@localhost` with no password), the manager starts `mysqld`, the
-/// server answers on its port, the protected stop shuts down through the
-/// generated `[client]` socket with no credentials, a restart proves the
-/// datadir persisted without re-initializing, and an uninstall keeps the
-/// databases.
-///
-/// `#[ignore]` unless `CK_MYSQL_ARCHIVE` and `CK_MYSQL_DESCRIPTOR` name the
-/// candidate the build packed; CI runs it after the MySQL build.
+/// The real MySQL candidate through the supervisor on the fixed port: one-time init, start, stop
+/// through the socket, restart without re-init, uninstall keeps data. `#[ignore]` unless
+/// `CK_MYSQL_ARCHIVE` is set.
 #[test]
 #[cfg(unix)]
 #[ignore = "requires a locally built or CI-built MySQL candidate and its descriptor"]
@@ -72,8 +64,6 @@ fn mysql_candidate_runs_through_the_service_manager() {
         rt.block_on(one_cycle(&standard))
     };
 
-    // First cycle: the registry initializes the empty datadir, then the
-    // manager runs the server and stops it gracefully.
     let specs = registry::load(&standard).unwrap();
     assert!(
         specs
@@ -84,13 +74,10 @@ fn mysql_candidate_runs_through_the_service_manager() {
     assert!(datadir.join("mysql").is_dir(), "the datadir is initialized");
     run();
 
-    // The datadir persisted: the second cycle starts from it without
-    // re-initializing, and the schema folder is untouched.
     let before = names_of(&datadir.join("mysql"));
     run();
     assert_eq!(names_of(&datadir.join("mysql")), before);
 
-    // The datadir lives outside runtimes/, so an uninstall keeps it.
     runtime::uninstall(&standard, "mysql", &version).unwrap();
     assert!(
         datadir.join("mysql").is_dir(),
@@ -99,11 +86,8 @@ fn mysql_candidate_runs_through_the_service_manager() {
     assert!(!dir.exists());
     assert!(registry::load(&standard).unwrap().is_empty());
 
-    // A corrupt datadir is never ours to touch: the registry refuses the
-    // start outright — a half-initialized server must never run, because
-    // it would come up healthy and leave the fixed port answering apps
-    // nothing but refusal 1130 — and the file that is not ours is still
-    // there afterwards.
+    // A corrupt datadir is never ours to touch: the start is refused, since a half-initialized
+    // server would answer only refusal 1130.
     let corrupt = Setup::for_runtime_short("mysql", &[(&version, bytes)]);
     let corrupt_standard = Paths {
         profile: Profile::Standard,
@@ -136,19 +120,8 @@ fn mysql_candidate_runs_through_the_service_manager() {
     );
 }
 
-/// MySQL's optional password, on the real server in an isolated profile on
-/// a free port: a new datadir clears a stored flag; a server started with
-/// the X protocol on (its own free port and a socket in the profile)
-/// refuses a set and changes nothing; with it off, a set makes 127.0.0.1
-/// ask for the password (a wrong or empty one is refused) while the
-/// socket's `root@localhost` stays passwordless; a check that fails puts
-/// the previous hash back byte for byte; the stop through `mysqladmin`
-/// works with the password set; the password survives a restart, and a
-/// clear takes it away. Neither the service log nor the binary log holds
-/// the statement.
-///
-/// `#[ignore]` unless `CK_MYSQL_ARCHIVE` names the archive (its descriptor
-/// beside it, or `CK_MYSQL_DESCRIPTOR`).
+/// MySQL's optional password on the real server, including rollback; no log holds the statement.
+/// `#[ignore]` unless `CK_MYSQL_ARCHIVE` is set.
 #[test]
 #[ignore = "requires a published or CI-built MySQL archive"]
 fn a_mysql_password_is_asked_on_tcp_only_and_rolls_back() {
@@ -166,7 +139,6 @@ fn a_mysql_password_is_asked_on_tcp_only_and_rolls_back() {
     let cnf = config::render_mysql_on(&standard, &MysqlSettings::default(), port).unwrap();
     layout::write_atomic(&config::mysql_cnf_path(&standard), cnf.as_bytes()).unwrap();
 
-    // A flag left from an earlier datadir: the build clears it.
     let store = mysql_auth::store_path(&standard);
     fs::write(&store, "{\"password\":true,\"datadir\":\"x\"}\n").unwrap();
     let installed = installed(&standard).unwrap();
@@ -252,8 +224,7 @@ fn a_mysql_password_is_asked_on_tcp_only_and_rolls_back() {
                 .unwrap_or_else(|error| panic!("{error}\n{}", log_tail(&standard)));
             assert_eq!(status.state, ServiceState::Running);
             check();
-            // mysqladmin's stop goes through the socket, so a password on
-            // 127.0.0.1 never blocks it.
+            // The stop uses the socket, so the password never blocks it.
             let stopped = manager.stop("mysql").await.unwrap();
             assert_eq!(stopped.state, ServiceState::Stopped);
         });
@@ -267,9 +238,6 @@ fn a_mysql_password_is_asked_on_tcp_only_and_rolls_back() {
         }
     };
 
-    // A server started with the X protocol on (on its own free port and a
-    // socket in the profile, never the defaults) refuses a set and changes
-    // nothing.
     let mut x_port = free_port();
     while x_port == port {
         x_port = free_port();
@@ -304,8 +272,7 @@ fn a_mysql_password_is_asked_on_tcp_only_and_rolls_back() {
     run(&|| {
         wait_for_tcp();
         assert!(accepted(None));
-        // The X protocol is off: the server's own sockets are its port and
-        // its private socket, never an X port or a mysqlx socket.
+        // Never the default X port or socket.
         #[cfg(target_os = "linux")]
         {
             let pid = fs::read_to_string(standard.run_dir().join("mysql.pid")).unwrap();
@@ -318,7 +285,6 @@ fn a_mysql_password_is_asked_on_tcp_only_and_rolls_back() {
         }
         assert!(!server.x_protocol_active().unwrap(), "the X plugin is off");
         assert!(!mysql_auth::status(&standard).unwrap().password);
-        // A first set whose check fails puts the empty password back.
         mysql_auth::apply(&standard, &Broken(&server), &set(password)).unwrap_err();
         assert_eq!(hash(), "");
         assert!(accepted(None));
@@ -331,7 +297,6 @@ fn a_mysql_password_is_asked_on_tcp_only_and_rolls_back() {
         assert!(!accepted(Some("wrong-password")));
         assert_eq!(socket("SELECT CURRENT_USER()"), "root@localhost");
 
-        // A check that fails: the previous hash and store bytes come back.
         let before = hash();
         let stored = fs::read(&store).unwrap();
         let error = mysql_auth::apply(&standard, &Broken(&server), &set("another-password"))
@@ -359,7 +324,6 @@ fn a_mysql_password_is_asked_on_tcp_only_and_rolls_back() {
         assert_eq!(hash(), "");
     });
 
-    // No check file is left, and no log holds the statement or password.
     let leftovers: Vec<_> = fs::read_dir(standard.run_dir())
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
@@ -376,7 +340,7 @@ fn a_mysql_password_is_asked_on_tcp_only_and_rolls_back() {
         }
     }
     assert!(logs.len() > 1, "the binary log is on by default");
-    // The initialization's grant is logged; a password change never is.
+    // A password change is never logged.
     for (name, bytes) in &logs {
         let text = String::from_utf8_lossy(bytes);
         for secret in ["pa'ss", "another-password", "ALTER USER"] {
@@ -385,7 +349,7 @@ fn a_mysql_password_is_asked_on_tcp_only_and_rolls_back() {
     }
 }
 
-/// The real client whose login check always fails, to force a rollback.
+/// Forces a rollback.
 struct Broken<'a>(&'a Client);
 
 impl Server for Broken<'_> {
@@ -406,8 +370,6 @@ impl Server for Broken<'_> {
     }
 }
 
-/// One manager cycle: start on the fixed port, the server answers, the
-/// protected stop ends it.
 async fn one_cycle(standard: &Paths) {
     let specs = registry::load(standard).unwrap();
     let spec = specs
@@ -415,7 +377,6 @@ async fn one_cycle(standard: &Paths) {
         .find(|spec| spec.id.as_str() == "mysql")
         .expect("the mysql service registers")
         .clone();
-    // The runtime's own client, for the real query below: mysqld's bin/.
     let client = spec
         .program
         .parent()
@@ -429,10 +390,7 @@ async fn one_cycle(standard: &Paths) {
         .unwrap_or_else(|error| panic!("{error}\n{}", log_tail(standard)));
     assert_eq!(status.state, ServiceState::Running);
 
-    // The MySQL greeting header: the server is real and answering on its
-    // fixed loopback port. Early connections during startup can be reset
-    // before the greeting is written, so each attempt is retried until the
-    // header arrives or the timeout passes.
+    // Early connections can be reset before the greeting, so retry.
     let greeting = timeout(Duration::from_secs(20), async {
         loop {
             match TcpStream::connect((Ipv4Addr::LOCALHOST, crate::ports::MYSQL)).await {
@@ -454,15 +412,10 @@ async fn one_cycle(standard: &Paths) {
             log_tail(standard)
         )
     });
-    // The MySQL v10 protocol header: three length bytes then version 10.
-    // With no root@127.0.0.1 the port answers refusal 1130 before the
-    // greeting instead, so this also proves the loopback root the one-time
-    // initialization granted.
+    // Version 10. Without `root@127.0.0.1` the port would answer refusal 1130 instead.
     assert_eq!(greeting[4], 10, "not a MySQL greeting: {greeting:?}");
 
-    // The app contract: a real client over loopback TCP, the empty root
-    // the initialization created, exactly how a dev machine's app
-    // connects.
+    // The empty root, over loopback TCP.
     let query = std::process::Command::new(&client)
         .arg("-h")
         .arg("127.0.0.1")
@@ -493,9 +446,7 @@ async fn one_cycle(standard: &Paths) {
     );
 }
 
-/// The tail of the mysql service log, for failure messages.
-/// The TCP ports `pid` listens on and the paths of its listening Unix
-/// sockets, read from its own descriptors in `/proc`.
+/// The TCP ports and Unix sockets `pid` listens on, from `/proc`.
 #[cfg(target_os = "linux")]
 fn listening(pid: u32) -> (Vec<u16>, Vec<String>) {
     let inodes: std::collections::HashSet<String> = fs::read_dir(format!("/proc/{pid}/fd"))
@@ -531,7 +482,7 @@ fn listening(pid: u32) -> (Vec<u16>, Vec<String>) {
         .skip(1)
     {
         let fields: Vec<&str> = line.split_whitespace().collect();
-        // `Flags` 00010000 is a socket that accepts: a listening one.
+        // Flags 00010000: listening.
         if fields.len() > 7 && fields[3] == "00010000" && inodes.contains(fields[6]) {
             paths.push(fields[7..].join(" "));
         }
@@ -547,7 +498,6 @@ fn log_tail(standard: &Paths) -> String {
     }
 }
 
-/// The names in `dir`, sorted, to compare a datadir across cycles.
 fn names_of(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = fs::read_dir(dir)
         .unwrap()

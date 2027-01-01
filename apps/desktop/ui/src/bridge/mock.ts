@@ -42,45 +42,16 @@ import { compareVersions, parseVersion } from '../operation';
 import { isSiteService } from '../state/runtimeGroups';
 
 /**
- * The mock bridge behind the "Mock data" label: a tiny in-memory app core
- * for tests and for browser development without Tauri. It mirrors the real
- * commands' shape and rules: no engine means no service rows
- * until something starts it; Start all starts what the sites need and Stop
- * all leaves the engine running; runtime actions work while it runs; one
- * version per slot (Nginx, MySQL, PostgreSQL, Valkey, Mailpit, phpMyAdmin, Adminer, each PHP
- * line, each Node major),
- * so a second install is refused and an update replaces the old version; and the site setup
- * simulates success. Runtime settings saves are kept in memory after a
- * light check (post ≥ upload); the real saves also restart the engine and
- * roll back when the check fails. A URL rewrite save checks custom rules'
- * braces only and counts as applied while Nginx runs. It never touches a supervisor, a data folder or the
- * network, and it is kept out of production builds by the bridge selection.
+ * In-memory app core behind the "Mock data" label, for tests and browser development.
+ * It follows the real rules (one version per slot, engine first) and is left out of production.
  *
- * States that only an upgrade or the network can bring are off by default
- * and turned on by the page's query string, for the visual check and the
- * journeys: `?mock-upgrade=engine` or `?mock-upgrade=app` (the two upgrade
- * banners), `?mock-app-update=available` (or `=1`: the app's update offer; `downloading`,
- * `password`, `installing`, `installed` or `failed` pin that phase, see `mockAppUpdatePhase`),
- * `?mock-installed=all` (every catalog runtime already installed: MySQL, PostgreSQL, phpMyAdmin,
- * Adminer, Mailpit, Valkey and Composer beside PHP and Nginx, with their services),
- * `?mock-postgresql-password=1` (PostgreSQL already asks for a password),
- * `?mock-startup=<slug>` (that site has a start-up command when it is added),
- * `?mock-port-conflict=1` (another program on MySQL's port),
- * `?mock-slow=<ms>` (each runtime install and the site setup take that long,
- * at most 10 s, so a journey can leave the Add site flow mid-way),
- * `?mock-setup-fails=1` (the first site setup fails, so Retry can resume),
- * `?mock-folder-missing=<slug>` (that site's folder is gone when it is added;
- * `&mock-folder-reason=links_outside`, `inside_data` or `dollar` names another folder rule),
- * `?mock-settings-rollback=1` (a valid settings save fails its check after the restart and the
- * previous settings come back, with the service's last log lines),
- * `?mock-command-foreign=composer` (`~/.local/bin/composer` is the user's own file),
- * `?mock-command-first=php` (another `php` comes before CK Dev's on PATH),
- * `?mock-command-off-path=1` (`~/.local/bin` is not on PATH),
- * `?mock-command-linked=1` (`~/.local/bin` is a link, so no command is written there),
- * `?mock-node-manager=nvm` (another Node manager's folder is in the home folder; `fnm`, `volta`
- * or `asdf`) and
- * `?mock-http-only=1` (the trust word follows the real rule: `not_needed` while no site uses
- * HTTPS and the CA is not trusted, and the site setup leaves the CA out).
+ * Query switches, off by default:
+ * `?mock-upgrade=engine|app`, `?mock-app-update=<phase>` (or `1`),
+ * `?mock-installed=all`, `?mock-postgresql-password=1`, `?mock-startup=<slug>`,
+ * `?mock-port-conflict=1`, `?mock-slow=<ms>` (max 10 s), `?mock-setup-fails=1`,
+ * `?mock-folder-missing=<slug>` (`&mock-folder-reason=<reason>`), `?mock-settings-rollback=1`,
+ * `?mock-command-foreign=composer`, `?mock-command-first=php`, `?mock-command-off-path=1`,
+ * `?mock-command-linked=1`, `?mock-node-manager=nvm|fnm|volta|asdf`, `?mock-http-only=1`.
  */
 
 interface MockService extends ServiceInfo {
@@ -124,10 +95,7 @@ const installed: InstalledInfo[] = [
   { name: 'node', version: '16.20.2-20261230-01', selected: true },
 ];
 
-/**
- * The runtimes whose install registers a service of their own, as the real engine does at its
- * restart; PHP 8.5 and Nginx are registered from the start.
- */
+/** PHP 8.5 and Nginx are registered from the start. */
 const SERVICE_TEMPLATES: Record<string, Pick<MockService, 'port' | 'protected'>> = {
   mysql: { port: 13306, protected: true },
   postgresql: { port: 15432, protected: true },
@@ -135,7 +103,6 @@ const SERVICE_TEMPLATES: Record<string, Pick<MockService, 'port' | 'protected'>>
   mailpit: { port: 11025, protected: false },
 };
 
-/** Registers `name`'s service, stopped, when it has one and it is missing. */
 function registerService(name: string): void {
   const template = Object.hasOwn(SERVICE_TEMPLATES, name) ? SERVICE_TEMPLATES[name] : undefined;
   if (!template || services.some((entry) => entry.id === name)) return;
@@ -150,7 +117,6 @@ function registerService(name: string): void {
   });
 }
 
-/** Drops `name`'s service once its last version is gone. */
 function unregisterService(name: string): void {
   if (!Object.hasOwn(SERVICE_TEMPLATES, name)) return;
   if (installed.some((row) => row.name === name)) return;
@@ -158,9 +124,9 @@ function unregisterService(name: string): void {
   if (index !== -1) services.splice(index, 1);
 }
 
-/** The signed catalog's versions, newest first per name. */
+/** Newest first per name. */
 const catalogVersions: CatalogVersion[] = [
-  // A rebuild with no notes, so the update dialog's "no notes" text has a case.
+  // No notes, to cover the dialog's "no notes" text.
   { name: 'nginx', version: '1.30.8-ck2', license: 'BSD-2-Clause', notes: null },
   { name: 'nginx', version: '1.30.8-ck1', license: 'BSD-2-Clause', notes: null },
   {
@@ -171,7 +137,7 @@ const catalogVersions: CatalogVersion[] = [
       'PHP 8.5.14: a security release.\n\n- Fixes a heap overflow in the multipart parser.\n- Fixes a crash in mb_convert_encoding with an invalid charset.',
   },
   { name: 'php', version: '8.5.13-ck1', license: 'PHP-3.01', notes: null },
-  // Older lines that are not installed, so the PHP page lists them with Install.
+  // Not installed, so the PHP page offers Install.
   { name: 'php', version: '8.4.29-20261228-01', license: 'PHP-3.01', notes: null },
   { name: 'php', version: '8.0.30-20261228-01', license: 'PHP-3.01', notes: null },
   { name: 'mysql', version: '8.4.13.1-ck1', license: 'GPL-2.0-only', notes: null },
@@ -194,10 +160,7 @@ const catalogVersions: CatalogVersion[] = [
   { name: 'node', version: '16.20.2-20261230-01', license: 'MIT', notes: null },
 ];
 
-/**
- * The runtimes `installRuntime(name, null)` fills with the catalog's newest, as `SINGLE_SLOTS`
- * and `TOOLS`.
- */
+/** Slots `installRuntime(name, null)` fills with the newest. */
 const NEWEST_BY_DEFAULT = [
   'nginx',
   'mysql',
@@ -209,7 +172,6 @@ const NEWEST_BY_DEFAULT = [
   'composer',
 ];
 
-/** `?mock-installed=all`: the newest of every other runtime is on disk from the start. */
 if (mockSwitch('mock-installed') === 'all') {
   for (const name of NEWEST_BY_DEFAULT.filter((entry) => entry !== 'nginx')) {
     const version = newestInCatalog(name);
@@ -221,19 +183,18 @@ if (mockSwitch('mock-installed') === 'all') {
 
 const supervisor = { pid: 4242, version: '0.0.0-mock' };
 
-// The mock's sites, mirroring the real store's rules: a slug exists once,
-// `php_installed` follows the installed runtimes, and the hosts and trust
-// syncs answer like the real reads.
+// Mirrors the real store's rules.
 const sites: SiteInfo[] = [];
 let hostsCurrent = true;
 let trustInstalled = false;
 let supervisorRunning = false;
-/** Each password choice; null until changed, then its query switch no longer counts. */
+/** A service ran at some point. */
+let serviceStarted = false;
+/** Null until changed; the query switch counts until then. */
 const passwords: Record<PasswordDatabase, boolean | null> = { postgresql: null, mysql: null };
 
 const ADMINER_NEEDS_PHP = 'Adminer needs PHP 8.0 or newer. Install one from the PHP page first.';
 
-/** Stand-ins for the core's rewrite presets. */
 const REWRITE_PRESETS: RewritePreset[] = [
   {
     id: 'clean_urls',
@@ -256,7 +217,7 @@ const REWRITE_PRESETS: RewritePreset[] = [
   { id: 'none', label: 'None', rules: '' },
 ];
 
-/** The rewrite a save keeps, refused like the core: rules for `custom` only, braces balanced. */
+/** Refused like the core: rules for `custom` only, braces balanced. */
 function mockRewrite(slug: string, preset: RewriteId, rules: string | null): SiteRewrite {
   if (preset === 'custom') {
     if (rules === null) throw new Error(`site ${slug}: custom rules are missing`);
@@ -275,7 +236,7 @@ function mockRewrite(slug: string, preset: RewriteId, rules: string | null): Sit
   return { preset, rules: found.rules };
 }
 
-/** A fixed expiry, so the mock's certificate badge never drifts. */
+/** Fixed, so the badge never drifts. */
 const MOCK_CERTIFICATE_EXPIRES = 1_924_905_600;
 
 let storedSettings: Settings = { close_to_tray: true, theme: 'system', restore_at_login: true };
@@ -286,7 +247,6 @@ const MOCK_TERMINALS: TerminalChoice[] = [
   { id: 'ptyxis', label: 'Ptyxis' },
 ];
 let terminal = 'system';
-/** Each terminal command and the runtime it runs, as the core lists them. */
 const MOCK_COMMANDS: readonly (readonly [tool: string, runtime: string])[] = [
   ['php', 'php'],
   ['composer', 'composer'],
@@ -318,28 +278,27 @@ const MOCK_COMMANDS: readonly (readonly [tool: string, runtime: string])[] = [
 let commandsOn = true;
 let engineRestarted = false;
 let setupFailed = false;
-/** Requests "served" since the start, so Follow on a site's access log has lines to add. */
+/** Lets Follow on an access log add lines. */
 let followedRequests = 0;
 
-/** Each PHP line's stored settings, and the Nginx and MySQL basics: only what was set. */
+/** Only what was set. */
 const phpSettingsStore = new Map<string, PhpSettings>();
 let nginxSettings: NginxSettings = {};
 let mysqlSettings: MysqlSettings = {};
 
-/** One of the query-string switches above; null outside a browser (Vitest). */
+/** Null outside a browser (Vitest). */
 function mockSwitch(name: string): string | null {
   if (typeof window === 'undefined') return null;
   return new URLSearchParams(window.location.search).get(name);
 }
 
-/** `?mock-folder-reason=<reason>` for a refused site's folder; `missing` by default. */
+/** `missing` by default. */
 function mockFolderReason(): FolderReason {
   const wanted = mockSwitch('mock-folder-reason');
   const reasons: FolderReason[] = ['missing', 'links_outside', 'inside_data', 'dollar'];
   return reasons.find((reason) => reason === wanted) ?? 'missing';
 }
 
-/** Waits `?mock-slow=<ms>` (capped at 10 s); no wait without the switch. */
 function mockSlow(): Promise<void> {
   const ms = Math.min(Number(mockSwitch('mock-slow') ?? 0) || 0, 10_000);
   return ms > 0 ? new Promise((resolve) => setTimeout(resolve, ms)) : Promise.resolve();
@@ -351,35 +310,30 @@ function mockUpgrade(): Upgrade | null {
   return wanted === 'engine' && !engineRestarted ? 'engine' : null;
 }
 
-/** The phases `?mock-app-update=<phase>` can show; `1` is the older spelling of `available`. */
+/** `1` means `available`. */
 const APP_UPDATE_PHASES: readonly AppUpdatePhase[] = [
   'available',
   'downloading',
   'password',
   'installing',
   'installed',
+  'unconfirmed',
   'failed',
 ];
 
-/** Why the mock's update stops, for `?mock-app-update=failed` and its retry. */
 const MOCK_APP_UPDATE_FAILURE =
   'apt-get could not install CK Dev 0.2.0 (exit 100): E: Sub-process /usr/bin/dpkg returned an error code (1); CK Dev 0.1.0 is still installed';
 
-/** The phases an install moves through before it ends, in order. */
 const APP_UPDATE_STEPS: readonly AppUpdatePhase[] = ['downloading', 'password', 'installing'];
 
-/**
- * The app update's phase the page asked for; null without the switch (no offer). A pinned phase
- * stays as it is for the visual check; only `available` and `failed` can install, and `failed`'s
- * retry fails again at the install.
- */
+/** Null means no offer. Only `available` and `failed` can install; `failed` fails again. */
 function mockAppUpdatePhase(): AppUpdatePhase | null {
   const wanted = mockSwitch('mock-app-update');
   if (wanted === '1') return 'available';
   return APP_UPDATE_PHASES.find((phase) => phase === wanted) ?? null;
 }
 
-/** An install the mock ran, for the switch it ran under (a new switch value starts over). */
+/** A new switch value starts over. */
 let appUpdateRun: { pinned: AppUpdatePhase; phase: AppUpdatePhase; error: string | null } | null =
   null;
 const appUpdateListeners = new Set<(update: AppUpdate | null) => void>();
@@ -400,7 +354,6 @@ function mockAppUpdate(): AppUpdate | null {
   };
 }
 
-/** Moves the mock's install to `phase` and tells every listener, as the app core's event does. */
 function setAppUpdatePhase(
   pinned: AppUpdatePhase,
   phase: AppUpdatePhase,
@@ -510,7 +463,7 @@ function errorLines(site: SiteInfo): LogLine[] {
   ];
 }
 
-/** Each log's lines now; null for an id the list does not hold. */
+/** Null for an unknown id. */
 function logLines(id: string): LogLine[] | null {
   if (id === 'engine') return ENGINE_LOG;
   if (id.startsWith('service:')) {
@@ -584,7 +537,7 @@ function entry(name: string, version: string): InstalledInfo {
   return found;
 }
 
-/** A version's upstream part and build label (`2`, `2026-12-27`, `2026-12-27 #2`), as the core's. */
+/** As the core's. */
 function splitVersion(version: string): { upstream: string; build: string | null } {
   const { upstream, build } = parseVersion(version);
   if (build === null) {
@@ -597,23 +550,31 @@ function splitVersion(version: string): { upstream: string; build: string | null
   return { upstream, build: build.number === 1 ? date : `${date} #${build.number}` };
 }
 
-/** The catalog's list, with the installed and selected marks read fresh. */
 function catalogView(): CatalogListing {
+  // Newest first per name, so a slot's first row is newest.
+  const slots = new Set<string>();
   const runtimes = catalogVersions.map((version) => {
     const found = installed.find(
       (row) => row.name === version.name && row.version === version.version,
     );
+    const slot = slotOf(version.name, version.version);
+    const newest = !slots.has(slot);
+    slots.add(slot);
+    const tool = version.name === 'composer' || version.name === 'node';
     return {
       ...version,
       ...splitVersion(version.version),
       installed: Boolean(found),
       selected: found?.selected ?? false,
+      newest,
+      own_service: !tool && version.name !== 'phpmyadmin' && version.name !== 'adminer',
+      tool,
     };
   });
   const updates = installed
     .filter((row) => row.selected)
     .flatMap((row): CatalogUpdate[] => {
-      // Newest first; an update stays in its slot (a PHP line, MySQL 8.4.x), like the core's.
+      // Updates stay in their slot, like the core.
       const newer = catalogVersions.filter(
         (version) =>
           version.name === row.name &&
@@ -682,28 +643,20 @@ function statusView(): StatusInfo {
 }
 
 function setRunning(target: MockService, running: boolean): void {
+  if (running) serviceStarted = true;
   target.state = running ? 'running' : 'stopped';
   target.pid = running ? 2400 + services.indexOf(target) : null;
 }
 
-/** The PHP line of a version: `8.5.13-ck1` is `8.5`. */
 function phpLine(version: string): string {
   return version.split('.').slice(0, 2).join('.');
 }
 
-/**
- * The slot a version fills: Nginx, MySQL, PostgreSQL, Valkey and Mailpit have one each, PHP one
- * per line and Node one per major.
- */
 function slotOf(name: string, version: string): string {
   if (name === 'php') return `php-${phpLine(version)}`;
   return name === 'node' ? `node-${version.split('.')[0]}` : name;
 }
 
-/**
- * What the sites need, in registry order: MySQL, PostgreSQL, each site's PHP line, Nginx and
- * each site's start-up command.
- */
 function neededServices(): MockService[] {
   const lines = new Set(sites.map((site) => `php-${site.php_line.replace('.', '-')}`));
   return services.filter(
@@ -736,12 +689,11 @@ function ensureSupervisor(): void {
   }
 }
 
-/** The served folder: the site directory joined with the running directory. */
 function webRoot(root: string, webDir: string): string {
   return webDir === '' ? root : `${root.replace(/\/+$/, '')}/${webDir}`;
 }
 
-/** HTTPS once the site has it on (the mock's certificate always exists), HTTP otherwise. */
+/** The mock certificate always exists. */
 function siteUrl(slug: string, https: boolean): string {
   return https ? `https://${slug}.test:8443/` : `http://${slug}.test:8900/`;
 }
@@ -777,7 +729,6 @@ function addSite(
     root,
     web_dir: webDir,
     web_root: webRoot(root, webDir),
-    // `?mock-folder-missing=<slug>` shows the refused-folder state for that site.
     folder_missing: refused,
     folder_reason: refused ? mockFolderReason() : null,
     php_line: line,
@@ -798,7 +749,6 @@ function addSite(
   return { ...site };
 }
 
-/** Sets or clears a site's start-up command and registers its service, stopped. */
 function setStartup(site: SiteInfo, script: string | null, port: number | null): void {
   dropStartupService(site);
   if (script === null) {
@@ -825,7 +775,6 @@ function dropStartupService(site: SiteInfo): void {
   if (index !== -1) services.splice(index, 1);
 }
 
-/** The core's rules for a start-up command, in short. */
 function startupProblem(script: string, port: number | null): string | null {
   if (script.trim() === '') return 'the start-up script is empty';
   if (new TextEncoder().encode(script).length > 4096) return 'the start-up script is too long';
@@ -840,7 +789,7 @@ function passwordStatus(database: PasswordDatabase): PasswordStatus {
   return { password, unavailable: null };
 }
 
-/** A password change goes to the running server, as in the core. */
+/** As in the core, the change goes to the running server. */
 function changeMockPassword(
   database: PasswordDatabase,
   password: boolean,
@@ -859,7 +808,6 @@ function changeMockPassword(
   return Promise.resolve(passwordStatus(database));
 }
 
-/** A set under the core's rule. */
 function setMockPassword(database: PasswordDatabase, password: string): Promise<PasswordStatus> {
   return /^[!-~]{8,128}$/.test(password)
     ? changeMockPassword(database, true)
@@ -912,7 +860,6 @@ export const mockBridge: Bridge = {
   },
   stopAll: () => {
     if (supervisorRunning) {
-      // Nginx first, then the rest; the engine itself keeps running.
       const order = [...services]
         .reverse()
         .sort((a, b) => (a.id === 'nginx' ? -1 : b.id === 'nginx' ? 1 : 0));
@@ -985,7 +932,6 @@ export const mockBridge: Bridge = {
         `${name} ${version} is older than ${current.version}; updates only move forward`,
       );
     }
-    // The new version replaces the old one once it runs.
     current.version = version;
     current.selected = true;
     return { name, version, outcome: 'selected' };
@@ -1018,6 +964,7 @@ export const mockBridge: Bridge = {
     }
     return Promise.resolve({
       supervisor_was_running: wasRunning,
+      first_run: !serviceStarted,
       restarted: running,
       failed: [],
       services: services.map((entry) => ({ ...entry })),
@@ -1058,7 +1005,7 @@ export const mockBridge: Bridge = {
   },
   siteSetDirs: async (slug, root, webDir) => {
     const found = findSite(slug);
-    // The core's shape rule, in short: relative, with no empty, `.` or `..` part.
+    // The core's shape rule.
     if (webDir !== '' && webDir.split('/').some((part) => ['', '.', '..'].includes(part))) {
       throw new Error(`site ${slug}: the running directory must be a folder inside the site`);
     }
@@ -1090,7 +1037,7 @@ export const mockBridge: Bridge = {
     try {
       found.rewrite = mockRewrite(slug, preset, rules);
     } catch (error) {
-      // As the core marks a refusal that wrote nothing.
+      // The core marks a refusal that wrote nothing like this.
       throw Object.assign(error as Error, { code: 'internal', unchanged: true });
     }
     const applied =
@@ -1113,7 +1060,7 @@ export const mockBridge: Bridge = {
     return { site: { ...found }, apply, service: started, start_error: null };
   },
   siteDetect: async (root): Promise<SiteDetect> =>
-    // A folder named `empty` has nothing to suggest; any other looks like a Laravel project.
+    // `empty` suggests nothing; others look like Laravel.
     root.replace(/\/+$/, '').endsWith('/empty')
       ? { subfolders: [], web_dir: null, rewrite: 'clean_urls' }
       : {
@@ -1138,7 +1085,9 @@ export const mockBridge: Bridge = {
     Promise.resolve({
       status: trustWord(),
       stores: trustStores(),
+      ca_key_missing: false,
     }),
+  repairHttps: () => mockBridge.systemSetup(),
   trustRemove: () => {
     trustInstalled = false;
     return Promise.resolve({ status: 'removed' });
@@ -1149,13 +1098,12 @@ export const mockBridge: Bridge = {
       setupFailed = true;
       throw new Error('the system prompt was dismissed');
     }
-    // Like the real command: the engine first (it creates the CA), then
-    // nothing to prompt for when both are already in place.
+    // Engine first, as it creates the CA.
     ensureSupervisor();
     const hostsWere = sites.length === 0 || hostsCurrent;
     const trustWas = trustInstalled;
     hostsCurrent = true;
-    // Under `?mock-http-only=1` the CA comes with the first HTTPS site, as in the real setup.
+    // The CA comes with the first HTTPS site.
     const trustNeeded = mockSwitch('mock-http-only') !== '1' || sites.some((site) => site.https);
     trustInstalled = trustInstalled || trustNeeded;
     const trustSkipped = !trustWas && !trustNeeded;
@@ -1171,7 +1119,6 @@ export const mockBridge: Bridge = {
     if (lines === null) {
       throw new Error(`unknown log: ${id}`);
     }
-    // Whole lines from the end, within the asked size.
     const kept: LogLine[] = [];
     let size = 0;
     for (const line of [...lines].reverse()) {
@@ -1185,7 +1132,7 @@ export const mockBridge: Bridge = {
     if (logLines(id) === null) {
       throw new Error(`unknown log: ${id}`);
     }
-    // A site's access log grows by one request per poll; the others stay as they are.
+    // Grows one line per poll.
     if (id.endsWith(':access')) followedRequests += 1;
     const lines = logLines(id) ?? [];
     const size = byteLength(lines);
@@ -1341,7 +1288,7 @@ export const mockBridge: Bridge = {
       setAppUpdatePhase(pinned, 'failed', MOCK_APP_UPDATE_FAILURE);
       throw new Error(MOCK_APP_UPDATE_FAILURE);
     }
-    // The real window closes here and the new version opens.
+    // The real window reopens here.
     setAppUpdatePhase(pinned, 'installed', null);
   },
   onAppUpdate: (listener) => {
@@ -1380,12 +1327,10 @@ export const mockBridge: Bridge = {
   quitApp: () => Promise.resolve(),
 };
 
-/** Whether a PHP line Adminer runs on is installed. */
 function hasPhp8(): boolean {
   return Number(newestInstalledLine() ?? 0) >= 8;
 }
 
-/** The newest installed PHP line, the add form's default. */
 function newestInstalledLine(): string | null {
   const lines = installed
     .filter((row) => row.name === 'php')
@@ -1394,7 +1339,6 @@ function newestInstalledLine(): string | null {
   return lines.length > 0 ? lines[lines.length - 1] : null;
 }
 
-/** The last lines of a service's log after a failed start, as the rollback error quotes them. */
 const ROLLBACK_LOG: Record<string, { failure: string; lines: string[] }> = {
   nginx: {
     failure: 'nginx failed to start: it exited with status 1.',
@@ -1412,11 +1356,7 @@ const ROLLBACK_LOG: Record<string, { failure: string; lines: string[] }> = {
   },
 };
 
-/**
- * `?mock-settings-rollback=1`: the app core's answer when the saved settings fail their check
- * after the restart. The first sentence is the failure; the log lines follow, as `apply_settings`
- * reports them.
- */
+/** The real error: the failure sentence, then log lines. */
 function failRollback(service: string) {
   if (mockSwitch('mock-settings-rollback') !== '1') return;
   if (service.startsWith('php-')) {
@@ -1439,14 +1379,13 @@ function failRollback(service: string) {
   };
 }
 
-/** `?mock-http-only=1`: the real trust word, `not_needed` while no site needs the CA. */
+/** `not_needed` while no site needs the CA. */
 function trustWord(): string {
   if (trustInstalled) return 'current';
   const needed = sites.some((site) => site.https);
   return mockSwitch('mock-http-only') === '1' && !needed ? 'not_needed' : 'not_installed';
 }
 
-/** The build's extensions of the mock's PHP, by class. */
 const MOCK_EXTENSIONS: Record<PhpExtensionInfo['class'], string[]> = {
   builtin: ['core', 'ctype', 'date', 'dom', 'fileinfo', 'filter', 'hash', 'json', 'pcre'],
   default: [
@@ -1465,7 +1404,7 @@ const MOCK_EXTENSIONS: Record<PhpExtensionInfo['class'], string[]> = {
   optional: ['gmp', 'soap', 'xsl'],
 };
 
-/** One PHP line's form; an unknown or uninstalled line is refused, as the real store does. */
+/** Unknown or uninstalled lines are refused. */
 function phpSettingsInfo(line: string): PhpSettingsInfo {
   if (!installed.some((row) => row.name === 'php' && phpLine(row.version) === line)) {
     throw new Error(`'${line}' is not a PHP line CK Dev runs`);
@@ -1544,7 +1483,6 @@ const MOCK_CONFIGS: Record<string, string> = {
   valkey: '# Generated by CK Dev (mock).\nbind 127.0.0.1\nprotected-mode yes\nport 16379\n',
 };
 
-/** The mock ini or pool of an installed line; null for any other id. */
 function phpConfig(id: string): string | null {
   const match = /^php-(ini|fpm):(\d+\.\d+)$/.exec(id);
   if (!match || !installed.some((row) => row.name === 'php' && phpLine(row.version) === match[2])) {

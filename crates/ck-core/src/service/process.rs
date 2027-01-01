@@ -1,10 +1,6 @@
-//! One service process: the port check, the spawn, the task that watches an
-//! owned child, signals, readiness and the stop sequence.
-//!
-//! An owned child's watcher is its only reaper and sends all its signals. On
-//! Unix it checks for exit without reaping, so the child pins the original
-//! group id until cleanup. An adopted process is not our child; it gets only
-//! graceful stops, with its identity and group checked before signalling.
+//! One service process: port check, spawn, watcher, signals, readiness and stop. The watcher is an
+//! owned child's only reaper, so the unreaped child pins its group id; adopted processes get only
+//! checked graceful stops.
 
 use std::ffi::OsString;
 use std::fmt;
@@ -41,34 +37,25 @@ use crate::service::manager::Adopted;
 use crate::service::manager::{KILL_WAIT, READY_POLL_INTERVAL};
 use crate::service::spec::{ReadyCheck, ServiceSpec, StopMethod, StopSignal};
 
-/// How long one loopback connect may take, in the port check and readiness.
-/// A connect to a closed port can take seconds on Windows.
+/// A closed port can take seconds on Windows.
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(200);
 
-/// How often a Unix child is checked for exit or group cleanup retried,
-/// and how often a stop checks an adopted process for exit.
 #[cfg(unix)]
 const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
-/// The variables every service inherits from the supervisor; everything
-/// else is cleared, except the names a spec adds (`inherit_env`). `PATH` is
-/// deliberately absent: programs are absolute, and an adapter that needs a
-/// search path sets it in its own spec.
+/// The only inherited variables besides a spec's `inherit_env`; `PATH` is deliberately absent.
 #[cfg(unix)]
 pub(super) const INHERITED_VARS: [&str; 1] = ["TMPDIR"];
 #[cfg(windows)]
 pub(super) const INHERITED_VARS: [&str; 3] = ["TEMP", "TMP", "SystemRoot"];
 
-/// Set to the profile's home folder, so the services of a test profile stay
-/// inside it.
+/// Keeps test-profile services inside the profile home.
 #[cfg(unix)]
 pub(super) const OS_HOME_VAR: &str = "HOME";
 #[cfg(windows)]
 pub(super) const OS_HOME_VAR: &str = "USERPROFILE";
 
-/// Fails with `port_in_use`, naming the port, when something already holds
-/// `127.0.0.1` on a port the spec declares (none for a service whose port is
-/// 0). A port is never changed.
+/// Fails with `port_in_use`; ports are never changed.
 pub(super) async fn check_ports(spec: &ServiceSpec) -> Result<()> {
     for port in spec.ports() {
         check_port(spec, port).await?;
@@ -92,7 +79,7 @@ async fn check_port(spec: &ServiceSpec, port: u16) -> Result<()> {
             });
         }
     }
-    // Here a bind to 127.0.0.1 can succeed beside a listener on 0.0.0.0.
+    // A bind to 127.0.0.1 can succeed beside a listener on 0.0.0.0.
     #[cfg(any(target_os = "macos", windows))]
     if connects(address).await {
         return Err(in_use());
@@ -100,8 +87,7 @@ async fn check_port(spec: &ServiceSpec, port: u16) -> Result<()> {
     Ok(())
 }
 
-/// Windows reports a port that another socket holds exclusively, or that the
-/// system reserves, as access denied.
+/// Windows reports exclusive or reserved ports as access denied.
 fn is_port_taken(error: &std::io::Error) -> bool {
     error.kind() == std::io::ErrorKind::AddrInUse
         || (cfg!(windows) && error.kind() == std::io::ErrorKind::PermissionDenied)
@@ -118,13 +104,7 @@ async fn connects(address: SocketAddr) -> bool {
     )
 }
 
-/// Gives `command` the service environment, its working folder (the
-/// profile's data folder unless the spec names one), no input, and the
-/// service's log as its output.
-///
-/// The environment is cleared, then gets [`INHERITED_VARS`], the profile's
-/// home, the spec's inherited names that the supervisor has, and last the
-/// spec's own variables.
+/// Sets a cleared environment, working folder, no input and the service log.
 fn prepare(command: &mut Command, spec: &ServiceSpec, paths: &Paths) -> Result<()> {
     let log_path = paths.service_log(&spec.id);
     let log = layout::open_log(&log_path)?;
@@ -156,9 +136,7 @@ fn prepare(command: &mut Command, spec: &ServiceSpec, paths: &Paths) -> Result<(
     Ok(())
 }
 
-/// Why the spec's working folder cannot be used, if it cannot. Checked
-/// before a spawn, which would otherwise fail as if the program were
-/// missing.
+/// Checked before spawning, which would report a missing program.
 fn working_dir_problem(spec: &ServiceSpec) -> Option<String> {
     let dir = spec.working_dir.as_ref()?;
     match std::fs::metadata(dir) {
@@ -174,8 +152,7 @@ fn working_dir_problem(spec: &ServiceSpec) -> Option<String> {
     }
 }
 
-/// A service child that no task watches yet. Until one does, nothing can
-/// reap it, so `pid` is still its own.
+/// Unwatched, so nothing can reap it and `pid` is still its own.
 #[derive(Debug)]
 pub(super) struct Spawned {
     child: Child,
@@ -186,7 +163,7 @@ pub(super) struct Spawned {
     job: Job,
 }
 
-/// Kept internal so an unconfirmed cleanup still uses the existing IPC error.
+/// Lets unconfirmed cleanup use the existing IPC error.
 #[derive(Debug)]
 pub(super) enum LaunchFailure {
     Clean(Error),
@@ -204,9 +181,7 @@ impl From<Error> for LaunchFailure {
     }
 }
 
-/// Spawns the service with an argument list, never a shell, as the leader of
-/// its own process group (Unix) or with no window (Windows). On Windows the
-/// child starts suspended and is only resumed once it is in its Job.
+/// Spawns without a shell as a group leader; on Windows suspended until in its Job.
 pub(super) async fn spawn(
     spec: &ServiceSpec,
     paths: &Paths,
@@ -287,7 +262,7 @@ async fn clean_up_failed_start(
     reason: String,
     limit: Duration,
 ) -> LaunchFailure {
-    // Job assignment may have failed, so use the child's own handle.
+    // Job assignment may have failed, so use the child's handle.
     let cleanup_error = match child.terminate() {
         Err(error) => format!("cannot terminate the child: {error}"),
         Ok(()) => match time::timeout(limit, child.wait_for_exit()).await {
@@ -300,8 +275,7 @@ async fn clean_up_failed_start(
     tokio::spawn(async move {
         loop {
             time::sleep(Duration::from_secs(1)).await;
-            // TerminateProcess can fail when the child has already exited.
-            // Even then, only a successful wait confirms that it is gone.
+            // `TerminateProcess` fails on an exited child; only a successful wait confirms.
             let _ = child.terminate();
             if matches!(
                 time::timeout(limit, child.wait_for_exit()).await,
@@ -325,22 +299,18 @@ impl Spawned {
         self.pid
     }
 
-    /// Nothing to do on Windows: [`spawn`] put the child in its Job before
-    /// resuming it. An unprotected service's Job is kill-on-close; a protected
-    /// service's is not.
+    /// Windows: [`spawn`] already put it in its Job.
     #[cfg(windows)]
     pub(super) async fn confine(&mut self) -> std::result::Result<(), String> {
         Ok(())
     }
 
-    /// Nothing to do on Unix: the child has led its own process group since
-    /// the spawn.
+    /// Unix: it led its group from spawn.
     #[cfg(unix)]
     pub(super) async fn confine(&mut self) -> std::result::Result<(), String> {
         Ok(())
     }
 
-    /// Runs `action` unless the child has already exited.
     fn act(
         &mut self,
         action: Action,
@@ -355,7 +325,7 @@ impl Spawned {
         self.deliver(action)
     }
 
-    /// Whether the leader has exited. The action path must not reap it.
+    /// Must not reap.
     #[cfg(unix)]
     fn has_exited(&self) -> Result<bool> {
         self.unix_pid()
@@ -401,15 +371,14 @@ impl Spawned {
         }
         .map_err(|error| Error::os("signal a service process", error))
         .map(reached);
-        // A graceful signal can race with the leader's exit. A group signal
-        // error, on the other hand, must not count as a successful cleanup.
+        // A group signal error must not count as cleanup, even when the leader exited.
         if matches!(action, Action::Signal(_)) && sent.is_err() && self.has_exited()? {
             return Ok(Reached::Exited);
         }
         sent.map_err(Into::into)
     }
 
-    /// Only a waitable leader pins its pid. Never signal a group on `ECHILD`.
+    /// Only a waitable leader pins its pid; never signal on `ECHILD`.
     #[cfg(unix)]
     fn can_reap(
         &self,
@@ -422,8 +391,7 @@ impl Spawned {
             ChildExit::Unreaped => {
                 if !self.protected {
                     require_current_owner(pid, read_owner)?;
-                    // `NoSuchProcess` is benign; every other error must keep
-                    // the leader unreaped and the record installed.
+                    // Only `NoSuchProcess` is benign; else keep the leader unreaped and the record.
                     match kill_group(pid, Signal::Kill)? {
                         Delivery::Sent | Delivery::NoSuchProcess => {}
                     }
@@ -461,26 +429,20 @@ fn require_current_owner(
     Ok(())
 }
 
-/// What can be done to a service process.
 #[derive(Debug, Clone, Copy)]
 enum Action {
-    /// Verify that the owned child is live and still runs as us (Unix).
     #[cfg(unix)]
     Check,
-    /// Send this signal to the process-group leader (Unix).
     #[cfg(unix)]
     Signal(StopSignal),
-    /// Kill the whole process group (Unix) or terminate the Job (Windows).
     Kill,
 }
 
-/// Whether an action reached the process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Reached {
     Sent,
     #[cfg(unix)]
     Verified,
-    /// The process had already gone, so nothing was sent.
     Exited,
 }
 
@@ -488,7 +450,7 @@ type ActionResult = std::result::Result<Reached, ActionError>;
 
 #[derive(Debug)]
 enum ActionError {
-    /// This refusal must not turn a graceful stop into a forced one.
+    /// Must not turn a graceful stop into a forced one.
     #[cfg(unix)]
     Unverifiable(Error),
     Other(Error),
@@ -524,31 +486,21 @@ struct ActionRequest {
     reply: oneshot::Sender<ActionResult>,
 }
 
-/// The way to an owned child: its watcher task, and its exit once known.
 #[derive(Debug, Clone)]
 pub(super) struct ChildLink {
     actions: mpsc::Sender<ActionRequest>,
-    /// A description of the exit status, once the child has exited.
     exit: watch::Receiver<Option<String>>,
 }
 
-/// How an owned child exited.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Exit {
-    /// The exit status in words, for errors and the log.
     pub(super) description: String,
-    /// Exit code 0. A non-zero code, a signal, or a status that could not be
-    /// read is not a success, so restart on crash may act on it.
+    /// Only exit code 0; restart on crash may act on the rest.
     pub(super) success: bool,
 }
 
-/// Starts the task that owns and watches `spawned` from now on.
-///
-/// After group cleanup (Unix) and reaping, the task calls `on_exit` with the
-/// exit, then publishes its description to every [`ChildLink`]. On shutdown the
-/// Unix child can outlive the watcher and be adopted later; on Windows an
-/// unprotected service's kill-on-close Job ends it, while a protected one
-/// survives.
+/// Owns and watches `spawned`; calls `on_exit` after cleanup and reaping. A Unix child may outlive
+/// the supervisor and be adopted.
 pub(super) fn start_watcher(
     spawned: Spawned,
     on_exit: impl FnOnce(&Exit) + Send + 'static,
@@ -599,7 +551,7 @@ async fn run_watcher(
         tokio::select! {
             status = spawned.child.wait() => break status,
             Some(request) = requests.recv() => {
-                // The asker may have stopped waiting; the action stands anyway.
+                // The asker may have stopped waiting.
                 let _ = request.reply.send(spawned.act(request.action));
             }
         }
@@ -614,8 +566,7 @@ async fn run_watcher(
             success: false,
         },
     };
-    // On Windows this closes the Job. An unprotected service's kill-on-close
-    // Job ends anything left inside it; a protected service's survives.
+    // Closes the Windows Job.
     drop(spawned);
     on_exit(&ended);
     exit.send_replace(Some(ended.description));
@@ -639,8 +590,7 @@ async fn wait_owned_exit(
                 Err(error) => {
                     let message = error.to_string();
                     if last_error.as_deref() != Some(message.as_str()) {
-                        // Best effort, without panicking or flooding the log
-                        // if the same error keeps the service from exiting.
+                        // Best effort, without flooding the log.
                         let _ = writeln!(io::stderr().lock(),
                             "error checking or cleaning up service process group {}: {message}; retrying",
                             spawned.pid);
@@ -649,7 +599,7 @@ async fn wait_owned_exit(
                 }
             },
             Some(request) = requests.recv() => {
-                // The asker may have stopped waiting; the action stands anyway.
+                // The asker may have stopped waiting.
                 let _ = request.reply.send(spawned.act(request.action, &read_owner));
             }
         }
@@ -665,11 +615,9 @@ impl ChildLink {
             .await
             .is_err()
         {
-            // The watcher has finished: the child exited and was reaped.
             return Ok(Reached::Exited);
         }
-        // The watcher drops a request without an answer only once the child
-        // has exited.
+        // The watcher drops unanswered requests only once the child exited.
         answer.await.unwrap_or(Ok(Reached::Exited))
     }
 
@@ -682,12 +630,9 @@ impl ChildLink {
     }
 }
 
-/// A service process as the manager holds it.
 #[derive(Debug, Clone)]
 pub(super) enum Handle {
-    /// A child this supervisor spawned.
     Owned(ChildLink),
-    /// A process adopted from an earlier supervisor (Unix).
     #[cfg(unix)]
     Adopted(Adopted),
 }
@@ -733,7 +678,6 @@ impl Handle {
         }
     }
 
-    /// Waits up to `limit` for the process to exit; true once it has.
     async fn wait_exit(&self, limit: Duration) -> bool {
         match self {
             Self::Owned(link) => link.wait_exit(limit).await,
@@ -754,17 +698,13 @@ impl Handle {
     }
 }
 
-/// The result of waiting for a new child to be ready.
 #[derive(Debug)]
 pub(super) enum Readiness {
     Ready,
-    /// The child exited; how.
     Exited(String),
-    /// This port still refused connections at the deadline.
     TimedOut(u16),
 }
 
-/// Waits until the new child is ready by the spec's [`ReadyCheck`].
 pub(super) async fn wait_ready(spec: &ServiceSpec, link: &ChildLink) -> Readiness {
     match spec.ready {
         ReadyCheck::Port => wait_for_ports(spec, link).await,
@@ -772,9 +712,7 @@ pub(super) async fn wait_ready(spec: &ServiceSpec, link: &ChildLink) -> Readines
     }
 }
 
-/// Ready once the child is still alive after `window`. The watcher publishes
-/// an exit only after reaping, a poll later; one it publishes after the
-/// window fails the promotion, or ends the running service like any exit.
+/// The watcher publishes an exit a poll after reaping; a later one fails the promotion.
 async fn wait_alive(window: Duration, link: &ChildLink) -> Readiness {
     let mut exit = link.exit.clone();
     match time::timeout(window, exit.wait_for(Option::is_some)).await {
@@ -784,9 +722,7 @@ async fn wait_alive(window: Duration, link: &ChildLink) -> Readiness {
     }
 }
 
-/// Tries a loopback connect to each port not yet ready every
-/// [`READY_POLL_INTERVAL`] while the child is alive, up to the spec's
-/// `ready_timeout`. Ready once the port and every extra port have accepted.
+/// Ready once every port has accepted while the child lives.
 async fn wait_for_ports(spec: &ServiceSpec, link: &ChildLink) -> Readiness {
     let mut exit = link.exit.clone();
     let deadline = Instant::now().checked_add(spec.ready_timeout);
@@ -820,16 +756,8 @@ async fn wait_for_ports(spec: &ServiceSpec, link: &ChildLink) -> Readiness {
     }
 }
 
-/// The stop sequence (module docs of the manager, steps 1 to 4):
-///
-/// 1. The graceful step from the spec.
-/// 2. Wait up to `stop_timeout`.
-/// 3. Still alive and protected: give up. A protected service is never killed.
-/// 4. For an owned, unprotected service, kill the group (Unix) or terminate
-///    the Job (Windows), and wait up to [`KILL_WAIT`]. An adopted service
-///    cannot pin the pid of its leader, so it gets no group kill.
-///
-/// `Ok` once the process has gone; `Err` with the reason while it still runs.
+/// The stop sequence: graceful step, wait, then kill only an unprotected owned service; a protected
+/// one is never killed.
 pub(super) async fn halt(
     spec: &ServiceSpec,
     paths: &Paths,
@@ -869,7 +797,7 @@ pub(super) async fn halt_with_owner(
                     format!("cannot verify the service before its stop command: {error}")
                 })?
             {
-                // An exited owned leader may still pin its group for cleanup.
+                // An exited leader may still pin its group.
                 if let Handle::Owned(link) = handle
                     && !link.wait_exit(spec.stop_timeout).await
                 {
@@ -918,16 +846,13 @@ async fn request_signal(handle: &Handle, signal: StopSignal) -> ActionResult {
     handle.act(Action::Signal(signal)).await
 }
 
-/// [`ServiceSpec::validate`] refuses a signal stop on Windows; this keeps the
-/// refusal should one get here anyway.
+/// `validate` already refuses signal stops on Windows.
 #[cfg(windows)]
 async fn request_signal(_handle: &Handle, _signal: StopSignal) -> ActionResult {
     Err(Error::Internal("Windows has no signals, so it needs a stop command".to_owned()).into())
 }
 
-/// Runs the stop command with the service's environment and log, and reaps it
-/// in the background. It is a helper, not a service: one that still runs after
-/// `stop_timeout` is killed.
+/// The stop helper is not a service: killed after `stop_timeout`.
 fn run_stop_command(
     spec: &ServiceSpec,
     paths: &Paths,
@@ -950,7 +875,6 @@ fn run_stop_command(
         .map_err(|error| format!("cannot run the stop command {}: {error}", program.display()))?;
     let limit = spec.stop_timeout;
     tokio::spawn(async move {
-        // Dropped after the limit, it is killed (`kill_on_drop`) and reaped.
         let _ = time::timeout(limit, child.wait()).await;
     });
     Ok(())
@@ -1154,9 +1078,6 @@ mod tests {
         assert!(link.wait_exit(KILL_WAIT).await);
     }
 
-    /// A spec's working folder and inherited names reach a real child: the
-    /// names come after the profile's home and before the spec's own
-    /// variables, and nothing else of the supervisor's environment does.
     #[test]
     fn a_child_gets_its_working_folder_and_only_the_variables_it_names() {
         let root = TempDir::new("spawn-env");
@@ -1222,7 +1143,6 @@ mod tests {
             std::fs::canonicalize(&site).unwrap().to_string_lossy()
         );
 
-        // A missing folder is named as such, before any log or process.
         let gone = root.path().join("gone");
         let missing = spec("missing", "/bin/pwd", gone.clone());
         let failure = rt.block_on(spawn(&missing, &paths)).unwrap_err();
@@ -1270,7 +1190,7 @@ mod tests {
                 assert_eq!((group, signal), (pid, Signal::Kill));
                 assert_eq!(unix::child_exit(pid).unwrap(), ChildExit::Unreaped);
                 if may_succeed.get() {
-                    // The production wrapper treats macOS's lone-zombie EPERM as exit.
+                    // macOS's lone-zombie EPERM counts as exit.
                     unix::signal_group_after_owner_check(group, signal)
                 } else {
                     cleanup_failed.notify_one();
@@ -1326,8 +1246,7 @@ pub(super) mod windows_test_support {
 
         async fn wait_for_exit(&mut self) -> io::Result<()> {
             if self.attempts == 1 {
-                // Wait errors, not just timeouts, must leave the launch
-                // unconfirmed.
+                // Wait errors also leave the launch unconfirmed.
                 return Err(io::ErrorKind::PermissionDenied.into());
             }
             if let Some(retry_started) = self.retry_started.take() {

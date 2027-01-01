@@ -30,7 +30,7 @@ export function TerminalCommandsSwitch({ bridge }: { bridge: Bridge }) {
       .terminalCommandsSet(on)
       .then(setStatus, (reason: unknown) => {
         toast.show({ kind: 'danger', text: mapError(reason).text });
-        // The switch may be stored, and some commands written, before one fails.
+        // Some commands may be written before a failure.
         return read();
       })
       .catch((reason: unknown) => setError(mapError(reason)))

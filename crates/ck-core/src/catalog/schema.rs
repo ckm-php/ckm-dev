@@ -1,39 +1,6 @@
-//! The catalog payload, schema 1 (D3, D6).
-//!
-//! ```json
-//! {"schema": 1, "sequence": 7, "expires": 1790000000,
-//!  "runtimes": [{"name": "php", "version": "8.4.3", "license": "PHP-3.01",
-//!    "notes": "Security fixes.",
-//!    "artifacts": [{"os": "linux", "arch": "x86_64",
-//!      "url": "https://github.com/…/php-8.4.3-linux-x86_64.tar.gz",
-//!      "sha256": "<64 lower-case hex>", "size": 31457280, "format": "tar.gz"}]}]}
-//! ```
-//!
-//! `notes` is optional; a runtime without notes is written with no `notes`
-//! key.
-//!
-//! An optional top-level `app` entry pins this app's own newest release:
-//!
-//! ```json
-//! "app": {"version": "0.3.1", "notes": "…",
-//!   "artifacts": [{"os": "linux", "arch": "x86_64",
-//!     "url": "https://github.com/…/v0.3.1/ck-dev_0.3.1_amd64.deb",
-//!     "sha256": "<64 lower-case hex>", "size": 11450168, "kind": "deb"}]}
-//! ```
-//!
-//! It is kept out of `runtimes`, whose unknown formats refuse the catalog,
-//! and is serialized last and only when present, so a payload without it
-//! keeps exactly the bytes it had before the entry existed. `kind` is plain
-//! text that only the app's own platform pick reads, so a package kind
-//! added later for another OS never refuses the catalog.
-//!
-//! Unknown fields inside the payload are ignored, so a later catalog can add
-//! a field without breaking apps already installed. That is safe because the
-//! payload is read only after its signature passes; the envelope around it
-//! still refuses unknown fields, and a breaking change raises `schema`, which
-//! this app refuses. The newtypes and enums check their own value when they
-//! are built or deserialized, so a name or version that reaches a path is
-//! always valid; [`parse`] adds the rules that span fields.
+//! The catalog payload, schema 1 (D3, D6). Unknown payload fields are ignored so older apps keep
+//! working; it is read only after the signature passes, and a breaking change raises `schema`. The
+//! optional `app` entry is serialized last, so payloads without it keep their exact bytes.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -52,13 +19,10 @@ pub const SCHEMA: u32 = 1;
 /// The largest artifact a catalog may pin.
 pub const MAX_ARTIFACT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
-/// The longest version, in bytes.
 const MAX_VERSION_BYTES: usize = 64;
 
-/// The longest licence expression, in bytes.
 const MAX_LICENSE_BYTES: usize = 128;
 
-/// The longest artifact URL, in bytes.
 const MAX_URL_BYTES: usize = 2048;
 
 /// The most characters a runtime's notes may hold.
@@ -73,8 +37,7 @@ pub const MAX_NOTES_LINES: usize = 8;
 /// The largest app package a catalog may pin.
 pub const MAX_APP_ARTIFACT_BYTES: u64 = 256 * 1024 * 1024;
 
-/// The most digits one part of an app version may have, so every accepted
-/// part fits a `u64` and no comparison can overflow.
+/// Keeps every accepted part within a `u64`.
 const MAX_APP_VERSION_DIGITS: usize = 9;
 
 /// A whole payload.
@@ -86,8 +49,8 @@ pub struct Payload {
     /// Unix seconds. Nothing installs from the catalog at or after this time.
     pub expires: u64,
     pub runtimes: Vec<Runtime>,
-    /// This app's newest release. Last, and left out when `None`: the
-    /// field order is the canonical byte order `ck-release` signs.
+    /// This app's newest release. Last and skipped when `None`: field order is the byte order
+    /// `ck-release` signs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app: Option<App>,
 }
@@ -99,8 +62,7 @@ pub struct Runtime {
     pub version: RuntimeVersion,
     /// The SPDX licence expression, shown to the user.
     pub license: String,
-    /// What changed in this build, written by the owner and shown as plain
-    /// text before an update; see [`check_notes`].
+    /// Release notes, shown before an update; see [`check_notes`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
     pub artifacts: Vec<Artifact>,
@@ -172,25 +134,10 @@ fn parse_version_part(text: &str) -> Option<u64> {
     text.parse().ok()
 }
 
-/// Parses a payload whose signature has passed, then checks the rules that
-/// span fields:
-///
-/// - `schema` is [`SCHEMA`];
-/// - every `license` is 1 to 128 bytes with no control characters;
-/// - every `notes` passes [`check_notes`];
-/// - every `url` is at most 2048 bytes and parses as strictly as the
-///   downloader parses it;
-/// - every `size` is 1 byte to [`MAX_ARTIFACT_BYTES`];
-/// - no two artifacts share a name, version, OS and CPU. Versions compare
-///   ignoring case, because on macOS and Windows `1.0A` and `1.0a` would
-///   share one folder;
-/// - an `app` entry, when present, has a [`parse_app_version`] version,
-///   notes that pass [`check_notes`], artifact URLs checked as above, sizes
-///   of 1 byte to [`MAX_APP_ARTIFACT_BYTES`], and at most one artifact per
-///   OS, CPU and kind (a deb and an AppImage may share a platform).
-///
-/// JSON that does not fit the types, or a broken rule, gives
-/// [`Error::CatalogInvalid`].
+/// Parses a signature-checked payload and checks the cross-field rules: schema, licences, notes,
+/// URLs, sizes, unique artifacts (versions compare ignoring case, as macOS and Windows folders do)
+/// and the `app` entry.
+/// Errors: [`Error::CatalogInvalid`].
 pub fn parse(payload: &[u8]) -> Result<Payload> {
     let payload: Payload = serde_json::from_slice(payload).map_err(|error| {
         invalid(format!(
@@ -211,24 +158,9 @@ pub fn parse(payload: &[u8]) -> Result<Payload> {
     Ok(payload)
 }
 
-/// Checks a runtime's release notes, for the app's parser and for
-/// `ck-release`, which checks the notes files before it builds a payload:
-///
-/// - 1 to [`MAX_NOTES_CHARS`] characters and at most [`MAX_NOTES_BYTES`]
-///   bytes of UTF-8;
-/// - at most [`MAX_NOTES_LINES`] lines, separated by LF only (no CR);
-/// - no control character other than LF (tab included), no bidirectional
-///   mark, embedding, override or isolate character (U+061C, U+200E,
-///   U+200F, U+202A to U+202E, U+2066 to U+2069), and no line or paragraph
-///   separator (U+2028, U+2029) or invisible character (U+2060, U+FEFF,
-///   the tags U+E0000 to U+E007F), any of which could make the text read
-///   differently from what was signed. The zero-width space and joiners
-///   (U+200B to U+200D) stay allowed: Burmese and other scripts need them;
-/// - the first and last lines are not blank, so the text neither starts nor
-///   ends with a newline.
-///
-/// The error never quotes the notes. A broken rule gives
-/// [`Error::CatalogInvalid`].
+/// Checks release notes (also used by `ck-release`): size and line limits, no control, bidi or
+/// invisible characters that could make text read differently from what was signed. Zero-width
+/// space and joiners stay: Burmese needs them. The error never quotes the notes.
 pub fn check_notes(notes: &str) -> Result<()> {
     match notes_problem(notes) {
         None => Ok(()),
@@ -287,8 +219,6 @@ fn is_separator_or_invisible(c: char) -> bool {
     )
 }
 
-/// Each licence and set of notes, the URL and size of each artifact, and no
-/// two artifacts for one name, version and platform.
 fn check_runtimes(runtimes: &[Runtime]) -> Result<()> {
     let mut seen = HashSet::new();
     for runtime in runtimes {
@@ -351,9 +281,6 @@ fn check_runtimes(runtimes: &[Runtime]) -> Result<()> {
     Ok(())
 }
 
-/// The app entry's version, notes, and each artifact's URL, size and
-/// platform. The version is named in an error only once it has passed, and
-/// URLs never are.
 fn check_app(app: &App) -> Result<()> {
     if parse_app_version(&app.version).is_none() {
         return Err(invalid(
@@ -406,8 +333,7 @@ fn invalid(reason: String) -> Error {
     Error::CatalogInvalid { reason }
 }
 
-/// A runtime name: `[a-z0-9][a-z0-9-]{0,31}` and not a Windows device name,
-/// the same rule as a [`ServiceId`]. It becomes a folder name.
+/// Same rule as a [`ServiceId`]: it becomes a folder name.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct RuntimeName(String);
@@ -432,9 +358,8 @@ impl RuntimeName {
     }
 }
 
-/// A runtime version: `[0-9A-Za-z][0-9A-Za-z.+_-]{0,63}`, with no `..`, no
-/// trailing dot, and no Windows reserved name as its stem (`CON`, `nul.1`).
-/// It becomes a folder name.
+/// `[0-9A-Za-z][0-9A-Za-z.+_-]{0,63}`, no `..`, trailing dot or Windows reserved name. It becomes a
+/// folder name.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct RuntimeVersion(String);
@@ -762,9 +687,8 @@ mod tests {
         }
     }
 
-    /// The committed payload reads back to exactly its own bytes in the
-    /// form `ck-release` writes (two-space JSON and a newline), so the
-    /// optional `app` key changes nothing for a payload that leaves it out.
+    /// The committed payload must round-trip byte for byte, so the optional `app` key changes
+    /// nothing.
     #[test]
     fn the_committed_payload_keeps_its_exact_bytes() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

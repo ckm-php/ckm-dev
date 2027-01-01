@@ -1,20 +1,6 @@
-//! Where the supervisor for a data folder listens, and (Unix) where the
-//! open window listens for a second launch (`app_instance`).
-//!
-//! The endpoint is a pure function of the canonical data folder and the user,
-//! so the server and every client derive the same one.
-//!
-//! - **Unix:** `<data>/run/<socket>` when that path is at most
-//!   [`MAX_SOCKET_PATH_BYTES`] bytes, where the socket is `ck.sock` (the
-//!   supervisor) or `app.sock` (the window). Otherwise
-//!   `/tmp/ck-dev-<uid>-<24 hex of SHA-256>/ck.sock` for the supervisor and
-//!   `/tmp/ck-dev-<uid>-<24 hex>-app/app.sock` for the window: each socket
-//!   has its own folder, because closing a listener removes its folder. The
-//!   server creates that folder 0700 and checks it with `lstat` (a real
-//!   directory, owned by the user, mode 0700). The base is fixed at `/tmp`,
-//!   never read from the environment.
-//! - **Windows:** `\\.\pipe\ck-dev-<SID>-<32 hex of SHA-256 of the lower-cased
-//!   path>` (the supervisor only; the window has no socket there).
+//! Where the supervisor (and, on Unix, the window) listens, derived from the canonical data folder
+//! and user. Unix uses `run/` or a private `/tmp` folder for long paths; Windows a per-user pipe
+//! name.
 
 use std::fmt;
 use std::io;
@@ -25,8 +11,7 @@ use sha2::{Digest, Sha256};
 use crate::branding::DATA_DIR_NAME;
 use crate::error::{Error, Result};
 
-/// Longest socket path used inside the data folder (macOS allows 103 bytes,
-/// Linux 107).
+/// macOS allows 103 bytes, Linux 107.
 #[cfg(unix)]
 pub const MAX_SOCKET_PATH_BYTES: usize = 100;
 
@@ -38,15 +23,12 @@ pub const FALLBACK_BASE: &str = "/tmp";
 #[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Socket {
-    /// The supervisor's control socket (D19).
     Supervisor,
-    /// The open window's socket, which a second launch asks to show it.
     App,
 }
 
 #[cfg(unix)]
 impl Socket {
-    /// The socket's file name, inside `run/` or the fallback folder.
     fn file_name(self) -> &'static str {
         match self {
             Self::Supervisor => "ck.sock",
@@ -54,8 +36,7 @@ impl Socket {
         }
     }
 
-    /// What the fallback folder's name ends with, so each socket has a
-    /// folder of its own.
+    /// So each socket (D19) has its own fallback folder.
     fn fallback_suffix(self) -> &'static str {
         match self {
             Self::Supervisor => "",
@@ -64,11 +45,10 @@ impl Socket {
     }
 }
 
-/// One socket's address for one data folder (Unix), or the supervisor's
-/// pipe (Windows).
+/// One socket's address for one data folder (Unix), or the supervisor's pipe (Windows).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Endpoint {
-    /// The canonical data folder: the hash input, and what `hello` must report.
+    /// The hash input, and what `hello` must report.
     pub data: PathBuf,
     /// The socket path (Unix) or the pipe path `\\.\pipe\…` (Windows).
     pub address: PathBuf,
@@ -79,14 +59,12 @@ pub struct Endpoint {
 
 impl Endpoint {
     /// The supervisor's endpoint for a canonical data folder and a user id.
-    /// Pure.
     #[cfg(unix)]
     pub fn derive(canonical_data: PathBuf, uid: u32) -> Self {
         Self::derive_socket(canonical_data, uid, Socket::Supervisor)
     }
 
     /// The endpoint of `socket` for a canonical data folder and a user id.
-    /// Pure.
     #[cfg(unix)]
     pub fn derive_socket(canonical_data: PathBuf, uid: u32, socket: Socket) -> Self {
         use std::os::unix::ffi::OsStrExt;
@@ -113,11 +91,10 @@ impl Endpoint {
         }
     }
 
-    /// The endpoint for a canonical data folder and a user SID string. Pure.
+    /// The endpoint for a canonical data folder and a user SID string.
     #[cfg(windows)]
     pub fn derive(canonical_data: PathBuf, sid: &str) -> Self {
-        // Windows paths ignore case, so two spellings of one folder must name
-        // one pipe. The hash input is the lower-cased path as UTF-8.
+        // Windows paths ignore case, so hash the lower-cased path.
         let lowered = canonical_data.to_string_lossy().to_lowercase();
         let hash = sha256_hex_prefix(lowered.as_bytes(), 16);
         Self {
@@ -127,11 +104,8 @@ impl Endpoint {
         }
     }
 
-    /// The supervisor's endpoint for the current user and the data folder
-    /// `data`.
-    ///
-    /// `Ok(None)` when the data folder does not exist yet, which means no
-    /// supervisor is running. Creates nothing.
+    /// The supervisor's endpoint; `Ok(None)` when the data folder does not exist (no supervisor).
+    /// Creates nothing.
     pub fn locate(data: &Path) -> Result<Option<Self>> {
         let Some(canonical) = canonical_data(data)? else {
             return Ok(None);
@@ -139,9 +113,7 @@ impl Endpoint {
         sys::for_current_user(canonical).map(Some)
     }
 
-    /// The endpoint of `socket` for the current user and the data folder
-    /// `data`; `Ok(None)` when the folder does not exist yet. Creates
-    /// nothing.
+    /// Like [`Endpoint::locate`], for `socket`.
     #[cfg(unix)]
     pub fn locate_socket(data: &Path, socket: Socket) -> Result<Option<Self>> {
         let Some(canonical) = canonical_data(data)? else {
@@ -155,7 +127,6 @@ impl Endpoint {
     }
 }
 
-/// The canonical form of `data`, or `None` when it does not exist.
 fn canonical_data(data: &Path) -> Result<Option<PathBuf>> {
     match std::fs::canonicalize(data) {
         Ok(canonical) => Ok(Some(canonical)),
@@ -170,7 +141,6 @@ impl fmt::Display for Endpoint {
     }
 }
 
-/// The first `bytes` bytes of the SHA-256 of `input`, as lower-case hex.
 fn sha256_hex_prefix(input: &[u8], bytes: usize) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
 
@@ -221,7 +191,6 @@ mod windows {
 mod tests {
     use super::*;
 
-    /// `/aaa…` of `len` bytes.
     fn data_of_len(len: usize, fill: &str) -> PathBuf {
         PathBuf::from(format!("/{}", fill.repeat(len - 1)))
     }
@@ -253,8 +222,6 @@ mod tests {
         assert_eq!(hash.len(), 24);
         assert!(hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
 
-        // The same folder and user give the same endpoint; another folder or
-        // user gives another one.
         assert_eq!(Endpoint::derive(data.clone(), 1000), endpoint);
         assert_ne!(Endpoint::derive(data, 1001).address, endpoint.address);
         let other = data_of_len(MAX_SOCKET_PATH_BYTES - 11, "b");
@@ -273,8 +240,7 @@ mod tests {
             Endpoint::derive(short, 1000)
         );
 
-        // Closing a listener removes its fallback folder, so the two
-        // sockets of one long data path never share one.
+        // Closing a listener removes its folder, so the sockets never share one.
         let long = data_of_len(MAX_SOCKET_PATH_BYTES, "a");
         let supervisor = Endpoint::derive(long.clone(), 1000);
         let app = Endpoint::derive_socket(long, 1000, Socket::App);

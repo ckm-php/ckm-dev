@@ -1,13 +1,6 @@
-//! Protocol 2: the messages inside each frame. Any change to a message's
-//! fields raises [`PROTOCOL`], because every message rejects unknown fields.
-//!
-//! A client sends `hello` first and rejects a reply whose `protocol` or
-//! `data_dir` differs from its own. The framing, `hello` and `shutdown` never
-//! change between versions, so any `ck` can stop any supervisor.
-//!
-//! Every message rejects unknown fields. Variants without data are empty
-//! structs (`Status {}`), because serde ignores extra fields on unit variants
-//! of an internally tagged enum even with `deny_unknown_fields`.
+//! Protocol 2. Messages reject unknown fields, so any field change raises [`PROTOCOL`]; `hello`,
+//! `shutdown` and framing never change. Dataless variants are empty structs, as serde ignores extra
+//! fields on tagged unit variants.
 
 use std::path::PathBuf;
 
@@ -72,8 +65,7 @@ pub struct ServiceStatus {
     /// The process id while it is starting, running or stopping.
     pub pid: Option<u32>,
     pub port: u16,
-    /// When the service entered `state`, in RFC 3339 UTC. `None` until its
-    /// first change of state under this supervisor.
+    /// `None` until its first state change under this supervisor.
     pub since: Option<String>,
     /// True when this supervisor adopted the process from an earlier one (Unix).
     pub adopted: bool,
@@ -81,12 +73,10 @@ pub struct ServiceStatus {
     pub protected: bool,
     /// The most recent failure, cleared by the next successful start.
     pub last_error: Option<String>,
-    /// How often restart on crash started it again since the user last
-    /// started or stopped it (D39).
+    /// Restarts after a crash since the user last started or stopped it (D39).
     pub restarts: u32,
-    /// When the restart on crash that waits is due, in RFC 3339 UTC; `None`
-    /// when none waits. A `failed` service with this set is restarting, one
-    /// with `restarts` above 0 and this unset has crashed for good.
+    /// When the waiting crash restart is due. `failed` with this set is restarting; with `restarts`
+    /// above 0 and this unset it has crashed for good.
     pub restart_at: Option<String>,
 }
 
@@ -95,8 +85,6 @@ pub struct ServiceStatus {
 #[serde(deny_unknown_fields)]
 pub struct Empty {}
 
-/// One reply frame: `{"ok":true,"data":…}` or `{"ok":false,"error":{…}}`.
-///
 /// The client knows which request it sent, so it reads the matching `T`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Response<T> {

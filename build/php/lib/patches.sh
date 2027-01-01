@@ -1,13 +1,7 @@
 # shellcheck shell=bash
-# The rules for build/php/patches/<line>/ that the build (php.sh) and the
-# pin refresh (refresh-pins.sh) share, so both check a line's patches the
-# same way. Source it after lib/fetch.sh. See build/php/patches/README.md.
-#
-# - 0000-security.patch: the line's Remi backports, there exactly when the
-#   lock pins php-patches, with that pin's patch SHA256.
-# - 0001-<id>.patch: one pinned AlmaLinux fix (php-backport), there exactly
-#   when the lock pins it, with that pin's SHA256.
-# - Build fixes from 0100- on, applied after both.
+# Rules for build/php/patches/<line>/, shared by php.sh and refresh-pins.sh (patches/README.md):
+# 0000-security.patch with the php-patches pin, 0001-<id>.patch per php-backport pin, build
+# fixes from 0100-.
 
 if [ -n "${CK_PATCHES_SH_LOADED:-}" ]; then
   return 0
@@ -18,18 +12,11 @@ if [ -z "${CK_FETCH_SH_LOADED:-}" ]; then
 fi
 CK_PATCHES_SH_LOADED=1
 
-# The security patch's name; only `refresh-pins.sh php-patches` writes it,
-# together with the pin.
 readonly CK_PHP_SECURITY_PATCH=0000-security.patch
-# The name prefix of a pinned backport, `0001-<id>.patch`; only
-# `refresh-pins.sh php-backport` writes one, together with the pin.
 readonly CK_PHP_BACKPORT_PREFIX=0001-
 
-# ck_php_patch_paths <patch>: prints each path a unified diff's `---` and
-# `+++` headers name, without its a/ or b/ prefix, sorted and once each;
-# never /dev/null. Hunk bodies are skipped by their line counts, so a removed
-# line that starts with `-- ` is not read as a header. Dies on a hunk body it
-# cannot read, and on a git header that changes a file outside the hunks.
+# Prints the paths a diff's headers name; hunks are skipped by line count, so a removed `-- `
+# line is not read as a header.
 ck_php_patch_paths() {
   local patch=$1 out
   if [ -L "$patch" ] || [ ! -f "$patch" ]; then
@@ -66,11 +53,7 @@ ck_php_patch_paths() {
   [ -z "$out" ] || printf '%s\n' "$out" | LC_ALL=C sort -u
 }
 
-# ck_php_security_patch_check <dir> <commit|none> <sha256|none>: dies unless
-# the security patch in <dir> is there exactly when the line's php-patches
-# pin is, with the SHA256 that pin records: the refresh writes both, so one
-# without the other, or other bytes, is a half-done refresh or a change the
-# owner never reviewed.
+# The security patch exists exactly when pinned, with the pinned SHA256.
 ck_php_security_patch_check() {
   local dir=$1 commit=$2 want=$3 patch="$1/$CK_PHP_SECURITY_PATCH" got
   if [ "$commit" = none ]; then
@@ -88,8 +71,7 @@ ck_php_security_patch_check() {
     ck_die "php: $patch has SHA256 $got, but the lock's php-patches pin records $want; run refresh-pins.sh php-patches again"
 }
 
-# ck_php_backport_pin <pins> <id>: prints the SHA256 the pins give the id,
-# or nothing. <pins> is `<id> <sha256>` lines, as `lock line` prints them.
+# Prints the SHA256 pinned for an id; pins are `<id> <sha256>` lines.
 ck_php_backport_pin() {
   local id sha
   while read -r id sha; do
@@ -100,10 +82,7 @@ ck_php_backport_pin() {
   done <<<"$1"
 }
 
-# ck_php_patch_name_check <file>: dies unless the patch's name is one the
-# build knows: the security patch, a pinned backport (0001-<id>.patch, which
-# ck_php_backports_check binds to its pin) or a build fix (0100- to 0999-).
-# Any other name would apply unpinned, in an order nobody chose.
+# Only known patch names; others would apply unpinned.
 ck_php_patch_name_check() {
   local name=${1##*/}
   case "$name" in
@@ -112,11 +91,7 @@ ck_php_patch_name_check() {
   esac
 }
 
-# ck_php_backports_check <dir> <pins>: dies unless the 0001-*.patch files in
-# <dir> are exactly the pinned backports, each a regular file with the
-# SHA256 its pin records. <pins> is `<id> <sha256>` lines. Like the security
-# patch, a file without its pin, a pin without its file, or other bytes is a
-# half-done refresh or a change the owner never reviewed.
+# The 0001-*.patch files are exactly the pinned backports.
 ck_php_backports_check() {
   local dir=$1 pins=$2 file name id want got sha
   for file in "$dir/$CK_PHP_BACKPORT_PREFIX"*.patch; do

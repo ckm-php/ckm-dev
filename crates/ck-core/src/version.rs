@@ -1,30 +1,23 @@
-//! Runtime versions in the shapes our builds and official archives ship:
-//! dotted numbers with an optional build part, `-ck<N>` or a dated
-//! `-YYYYMMDD-NN`, such as `8.5.13-ck3`, `8.5.13-20261227-01`, MySQL's
-//! four-part `8.4.13.1-ck1` or PostgreSQL's two-part `18.7-20261230-01`.
-//! This one ordering decides which version is newer, so it decides updates
-//! and which version folders are pruned. How many numbers a version has and
-//! which of them name its line depend on the runtime's name
-//! ([`PatchVersion::parse_runtime`], [`line_of`]).
+//! Runtime versions: dotted numbers with an optional `-ck<N>` or `-YYYYMMDD-NN` build. This one
+//! ordering decides updates and pruning.
 
 use std::ops::RangeInclusive;
 
-/// Our build of an upstream version. The variant order is the ordering:
-/// for the same upstream version, any dated build is newer than any
-/// `-ck<N>`, which is newer than the bare upstream version.
+use crate::runtime_kinds;
+
+/// Variant order is the ordering: dated beats `-ck<N>`, which beats the bare upstream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Build {
-    /// No build part: an official archive.
+    /// An official archive.
     None,
-    /// `-ck<N>`, N at least 1.
+    /// N at least 1.
     Ck(u32),
-    /// `-YYYYMMDD-NN`: `date` as the number YYYYMMDD, `number` 1 to 99.
+    /// `date` is YYYYMMDD; `number` 1 to 99.
     Dated { date: u32, number: u8 },
 }
 
 impl Build {
-    /// The build part after the first `-` of a version: `ck3` or
-    /// `20261227-01`. `None` for anything else.
+    /// The part after the first `-`.
     pub fn parse_suffix(suffix: &str) -> Option<Self> {
         if let Some(n) = suffix.strip_prefix("ck") {
             return number(n).filter(|&n| n >= 1).map(Self::Ck);
@@ -40,9 +33,7 @@ impl Build {
         valid.then_some(Self::Dated { date, number })
     }
 
-    /// The window's label for the build: "3" for `-ck3`, "2026-12-27" for
-    /// `-20261227-01`, "2026-12-27 #2" for `-20261227-02`; `None` without
-    /// a build part.
+    /// The window's label, such as "3" or "2026-12-27 #2".
     pub fn label(self) -> Option<String> {
         match self {
             Self::None => None,
@@ -64,29 +55,22 @@ impl Build {
     }
 }
 
-/// One runtime version: dotted numbers (3 or 4; 2 for PostgreSQL) and a
-/// [`Build`]. Upstream numbers compare first, then the build.
+/// 3 or 4 numbers (PostgreSQL 2) and a [`Build`].
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct PatchVersion {
-    /// Compared lexicographically, so a four-part refresh outranks its
-    /// three-part base.
+    /// So a four-part refresh outranks its three-part base.
     numbers: Vec<u32>,
     build: Build,
 }
 
 impl PatchVersion {
-    /// [`Self::parse_runtime`] for every runtime but PostgreSQL: 3 or 4
-    /// dotted numbers. For code that handles PHP alone; code that handles
-    /// any runtime names it with [`Self::parse_runtime`].
+    /// [`Self::parse_runtime`] for PHP-only code.
     pub fn parse(text: &str) -> Option<Self> {
         Self::parse_numbers(text, 3..=4)
     }
 
-    /// A version of the runtime `name`: `None` unless it is that runtime's
-    /// count of dotted numbers ([`numbers_of`]) with an optional build part.
-    /// A line id such as `8.5` (or `18` for PostgreSQL), or any other folder
-    /// name, is not a runtime version. Each number is plain ASCII digits
-    /// with no sign and no leading zero, so one version has one spelling.
+    /// A version of runtime `name`; `None` unless it has that runtime's number count. No leading
+    /// zeros, so one version has one spelling.
     pub fn parse_runtime(name: &str, text: &str) -> Option<Self> {
         Self::parse_numbers(text, numbers_of(name))
     }
@@ -103,8 +87,7 @@ impl PatchVersion {
         Some(Self { numbers, build })
     }
 
-    /// Its first two numbers ("8.5"): a PHP line. Code that handles any
-    /// runtime uses [`line_of`].
+    /// A PHP line; other code uses [`line_of`].
     pub fn line(&self) -> String {
         let (major, minor) = self.major_minor();
         format!("{major}.{minor}")
@@ -115,8 +98,7 @@ impl PatchVersion {
         (self.numbers[0], self.numbers[1])
     }
 
-    /// The upstream version without our build part: "8.5.13" for
-    /// `8.5.13-ck2` or `8.5.13-20261227-01`.
+    /// The upstream version without our build part.
     pub fn upstream(&self) -> String {
         self.numbers
             .iter()
@@ -135,23 +117,17 @@ impl PatchVersion {
     }
 }
 
-/// Whether a line of `name` is its major version alone ("22", "18"), not
-/// major.minor ("8.5"): Node and PostgreSQL ship a new major where PHP or
-/// MySQL ship a new minor, so their updates stay within the major.
+/// Node and PostgreSQL lines are the major alone.
 pub fn major_lined(name: &str) -> bool {
-    matches!(name, "node" | "postgresql")
+    runtime_kinds::find(name).is_some_and(|runtime| runtime.major_lines)
 }
 
-/// How many dotted numbers a version of `name` has: exactly 2 for
-/// PostgreSQL ("18.7"), 3 or 4 for every other runtime (MySQL's refresh
-/// adds a fourth).
+/// 2 for PostgreSQL, 3 or 4 otherwise.
 pub fn numbers_of(name: &str) -> RangeInclusive<usize> {
     if name == "postgresql" { 2..=2 } else { 3..=4 }
 }
 
-/// The line `version` of runtime `name` belongs to, which its updates stay
-/// within: the major for [`major_lined`] names ("22"), else the first two
-/// numbers ("8.5").
+/// The line updates stay within.
 pub fn line_of(name: &str, version: &PatchVersion) -> String {
     if major_lined(name) {
         version.numbers[0].to_string()
@@ -164,8 +140,7 @@ fn all_digits(text: &str) -> bool {
     text.bytes().all(|byte| byte.is_ascii_digit())
 }
 
-/// A canonical decimal number: ASCII digits only, and no leading zero
-/// except `0` itself.
+/// No leading zero except `0`.
 fn number(text: &str) -> Option<u32> {
     let canonical = !text.is_empty() && all_digits(text) && (text == "0" || !text.starts_with('0'));
     if !canonical {
@@ -188,7 +163,6 @@ mod tests {
             ("8.5.13", vec![8, 5, 13], Build::None),
             ("8.5.13-ck1", vec![8, 5, 13], Build::Ck(1)),
             ("7.4.33-ck12", vec![7, 4, 33], Build::Ck(12)),
-            // MySQL's four-part refresh shape, the same parse.
             ("8.4.13.1-ck1", vec![8, 4, 13, 1], Build::Ck(1)),
             ("8.0.0", vec![8, 0, 0], Build::None),
             ("1.30.10-ck10", vec![1, 30, 10], Build::Ck(10)),
@@ -224,8 +198,6 @@ mod tests {
             "8.5.13-ck",
             "x.y.z",
             "",
-            // One spelling per version: no sign, no leading zero, no
-            // non-ASCII digit, and a ck build starts at 1.
             "+8.5.13",
             "8.+5.13",
             "8.5.13-ck+1",
@@ -236,8 +208,6 @@ mod tests {
             "8.5.13-ck0",
             "8.5.\u{0663}",
             "8..13",
-            // The dated shape: exactly 8 date digits, month 01-12, day
-            // 01-31, exactly 2 build digits from 01.
             "8.5.13-2026122-01",
             "8.5.13-202612270-01",
             "8.5.13-20261327-01",
@@ -265,8 +235,6 @@ mod tests {
         assert!(version.same_upstream(&parse("8.4.13.1-ck3")));
         assert!(!version.same_upstream(&parse("8.4.13-ck3")));
 
-        // Oldest to newest: upstream numbers first, then none < ck < dated,
-        // dates before build numbers.
         let ordered = [
             "8.4.13",
             "8.4.13-ck1",
@@ -294,8 +262,6 @@ mod tests {
         );
     }
 
-    /// PostgreSQL's versions have two numbers and every other runtime's
-    /// three or four; Node and PostgreSQL lines are the major alone.
     #[test]
     fn the_runtime_name_decides_the_numbers_and_the_line() {
         let runtime = |name: &str, text: &str| PatchVersion::parse_runtime(name, text);

@@ -1,10 +1,6 @@
 #!/usr/bin/env bash
-# Audits the Adminer runtime tree statically (nothing is run): only folders
-# and regular files, no executable bits, no ELF binary; at the top exactly
-# our index.php entry, adminer/, plugins/ and licenses/; the only PHP outside
-# adminer/ is that entry and the Redis driver plugin; adminer/ holds only
-# PHP, CSS, JavaScript and SVG files and none of upstream's development
-# helpers; and a file count in the range an Adminer release has.
+# Static audit of the Adminer tree: plain files only, the expected entry points and file types,
+# no development helpers, a plausible file count.
 set -euo pipefail
 
 [[ $# == 1 ]] || { echo 'usage: audit.sh <Adminer runtime folder>' >&2; exit 2; }
@@ -14,7 +10,7 @@ audit_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 readonly MIN_FILES=100 MAX_FILES=400
 
 status=0
-# fail <what> <paths>: names up to five of the paths.
+# Names up to five paths.
 fail() {
   local first
   first=$(head -n 5 <<<"$2")
@@ -50,7 +46,7 @@ strays=$(find "$tree/adminer" -type f ! -name '*.php' ! -name '*.css' ! -name '*
 count=$(find "$tree" -type f -print | wc -l)
 ((count >= MIN_FILES && count <= MAX_FILES)) || fail "$count files, expected $MIN_FILES to $MAX_FILES" ""
 
-# The ELF magic, read from each file's first four bytes.
+# ELF magic from the first four bytes.
 elves=$(find "$tree" -type f -size +3c -exec sh -c '
   for f; do
     [ "$(head -c 4 "$f" | od -An -tx1 | tr -d " \n")" = 7f454c46 ] && printf "%s\n" "$f"

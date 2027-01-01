@@ -1,4 +1,4 @@
-// Release builds on Windows get no console window.
+// No console window on Windows release builds.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() -> tauri::Result<()> {

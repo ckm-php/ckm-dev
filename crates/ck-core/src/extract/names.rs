@@ -1,17 +1,5 @@
-//! The rules for archive entry names, the same on every OS.
-//!
-//! Applied to an entry's effective name (after PAX and GNU long names):
-//!
-//! - valid UTF-8, with no NUL or other control character;
-//! - no backslash, and none of `:<>"|?*`;
-//! - relative, with no empty, `.` or `..` component; a leading `./` is
-//!   dropped, and a bare `./` entry is skipped;
-//! - no component that is a Windows reserved name by its stem
-//!   ([`is_reserved_component`]), and none ending in a dot or a space;
-//! - at most [`MAX_PATH_BYTES`] bytes and [`MAX_PATH_DEPTH`] components.
-//!
-//! The rule that no two entries are equal after case folding is checked
-//! across the archive by the extractor.
+//! Rules for archive entry names, the same on every OS. Case-fold duplicates are checked by the
+//! extractor.
 
 use std::path::{Path, PathBuf};
 
@@ -24,21 +12,15 @@ pub const MAX_PATH_BYTES: usize = 240;
 /// The most components in an entry name.
 pub const MAX_PATH_DEPTH: usize = 32;
 
-/// Characters Windows refuses in a name, or reads as a separator or a stream.
+/// Refused on Windows as characters, separators or streams.
 const FORBIDDEN: [char; 8] = ['\\', ':', '<', '>', '"', '|', '?', '*'];
 
-/// An entry name that passed the rules: relative, `/`-separated, with no
-/// leading `./`.
+/// An entry name that passed the rules: relative, `/`-separated, with no leading `./`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct EntryPath(String);
 
 impl EntryPath {
-    /// Checks an entry's effective name. `Ok(None)` for a bare `./`, which is
-    /// skipped; [`Error::ArchiveEntryRefused`](crate::Error::ArchiveEntryRefused)
-    /// when a rule is broken. A trailing `/` (a folder) is allowed and dropped.
-    ///
-    /// Only one leading `./` is dropped: `././x` and `.//x` are refused. The
-    /// length and depth caps apply to the name after both are dropped.
+    /// Checks an entry's name; `Ok(None)` for a bare `./`. A trailing `/` is dropped.
     pub fn parse(raw: &[u8]) -> Result<Option<Self>> {
         let Ok(name) = std::str::from_utf8(raw) else {
             return Err(refused(raw, "is not valid UTF-8"));
@@ -102,10 +84,7 @@ impl EntryPath {
     }
 }
 
-/// Whether `component` is a Windows reserved name by its stem, ignoring case:
-/// `CON`, `nul.txt`, `Lpt1`, `aux.`, `com¹.log`, `CONIN$`. The stem is the
-/// part before the first dot, without trailing spaces. Refused on every OS,
-/// so archives and runtime folders work on Windows too.
+/// A Windows reserved name by stem (`CON`, `nul.txt`, `com¹.log`), refused on every OS.
 pub fn is_reserved_component(component: &str) -> bool {
     let stem = component
         .split('.')
@@ -149,7 +128,6 @@ mod tests {
         }
     }
 
-    // T15
     #[test]
     fn reserved_components_agree_with_service_ids() {
         let devices = ["con", "prn", "aux", "nul"]

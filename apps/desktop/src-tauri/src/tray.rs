@@ -1,20 +1,13 @@
-//! The tray (D33): a status line, Start all / Stop all, the Sites submenu,
-//! the app's update notice, Open CK Dev and Quit. It refreshes every few
-//! seconds from the engine's status and the site list, and changes the
-//! menu only when what it shows changed. Its actions are the window's own
-//! commands, so they take the `Engine` gate; nothing here elevates, and
-//! Quit stops nothing (D32).
+//! The tray (D33): status, Start all / Stop all, Sites, update notice, Open and Quit.
+//! Actions take the engine gate, nothing elevates and Quit stops nothing (D32).
 //!
-//! On Linux the tray is a StatusNotifier item through
-//! `libayatana-appindicator3`, which tray-icon loads at run time and
-//! panics without; [`create`] catches that, and the run goes on with no
-//! tray (close to tray then stays off). A Linux tray menu cannot be
-//! replaced once set, only its content changed, so the refresh edits the
-//! items in place.
+//! Linux needs `libayatana-appindicator3`, which tray-icon loads at run time and panics
+//! without ([`create`] catches that). The menu cannot be replaced, so items change in place.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Duration;
 
+use ck_core::ErrorBody;
 use ck_core::app_update::AppUpdate;
 use ck_core::branding::DISPLAY_NAME;
 use ck_core::service::ServiceState;
@@ -26,7 +19,6 @@ use tauri::tray::TrayIconBuilder;
 
 use crate::{Engine, instance};
 
-/// How often the menu is compared with the engine's status.
 const REFRESH: Duration = Duration::from_secs(5);
 
 const TRAY_ID: &str = "main";
@@ -38,38 +30,28 @@ const NO_SITES_ID: &str = "no-sites";
 const OPEN_ID: &str = "open";
 const UPDATE_ID: &str = "app-update";
 const QUIT_ID: &str = "quit";
-/// A site item's id is this prefix and the site's slug; the slug is looked
-/// up in the store when it is clicked.
 const SITE_PREFIX: &str = "site:";
 
-/// The menu's parts a refresh changes, and what they show now.
 struct TrayMenu {
     menu: Menu<tauri::Wry>,
-    /// The "CK Dev <version> is available" item, while it is shown.
     update: std::sync::Mutex<Option<MenuItem<tauri::Wry>>>,
     status: MenuItem<tauri::Wry>,
     stop_all: MenuItem<tauri::Wry>,
     sites: Submenu<tauri::Wry>,
-    /// Held across a whole refresh, so two refreshes never interleave.
+    /// Held across a whole refresh.
     shown: Mutex<Option<Snapshot>>,
 }
 
-/// What the menu shows.
 #[derive(Clone, PartialEq, Eq)]
 struct Snapshot {
-    /// Running engine services, sites' start-up commands left out, or
-    /// `None` when the engine is not running.
+    /// Site commands excluded; `None` when the engine is down.
     running: Option<usize>,
-    /// Whether anything runs, start-up commands included: Stop all stops
-    /// those too.
+    /// Includes start-up commands, which Stop all also stops.
     any_running: bool,
-    /// Each site's slug and domain, in the store's order.
     sites: Vec<(String, String)>,
 }
 
-/// Builds the tray and starts its refresh. `false` when it could not be
-/// created (an error, or no tray host library), so close to tray stays off
-/// for this run. Call on the main thread (`.setup()`).
+/// `false` if it could not be created. Call on the main thread.
 pub fn create(app: &tauri::AppHandle) -> bool {
     match catch_unwind(AssertUnwindSafe(|| build(app))) {
         Ok(Ok(menu)) => {
@@ -88,10 +70,7 @@ pub fn create(app: &tauri::AppHandle) -> bool {
     }
 }
 
-/// Shows the tray's "CK Dev <version> is available" item just above Open
-/// CK Dev, or removes it for `None`. Its click only opens the window, where
-/// the update is installed: the tray never elevates. Call off the main
-/// thread: the menu calls wait for it.
+/// Click only opens the window; the tray never elevates. Call off the main thread.
 pub fn set_app_update(app: &tauri::AppHandle, update: Option<&AppUpdate>) {
     let Some(tray) = app.try_state::<TrayMenu>() else {
         return;
@@ -118,7 +97,7 @@ fn show_update(
     };
     let text = format!("{DISPLAY_NAME} {} is available", update.version);
     let item: MenuItem<tauri::Wry> = MenuItem::with_id(app, UPDATE_ID, text, true, None::<&str>)?;
-    // Found by id, so the position follows the menu as it is built.
+    // Found by id.
     let position = tray
         .menu
         .items()?
@@ -172,15 +151,13 @@ fn build(app: &tauri::AppHandle) -> tauri::Result<TrayMenu> {
     })
 }
 
-/// Runs on the main thread: everything that waits (the gate, the engine,
-/// the browser) is moved off it.
+/// Anything that waits moves off the main thread.
 fn on_menu_event(app: &tauri::AppHandle, event: MenuEvent) {
     let id = event.id().as_ref();
     let app = app.clone();
     match id {
         OPEN_ID => instance::show_main_window(&app),
-        // The update installs from the window only (About): the tray never
-        // elevates. The window follows its hash route.
+        // The tray never elevates; updates install from the window.
         UPDATE_ID => {
             instance::show_main_window(&app);
             if let Some(window) = app.get_webview_window("main")
@@ -191,22 +168,17 @@ fn on_menu_event(app: &tauri::AppHandle, event: MenuEvent) {
         }
         START_ALL_ID => {
             tauri::async_runtime::spawn(async move {
-                if let Err(error) = crate::services_start_all(app.state::<Engine>()).await {
-                    eprintln!("ck-desktop: Start all: {}", error.message);
-                }
-                refresh(&app).await;
+                let result = crate::services_start_all(app.state::<Engine>()).await;
+                report(&app, "Start all", result.map(drop)).await;
             });
         }
         STOP_ALL_ID => {
             tauri::async_runtime::spawn(async move {
-                if let Err(error) = crate::services_stop_all(app.state::<Engine>()).await {
-                    eprintln!("ck-desktop: Stop all: {}", error.message);
-                }
-                refresh(&app).await;
+                let result = crate::services_stop_all(app.state::<Engine>()).await;
+                report(&app, "Stop all", result.map(drop)).await;
             });
         }
-        // Waits for the engine action in flight (the gate), then exits;
-        // the engine and its services keep running.
+        // Waits for the gate; services keep running.
         QUIT_ID => {
             tauri::async_runtime::spawn(async move {
                 let engine = app.state::<Engine>();
@@ -238,8 +210,41 @@ fn spawn_refresh(app: &tauri::AppHandle) {
     });
 }
 
-/// Reads the engine's status and the sites, and changes the menu when they
-/// differ from what it shows.
+const REASON_CHARS: usize = 80;
+
+/// The menu is the only place to report while the window is hidden.
+async fn report(app: &tauri::AppHandle, action: &str, result: Result<(), ErrorBody>) {
+    // So the earlier failure line is overwritten.
+    if let Some(menu) = app.try_state::<TrayMenu>() {
+        *menu.shown.lock().await = None;
+    }
+    refresh(app).await;
+    let Err(error) = result else {
+        return;
+    };
+    eprintln!("ck-desktop: {action}: {}", error.message);
+    let text = failure_line(action, &error.message);
+    let handle = app.clone();
+    // The menu call waits for the main thread.
+    let shown = tauri::async_runtime::spawn_blocking(move || {
+        handle
+            .try_state::<TrayMenu>()
+            .map_or(Ok(()), |menu| menu.status.set_text(text))
+    })
+    .await;
+    if !matches!(shown, Ok(Ok(()))) {
+        eprintln!("ck-desktop: cannot show the failure in the tray");
+    }
+}
+
+fn failure_line(action: &str, reason: &str) -> String {
+    let mut short: String = reason.chars().take(REASON_CHARS).collect();
+    if short.len() < reason.len() {
+        short.push('…');
+    }
+    format!("{action} failed: {short}")
+}
+
 async fn refresh(app: &tauri::AppHandle) {
     let Some(menu) = app.try_state::<TrayMenu>() else {
         return;
@@ -249,8 +254,7 @@ async fn refresh(app: &tauri::AppHandle) {
     if shown.as_ref() == Some(&now) {
         return;
     }
-    // The menu calls wait for the main thread, so they run off the async
-    // workers.
+    // Menu calls wait for the main thread.
     let handle = app.clone();
     let before = shown.clone();
     let after = now.clone();
@@ -296,8 +300,7 @@ async fn snapshot(app: &tauri::AppHandle) -> Snapshot {
     }
 }
 
-/// Changes only the parts that differ from `before` (everything when the
-/// menu has not been filled yet).
+/// Changes only what differs from `before`.
 fn apply(app: &tauri::AppHandle, before: Option<&Snapshot>, after: &Snapshot) -> tauri::Result<()> {
     let Some(menu) = app.try_state::<TrayMenu>() else {
         return Ok(());
@@ -328,8 +331,6 @@ fn apply(app: &tauri::AppHandle, before: Option<&Snapshot>, after: &Snapshot) ->
     Ok(())
 }
 
-/// The disabled first line: "3 services running", or that the engine is
-/// stopped.
 fn status_line(running: Option<usize>) -> String {
     match running {
         None => "Engine stopped".to_owned(),

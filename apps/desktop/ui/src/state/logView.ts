@@ -1,6 +1,6 @@
 import type { LogChunk, LogLine } from '../bridge';
 
-/** The most lines a log view keeps; older ones drop off the top. */
+/** Older lines drop off. */
 export const MAX_LINES = 2000;
 /** How often Follow asks for new lines while the view is visible. */
 export const FOLLOW_MS = 2000;
@@ -12,11 +12,8 @@ export interface ShownLine extends LogLine {
 
 export interface LogView {
   lines: ShownLine[];
-  /** Where the next `logRead` starts. */
   offset: number;
-  /** Older lines were left out, by the reader's cap or by `MAX_LINES`. */
   truncated: boolean;
-  /** The key the next line gets. */
   next: number;
 }
 
@@ -39,10 +36,7 @@ export function viewFromTail(chunk: LogChunk): LogView {
   });
 }
 
-/**
- * Adds what Follow read. A reset (the log was rotated) starts the view over with the new file;
- * a read with nothing new returns the same view, so nothing re-renders.
- */
+/** A rotated log starts over; nothing new returns the same view. */
 export function appendChunk(view: LogView, chunk: LogChunk): LogView {
   if (chunk.reset) {
     return capped({

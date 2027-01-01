@@ -1,5 +1,4 @@
-//! What the sites need running (round 25): the first-run default of the
-//! app's engine boot and the window's Start all.
+//! What the sites need running: the app's first boot and Start all.
 
 use std::collections::HashSet;
 
@@ -8,22 +7,13 @@ use crate::config;
 use crate::install;
 use crate::paths::Paths;
 use crate::ports;
+use crate::runtime_kinds;
 use crate::service::spec::ServiceId;
 use crate::site::{Site, startup};
 
-/// The services to start for `sites`: MySQL, PostgreSQL, Valkey, Mailpit, the
-/// `php-<line>` service of each site's line, and Nginx, kept only when
-/// `registered` has them (a runtime that is not installed registers no
-/// service). While phpMyAdmin is installed, the newest registered PHP
-/// line starts too, because Nginx serves phpMyAdmin on it; while Adminer
-/// is, the same line starts when it is 8.0 or newer, the only line Adminer
-/// runs on (`adminer::php_line`). Each site's start-up command starts too.
-/// The result follows `registered`'s order, which is the registry's start
-/// order: the database and the other backing services first, then the PHP
-/// lines, then the front door, then the start-up commands.
-///
-/// Pure: no disk, no supervisor. A site whose line has no fixed FPM port
-/// (D15) cannot have a service and adds nothing.
+/// The services for `sites`: databases, Mailpit, each site's PHP line, Nginx and start-up commands,
+/// if registered. phpMyAdmin and Adminer add the newest line (Adminer only 8.0+). Order follows
+/// `registered`. Pure.
 pub fn needed(sites: &[Site], registered: &[ServiceId], tools: InstalledTools) -> Vec<ServiceId> {
     let mut wanted: HashSet<ServiceId> = sites
         .iter()
@@ -44,17 +34,14 @@ pub fn needed(sites: &[Site], registered: &[ServiceId], tools: InstalledTools) -
     registered
         .iter()
         .filter(|id| {
-            matches!(
-                id.as_str(),
-                "mysql" | "postgresql" | "valkey" | "mailpit" | "nginx"
-            ) || wanted.contains(*id)
+            runtime_kinds::find(id.as_str()).is_some_and(|runtime| runtime.fleet)
+                || wanted.contains(*id)
         })
         .cloned()
         .collect()
 }
 
-/// Which web tools are installed, for [`needed`]: each runs on a PHP line
-/// that has to be started with it.
+/// Web tools each need a PHP line started.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct InstalledTools {
     pub phpmyadmin: bool,
@@ -75,10 +62,7 @@ pub fn installed_tools(paths: &Paths) -> Result<InstalledTools> {
     })
 }
 
-/// The newest registered `php-<major>-<minor>` line and its service,
-/// compared as numbers: the line Nginx passes phpMyAdmin and Adminer to
-/// (`config::render_nginx` takes the newest installed line, and the
-/// registry registers one service per installed line).
+/// The newest `php-<major>-<minor>` line, which Nginx uses for the web tools.
 fn newest_line(registered: &[ServiceId]) -> Option<((u32, u32), &ServiceId)> {
     registered
         .iter()
@@ -137,17 +121,13 @@ mod tests {
             ids(&["mysql", "php-8-3", "php-8-5", "nginx"])
         );
 
-        // A site's line that is not installed has no registered service.
         let registered = ids(&["php-8-4", "nginx"]);
         assert_eq!(needed(&sites, &registered, NONE), ids(&["nginx"]));
 
-        // No sites: the database and the front door.
         let registered = ids(&["mysql", "php-8-5", "nginx"]);
         assert_eq!(needed(&[], &registered, NONE), ids(&["mysql", "nginx"]));
         assert!(needed(&sites, &[], PHPMYADMIN).is_empty());
 
-        // Once installed, PostgreSQL, Valkey and Mailpit start with the
-        // database, whether or not a site uses them.
         let registered = ids(&[
             "mysql",
             "postgresql",
@@ -175,7 +155,6 @@ mod tests {
         );
     }
 
-    /// A site's start-up command starts with the sites, once registered.
     #[test]
     fn a_sites_startup_command_is_needed_once_registered() {
         let mut with = site("api", "8.5");
@@ -198,9 +177,7 @@ mod tests {
         );
     }
 
-    /// An installed phpMyAdmin adds the newest registered line, compared as
-    /// numbers (8.10 is newer than 8.9), whether or not a site uses it; it
-    /// adds nothing while no PHP line is registered.
+    /// 8.10 is newer than 8.9.
     #[test]
     fn phpmyadmin_adds_the_newest_line_only_while_installed() {
         let registered = ids(&["mysql", "php-8-3", "php-8-9", "php-8-10", "nginx"]);
@@ -224,8 +201,6 @@ mod tests {
         );
     }
 
-    /// An installed Adminer adds the same newest line, but only when it is
-    /// 8.0 or newer: a computer with PHP 7.4 alone starts no line for it.
     #[test]
     fn adminer_adds_the_newest_line_only_from_8_0() {
         let registered = ids(&["postgresql", "valkey", "php-7-4", "php-8-10", "nginx"]);

@@ -1,8 +1,5 @@
 #!/usr/bin/env bash
-# Audits the Valkey runtime's two binaries statically (readelf only, nothing
-# is run): x86-64 ELF, only the base C libraries, no RPATH or RUNPATH, the
-# standard loader, no build or home path inside. Prints each binary's
-# libraries and glibc floor.
+# Static audit of the Valkey binaries: x86-64, base C libraries only, no RPATH or build paths.
 set -euo pipefail
 
 [[ $# == 2 ]] || { echo 'usage: audit.sh <runtime root> <build folder>' >&2; exit 2; }

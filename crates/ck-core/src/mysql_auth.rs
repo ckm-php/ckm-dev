@@ -1,21 +1,6 @@
-//! MySQL's optional password for `root` on 127.0.0.1 (Unix; the window's
-//! MySQL settings and `ck mysql password`).
-//!
-//! - **Only TCP asks for it.** With `skip-name-resolve`, `root@127.0.0.1`
-//!   (what apps reach on the port) and `root@localhost` (the private
-//!   socket) are separate accounts. Only the first gets the password, so
-//!   the stop helper, the terminal commands and phpMyAdmin, which all use
-//!   the socket, need none.
-//! - **The password is never stored.** `state/mysql-auth.json` holds only
-//!   the flag and the datadir's `server-uuid`, so a rebuilt datadir does
-//!   not inherit it. It is sent as SQL on stdin to the runtime's own
-//!   `mysql` over the socket, with a cleared environment and a time bound,
-//!   and the session writes no binary log. MySQL keeps only its hash. The
-//!   login check reads it from a private option file that lives only
-//!   while the check runs; one a killed check left is swept at the next
-//!   change and engine start.
-//! - **A change is checked and rolled back** ([`apply`]); MySQL must be
-//!   running. The previous hash comes back byte for byte.
+//! MySQL's optional password for `root` on 127.0.0.1 only (Unix); the socket never asks. The
+//! password is never stored, just a flag tied to the datadir's `server-uuid`; changes are checked
+//! and rolled back ([`apply`]).
 
 use std::fs;
 use std::io::Write as _;
@@ -38,25 +23,23 @@ use crate::service::{ServiceId, ServiceState};
 use crate::service_settings;
 use crate::supervisor::registry;
 
-/// How long one `mysql` run may take.
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(15);
-/// The only authentication plugin a previous password is put back for: the
-/// 8.4 default, and the one the initialization gives `root@127.0.0.1`.
+/// A check file older than this outlived its run.
+const LEFT_BEHIND_AFTER: Duration = Duration::from_secs(60);
+/// The only plugin whose previous password is restored.
 const PLUGIN: &str = "caching_sha2_password";
 
-/// Whether 127.0.0.1 asks for `root`'s password, and on which datadir it
-/// was set. `{}` (or no file) is no password.
+/// `{}` or no file is no password.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct MysqlAuth {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     password: bool,
-    /// The `server-uuid` of the datadir the password was set on.
+    /// The `server-uuid` the password was set on.
     #[serde(skip_serializing_if = "Option::is_none")]
     datadir: Option<String>,
 }
 
-/// `<data>/state/mysql-auth.json`
 pub(crate) fn store_path(paths: &Paths) -> PathBuf {
     paths.state_dir().join("mysql-auth.json")
 }
@@ -65,14 +48,12 @@ fn load(paths: &Paths) -> Result<MysqlAuth> {
     service_settings::read_store(&store_path(paths))
 }
 
-/// Removes the flag: a datadir built from scratch has no password.
+/// A new datadir has no password.
 pub(crate) fn forget(paths: &Paths) -> Result<()> {
     service_settings::restore_store(&store_path(paths), None)
 }
 
-/// The datadir's identity: the `server-uuid` MySQL writes to `auto.cnf`
-/// when it first runs on it, and a new datadir gets a new one. `None`
-/// before the first run.
+/// A new datadir gets a new `server-uuid`; `None` before first run.
 fn datadir_id(paths: &Paths) -> Result<Option<String>> {
     let path = paths.mysql_data_dir().join("auto.cnf");
     let Some((file, _)) = layout::open_regular_no_follow(&path)? else {
@@ -97,14 +78,12 @@ fn is_uuid(text: &str) -> bool {
         })
 }
 
-/// Whether the stored flag counts for the datadir on disk.
 fn password_set(paths: &Paths) -> Result<bool> {
     let stored = load(paths)?;
     Ok(stored.password && stored.datadir.is_some() && stored.datadir == datadir_id(paths)?)
 }
 
-/// The stored choice as it applies to the datadir on disk, and whether a
-/// change can be made here.
+/// The stored choice for the datadir on disk, and whether it can be changed here.
 pub fn status(paths: &Paths) -> Result<PasswordStatus> {
     Ok(PasswordStatus {
         password: password_set(paths)?,
@@ -117,51 +96,41 @@ fn not_supported() -> String {
         .to_owned()
 }
 
-/// `text` as a single-quoted SQL string. The session runs with an empty
-/// `sql_mode`, so `\` escapes as well as `'`.
+/// The session's `sql_mode` is empty, so `\` escapes too.
 fn sql_string(text: &str) -> String {
     format!("'{}'", text.replace('\\', "\\\\").replace('\'', "''"))
 }
 
-/// `text` as a double-quoted MySQL option-file value.
 fn option_value(text: &str) -> String {
     format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-/// `root@127.0.0.1`'s stored hash in hex; empty for no password.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Auth {
     hex: String,
 }
 
-/// The server operations a change needs. [`Client`] is the real one;
-/// tests use a fake, or wrap the real one.
+/// Server operations, faked in tests.
 pub(crate) trait Server {
-    /// `root@127.0.0.1`'s current hash; refused unless it can be put back.
+    /// Refused unless it can be put back.
     fn auth(&self) -> Result<Auth>;
-    /// Puts back a hash [`Server::auth`] read.
     fn restore(&self, auth: &Auth) -> Result<()>;
-    /// Gives `root@127.0.0.1` this password, or none.
     fn set_password(&self, password: Option<&Password>) -> Result<()>;
-    /// Logs in as `root` on 127.0.0.1, with `password` or none.
     fn tcp_login(&self, password: Option<&Password>) -> Result<Login>;
-    /// Whether the X plugin is active, read over the private socket.
     fn x_protocol_active(&self) -> Result<bool>;
 }
 
-/// The runtime's own `mysql`, run as the user with a cleared environment.
+/// Runs the runtime's `mysql` with a cleared environment.
 pub(crate) struct Client {
     program: PathBuf,
-    /// The generated `mysql.cnf`, whose `[client]` names the socket.
+    /// Its `[client]` names the socket.
     defaults: PathBuf,
     port: u16,
-    /// The private run folder: `HOME` (so no `~/.mylogin.cnf` is read) and
-    /// the check's option file.
+    /// `HOME` too, so no `~/.mylogin.cnf` is read.
     run: PathBuf,
 }
 
 impl Client {
-    /// The selected MySQL of this profile on its fixed port.
     pub(crate) fn for_profile(paths: &Paths) -> Result<Self> {
         if !cfg!(unix) {
             return Err(Error::Internal(not_supported()));
@@ -177,7 +146,6 @@ impl Client {
         ))
     }
 
-    /// The MySQL runtime at `root` serving `paths` on `port`.
     pub(crate) fn on(paths: &Paths, root: &Path, port: u16) -> Self {
         Self {
             program: root.join("bin").join("mysql"),
@@ -187,8 +155,7 @@ impl Client {
         }
     }
 
-    /// `mysql` reading only `defaults` (it must be the first argument),
-    /// in batch mode without column names.
+    /// `--defaults-file` must be the first argument.
     fn command(&self, defaults: &Path) -> Command {
         let mut option = std::ffi::OsString::from("--defaults-file=");
         option.push(defaults);
@@ -205,10 +172,8 @@ impl Client {
         command
     }
 
-    /// Runs `sql` over the socket as `root@localhost`, which has no
-    /// password. The session's statements stay out of the binary log, and
-    /// a failure shows only MySQL's error code, because its message may
-    /// quote the statement.
+    /// Runs `sql` over the socket, kept out of the binary log; errors show only the code, since the
+    /// message may quote the statement.
     fn write(&self, sql: &str, what: &str) -> Result<()> {
         let mut command = self.command(&self.defaults);
         command.args(["-u", "root"]);
@@ -229,8 +194,7 @@ impl Client {
         )))
     }
 
-    /// The `[client]` file for one login on 127.0.0.1, created new and
-    /// private, and removed when the returned guard drops.
+    /// A new private option file, removed when the guard drops.
     fn check_file(&self, password: Option<&Password>) -> Result<CheckFile> {
         let mut id = [0_u8; 8];
         getrandom::fill(&mut id)
@@ -257,13 +221,9 @@ impl Client {
     }
 }
 
-/// Removes the check's option file on every path.
 struct CheckFile(PathBuf);
 
-/// Removes the check files a killed check left in the run folder, since
-/// one may hold a password. Only regular files go; a link of that name is
-/// left, and its target never read. Best effort: a check file that stays
-/// is removed by the next sweep.
+/// Removes old check files, which may hold a password; young ones may be in use. Best effort.
 pub(crate) fn sweep_check_files(paths: &Paths) {
     let Ok(entries) = fs::read_dir(paths.run_dir()) else {
         return;
@@ -273,7 +233,12 @@ pub(crate) fn sweep_check_files(paths: &Paths) {
         let name = name.to_string_lossy();
         if name.starts_with("mysql-check-")
             && name.ends_with(".cnf")
-            && entry.file_type().is_ok_and(|kind| kind.is_file())
+            && entry.metadata().is_ok_and(|meta| {
+                meta.is_file()
+                    && meta
+                        .modified()
+                        .is_ok_and(|at| at.elapsed().is_ok_and(|age| age > LEFT_BEHIND_AFTER))
+            })
         {
             let _ = fs::remove_file(entry.path());
         }
@@ -287,8 +252,6 @@ impl Drop for CheckFile {
 }
 
 impl Client {
-    /// Runs one read-only query over the socket as `root@localhost` and
-    /// returns what it printed.
     fn read(&self, sql: &str) -> Result<String> {
         let mut command = self.command(&self.defaults);
         command.args(["-u", "root", "-e"]).arg(sql);
@@ -373,7 +336,6 @@ impl Server for Client {
     }
 }
 
-/// The last line a failed run printed, or a note that it printed nothing.
 fn last_line(stderr: &[u8]) -> String {
     String::from_utf8_lossy(stderr)
         .lines()
@@ -382,7 +344,7 @@ fn last_line(stderr: &[u8]) -> String {
         .to_owned()
 }
 
-/// `ERROR <code>` from a failed run, and nothing else it said.
+/// The error code only.
 fn error_code(stderr: &[u8]) -> String {
     let text = String::from_utf8_lossy(stderr);
     text.split_whitespace()
@@ -395,9 +357,7 @@ fn error_code(stderr: &[u8]) -> String {
         )
 }
 
-/// The one row `auth` reads: `<plugin>\t<hex>`. Anything but our plugin
-/// and an even run of hex digits is refused before a change, because it
-/// could not be put back.
+/// Anything but our plugin with hex data is refused, as it could not be restored.
 fn parse_auth(output: &str) -> Result<Auth> {
     let mut rows = output.lines().filter(|line| !line.is_empty());
     let (Some(row), None) = (rows.next(), rows.next()) else {
@@ -426,9 +386,7 @@ fn parse_auth(output: &str) -> Result<Auth> {
     })
 }
 
-/// [`apply`] on the profile's selected MySQL, refused unless it is
-/// `Running` under the engine. The window calls it under the engine gate;
-/// the CLI has no cross-process gate, as `ck apply`.
+/// [`apply`] on the running MySQL. The CLI has no cross-process gate, like `ck apply`.
 pub async fn apply_running<S: Session + ?Sized>(
     session: &mut S,
     paths: &Paths,
@@ -452,23 +410,9 @@ pub async fn apply_running<S: Session + ?Sized>(
     apply(paths, &server, change)
 }
 
-/// Changes `root@127.0.0.1`'s password and keeps the change only when its
-/// check passes.
-///
-/// 1. Reads the datadir's id, snapshots the store's exact bytes and keeps
-///    the account's hash.
-/// 2. Sets the password, then writes the store; a clear writes the store
-///    first, so it never claims a password the account no longer has.
-/// 3. The check: with a set, the new password logs in on 127.0.0.1 and no
-///    password is refused; with a clear, no password logs in.
-///
-/// A set is refused before step 1's snapshot while the X plugin is active.
-///
-/// On any failure from step 2 on, the store's bytes (unless another change
-/// wrote it meanwhile) and the previous hash come back: after a failed set
-/// the store first, after a failed clear the hash first, and the store only
-/// once the hash is back. The error says why, then quotes the service's
-/// last log lines.
+/// Changes the password, keeping it only if the login check passes; otherwise the store and
+/// previous hash come back. A clear writes the store first, a set the account first, so the store
+/// never claims a password the account lacks. A set is refused while the X plugin is active.
 pub(crate) fn apply(paths: &Paths, server: &impl Server, change: &Change) -> Result<()> {
     sweep_check_files(paths);
     let Some(datadir) = datadir_id(paths)? else {
@@ -477,9 +421,8 @@ pub(crate) fn apply(paths: &Paths, server: &impl Server, change: &Change) -> Res
                 .to_owned(),
         ));
     };
-    // A server started before `mysqlx = OFF` was in its config still serves
-    // the X protocol, whose socket lets anyone on the computer in as
-    // `root@localhost`, so a password on 127.0.0.1 would protect nothing.
+    // The X protocol socket lets anyone in as `root@localhost`, so a TCP password would protect
+    // nothing.
     if matches!(change, Change::Set(_)) && server.x_protocol_active()? {
         return Err(Error::Internal(
             "MySQL is still running with its X protocol on. Restart MySQL \
@@ -496,8 +439,7 @@ pub(crate) fn apply(paths: &Paths, server: &impl Server, change: &Change) -> Res
     };
     let mut problems = Vec::new();
     match change {
-        // The account first: the store claims the old password again only
-        // once the account has it back.
+        // Account first, so the store claims the password only once restored.
         Change::Clear => match server.restore(&old) {
             Ok(()) => problems.extend(service_settings::restore_own_store(&store, before, written)),
             Err(error) => problems.push(format!(
@@ -530,8 +472,7 @@ pub(crate) fn apply(paths: &Paths, server: &impl Server, change: &Change) -> Res
     Err(Error::Internal(message))
 }
 
-/// [`apply`]'s steps 2 and 3; `written` gets the store's bytes once this
-/// change wrote it.
+/// `written` gets the store's bytes once written.
 fn change_and_check(
     paths: &Paths,
     server: &impl Server,
@@ -543,14 +484,11 @@ fn change_and_check(
         Change::Set(password) => Some(password),
         Change::Clear => None,
     };
-    // The store claims a password only while the account has one: a set
-    // changes the account first, a clear the store first.
     if password.is_some() {
         server.set_password(password)?;
     }
     let store = store_path(paths);
-    // Recorded before the write, so a write that failed halfway is still
-    // put back.
+    // Recorded first, so a half write is still undone.
     *written = Some(None);
     let auth = MysqlAuth {
         password: password.is_some(),
@@ -621,8 +559,6 @@ mod tests {
         let path = store_path(&paths);
         assert!(!status(&paths).unwrap().password);
 
-        // Set on this datadir: it counts, and only the flag and the id are
-        // stored.
         write_uuid(&paths, UUID);
         let set = MysqlAuth {
             password: true,
@@ -635,8 +571,7 @@ mod tests {
         );
         assert!(status(&paths).unwrap().password);
 
-        // A rebuilt datadir has a new id, so the flag no longer counts; one
-        // with no id yet, or a flag without one, never counts.
+        // A rebuilt datadir has a new id, so the flag no longer counts.
         write_uuid(&paths, "2c6f1d2b-1f11-11f0-9b4c-0242ac120003");
         assert!(!status(&paths).unwrap().password);
         fs::remove_file(paths.mysql_data_dir().join("auto.cnf")).unwrap();
@@ -691,15 +626,11 @@ mod tests {
         }
     }
 
-    /// A server in memory: the account's hash, and a login check that
-    /// fails on request.
     struct Fake {
         hex: RefCell<String>,
         broken_check: bool,
-        /// The store's text each time the account changed.
         store: PathBuf,
         seen: RefCell<Vec<String>>,
-        /// The store's text each time a hash was put back.
         restored: RefCell<Vec<String>>,
         broken_restore: Cell<bool>,
         x_active: Cell<bool>,
@@ -763,12 +694,19 @@ mod tests {
         let set = || Change::Set(Password::new("pencil-pencil".to_owned()).unwrap());
         let before = b"{ \"password\" : false }\n";
         fs::write(&store, before).unwrap();
-        // A check file a killed check left behind is swept; a link of that
-        // name and anything else in the run folder is not.
+        // A killed check's file is swept; links and others are not.
         let run = paths.run_dir();
         layout::ensure_private_dir(&run).unwrap();
         let stale = run.join("mysql-check-0123456789abcdef.cnf");
         fs::write(&stale, "password = \"left\"\n").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&stale)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - LEFT_BEHIND_AFTER * 2)
+            .unwrap();
+        let running = run.join("mysql-check-fedcba9876543210.cnf");
+        fs::write(&running, "password = \"in use\"\n").unwrap();
         let target = paths.home.join("target.cnf");
         fs::write(&target, "mine\n").unwrap();
         #[cfg(unix)]
@@ -784,6 +722,7 @@ mod tests {
         assert_eq!(fs::read(&store).unwrap(), before);
         assert_eq!(*fake.hex.borrow(), "2441");
         assert!(!stale.exists());
+        assert!(running.is_file(), "another process's check keeps its file");
         #[cfg(unix)]
         assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
         assert_eq!(fs::read_to_string(&target).unwrap(), "mine\n");
@@ -792,8 +731,7 @@ mod tests {
         let fake = Fake::new(&paths, "", false);
         apply(&paths, &fake, &set()).unwrap();
         assert!(status(&paths).unwrap().password);
-        // A set changes the account before the store claims it; a clear
-        // stops claiming it before the account changes.
+        // The store never claims a password the account lacks.
         let claimed = fs::read_to_string(&store).unwrap();
         apply(&paths, &fake, &Change::Clear).unwrap();
         assert_eq!(fs::read_to_string(&store).unwrap(), "{}\n");
@@ -807,8 +745,7 @@ mod tests {
         );
         assert_ne!(claimed, "{}\n");
 
-        // A failed clear puts the hash back before the store claims it
-        // again; when the hash cannot come back, the store claims nothing.
+        // A failed clear restores the hash before the store claims it.
         apply(&paths, &fake, &set()).unwrap();
         let claimed = fs::read(&store).unwrap();
         let hash = fake.hex.borrow().clone();
@@ -846,7 +783,6 @@ mod tests {
         assert!(!store.exists());
         assert!(fake.seen.borrow().is_empty(), "no ALTER was run");
         assert!(fake.hex.borrow().is_empty());
-        // A clear is not refused.
         apply(&paths, &fake, &Change::Clear).unwrap();
     }
 }

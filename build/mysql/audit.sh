@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
-# Audits the MySQL runtime's dynamic dependencies: the system set the binary
-# may use on Ubuntu 24.04, and everything else resolving from the tree's own
-# bundled libraries, with nothing missing.
+# Audits MySQL's dynamic dependencies: Ubuntu 24.04's base set, bundled libraries, nothing missing.
 
 set -euo pipefail
 
@@ -9,8 +7,7 @@ set -euo pipefail
 binary=$1
 root=$(realpath -m "$2")
 
-# The base set Ubuntu 24.04 always provides, plus libnuma (the only system
-# library beyond the base set the generic MySQL build links).
+# The base set plus libnuma.
 readonly ALLOWED='^(libc|libm|libpthread|librt|libdl|libstdc\+\+|libgcc_s|libnuma)\.so\.[0-9.]+$'
 
 status=0
@@ -26,7 +23,6 @@ while read -r name arrow path; do
           status=1
         }
       else
-        # Everything else must come from the tree's bundled libraries.
         case "$path" in
           "$root"/lib/* | "$root"/lib/private/*) ;;
           *)
@@ -39,7 +35,6 @@ while read -r name arrow path; do
   esac
 done < <(ldd "$binary")
 
-# A missing dependency is fatal.
 if ldd "$binary" | grep -q 'not found'; then
   echo 'audit: mysqld has unresolved dependencies' >&2
   status=1

@@ -1,21 +1,14 @@
-//! Fixed service ports (D15) and the one fixed PHP-FPM port per PHP minor
-//! line.
-//!
-//! D15 names the ports a user types: web `8900`, HTTPS `8443` and MySQL
-//! `13306`. PostgreSQL, Valkey and Mailpit follow the same offset style, so
-//! none clashes with a server the system already runs on a standard port.
-//! Each PHP minor line gets one fixed loopback port of its own for PHP-FPM,
-//! so a line's FastCGI address never changes between runs. No port
-//! is ever silently reassigned (D15, D20): a line missing from the map has
-//! no port, and the caller refuses such a line instead of picking one.
+//! Fixed service ports (D15), and one PHP-FPM port per minor line. Never reassigned (D20).
 
-/// Nginx serves phpMyAdmin here, and later the sites (D15).
+use crate::runtime_kinds;
+
+/// Web (D15).
 pub const WEB: u16 = 8900;
 
-/// The HTTPS port (D15). Nothing listens here until TLS arrives (M5).
+/// HTTPS (D15).
 pub const HTTPS: u16 = 8443;
 
-/// MySQL's classic protocol port (D15).
+/// MySQL (D15).
 pub const MYSQL: u16 = 13306;
 
 /// PostgreSQL (its own default is 5432).
@@ -30,7 +23,6 @@ pub const MAIL_SMTP: u16 = 11025;
 /// Mailpit's web inbox and API.
 pub const MAIL_UI: u16 = 18025;
 
-/// One PHP minor line and its fixed PHP-FPM loopback port.
 const PHP_FPM_PORTS: &[(&str, u16)] = &[
     ("8.5", 19_085),
     ("8.4", 19_084),
@@ -41,19 +33,15 @@ const PHP_FPM_PORTS: &[(&str, u16)] = &[
     ("7.4", 19_074),
 ];
 
-/// Every fixed port CK Dev's own services listen on: the D15 ports, then
-/// each PHP line's FPM port. A port a user chooses for their own program
-/// (a site's start-up command) must be none of these.
+/// Every fixed port; a user's own program must use none of these.
 pub fn fixed() -> impl Iterator<Item = u16> {
-    [WEB, HTTPS, MYSQL, POSTGRESQL, VALKEY, MAIL_SMTP, MAIL_UI]
-        .into_iter()
+    runtime_kinds::ALL
+        .iter()
+        .flat_map(|runtime| runtime.ports.iter().map(|(_, port)| *port))
         .chain(PHP_FPM_PORTS.iter().map(|(_, port)| *port))
 }
 
-/// The fixed PHP-FPM loopback port of one PHP minor line, such as `"8.5"`.
-///
-/// `None` for a line the map does not hold: a version (`"8.5.13"`) is not a
-/// line either. The caller refuses such a line instead of choosing a port.
+/// `None` for an unknown line; the caller refuses it.
 pub fn php_fpm(line: &str) -> Option<u16> {
     PHP_FPM_PORTS
         .iter()
@@ -84,7 +72,6 @@ mod tests {
         for (line, port) in PHP_FPM_PORTS {
             assert_eq!(php_fpm(line), Some(*port), "{line}");
         }
-        // A line is a line: versions, names and unknown lines have no port.
         for other in ["8.6", "9.0", "7.3", "8.5.13", "php", ""] {
             assert_eq!(php_fpm(other), None, "{other}");
         }

@@ -1,11 +1,6 @@
 #!/usr/bin/env bash
-# T5: the string rules, Linux glibc/libstdc++ baselines and macOS system
-# library allow-list of audit.sh.
-# ck_audit_strings allows under /opt only the baked strings it names, each
-# matched whole, and refuses build paths
-# (fileinfo.so's libmagic exception stays scoped to that file);
-# ck_audit_null_dir requires the start-up defaults in the null folder. The
-# object files are synthetic: NUL-separated strings, as a binary holds them.
+# T5: audit.sh's string rules, Linux version baselines and macOS allow-list, on synthetic
+# object files.
 #
 # Usage: build/php/tests/audit-selftest.sh
 
@@ -38,8 +33,6 @@ t_ok() {
   printf 'ok - %s\n' "$*"
 }
 
-# t_object <path> <string...>: writes a synthetic object file holding each
-# string between NUL bytes, among other bytes.
 t_object() {
   local path=$1 text
   shift
@@ -50,9 +43,6 @@ t_object() {
   done
 }
 
-# t_expect <what> <violations> <message part> <function> <args...>: runs one
-# audit function and checks the number of violations it recorded and, when
-# the count is not zero, that its output names <message part>.
 t_expect() {
   local what=$1 want=$2 part=$3
   shift 3
@@ -65,7 +55,6 @@ t_expect() {
   t_ok "$what"
 }
 
-# t_strings <what> <violations> <message part> <file name> <string...>
 t_strings() {
   local what=$1 want=$2 part=$3 file="$T_ROOT/files/$4"
   shift 4
@@ -74,7 +63,7 @@ t_strings() {
   t_expect "$what" "$want" "$part" ck_audit_strings "$file"
 }
 
-# The baked strings as today's four archives hold them, in their contexts.
+# The baked strings as the four archives hold them.
 t_strings "allowed: every named baked string" 0 '' lib/libcrypto.so.3 \
   "compiler: gcc -ffile-prefix-map=$T_B/= -I$T_B/deps/current/include" \
   "-DENGINESDIR=\"\\\"$T_B/deps/current/lib/engines-3\\\"\"" \
@@ -119,8 +108,6 @@ t_strings "refused: a home folder in fileinfo.so" 1 /home/runner ext/fileinfo.so
 t_strings "refused: an old default in fileinfo.so" 1 "$T_B/deps/current/ssl" ext/fileinfo.so \
   "$T_B/deps/current/ssl"
 
-# ck_audit_null_dir on a root: one libcrypto with <null>/ssl, and bin/php
-# with both ini strings, each whole.
 T_GOOD="$T_ROOT/good"
 t_object "$T_GOOD/lib/libcrypto.so.3" "OPENSSLDIR: \"$T_NULL/ssl\"" "$T_NULL/ssl/certs"
 t_object "$T_GOOD/bin/php" "'--with-config-file-path=$T_NULL/php'" "$T_NULL/php.d"
@@ -142,12 +129,8 @@ t_object "$T_NOSSL/bin/php" "$T_NULL/php" "$T_NULL/php.d"
 mkdir -p "$T_NOSSL/lib"
 t_expect "null folder: no libcrypto" 1 'expected one libcrypto' ck_audit_null_dir "$T_NOSSL"
 
-# ck_audit_backports: the security_backports line of ck-runtime.json and
-# the notice under licenses/, as relocate.sh writes them.
 T_COMMIT=0123456789abcdef0123456789abcdef01234567
 T_REPO=https://github.com/remicollet/php-src-security
-# t_backports <name> <security_backports value> [notice text]: a root with
-# that line and, when given, the notice.
 t_backports() {
   local root="$T_ROOT/backports/$1"
   mkdir -p "$root"
@@ -179,8 +162,7 @@ mkdir -p "$T_NOLINE"
 printf '{\n  "patches": []\n}\n' >"$T_NOLINE/ck-runtime.json"
 t_expect "backports: no security_backports line" 1 'expected one' ck_audit_backports "$T_NOLINE"
 
-# ck_audit_cve_backports: the cve_backports line and its own notice.
-# t_cve <name> <cve_backports value> [notice text]
+# t_cve <name> <value> [notice text]
 t_cve() {
   local root="$T_ROOT/cve/$1"
   mkdir -p "$root"
@@ -212,8 +194,7 @@ else
 fi
 
 if [ "$(ck_os)" = linux ]; then
-  # Feed readelf-style output through the real ELF checks without a compiler
-  # or a dependency on the self-test host's glibc version.
+  # Feeds readelf-style output, so no compiler or glibc version matters.
   t_linux_elf() (
     local glibc=$1 cxx=${2:-3.4.32} CK_AUDIT_ERRORS=0
     readelf() {

@@ -1,18 +1,8 @@
-//! Upgrades and the app's own update: the two banners' detection and
-//! actions (Restart the engine, Reopen CK Dev), and the in-app update from
-//! the signed catalog's `app` entry (D33 as amended by D40).
+//! Upgrades and the in-app update from the signed catalog (D33, D40).
 //!
-//! The offer comes from the catalog refresh of each app start (and of each
-//! Refresh in the window), never from another source. Installing it is one
-//! command, Linux only: download the package against the catalog's pins,
-//! write `state/app-update.json`, elevate once with
-//! `ck-desktop app-update-apply --catalog <file> --deb <file>` (root checks
-//! both again, see `ck_core::app_update`), then reopen on the new version.
-//! The new window reads the marker: its own version means the update
-//! finished, and the old engine is stopped before the boot starts this
-//! build's; an older own version means it did not, which is said once; a
-//! newer one means there is nothing to say. Each step is a phase the window reads
-//! ([`app_update_notice`]) and is told about (the [`EVENT`] event).
+//! The offer comes only from the catalog refresh. Installing downloads and checks the
+//! package, writes `state/app-update.json`, elevates once (root checks again) and reopens.
+//! The new window reads the marker to see whether it finished.
 
 use std::process::Command;
 use std::sync::{Mutex, PoisonError};
@@ -33,42 +23,35 @@ use tauri_plugin_opener::OpenerExt;
 
 use crate::{Engine, StatusInfo, body, current_paths, instance, tray};
 
-/// The event that carries each change of [`AppUpdateInfo`] (or `null`) to
-/// the window.
+/// The event that carries each change of [`AppUpdateInfo`] (or `null`) to the window.
 pub const EVENT: &str = "app-update";
 
-/// What this build is, for the offer and the marker.
 const OWN_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// What the root helper is called in the password prompt and its messages.
+/// Name shown in the password prompt.
 #[cfg(target_os = "linux")]
 const WHAT: &str = "the CK Dev update";
 
 /// Where the in-app update is.
-// Off Linux nothing installs, so only `Available` and `Failed` are made there.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Phase {
-    /// Offered; nothing has started.
     #[default]
     Available,
-    /// The package is downloading and being checked against its pins.
     Downloading,
-    /// The system password prompt is open (or root is checking the catalog
-    /// and the package, before its copy exists).
+    /// Prompt open, or root checking before its copy exists.
     Password,
-    /// Root has made its copy of the package and is installing it.
+    /// Root has its copy and is installing.
     Installing,
-    /// The new version is installed; the window is reopening on it.
     Installed,
-    /// The update stopped; `error` says why, and nothing was changed unless
-    /// it says otherwise.
+    /// Root stopped waiting for apt/dpkg, which may still finish.
+    Unconfirmed,
+    /// Nothing changed unless `error` says so.
     Failed,
 }
 
 impl Phase {
-    /// An install is running, so another one, or a new offer, must wait.
     fn busy(self) -> bool {
         matches!(self, Self::Downloading | Self::Password | Self::Installing)
     }
@@ -77,24 +60,18 @@ impl Phase {
 /// The offer and where its install is, for the window.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AppUpdateInfo {
-    /// `X.Y.Z`.
     version: String,
-    /// The release page, rebuilt from the version.
+    /// Rebuilt from the version.
     url: String,
-    /// What changed, as signed; shown before the update.
     notes: String,
-    /// The package's size in bytes.
     size: u64,
-    /// Whether this window can install it itself: Linux, run from the
-    /// package's own path, with pkexec present. Otherwise the window
-    /// offers the release page only.
+    /// Linux, the packaged path and pkexec present.
     can_install: bool,
     phase: Phase,
     error: Option<String>,
 }
 
-/// The offer of this app run and its install's phase; the one place the
-/// window, the tray and the install command read and change.
+/// This run's update offer and install phase, shared by window and tray.
 #[derive(Default)]
 pub struct Updater(Mutex<State>);
 
@@ -129,9 +106,7 @@ impl Updater {
     }
 }
 
-/// Stores the offer a catalog refresh found, unless an install is running.
-/// A new version starts over at `Available`; the same one keeps its phase,
-/// so a message set at start (an update that did not finish) stays shown.
+/// Ignored while installing. The same version keeps its phase and message.
 pub fn set_offer(app: &tauri::AppHandle, offer: Option<AppUpdate>) {
     let Some(updater) = app.try_state::<Updater>() else {
         return;
@@ -156,7 +131,6 @@ pub fn set_offer(app: &tauri::AppHandle, offer: Option<AppUpdate>) {
     announce(app, &updater);
 }
 
-/// Moves the install to `phase` and tells the window.
 fn set_phase(app: &tauri::AppHandle, phase: Phase, error: Option<String>) {
     let Some(updater) = app.try_state::<Updater>() else {
         return;
@@ -175,22 +149,17 @@ fn announce(app: &tauri::AppHandle, updater: &Updater) {
     }
 }
 
-/// What changed under this window, for `StatusInfo.upgrade`; `engine` is
-/// the running engine's `hello` version and pid.
+/// What changed under this window, for `StatusInfo.upgrade`.
 pub fn detect(engine: Option<(&str, u32)>) -> Option<Upgrade> {
     upgrade::detect(OWN_VERSION, engine)
 }
 
-/// The engine answers in another protocol version: older (or newer) code,
-/// so it is an engine upgrade unless this window's own file was replaced.
+/// Another protocol version means an engine upgrade unless our own file was replaced.
 pub fn detect_other_protocol() -> Option<Upgrade> {
     detect(None).or(Some(Upgrade::Engine))
 }
 
-/// The offer of this app start (blocking: it waits on the network). The
-/// catalog is refreshed through the compiled trust and URL; when that
-/// fails, the verified cache answers instead. Any error offers nothing and
-/// prints one line.
+/// Blocking. Falls back to the verified cache; errors offer nothing.
 pub fn check_at_start(app: &tauri::AppHandle) {
     let offer = match current_paths() {
         Ok(paths) => start_offer(&paths),
@@ -232,8 +201,7 @@ pub fn app_update_notice(updater: tauri::State<'_, Updater>) -> Option<AppUpdate
     updater.info()
 }
 
-/// Opens the offer's release page in the browser. The address is the one
-/// the core rebuilt from the signed version, never taken from the window.
+/// Uses the address the core built, never the window's.
 #[tauri::command]
 pub fn app_update_open(app: tauri::AppHandle) -> Result<(), ErrorBody> {
     let url = app
@@ -250,10 +218,7 @@ pub fn app_update_open(app: tauri::AppHandle) -> Result<(), ErrorBody> {
         .map_err(|error| body(&Error::Internal(format!("cannot open {url}: {error}"))))
 }
 
-/// Whether this window can install an update itself: it runs from the
-/// package's own path (never a development build, which would replace the
-/// installed package) and pkexec exists, so the sudo fallback, which needs
-/// a terminal, is never reached.
+/// Only from the packaged path (never a dev build) with pkexec, so sudo is never reached.
 #[cfg(target_os = "linux")]
 fn can_install() -> bool {
     packaged() && pkexec_found()
@@ -273,8 +238,6 @@ pub(crate) fn packaged() -> bool {
     })
 }
 
-/// Whether pkexec is at the one path the elevation runs it from
-/// (`ck_core::hosts::PKEXEC`), as an executable file.
 #[cfg(target_os = "linux")]
 fn pkexec_found() -> bool {
     use std::os::unix::fs::PermissionsExt;
@@ -283,11 +246,7 @@ fn pkexec_found() -> bool {
         .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
 }
 
-/// Installs the offer: downloads and checks the package, asks for the
-/// password once, and reopens CK Dev on the new version. It holds the
-/// engine gate, so no other prompt or engine action overlaps it. A failure
-/// is both the answer and the `Failed` phase; on success the window closes
-/// and the new one opens, so the answer is seldom read.
+/// Holds the engine gate so no other prompt overlaps. A failure is both the answer and the phase.
 #[cfg(target_os = "linux")]
 #[tauri::command]
 pub async fn app_update_install(
@@ -317,8 +276,7 @@ pub async fn app_update_install(
         set_phase(&app, Phase::Failed, Some(reason.clone()));
         Err(body(&Error::Internal(reason)))
     };
-    // First: a package upgraded under this window reads as "reopen CK
-    // Dev", not as a program outside the package.
+    // First, so an upgrade underneath reads as "reopen", not as a foreign program.
     if let Err(error) = ck_core::hosts::program_path() {
         return refused(error.to_string());
     }
@@ -340,6 +298,10 @@ pub async fn app_update_install(
     set_phase(&app, Phase::Downloading, None);
     let handle = app.clone();
     if let Err(error) = crate::run_blocking(move || install_steps(&handle, &paths)).await {
+        if let Some(wording) = unconfirmed_wording(&error.message) {
+            set_phase(&app, Phase::Unconfirmed, Some(wording.to_owned()));
+            return Err(body(&Error::Internal(wording.to_owned())));
+        }
         return refused(error.message);
     }
     set_phase(&app, Phase::Installed, None);
@@ -356,7 +318,7 @@ pub async fn app_update_install(
     Ok(())
 }
 
-/// The in-app update is Linux only: no other installer exists yet (D26).
+/// Linux only: no other installer yet (D26).
 #[cfg(not(target_os = "linux"))]
 #[tauri::command]
 pub fn app_update_install() -> Result<(), ErrorBody> {
@@ -365,9 +327,7 @@ pub fn app_update_install() -> Result<(), ErrorBody> {
     )))
 }
 
-/// The blocking half of the install, in one closure so the downloaded
-/// package lives until root has read it. The download and root's check
-/// read the same cached catalog file.
+/// One closure, so the downloaded package lives until root has read it.
 #[cfg(target_os = "linux")]
 fn install_steps(app: &tauri::AppHandle, paths: &Paths) -> Result<(), Error> {
     layout::ensure(paths)?;
@@ -411,8 +371,11 @@ fn install_steps(app: &tauri::AppHandle, paths: &Paths) -> Result<(), Error> {
         },
     );
     drop(package);
-    if launched.is_err() {
-        // Nothing to report at the next start: this failure is shown now.
+    // An install left running may still finish, so keep its marker.
+    if let Err(error) = &launched
+        && unconfirmed_wording(&error.to_string()).is_none()
+    {
+        // This failure is shown now, so nothing to report later.
         if let Err(error) = std::fs::remove_file(&marker) {
             eprintln!("ck-desktop: cannot remove {}: {error}", marker.display());
         }
@@ -420,8 +383,19 @@ fn install_steps(app: &tauri::AppHandle, paths: &Paths) -> Result<(), Error> {
     launched
 }
 
-/// A path for the helper's argument list, exactly: root must read the
-/// same file, so a path that is not Unicode is refused, never rewritten.
+/// Stopped waiting is not failed.
+#[cfg(target_os = "linux")]
+fn unconfirmed_wording(error: &str) -> Option<&'static str> {
+    if error.contains(app_update::STILL_INSTALLING) {
+        Some("The update is still being installed. Check again in a few minutes.")
+    } else if error.contains(app_update::NOT_YET_CHECKED) {
+        Some("The update could not be checked yet. Check again in a few minutes.")
+    } else {
+        None
+    }
+}
+
+/// Root must read the same file, so non-Unicode paths are refused, never rewritten.
 #[cfg(target_os = "linux")]
 fn utf8(path: &std::path::Path) -> Result<&str, Error> {
     path.to_str().ok_or_else(|| {
@@ -432,11 +406,8 @@ fn utf8(path: &std::path::Path) -> Result<&str, Error> {
     })
 }
 
-/// How the password step turns into the install step: pkexec gives no
-/// signal once the password is accepted, but root's first change is its
-/// own fresh folder under `/run` (`ck_core::app_update`'s staging folder,
-/// `ck-dev-update.<random>`), which any user can see listed. A folder
-/// already there before the prompt never counts.
+/// pkexec gives no signal, so watch for root's new staging folder under `/run`.
+/// A folder that existed before the prompt does not count.
 #[cfg(target_os = "linux")]
 mod linux {
     use std::collections::HashSet;
@@ -445,11 +416,9 @@ mod linux {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
-    /// How often `/run` is listed while the prompt is open.
     const LOOK_EVERY: Duration = Duration::from_millis(250);
 
-    /// Runs `elevated` and calls `copied` once, from another thread, when
-    /// root's staging folder appears while it runs.
+    /// Runs `elevated`; calls `copied` once when root's staging folder appears.
     pub fn watching_the_copy<T>(copied: impl Fn() + Sync, elevated: impl FnOnce() -> T) -> T {
         let before = staging_folders();
         let done = AtomicBool::new(false);
@@ -470,7 +439,7 @@ mod linux {
     }
 
     fn staging_folders() -> HashSet<OsString> {
-        let prefix = format!("{}-update.", ck_core::app_update::PACKAGE);
+        let prefix = ck_core::app_update::staging_prefix();
         std::fs::read_dir(Path::new("/run"))
             .map(|entries| {
                 entries
@@ -483,16 +452,12 @@ mod linux {
     }
 }
 
-/// `state/app-update.json`: the versions before and after, written just
-/// before the prompt. Both are strict `X.Y.Z`, so the form is fixed and
-/// needs no escaping.
+/// Written just before the prompt; both versions are strict `X.Y.Z`, so no escaping.
 #[cfg(any(target_os = "linux", test))]
 fn render_marker(from: &str, to: &str) -> String {
     format!("{{\"from\":\"{from}\",\"to\":\"{to}\"}}\n")
 }
 
-/// The marker's `(from, to)`, only when it is exactly what
-/// [`render_marker`] writes.
 fn parse_marker(text: &str) -> Option<(String, String)> {
     let inner = text.strip_prefix("{\"from\":\"")?.strip_suffix("\"}\n")?;
     let (from, to) = inner.split_once("\",\"to\":\"")?;
@@ -503,16 +468,13 @@ fn parse_marker(text: &str) -> Option<(String, String)> {
 /// What the marker an earlier window left says about this start.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Marker {
-    /// No update was in flight.
     None,
-    /// This build is the version the update installed: restart the engine
-    /// once.
+    /// Restart the engine once.
     Finished,
-    /// The update did not install; the version it meant, when readable.
     Unfinished(Option<String>),
 }
 
-/// Reads and removes the marker, so each outcome is acted on once.
+/// Removes it, so each outcome is acted on once.
 pub fn take_marker(paths: &Paths) -> Marker {
     let path = paths.app_update_marker_file();
     let text = match std::fs::read_to_string(&path) {
@@ -529,9 +491,7 @@ pub fn take_marker(paths: &Paths) -> Marker {
     classify_marker(&text, OWN_VERSION)
 }
 
-/// What the marker `text` means to a build at version `own`: its version is
-/// the one the update installed; a newer one means the update did install
-/// (and another came after), so there is nothing to say.
+/// A newer build than the marker's version also means the update installed.
 fn classify_marker(text: &str, own: &str) -> Marker {
     match parse_marker(text) {
         Some((_, to)) if to == own => Marker::Finished,
@@ -550,14 +510,8 @@ pub fn report_unfinished(app: &tauri::AppHandle, version: Option<&str>) {
     set_phase(app, Phase::Failed, Some(reason));
 }
 
-/// After an in-app update: the first half of the one engine restart the
-/// update promised, before the boot talks to any engine. The old engine
-/// (which may speak another protocol) is stopped, so the boot that follows
-/// starts this build's engine as a launch does, with its own rules for
-/// which services come back (the login setting included). A failure before
-/// the stop leaves the old engine running, and the "Restart the engine"
-/// banner still offers the restart; only one after the stop is returned,
-/// for the boot error's banner.
+/// Stops the old engine once before boot. Failures before the stop leave it running;
+/// only later ones are returned for the boot error banner.
 pub async fn stop_engine_after_update(paths: &Paths) -> Result<(), Error> {
     match stop_old_engine(paths).await {
         Ok(_) => Ok(()),
@@ -569,19 +523,14 @@ pub async fn stop_engine_after_update(paths: &Paths) -> Result<(), Error> {
     }
 }
 
-/// Where the engine replacement failed: before the old engine stopped
-/// (everything still runs), or after (services may be down).
+/// Before or after the old engine stopped.
 enum Failed {
     Before(Error),
     After(Error),
 }
 
-/// "CK Dev was updated": stops the old engine and starts this build's with
-/// the services the user last left running. It never asks the old engine
-/// for its status (it may speak another protocol): its stop works across
-/// protocols, and what comes back is the saved list, as at launch. A
-/// failure after the stop is kept as the boot error, whose banner offers
-/// Retry.
+/// Never asks the old engine for status (protocol may differ). A failure after the stop
+/// becomes the boot error.
 #[tauri::command]
 pub async fn engine_restart(engine: tauri::State<'_, Engine>) -> Result<StatusInfo, ErrorBody> {
     let _gate = engine.gate.lock().await;
@@ -600,7 +549,6 @@ pub async fn engine_restart(engine: tauri::State<'_, Engine>) -> Result<StatusIn
     crate::read_status(&engine).await
 }
 
-/// Stops the old engine, then starts this build's with the saved list.
 async fn replace_engine(paths: &Paths) -> Result<(), Failed> {
     let listed = stop_old_engine(paths).await?;
     crate::start_services(paths, listed)
@@ -608,10 +556,7 @@ async fn replace_engine(paths: &Paths) -> Result<(), Failed> {
         .map_err(Failed::After)
 }
 
-/// Stops the running engine and returns the saved list. The checks that
-/// can fail without the engine come first: this build's own file (a
-/// replaced app is reopened, not restarted), the saved list, and every
-/// store the new engine reads, its CA included.
+/// Checks that can fail without the engine come first.
 async fn stop_old_engine(
     paths: &Paths,
 ) -> Result<Option<Vec<ck_core::service::ServiceId>>, Failed> {
@@ -619,8 +564,7 @@ async fn stop_old_engine(
     let listed = desired::load(paths).map_err(Failed::Before)?;
     let mut session = crate::live(paths);
     session.preflight().await.map_err(Failed::Before)?;
-    // A refused stop (a protected service would not stop) leaves the old
-    // engine running, so only a stop that outlived its wait is waited for.
+    // A refused stop leaves the old engine running, so only a timed-out stop is waited for.
     if let Err(error) = session.stop_supervisor().await
         && (error.code() == ErrorCode::StopFailed || !session.wait_until_stopped().await)
     {
@@ -631,9 +575,7 @@ async fn stop_old_engine(
     Ok(listed)
 }
 
-/// Reopen CK Dev: only when this window's executable was replaced. Waits
-/// for the engine action in flight, then [`reopen`]s; the engine and its
-/// services keep running (D32).
+/// Only when our executable was replaced; services keep running (D32).
 #[tauri::command]
 pub async fn app_reopen(
     app: tauri::AppHandle,
@@ -643,8 +585,7 @@ pub async fn app_reopen(
     reopen(&app).await.map_err(|error| body(&error))
 }
 
-/// Checks the new file at the same path, releases the window guard,
-/// starts the new file and exits. The caller holds the engine gate.
+/// The caller holds the engine gate.
 async fn reopen(app: &tauri::AppHandle) -> Result<(), Error> {
     if detect(None) != Some(Upgrade::App) {
         return Err(Error::Internal(
@@ -653,7 +594,7 @@ async fn reopen(app: &tauri::AppHandle) -> Result<(), Error> {
     }
     let program = new_program()?;
     instance::release(app).await;
-    // No arguments: the new window opens shown, never as a login start.
+    // No arguments, so the new window opens shown.
     Command::new(&program).spawn().map_err(|error| {
         Error::Internal(format!(
             "cannot start {}: {error}; open CK Dev again from the menu",
@@ -664,10 +605,7 @@ async fn reopen(app: &tauri::AppHandle) -> Result<(), Error> {
     Ok(())
 }
 
-/// The file the package put at this program's path: the executable link
-/// without the kernel's ` (deleted)` suffix, which must now be a regular
-/// file. Checked before the guard is released, so a failure leaves this
-/// window as it is.
+/// The executable without the kernel's ` (deleted)` suffix, checked before releasing the guard.
 fn new_program() -> Result<std::path::PathBuf, Error> {
     let link = std::env::current_exe().map_err(|e| Error::os("find this program's path", e))?;
     let program = upgrade::replaced_program(&link.to_string_lossy()).ok_or_else(|| {
@@ -693,8 +631,6 @@ mod tests {
 
     use super::{Marker, classify_marker, parse_marker, render_marker};
 
-    /// The marker reads back exactly as written, and anything else (another
-    /// shape, a version that is not `X.Y.Z`) is not a marker.
     #[test]
     fn the_marker_reads_back_only_its_own_form() {
         let written = render_marker("0.3.0", "0.3.1");
@@ -715,9 +651,6 @@ mod tests {
         }
     }
 
-    /// Only a build older than the marker's version says the update did not
-    /// finish; its own version is the finished update, a newer one is
-    /// nothing to report.
     #[test]
     fn a_marker_is_finished_at_its_version_and_nothing_above_it() {
         let written = render_marker("0.3.0", "0.3.1");
@@ -731,7 +664,6 @@ mod tests {
         assert_eq!(classify_marker("", "0.3.1"), Marker::Unfinished(None));
     }
 
-    /// Sets its flag when dropped.
     struct Dropped(Arc<AtomicBool>);
 
     impl Drop for Dropped {
@@ -740,10 +672,8 @@ mod tests {
         }
     }
 
-    /// `instance::release` relies on this: aborting a task and awaiting its
-    /// handle returns only after the runtime dropped the task's future, and
-    /// so the guard it holds (tokio's `cancel_task` drops the future before
-    /// it stores the result the handle waits for).
+    /// `instance::release` relies on this: awaiting an aborted task returns only after its future
+    /// (and the guard it holds) is dropped.
     #[test]
     fn an_aborted_task_drops_its_future_before_its_handle_resolves() {
         let dropped = Arc::new(AtomicBool::new(false));
@@ -755,7 +685,7 @@ mod tests {
         tauri::async_runtime::block_on(async move {
             task.abort();
             assert!(task.await.is_err(), "the task was cancelled");
-            // Checked at once, with nothing awaited in between.
+            // Nothing awaited in between.
             assert!(dropped.load(Ordering::SeqCst));
         });
     }

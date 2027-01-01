@@ -1,9 +1,5 @@
 #!/usr/bin/env bash
-# Validate exactly one release of a repacked runtime (the shared repack
-# workflow pair) for its one supported platform (Linux x86_64), which this
-# checkout's catalog/platforms.json must list as active (D37). The name picks
-# build/<name>/version, and for Node the major picks build/node/lines/<major>;
-# only the names below are repacked.
+# Validates one repacked runtime release (Linux x86_64, active per D37).
 
 repack_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 # shellcheck source=../php/lib/common.sh
@@ -14,7 +10,7 @@ repack_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 name=$1
 set_dir=$2
 line=${3:-}
-# Checked before the name or the major reaches a path.
+# Checked before reaching a path.
 case "$name" in
   mailpit) title=Mailpit ;;
   composer) title=Composer ;;

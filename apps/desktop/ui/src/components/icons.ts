@@ -1,4 +1,4 @@
-// The single import point for icons. Add an icon here before using it anywhere else.
+// Add icons here before using them.
 export type { LucideIcon as IconType } from 'lucide-react';
 export {
   BookOpen,

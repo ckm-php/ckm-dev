@@ -11,28 +11,21 @@ import {
 import { mapError, type MappedError } from '../../state/errorMap';
 import type { StatusState } from '../../state/useStatus';
 
-/** The core's rule: 8 to 128 printable ASCII characters, no space. */
+/** The core's rule. */
 const PASSWORD = /^[!-~]{8,128}$/;
 
 interface DatabasePasswordTabProps {
   bridge: Bridge;
   database: PasswordDatabase;
-  /** Null until the page's read answers. */
   status: PasswordStatus | null;
-  /** Why that read failed. */
   readError: MappedError | null;
-  /** Called with the new choice after a change. */
   onChange: (status: PasswordStatus) => void;
-  /** A change goes to the running server. */
   running: boolean;
   run: StatusState['run'];
   busy: boolean;
 }
 
-/**
- * A database's password for 127.0.0.1: set, or removed again. CK Dev does not keep it, so a
- * generated one stays on screen, with Copy, until the tab is left.
- */
+/** Not kept, so a generated password stays on screen until the tab is left. */
 export function DatabasePasswordTab({
   bridge,
   database,
@@ -49,7 +42,6 @@ export function DatabasePasswordTab({
   const confirm = useConfirm();
   const [draft, setDraft] = useState('');
   const [generated, setGenerated] = useState(false);
-  /** A generated password that is now set, to copy this once. */
   const [kept, setKept] = useState<string | null>(null);
   const [error, setError] = useState<MappedError | null>(null);
 

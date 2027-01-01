@@ -4,15 +4,12 @@ import { useToast } from './Toast';
 
 export interface CopyLinesProps {
   lines: readonly string[];
-  /** What the lines are for, above them (for example "For your app’s .env"). */
   caption: string;
-  /** The read-only block's accessible name. */
   label: string;
-  /** The toast after a copy. */
   copied: string;
 }
 
-/** Read-only lines, such as an app's `.env` lines, with one Copy for all of them. */
+/** One Copy for all lines. */
 export function CopyLines({ lines, caption, label, copied }: CopyLinesProps) {
   const toast = useToast();
   const text = lines.join('\n');

@@ -1,9 +1,5 @@
-//! Identity records: `run/services/<id>.json`, one per running service.
-//!
-//! A record is written atomically right after the spawn and deleted after the
-//! service stops. A new supervisor reads them to adopt services that outlived
-//! the old one (Unix); on Windows the services died with the Job, so every
-//! record is deleted.
+//! Identity records (`run/services/<id>.json`): written after spawn, deleted after stop, read for
+//! adoption.
 
 use std::ffi::OsStr;
 use std::fs;
@@ -25,13 +21,11 @@ pub const RECORD_SCHEMA: u32 = 1;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServiceRecord {
-    /// [`RECORD_SCHEMA`]; any other value is discarded.
     pub schema: u32,
     pub service: ServiceId,
     pub port: u16,
     pub pid: u32,
-    /// The identity seen at spawn. Always set on Unix; `None` on Windows,
-    /// which never adopts. A Unix record without it is never adopted.
+    /// `None` on Windows; a Unix record without it is never adopted.
     pub identity: Option<ProcessIdentity>,
 }
 
@@ -39,8 +33,7 @@ pub struct ServiceRecord {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScannedRecord {
     pub file: PathBuf,
-    /// `None` when the file is unreadable, not valid JSON for
-    /// [`ServiceRecord`], or of another schema.
+    /// `None` when unreadable, invalid or another schema.
     pub record: Option<ServiceRecord>,
 }
 
@@ -55,17 +48,13 @@ pub fn write(paths: &Paths, record: &ServiceRecord) -> Result<()> {
     layout::write_atomic(&paths.record_file(&record.service), &json)
 }
 
-/// Deletes the record for `id`. A missing file is not an error.
+/// Deletes the record for `id`.
 pub fn remove(paths: &Paths, id: &ServiceId) -> Result<()> {
     delete(&paths.record_file(id))
 }
 
-/// Lists every file in `run/services/`, parsed where possible.
-///
-/// Folders are skipped. A file is a valid record only when it is a regular
-/// file (links are never followed) named `<service>.json` after the record
-/// inside it; anything else, such as a temporary file left by an interrupted
-/// write, comes back with `record: None` so that adoption deletes it.
+/// Every file in `run/services/`; anything invalid comes back with `record: None` so adoption
+/// deletes it.
 pub fn scan(paths: &Paths) -> Result<Vec<ScannedRecord>> {
     let dir = paths.records_dir();
     let entries = match fs::read_dir(&dir) {
@@ -92,7 +81,6 @@ pub fn scan(paths: &Paths) -> Result<Vec<ScannedRecord>> {
     Ok(found)
 }
 
-/// Deletes one file in `run/services/`. A missing file is not an error.
 pub(super) fn delete(file: &Path) -> Result<()> {
     match fs::remove_file(file) {
         Ok(()) => Ok(()),
@@ -101,8 +89,7 @@ pub(super) fn delete(file: &Path) -> Result<()> {
     }
 }
 
-/// Largest record file read. A real record is a few hundred bytes, so a
-/// bigger file is discarded rather than read into memory.
+/// A real record is a few hundred bytes.
 const MAX_RECORD_BYTES: u64 = 64 * 1024;
 
 fn parse(file: &Path) -> Option<ServiceRecord> {

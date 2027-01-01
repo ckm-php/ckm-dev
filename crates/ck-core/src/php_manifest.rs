@@ -1,25 +1,5 @@
-//! The extensions of an installed PHP build (D9), read from the
-//! `ck-runtime.json` manifest each build carries at its root
-//! (`build/php/relocate.sh` writes it), with the user's choices from the
-//! PHP settings store laid over them.
-//!
-//! The manifest has three classes: `builtin` (compiled in, always on),
-//! `default` (shared, loaded unless disabled) and `optional` (shared,
-//! loaded only when enabled). A line loads (default ∪ enable) − disable.
-//!
-//! The config module's `generate` reads this once per PHP line, before it
-//! renders, so its renderer stays pure. Two severities:
-//!
-//! - **What the build ships is never refused.** A missing, unreadable or
-//!   malformed manifest, a name that is not an extension name and a
-//!   default extension with no `ext/<name>.so` are each skipped with a
-//!   note the supervisor logs.
-//! - **What the user chose is checked.** An enabled name must be a default
-//!   or optional extension of the build, with its `ext/<name>.so` a
-//!   regular file opened without following a link; a built-in name can be
-//!   neither enabled nor disabled. Anything else refuses the start. A
-//!   disabled name the build does not ship (say, after a patch update
-//!   dropped it) has nothing to turn off, so it is only noted.
+//! A PHP build's extensions (D9), from its `ck-runtime.json` with the user's choices applied. Build
+//! defects are noted and skipped; a bad user choice refuses the start.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read as _;
@@ -32,42 +12,31 @@ use crate::layout;
 use crate::php_settings::{ExtensionChoices, ExtensionClass, ExtensionInfo};
 use crate::service_settings::Invalid;
 
-/// The manifest's file name, at the build's root.
 const FILE: &str = "ck-runtime.json";
 
-/// The largest manifest read. A real one is about 3 KiB.
 const MAX_BYTES: u64 = 64 * 1024;
 
-/// The longest extension name accepted.
 const MAX_NAME: usize = 32;
 
-/// What the line's ini loads, and why anything was skipped.
+/// What the ini loads, and why anything was skipped.
 #[derive(Debug, Default)]
 pub(crate) struct Extensions {
-    /// Sorted by name, each once: PHP resolves the order among the modules
-    /// it loads, and every module a shared extension needs (pdo, mysqlnd)
-    /// is built in, so the build's smoke test loads them in this order.
+    /// Sorted; needed modules are built in, so load order is safe.
     pub(crate) load: Vec<Load>,
-    /// One line per skip, for the supervisor's log.
     pub(crate) notes: Vec<String>,
 }
 
-/// How one extension is loaded.
 #[derive(Debug)]
 pub(crate) enum Load {
-    /// `extension=<name>`, found in `extension_dir`.
     Shared(String),
-    /// `zend_extension=<path>`: opcache while it is a shared extension
-    /// (PHP 7.4 to 8.4), loaded by its absolute path as the smoke test does.
+    /// opcache while shared (PHP 7.4 to 8.4), by absolute path.
     Zend(PathBuf),
 }
 
-/// The build's extension names by class. A name listed in more than one
-/// class keeps the first of builtin, default, optional.
+/// A name in two classes keeps the first.
 #[derive(Debug, Default)]
 pub(crate) struct Manifest {
     classes: BTreeMap<String, ExtensionClass>,
-    /// One line per name skipped as not an extension name.
     notes: Vec<String>,
 }
 
@@ -100,10 +69,7 @@ struct Classes {
     optional: Vec<String>,
 }
 
-/// The extensions the build installed in `root` loads under `choices`.
-///
-/// `Err` names the choice that cannot be honoured, as a field of the
-/// settings store (`enable` or `disable`).
+/// The extensions `root` loads under `choices`; `Err` names the bad field.
 pub(crate) fn extensions(root: &Path, choices: &ExtensionChoices) -> Result<Extensions, Invalid> {
     let mut out = Extensions::default();
     let manifest = match read(root) {
@@ -182,9 +148,7 @@ pub(crate) fn extensions(root: &Path, choices: &ExtensionChoices) -> Result<Exte
     Ok(out)
 }
 
-/// [`extensions`], and also refuses what a save should not store: a
-/// disabled name the build does not ship, and any choice at all when the
-/// build's manifest cannot be read.
+/// [`extensions`], also refusing what a save should not store.
 pub(crate) fn check_choices(root: &Path, choices: &ExtensionChoices) -> Result<(), Invalid> {
     extensions(root, choices)?;
     if choices.is_empty() {
@@ -205,8 +169,7 @@ pub(crate) fn check_choices(root: &Path, choices: &ExtensionChoices) -> Result<(
     }
 }
 
-/// Every extension of the build in `root`, by name, with its class and
-/// whether `choices` turn it on. Empty when the manifest cannot be read.
+/// Empty when the manifest cannot be read.
 pub(crate) fn list(root: &Path, choices: &ExtensionChoices) -> Vec<ExtensionInfo> {
     let Ok(manifest) = read(root) else {
         return Vec::new();
@@ -229,12 +192,11 @@ pub(crate) fn list(root: &Path, choices: &ExtensionChoices) -> Vec<ExtensionInfo
         .collect()
 }
 
-/// Whether `path` is a regular file, opened without following a link.
+/// Opened without following a link.
 fn is_regular_file(path: &Path) -> bool {
     matches!(layout::open_regular_no_follow(path), Ok(Some(_)))
 }
 
-/// The manifest's classes, or the note saying why there are none.
 fn read(root: &Path) -> Result<Manifest, String> {
     let path = root.join(FILE);
     let (file, _) = layout::open_regular_no_follow(&path)
@@ -273,8 +235,7 @@ fn read(root: &Path) -> Result<Manifest, String> {
     Ok(manifest)
 }
 
-/// `[a-z0-9_]{1,32}`: a name that is safe to write into an ini line and to
-/// join to `ext/`.
+/// Safe to write into an ini line and join to `ext/`.
 pub(crate) fn is_extension_name(name: &str) -> bool {
     (1..=MAX_NAME).contains(&name.len())
         && name

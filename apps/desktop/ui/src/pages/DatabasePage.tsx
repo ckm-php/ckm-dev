@@ -30,7 +30,7 @@ import type { RuntimePageProps } from './runtime/props';
 import '../styles/runtimes.css';
 import '../styles/topic.css';
 
-/** Each server's fixed address (D15) and login; the address shows even while it is stopped. */
+/** Fixed addresses (D15), shown even while stopped. */
 const SERVERS: Record<DatabaseSlot, { address: string; user: string | null; icon: IconType }> = {
   mysql: { address: '127.0.0.1:13306', user: 'root', icon: Database },
   postgresql: { address: '127.0.0.1:15432', user: 'postgres', icon: Database },
@@ -42,13 +42,11 @@ const ADMINER_TARGETS: Partial<Record<DatabaseSlot, AdminerTarget>> = {
   valkey: 'redis',
 };
 
-/** Adminer signs in with one click on its own page. */
 const ADMINER_HINT = 'Press Login to continue.';
 
 interface DatabasePageProps extends RuntimePageProps {
-  /** The route's database; null shows the list. */
+  /** Null shows the list. */
   database: DatabaseSlot | null;
-  /** The route's tab; null shows the database's first. */
   tab: DatabaseTab | null;
 }
 
@@ -56,10 +54,7 @@ function go(hash: string): void {
   window.location.hash = hash;
 }
 
-/**
- * The Database page: the database servers and the tools that browse them. `#/database/<slot>`
- * shows one server's state and controls, the lines an app's `.env` needs and its tabs.
- */
+/** The Database page: the database servers and the tools that browse them. */
 export function DatabasePage({ database, tab, ...props }: DatabasePageProps) {
   const { catalog } = props;
   const slots = runtimeSlots(catalog.listing?.runtimes ?? [], catalog.listing?.updates ?? []);
@@ -192,14 +187,12 @@ function DatabaseList({ catalog, statusState, actions, find }: DatabaseListProps
 interface ToolRowProps {
   slot: RuntimeSlot;
   icon: IconType;
-  /** What to do once it is open. */
   hint?: string;
   opens: { label: string; open: () => void }[];
   actions: RuntimePageProps['actions'];
   busy: boolean;
 }
 
-/** A tool's one row: Install or Update, and once installed its Open buttons and Uninstall. */
 function ToolRow({ slot, icon, hint, opens, actions, busy }: ToolRowProps) {
   const current = slot.current;
   const installed = current && `Installed ${versionText(current.version)}`;
@@ -239,12 +232,11 @@ function ToolRow({ slot, icon, hint, opens, actions, busy }: ToolRowProps) {
 interface DatabaseViewProps extends RuntimePageProps {
   database: DatabaseSlot;
   slot: RuntimeSlot;
-  /** phpMyAdmin for MySQL, Adminer for the others; null when the catalog has none. */
+  /** phpMyAdmin for MySQL, Adminer for others. */
   tool: RuntimeSlot | null;
   tab: DatabaseTab | null;
 }
 
-/** One database server: an offer to install it, else one card with its controls and tabs. */
 function DatabaseView({
   bridge,
   statusState,
@@ -298,7 +290,7 @@ function DatabaseView({
     adminerTarget === undefined
       ? { label: 'Open phpMyAdmin', run: actions.openPhpMyAdmin }
       : { label: 'Open Adminer', run: () => actions.openAdminer(adminerTarget) };
-  // Undefined until the read answers; Redis never asks for a password.
+  // Redis never asks for a password.
   const asksPassword = database === 'valkey' ? false : password?.password;
   const passwordTab = database !== 'valkey' && (
     <DatabasePasswordTab
@@ -330,7 +322,7 @@ function DatabaseView({
           busy={busy}
           extra={
             tool?.current && (
-              // Start is the main button while the server is stopped; Open starts it anyway.
+              // Start is primary while stopped.
               <Button
                 variant={running ? 'primary' : 'secondary'}
                 icon={ExternalLink}
@@ -363,6 +355,13 @@ function DatabaseView({
               ? ', with your password.'
               : ', with no password.'}
         </p>
+        {database === 'mysql' && (
+          <p className="topic-note">
+            In a terminal, <span className="mono">mysql</span> connects here as root, unless your{' '}
+            <span className="mono">~/.my.cnf</span> names a host: then it uses that host, on port
+            3306 unless you give one.
+          </p>
+        )}
         {database === 'postgresql' && (
           <p className="topic-note">
             Create a database first with createdb, for example createdb laravel.

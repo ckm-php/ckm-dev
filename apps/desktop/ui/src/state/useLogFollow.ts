@@ -4,9 +4,7 @@ import { mapError, type MappedError } from './errorMap';
 import { FOLLOW_MS, appendChunk, viewFromTail, type LogView } from './logView';
 
 export interface LogFollow {
-  /** The lines of `id`; null while its end is loading. */
   view: LogView | null;
-  /** The end of the log is loading: no lines yet and no error. */
   loading: boolean;
   error: MappedError | null;
   clearError: () => void;
@@ -14,12 +12,7 @@ export interface LogFollow {
   setFollowing: (following: boolean) => void;
 }
 
-/**
- * The end of one log (an id such as `engine`, `service:nginx` or `site:myapp:access`),
- * then Follow: one read every FOLLOW_MS while the window is visible, each after the last
- * answered. A failed read stops Follow and keeps the error until another id is shown. Null
- * loads nothing.
- */
+/** Reads the end, then Follow polls while visible, one read at a time. A failure stops Follow. */
 export function useLogFollow(
   bridge: Pick<Bridge, 'logTail' | 'logRead'>,
   id: string | null,
@@ -28,8 +21,7 @@ export function useLogFollow(
   const [error, setError] = useState<MappedError | null>(null);
   const [following, setFollowing] = useState(true);
   const [shownId, setShownId] = useState(id);
-  // Another log starts clean: no error from the last one, and Follow back on (adjusted while
-  // rendering, so the new log never shows the old one's state).
+  // Reset while rendering so another log never shows old state.
   if (shownId !== id) {
     setShownId(id);
     setError(null);

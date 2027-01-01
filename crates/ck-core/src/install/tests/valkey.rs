@@ -7,15 +7,8 @@ use crate::service::spec::ServiceSpec;
 use crate::service::{Manager, ServiceId, ServiceState};
 use crate::supervisor::registry;
 
-/// Runs the real Valkey candidate end to end through the supervisor's
-/// registry and manager, in an isolated profile whose data folder has a
-/// space in it, on a free loopback port: the generated `valkey.conf` loads,
-/// the server answers PING, SET and a Lua EVAL, works in `db/valkey`, saves
-/// its snapshot on the SIGTERM stop, keeps the key across a restart, and an
-/// uninstall keeps the data.
-///
-/// `#[ignore]` unless `CK_VALKEY_ARCHIVE` names the candidate the build
-/// packed (its descriptor beside it, or `CK_VALKEY_DESCRIPTOR`).
+/// The real Valkey candidate through the registry and manager: generated config, PING/SET/EVAL,
+/// save on SIGTERM, restart, uninstall keeps data. `#[ignore]` unless `CK_VALKEY_ARCHIVE` is set.
 #[test]
 #[ignore = "requires a locally built or CI-built Valkey candidate"]
 fn valkey_candidate_runs_through_the_service_manager() {
@@ -40,8 +33,6 @@ fn valkey_candidate_runs_through_the_service_manager() {
         .find(|spec| spec.id.as_str() == "valkey")
         .expect("the valkey service registers");
     assert!(spec.protected, "a data store is never killed");
-    // The registry wrote the conf on the fixed port; the test runs the
-    // same file on a free one.
     let port = free_port();
     layout::write_atomic(
         &config::valkey_conf_path(&standard),
@@ -82,7 +73,6 @@ fn valkey_candidate_runs_through_the_service_manager() {
         assert_eq!(valkey(&["PING"]), "PONG");
         assert_eq!(valkey(&["SET", "k", "v"]), "OK");
         assert_eq!(valkey(&["EVAL", "return 1", "0"]), "1");
-        // It works in the profile's own folder, spaces and all.
         assert_eq!(
             valkey(&["CONFIG", "GET", "dir"]),
             format!("dir\n{}", standard.valkey_data_dir().display())
@@ -97,14 +87,12 @@ fn valkey_candidate_runs_through_the_service_manager() {
 
     run(&|| assert_eq!(valkey(&["GET", "k"]), "v"));
 
-    // The data lives outside runtimes/, so an uninstall keeps it.
     runtime::uninstall(&standard, "valkey", &version).unwrap();
     assert!(!dir.exists());
     assert!(snapshot.is_file(), "the data survives an uninstall");
     assert!(registry::load(&standard).unwrap().is_empty());
 }
 
-/// The tail of the valkey service log, for failure messages.
 fn log_tail(standard: &Paths) -> String {
     let path = standard.service_log(&ServiceId::new("valkey").unwrap());
     match fs::read_to_string(&path) {

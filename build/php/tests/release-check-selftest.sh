@@ -1,17 +1,6 @@
 #!/usr/bin/env bash
-# T6: the publish gate's checks, with no network.
-#   - release-check.sh accepts only a clean, successful "PHP build" dispatch
-#     on main at the publish run's own commit (fixtures/release-check/).
-#   - release-set.sh lays out and checks the release set that gets published:
-#     exactly the active platforms per version (catalog/platforms.json, D37),
-#     nothing extra, and exact SHA256SUMS.
-#   - release-drafts.sh publishes by draft ID and names only the platforms its
-#     set holds.
-#   - release-drafts.sh names the workflow that attests each runtime: its own
-#     publish workflow, or the shared repack pair's.
-#   - build/nginx/check-release.sh accepts exactly the active Nginx platforms,
-#     and the MySQL, Valkey and repack checks only Linux x86_64; all fail
-#     closed on an unreadable switch (Linux only, as on their runners).
+# T6: the publish gate's checks (release-check, release-set, release-drafts and the
+# check-release scripts), with no network.
 #
 # Usage: build/php/tests/release-check-selftest.sh
 
@@ -26,8 +15,7 @@ T_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/ck-release-check-selftest.XXXXXX")
 T_ROOT=$(cd "$T_ROOT" && pwd -P)
 trap 'rm -rf -- "$T_ROOT"' EXIT
 
-# The real lock, plus a `<line>.0` pin for any line that has none yet (a new
-# line is in the manifest before its first pin). The trees below use it.
+# A `<line>.0` pin for any line without one yet.
 T_LOCK=$T_ROOT/sources.lock.json
 jq --slurpfile manifest "$PHP_DIR/../../catalog/php-lines.json" '
   [.entries[] | select(.name == "php") | .version | split(".")[:-1] | join(".")] as $pinned
@@ -35,8 +23,7 @@ jq --slurpfile manifest "$PHP_DIR/../../catalog/php-lines.json" '
       | {name: "php", version: "\(.).0"}]
 ' "$PHP_DIR/../../catalog/sources.lock.json" >"$T_LOCK"
 
-# t_version <line>: the version the release plan expects for <line>, from the
-# lock pin and the line's build, so a new build needs no edit.
+# From the lock pin and the line's build.
 t_version() {
   local pin build
   pin=$(jq -r --arg l "$1." '[.entries[] | select(.name == "php" and (.version | startswith($l))) | .version] | .[0] // empty' "$T_LOCK")
@@ -72,10 +59,7 @@ t_ok() {
   printf 'ok - %s\n' "$*"
 }
 
-# t_check <what> <run jq filter> <build-info jq filter> <expected reason, or
-# empty for success> [VAR=value...]: runs release-check.sh on the fixtures
-# changed by the two filters, with the good environment changed by the
-# assignments.
+# Runs release-check.sh with changed fixtures and environment.
 t_check() {
   local what=$1 run_filter=$2 info_filter=$3 reason=$4 status=0
   shift 4
@@ -97,7 +81,6 @@ t_check() {
   t_ok "$what"
 }
 
-# release-check.sh
 t_check "a clean, successful dispatch on main is accepted" . . ""
 t_check "a push event is refused" '.event = "push"' . "the run's event is \"push\""
 t_check "another branch is refused" '.head_branch = "feature"' . "the run's branch is \"feature\""
@@ -135,12 +118,8 @@ t_check "a malformed run id is refused" . . "the run id is not a number" 'RUN_ID
 t_check "a publish run off main is refused" . . "this workflow's ref is \"refs/heads/other\"" \
   GITHUB_REF=refs/heads/other
 
-# release-set.sh, on synthetic archives (their contents are never read). It
-# runs in temporary copies of the tree, each with its own
-# catalog/platforms.json (D37): Linux only, then Linux and macOS.
+# release-set.sh on synthetic archives, with each tree's own platform switch.
 
-# t_tree <dir> <active OSes as a JSON array>: a copy of what release-set.sh
-# and its planner read, with its own switch.
 t_tree() {
   mkdir -p "$1/build/php" "$1/catalog"
   cp "$PHP_DIR/release-set.sh" "$PHP_DIR/plan-matrix.sh" "$1/build/php/"
@@ -152,9 +131,6 @@ t_tree() {
 t_tree "$T_ROOT/tree-linux" '["linux"]'
 t_tree "$T_ROOT/tree-both" '["linux", "macos"]'
 
-# t_artifact <dir> <os> <version>: writes one php-<os>-<line> artifact's
-# archive and descriptor into <dir>, as the payload job's merged download
-# holds them.
 t_artifact() {
   local dir=$1 os=$2 version=$3 cpu stem sha size
   case "$os" in
@@ -174,7 +150,6 @@ t_artifact() {
     >"$dir/$stem.json"
 }
 
-# t_release_artifacts <dir> <os...>: every publishable line on those OSes.
 t_release_artifacts() {
   local dir=$1 version os
   shift
@@ -185,16 +160,13 @@ t_release_artifacts() {
   done
 }
 
-# t_artifacts <dir>: every line on both OSes, including CI-only 7.4, for
-# partial test builds.
+# Includes CI-only 7.4.
 t_artifacts() {
   t_artifact "$1" linux "$T_V74"
   t_artifact "$1" macos "$T_V74"
   t_release_artifacts "$1" linux macos
 }
 
-# t_set <what> <expected reason, or empty> <release-set.sh args...>: runs the
-# release-set.sh of the tree in $T_TREE.
 t_set() {
   local what=$1 reason=$2 status=0
   shift 2
@@ -208,7 +180,6 @@ t_set() {
   t_ok "$what"
 }
 
-# Linux only.
 T_TREE=$T_ROOT/tree-linux
 t_release_artifacts "$T_ROOT/a-good" linux
 t_set "a full Linux-only set of artifacts is laid out" "" "$T_ROOT/a-good" "$T_ROOT/set"
@@ -223,8 +194,7 @@ t_expected=$(
 t_ok "SHA256SUMS is sha256sum's text form, and the set holds Linux archives only"
 t_set "the laid-out set passes --check" "" --check "$T_ROOT/set"
 
-# A clean dispatch records its exact scope, so the first catalog can hold
-# 8.5 alone while later ones can hold more.
+# A clean dispatch records its exact scope.
 t_artifact "$T_ROOT/a-scope" linux "$T_V85"
 t_set "a recorded 8.5-only Linux publish scope is laid out" "" --scope '8.5' 'linux' \
   "$T_ROOT/a-scope" "$T_ROOT/set-scope"
@@ -295,7 +265,7 @@ cp -R "$T_ROOT/set" "$T_ROOT/set-stray"
 printf 'x\n' >"$T_ROOT/set-stray/php-$T_V85/.hidden"
 t_set "--check refuses a stray file" "holds 4 entries, expected 3" --check "$T_ROOT/set-stray"
 
-# Linux and macOS: the two-OS path still works.
+# Linux and macOS.
 T_TREE=$T_ROOT/tree-both
 t_release_artifacts "$T_ROOT/b-good" linux macos
 t_set "with macOS active, a full two-OS set is laid out" "" "$T_ROOT/b-good" "$T_ROOT/set-both"
@@ -322,8 +292,7 @@ t_set "with macOS active, a version without its macOS archive is refused" "has n
 t_set "--allow-partial accepts it for a test build" "" --allow-partial \
   "$T_ROOT/b-linux" "$T_ROOT/set-partial"
 
-# A draft's REST tag can differ from the tag that will be created on publish.
-# The fake API rejects requests that use anything other than the recorded ID.
+# Rejects anything but the recorded draft ID.
 gh() {
   [ "$1" = api ] || return 1
   shift
@@ -461,7 +430,6 @@ grep -q "Draft 42 for $T_TAG remains" "$T_ROOT/stdout" || t_fail "no leftover dr
 if grep -Eq -- '--method (PATCH|DELETE|POST)' "$T_ROOT/api-calls"; then t_fail "report mutated a release"; fi
 t_ok "failure reporting distinguishes published releases and drafts without mutating either"
 
-# A two-OS set names both, in a fresh runner folder.
 export RUNNER_TEMP="$T_ROOT/runner-both"
 mkdir -p "$RUNNER_TEMP/release-set"
 cp -R "$T_ROOT/set-scope-both/$T_TAG" "$RUNNER_TEMP/release-set/"
@@ -471,7 +439,6 @@ t_draft create || t_fail "create a two-OS draft"
   t_fail "the release text does not name both platforms"
 t_ok "a two-OS set's release text names both platforms"
 
-# t_one_set <dir> <tag>: a release set with the tag's one Linux archive.
 t_one_set() {
   local dir=$1/$2 stem=$2-linux-x86_64
   mkdir -p "$dir"
@@ -480,9 +447,7 @@ t_one_set() {
   (cd "$dir" && sha256sum "$stem.tar.gz" >SHA256SUMS)
 }
 
-# t_signer <runtime> <title> <publish workflow> [<version file>]: the
-# runtime's draft text tells how to verify its archives against the workflow
-# that attests them.
+# The draft text names the attesting workflow.
 t_signer() {
   export RUNNER_TEMP="$T_ROOT/runner-$1" RELEASE_RUNTIME=$1 T_TITLE=$2
   T_TAG="$1-$(cat "${4:-$PHP_DIR/../$1/version}")"
@@ -505,9 +470,7 @@ t_signer node Node.js repack-publish.yml "$PHP_DIR/../node/lines/22"
 t_signer postgresql PostgreSQL postgresql-publish.yml
 unset RELEASE_RUNTIME T_TITLE
 
-# build/nginx/check-release.sh and build/mysql/check-release.sh, in temporary
-# copies with their own switch. A stub stands in for ck-release and records
-# that the payload check was reached.
+# With their own switch; a stub ck-release records the payload check.
 T_NGINX_TAG="nginx-$(cat "$PHP_DIR/../nginx/version")"
 T_MYSQL_TAG="mysql-$(cat "$PHP_DIR/../mysql/version")"
 T_VALKEY_TAG="valkey-$(cat "$PHP_DIR/../valkey/version")"
@@ -518,7 +481,6 @@ T_ADMINER_TAG="adminer-$(cat "$PHP_DIR/../adminer/version")"
 T_NODE22_TAG="node-$(cat "$PHP_DIR/../node/lines/22")"
 T_POSTGRESQL_TAG="postgresql-$(cat "$PHP_DIR/../postgresql/version")"
 
-# t_nginx_tree <dir> <switch file contents>: a copy holding every check.
 t_nginx_tree() {
   mkdir -p "$1/build/nginx" "$1/build/mysql" "$1/build/valkey" "$1/build/mailpit" "$1/build/composer" \
     "$1/build/phpmyadmin" "$1/build/adminer" "$1/build/repack" "$1/build/node" "$1/build/postgresql" \
@@ -538,8 +500,6 @@ t_nginx_tree() {
   printf '%s\n' "$2" >"$1/catalog/platforms.json"
 }
 
-# t_nginx_set <dir> <platform...>: a release set with those archives, their
-# descriptors and SHA256SUMS in the given order.
 t_nginx_set() {
   local dir=$1/$T_NGINX_TAG platform archives=()
   shift
@@ -576,7 +536,7 @@ t_nginx() {
   t_ok "$what"
 }
 
-# The check uses GNU find and date, as on its Linux runners.
+# GNU find and date, as on the runners.
 if [ "$(uname -s)" = Linux ]; then
   mkdir -p "$T_ROOT/bin"
   # shellcheck disable=SC2016 # the stub expands these itself

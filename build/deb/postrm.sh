@@ -1,24 +1,16 @@
 #!/bin/sh
-# The deb's postrm (D33): a fallback for the system CA only, in case the
-# prerm helper could not run. It works on fixed names alone: CK Dev's
-# reserved certificate file, the links in /etc/ssl/certs whose target is
-# exactly that file (the name link ck-dev-ca.pem) or exactly that name link
-# (the rehash link <hash>.0, bare or absolute, even when the name link is
-# already gone), then the bundle refresh. A name link that points at another
-# file is not ours, and neither are its hash links. It never touches /etc/hosts
-# (only the app's own helper writes it, D30). Nothing happens on an upgrade,
-# a second run removes nothing more, and it always exits 0.
+# postrm (D33): fallback that removes only CK Dev's CA certificate and its links, by fixed names,
+# in case prerm could not. Never touches /etc/hosts (D30). Always exits 0.
 set -u
 
 installed=/usr/local/share/ca-certificates/ck-dev-ca.crt
 links=/etc/ssl/certs
 name=ck-dev-ca.pem
 
-# The refresh runs every time, even when the prerm helper already removed
-# the file: its own refresh may have failed, leaving the CA in the bundle.
+# Refresh even if the file is gone: prerm's refresh may have failed.
 remove_ca() {
     if [ -d "$links" ]; then
-        # Decided before any link goes: the glob visits <hash>.0 first.
+        # Decided before links go: the glob visits <hash>.0 first.
         name_ours=yes
         if [ -L "$links/$name" ]; then
             [ "$(readlink "$links/$name")" = "$installed" ] || name_ours=no

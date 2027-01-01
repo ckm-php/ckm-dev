@@ -1,10 +1,5 @@
-//! T17: a signed catalog and a tar.gz, served over loopback, are refreshed
-//! and installed through [`HttpTransport`] in an isolated profile; then an
-//! older catalog is refused and the cached one stays in use.
-//!
-//! Debug builds only: the policy of a release build refuses plain HTTP to
-//! loopback. Nothing installed is ever run; the "program" in the archive is
-//! inert bytes.
+//! A signed catalog and tar.gz over loopback are refreshed and installed; an older catalog is
+//! refused. Debug only; nothing installed runs.
 #![cfg(debug_assertions)]
 
 #[path = "support/server.rs"]
@@ -36,12 +31,9 @@ use serde_json::json;
 use server::{Reply, TestServer};
 use signing::TestKey;
 
-/// The time every check runs at, in Unix seconds; the catalog expires 90
-/// days later.
 const NOW: u64 = 1_800_000_000;
 const EXPIRES: u64 = NOW + 90 * 24 * 60 * 60;
 
-/// The archive's files: the path inside it, the bytes, and the mode.
 const FILES: [(&[&str], &[u8], u32); 2] = [
     (&["bin", "demo"], b"inert bytes, never run\n", 0o755),
     (&["share", "readme.txt"], b"demo 1.2.3\n", 0o644),
@@ -84,7 +76,6 @@ fn a_catalog_and_an_archive_served_over_loopback_install_and_an_older_catalog_is
     server.reply("/demo-1.2.3.tar.gz", Reply::ok(archive));
 
     let trust = Trust::new(vec![key.verifying_key()], 0).unwrap();
-    // `refresh` and `install` choose the same policy for this profile.
     let transport = HttpTransport::new(&TransportPolicy::current(paths.profile));
     let now = UNIX_EPOCH + Duration::from_secs(NOW);
 
@@ -108,7 +99,7 @@ fn a_catalog_and_an_archive_served_over_loopback_install_and_an_older_catalog_is
             let actual = fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
             assert_eq!(actual, mode, "{}", path.display());
         }
-        // Windows keeps no Unix modes; the folder's DACL applies.
+        // Windows keeps no Unix modes.
         #[cfg(not(unix))]
         let _ = mode;
     }
@@ -120,8 +111,7 @@ fn a_catalog_and_an_archive_served_over_loopback_install_and_an_older_catalog_is
         ]
     );
 
-    // An older catalog at the same URL is refused, and the cached one stays
-    // in use: installing from it again fetches nothing.
+    // The older catalog is refused and the cached one stays.
     server.reply("/catalog-v1.json", Reply::ok(catalog_at(6)));
     let result = refresh(&paths, &trust, &transport, &catalog_url, now);
     assert!(
@@ -212,8 +202,7 @@ fn the_shared_runtime_service_installs_and_lists_a_version_from_a_signed_catalog
         ]
     );
 
-    // An installed version returns before a catalog request, even when the
-    // server now offers an older one.
+    // An installed version returns before any catalog request.
     server.reply("/catalog-v1.json", Reply::ok(catalog_at(6)));
     assert_eq!(
         service.install("demo", "1.2.3", || now).unwrap(),
@@ -228,7 +217,6 @@ fn the_shared_runtime_service_installs_and_lists_a_version_from_a_signed_catalog
     );
 }
 
-/// [`FILES`] as a tar.gz, with no folder entries: the folders are implied.
 fn demo_archive() -> Vec<u8> {
     let mut builder = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::default()));
     for (parts, contents, mode) in FILES {
@@ -243,14 +231,11 @@ fn demo_archive() -> Vec<u8> {
     builder.into_inner().unwrap().finish().unwrap()
 }
 
-/// A new private folder under the system temp folder, removed on drop.
 struct TempRoot(PathBuf);
 
 impl TempRoot {
     fn create() -> Self {
-        // The time and an in-process counter keep a folder left by an
-        // earlier run of the same pid from being reused, and two tests
-        // starting at once from sharing a name: creating it fails instead.
+        // Keeps folders unique across runs and parallel tests.
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -277,8 +262,7 @@ fn private_dir_builder() -> DirBuilder {
     builder
 }
 
-/// The user's temporary folder on Windows already admits only this user,
-/// SYSTEM and Administrators.
+/// The user's temp folder on Windows is already private.
 #[cfg(windows)]
 fn private_dir_builder() -> DirBuilder {
     DirBuilder::new()

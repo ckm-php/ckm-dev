@@ -12,7 +12,7 @@ if (!rootElement) {
 }
 
 const { bridge, isMock } = await getBridge();
-// The stored theme is shown before the first render, so the window never flashes the other one.
+// Before the first render, so no theme flash.
 applyTheme(await loadTheme(bridge));
 
 createRoot(rootElement).render(

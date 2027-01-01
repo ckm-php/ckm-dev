@@ -1,13 +1,5 @@
-//! The app's own update, as far as it runs without root: a signed catalog
-//! with an `app` entry and its package, served over loopback, are refreshed
-//! and downloaded through [`HttpTransport`] in an isolated profile, and a
-//! tampered package is deleted. Then the root side plans from the stored
-//! catalog and copies the package into a temporary folder that stands in
-//! for `/run`, with a fake apt and dpkg.
-//!
-//! Debug builds on Linux only: a release build's policy refuses plain HTTP
-//! to loopback, and the root side is Linux only. Nothing is installed and
-//! nothing runs as root.
+//! The app update without root: refresh, download and tamper check over loopback, then the root
+//! side with a fake apt and dpkg. Debug Linux only; nothing is installed.
 #![cfg(all(debug_assertions, target_os = "linux"))]
 
 #[path = "support/server.rs"]
@@ -39,16 +31,12 @@ use serde_json::{Value, json};
 use server::{Reply, TestServer};
 use signing::TestKey;
 
-/// The time every check runs at, in Unix seconds; the catalog expires 90
-/// days later.
 const NOW: u64 = 1_800_000_000;
 const EXPIRES: u64 = NOW + 90 * 24 * 60 * 60;
 
-/// The running app's version; the catalog offers 9.0.0.
 const CURRENT: &str = "1.0.0";
 const OFFERED: &str = "9.0.0";
 
-/// Where the server answers with the package.
 const PACKAGE_TARGET: &str = "/ck-dev_9.0.0_amd64.deb";
 
 #[test]
@@ -86,7 +74,6 @@ fn a_pinned_package_downloads_privately_a_tampered_one_is_deleted_and_root_insta
     server.reply("/catalog-v1.json", Reply::ok(envelope));
 
     let trust = Trust::new(vec![key.verifying_key()], 0).unwrap();
-    // `refresh` and `download` choose the same policy for this profile.
     let transport = HttpTransport::new(&TransportPolicy::current(paths.profile));
     let now = UNIX_EPOCH + Duration::from_secs(NOW);
     let catalog = refresh(
@@ -98,7 +85,7 @@ fn a_pinned_package_downloads_privately_a_tampered_one_is_deleted_and_root_insta
     )
     .unwrap();
 
-    // The pinned length with one byte changed: deleted, nothing kept.
+    // Deleted, nothing kept.
     let mut tampered = package_bytes.clone();
     tampered[package_bytes.len() / 2] ^= 1;
     server.reply(PACKAGE_TARGET, Reply::ok(tampered));
@@ -106,8 +93,6 @@ fn a_pinned_package_downloads_privately_a_tampered_one_is_deleted_and_root_insta
     assert!(matches!(error, Error::ChecksumMismatch { .. }), "{error:?}");
     assert_eq!(entries(&paths.downloads_dir()), Vec::<PathBuf>::new());
 
-    // The real package: a 0600 file in the 0700 downloads folder, kept while
-    // the window holds it.
     server.reply(PACKAGE_TARGET, Reply::ok(package_bytes.clone()));
     let package = app_update::download(&paths, &transport, &catalog, CURRENT, now).unwrap();
     assert_eq!(package.version(), OFFERED);
@@ -119,8 +104,7 @@ fn a_pinned_package_downloads_privately_a_tampered_one_is_deleted_and_root_insta
     assert_eq!(mode(package.path()), 0o600);
     assert_eq!(mode(&paths.downloads_dir()), 0o700);
 
-    // The root side reads the stored catalog itself and copies the package
-    // into its own folder; only that copy reaches apt.
+    // Only root's copy reaches apt.
     let plan = app_update::plan_install(
         &fs::read(paths.catalog_file()).unwrap(),
         &trust,
@@ -166,7 +150,7 @@ fn a_pinned_package_downloads_privately_a_tampered_one_is_deleted_and_root_insta
     assert_eq!(calls[0].1, app_update::apt_arguments(&copy));
     assert!(copy.starts_with(&run), "{}", copy.display());
     assert_eq!(calls[0].2.as_deref(), Some(package_bytes.as_slice()));
-    // Root's folder is gone; the user's download stays until it is dropped.
+    // The user's download stays until dropped.
     assert_eq!(entries(&run), Vec::<PathBuf>::new());
     assert!(package.path().exists());
     drop(package);
@@ -182,7 +166,6 @@ fn a_pinned_package_downloads_privately_a_tampered_one_is_deleted_and_root_insta
     );
 }
 
-/// Several reads of each copy loop, the last one short.
 fn package_bytes() -> Vec<u8> {
     (0..3 * 64 * 1024 + 77).map(|i| (i % 251) as u8).collect()
 }
@@ -198,14 +181,11 @@ fn mode(path: &Path) -> u32 {
     fs::metadata(path).unwrap().permissions().mode() & 0o7777
 }
 
-/// A new private folder under the system temp folder, removed on drop.
 struct TempRoot(PathBuf);
 
 impl TempRoot {
     fn create() -> Self {
-        // The time and an in-process counter keep a folder left by an
-        // earlier run of the same pid from being reused: creating it fails
-        // instead.
+        // Keeps a leftover folder from being reused.
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)

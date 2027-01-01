@@ -1,8 +1,6 @@
 #!/usr/bin/env bash
-# Repacks the pinned official Node.js Linux x64 tarball of one major as our
-# runtime archive: fetch and verify the major's pin, lift the files out of
-# the tarball's one top folder (no byte changed), audit the tree statically,
-# add the licence and pack it with ck-release. Node is never run here.
+# Repacks the pinned official Node Linux x64 tarball of one major: verify, lift the files
+# unchanged, audit, add the licence and pack. Node never runs.
 
 node_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 # shellcheck source=../php/lib/common.sh
@@ -38,8 +36,7 @@ case "$os/$cpu" in
 esac
 ck_require_cmd tar readelf grep
 
-# The lock holds one node pin per major, so select this major's exact pin
-# before ck_pin, which wants exactly one line for the name.
+# Select this major's pin before ck_pin.
 # shellcheck disable=SC2119 # Export all pins, then select the exact input.
 ck_pins_load
 CK_PINS=$(awk -F '\t' -v node="$upstream" '$1 == "node" && $2 == node' <<<"$CK_PINS")
@@ -53,8 +50,7 @@ top="node-v$upstream-linux-x64"
 [ "$license" = MIT ] || ck_die "unexpected Node licence in the pin: $license"
 archive=$(ck_fetch node "$upstream" "$url" "$sha" "$size" "$file")
 
-# Every member sits under the one expected top folder; ck_unpack then checks
-# the paths and links and moves that folder's contents into place as is.
+# One expected top folder; ck_unpack checks paths and links.
 listing=$(tar -tzf "$archive") || ck_die "cannot list $archive"
 if awk -F / -v top="$top" '$1 != top { found = 1 } END { exit !found }' <<<"$listing"; then
   ck_die "the Node archive holds something outside $top/"

@@ -1,9 +1,6 @@
 #!/bin/sh
-# The deb's prerm (D33). On removal only, the app's own helper stops every
-# user's engine (SIGTERM, never a kill, one bounded wait), takes CK Dev's
-# marked block out of /etc/hosts and removes the system CA. It takes no
-# arguments and no input. An upgrade keeps the engine running, and a
-# failed or missing helper never fails the removal.
+# The deb's prerm (D33): on removal the app's helper stops engines gracefully, removes the hosts
+# block and CA. Upgrades keep the engine; a failed helper never fails removal.
 set -u
 
 case "${1:-}" in

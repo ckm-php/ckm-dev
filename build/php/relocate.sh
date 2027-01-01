@@ -1,28 +1,8 @@
 # shellcheck shell=bash
-# Relocation: turns PHP's install prefix into the archive tree
-# $(ck_php_root <line>) that build/php/README.md describes, and keeps the
-# library licences the archive ships. Sourced by build.sh after php.sh,
-# pecl.sh and audit.sh.
-#
-# - bin/php, bin/php-fpm, bin/php-cgi, and ext/<name>.so from PHP's
-#   extension folder, which also holds pecl.sh's out-of-tree extensions.
-# - lib/<soname>: exactly the libraries from the stack that bin/ and ext/
-#   need, followed transitively, copied as real files under the name they
-#   are linked by. A library that is neither in the stack nor an allowed
-#   system library stops the build.
-# - Linux: strip debug info, then DT_RPATH $ORIGIN/../lib (bin, ext) or
-#   $ORIGIN (lib) with patchelf --force-rpath, so LD_LIBRARY_PATH never wins.
-# - macOS: strip debug info, then @rpath install names, one LC_RPATH of
-#   @loader_path/../lib (bin, ext) or @loader_path (lib), then an ad-hoc
-#   signature, since changing a load command breaks the old one.
-# - etc/php.ini-{development,production}, etc/ssl/cert.pem, licenses/
-#   (with PHP's README.REDIST.BINS, each out-of-tree extension's source
-#   licence and, for an end-of-life line, the notice of its security
-#   backports), ck-runtime.json (with the runner image, the out-of-tree
-#   extensions' sources, the patches and their source, and the generators
-#   they needed); mode 0755 for folders and object files, 0644 for the rest.
-#
-# Call the functions as plain commands, never in an `if`, `&&` or `||`.
+# Turns PHP's install prefix into the archive tree described in build/php/README.md, with
+# the library licences. Sourced by build.sh. Linux uses DT_RPATH (so LD_LIBRARY_PATH never
+# wins); macOS uses @rpath and an ad-hoc signature.
+# Call the functions as plain commands, never in `if`, `&&` or `||`.
 
 if [ -n "${CK_RELOCATE_SH_LOADED:-}" ]; then
   return 0
@@ -33,29 +13,21 @@ if [ -z "${CK_PHP_SH_LOADED:-}" ] || [ -z "${CK_PECL_SH_LOADED:-}" ] || [ -z "${
 fi
 CK_RELOCATE_SH_LOADED=1
 
-# Pins that are build tools or data, not linked libraries.
+# Build tools or data, not linked libraries.
 readonly CK_RELOCATE_NOT_LIBRARIES="pkgconf patchelf cacert"
 
-# ck_stack_library <name>: true when <name> is a library the PHP stack builds
-# and links, not a build tool, data or another runtime's input.
 ck_stack_library() {
   ck_stack_builds "$1" && ! ck_in_list "$1" "$CK_RELOCATE_NOT_LIBRARIES"
 }
 
-# The module API of the relocated build, from PHP's extension folder name.
 CK_PHP_MODULE_API=
 
-# The licences/ folder of an end-of-life line's security backports notice;
-# audit.sh requires it exactly when ck-runtime.json names backports.
+# audit.sh requires this notice when ck-runtime.json names backports.
 readonly CK_PHP_BACKPORTS_LICENSE_DIR=php-security-backports
-# The licences/ folder of the notice for single CVE fixes taken from
-# AlmaLinux's package; audit.sh requires it exactly when ck-runtime.json
-# lists them.
+# audit.sh requires this notice when ck-runtime.json lists CVE fixes.
 readonly CK_PHP_CVE_BACKPORTS_LICENSE_DIR=php-cve-backports
 readonly CK_PHP_CVE_BACKPORTS_SOURCE=https://git.almalinux.org/rpms/php
 
-# ck_licence_files <folder>: prints the top-level licence and notice files
-# of an unpacked source tree, one per line.
 ck_licence_files() {
   local path
   for path in "$1"/LICEN[CS]E* "$1"/COPYING* "$1"/COPYRIGHT* "$1"/Copyright* "$1"/NOTICE*; do
@@ -63,9 +35,7 @@ ck_licence_files() {
   done
 }
 
-# ck_libpq_notices <source tree>: the licence comments of the files in
-# src/port and src/common that have terms of their own. All of them, since
-# which ones libpq links depends on the platform.
+# src/port and src/common licences, all since linked files differ by platform.
 ck_libpq_notices() {
   local src=$1 path found=0
   for path in "$src"/src/port/*.[ch] "$src"/src/common/*.[ch]; do
@@ -85,8 +55,7 @@ ck_libpq_notices() {
   [ "$found" = 1 ] || ck_die "deps licences: no licence notice in $src/src/port or $src/src/common"
 }
 
-# ck_ships_libpq <root>: true when relocation put libpq in lib/. A line
-# without pgsql links none, although its stack builds one.
+# A line without pgsql links no libpq.
 ck_ships_libpq() {
   local path
   for path in "$1"/lib/libpq.*; do
@@ -95,10 +64,7 @@ ck_ships_libpq() {
   return 1
 }
 
-# ck_deps_save_licenses: after ck_deps_build, copies each library's licence
-# files from its source tree into <prefix>/share/ck-licenses/<name>-<version>/,
-# which travels with the prefix to the PHP stage. A prefix restored with the
-# folder already there keeps it.
+# Copies licences into <prefix>/share/ck-licenses/ so they travel with the prefix.
 ck_deps_save_licenses() {
   local name version src dest files path prefix=${CK_DEPS_PREFIX:-}
   if [ -z "$prefix" ] || [ -z "${CK_STACK:-}" ]; then
@@ -118,7 +84,7 @@ ck_deps_save_licenses() {
     if [ -z "$files" ]; then
       case "$name" in
         sqlite)
-          # The autoconf tarball ships no licence file: SQLite is public domain.
+          # SQLite ships no licence file: public domain.
           printf '%s\n' "SQLite $version is in the public domain." \
             "See https://www.sqlite.org/copyright.html." >"$dest/NOTICE"
           ;;
@@ -131,7 +97,7 @@ ck_deps_save_licenses() {
     done <<<"$files"
     case "$name" in
       postgresql)
-        # Only libpq is built from this source (deps/libpq.sh).
+        # Only libpq is built from this source.
         ck_libpq_notices "$src" >"$dest/port-and-common-NOTICES"
         printf '%s\n' \
           "lib/ holds libpq, PostgreSQL's client library, built from the" \
@@ -145,8 +111,6 @@ ck_deps_save_licenses() {
   done <<<"$CK_PINS"
 }
 
-# ck_relocate_copy_lib <root> <name>: copies <deps>/lib/<name>, following
-# links, to <root>/lib/<name>. Dies when the stack has no such library.
 ck_relocate_copy_lib() {
   local root=$1 name=$2
   case "$name" in
@@ -158,7 +122,6 @@ ck_relocate_copy_lib() {
   ck_run chmod 0755 "$root/lib/$name"
 }
 
-# ck_relocate_linux <root>: copies the closure, strips, sets DT_RPATH.
 ck_relocate_linux() {
   local root=$1 i=0 file needed name folder patchelf="$CK_DEPS_PREFIX/bin/patchelf"
   local -a queue
@@ -181,15 +144,12 @@ ck_relocate_linux() {
   done
   for file in "${queue[@]}"; do
     folder=$(ck_object_folder "$root" "$file") || exit 1
-    # Strip before patchelf: strip can break a file patchelf has grown.
+    # Strip first: strip can break a patchelf-grown file.
     ck_run strip --strip-debug "$file"
     ck_run "$patchelf" --force-rpath --set-rpath "$(ck_platform_rpath "$folder")" "$file"
   done
 }
 
-# ck_macos_bundled_name <file> <install name>: prints the lib/ name of a
-# library the file links from the stack, nothing for an allowed system
-# library, and dies for anything else.
 ck_macos_bundled_name() {
   local file=$1 value=$2 name
   case "$value" in
@@ -206,8 +166,6 @@ ck_macos_bundled_name() {
   printf '%s\n' "$name"
 }
 
-# ck_relocate_macos <root>: copies the closure, strips, rewrites install
-# names and rpaths, signs.
 ck_relocate_macos() {
   local root=$1 i=0 file loads cmd value name folder
   local -a queue args
@@ -246,17 +204,13 @@ ck_relocate_macos() {
       esac
     done <<<"$loads"
     if [ "${#args[@]}" -gt 0 ]; then ck_run install_name_tool "${args[@]}" "$file"; fi
-    # Separate call: one call may not delete and add the same rpath.
+    # One call cannot delete and add the same rpath.
     ck_run install_name_tool -add_rpath "$(ck_platform_rpath "$folder")" "$file"
     ck_run codesign --force --sign - "$file"
   done
 }
 
-# ck_php_licenses <root>: licenses/php/ (PHP's LICENSE, README.REDIST.BINS
-# with the notices of the code PHP bundles into its binaries, and the
-# licences of that code, flattened to one folder), licenses/<library>/ for
-# each linked library, licenses/<source>/LICENSE for each out-of-tree
-# extension's source, licenses/cacert/NOTICE.
+# PHP, each library, each out-of-tree extension and cacert notices.
 ck_php_licenses() {
   local root=$1 src list rel name version dest saved dir
   src=$(ck_php_src_dir "$CK_PHP_LINE")
@@ -333,8 +287,6 @@ ck_php_licenses() {
     "is its own source form." >"$root/licenses/cacert/NOTICE"
 }
 
-# ck_json_str <text>: prints the text as a JSON string. Dies on control
-# characters, which no field here should hold.
 ck_json_str() {
   local text=$1
   case "$text" in
@@ -345,7 +297,6 @@ ck_json_str() {
   printf '"%s"' "$text"
 }
 
-# ck_json_list <space-separated words>: prints a JSON array of strings.
 ck_json_list() {
   local word sep='' out
   local -a words
@@ -359,8 +310,6 @@ ck_json_list() {
   printf ']'
 }
 
-# ck_php_json_or_null <text>: prints the text as a JSON string, or null when
-# it is empty.
 ck_php_json_or_null() {
   if [ -z "$1" ]; then
     echo null
@@ -369,9 +318,7 @@ ck_php_json_or_null() {
   fi
 }
 
-# ck_php_runner: prints the GitHub runner image that runs the build, as
-# <ImageOS>/<ImageVersion> (the runner-images release tag), or unknown
-# outside a GitHub runner.
+# <ImageOS>/<ImageVersion>, or unknown outside a runner.
 # shellcheck disable=SC2154 # ImageOS and ImageVersion come from the runner
 ck_php_runner() {
   if [ -n "${ImageOS:-}" ] && [ -n "${ImageVersion:-}" ]; then
@@ -381,7 +328,6 @@ ck_php_runner() {
   fi
 }
 
-# ck_php_runtime_json <root>: writes <root>/ck-runtime.json.
 ck_php_runtime_json() {
   local root=$1 os cpu toolchain baseline name version sha license sep='' cacert_sha runner
   local s_release s_build s_php s_line s_os s_cpu s_api s_tool s_src l_builtin l_default l_optional l_patches
@@ -427,7 +373,7 @@ ck_php_runtime_json() {
     i=$((i + 1))
   done
   s_until=$(ck_json_str "$CK_PHP_SECURITY_UNTIL") || exit 1
-  # One line: audit.sh reads it from the archive with system tools only.
+  # One line: audit.sh reads it with system tools.
   if [ "$CK_PHP_BACKPORTS_COMMIT" != none ]; then
     [ -n "$CK_PHP_SECURITY_SHA256" ] || ck_die "relocate: the lock pins backports, but no $CK_PHP_SECURITY_PATCH was applied"
     b_source=$(ck_json_str "$CK_PHP_PATCH_SOURCE") || exit 1
@@ -513,8 +459,7 @@ ck_php_runtime_json() {
 EOF
 }
 
-# ck_php_relocate <line>: builds $(ck_php_root <line>) from the prefix that
-# ck_php_build installed, in the same process.
+# Runs in the same process as ck_php_build.
 ck_php_relocate() {
   local line=${1:-} os prefix src root dirs dir path name have want
   local -a names
@@ -550,7 +495,7 @@ ck_php_relocate() {
     [ -f "$path" ] || continue
     ck_run cp "$path" "$root/ext/${path##*/}"
   done
-  # Autoconf only warns about an extension it skips, so compare.
+  # Autoconf only warns about a skipped extension, so compare.
   have=
   for path in "$root"/ext/*.so; do
     [ -f "$path" ] || continue

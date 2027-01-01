@@ -1,22 +1,8 @@
-//! `ck-test-service`: a dummy service for `ck`'s integration tests.
+//! `ck-test-service`, the dummy service for `ck`'s integration tests. Debug builds only.
 //!
-//! Debug builds only: a release build exits 2 before reading its arguments.
-//! It is never shipped.
-//!
-//! - `--port N`: listen on `127.0.0.1:N` until stopped. A connection that
-//!   sends `stop\n` stops it with code 0; a connection that sends nothing (a
-//!   readiness probe) is ignored. `SIGTERM` and `SIGINT` stop it too (Unix).
-//! - `--ready-delay-ms N`: wait before listening, to test readiness.
-//! - `--exit-after-ms N`: exit with code 3 after N ms from its start, unasked.
-//! - `--ignore-stop`: ignore `stop\n`, `SIGTERM` and `SIGINT`, printing
-//!   `ignored stop (<how>)` on stdout, which is the service log.
-//! - `--stop --port N`: send `stop\n` to the service on port N, then exit. This
-//!   is the stop command on Windows, which has no signals.
-//! - `--report-env`: print the child's working folder, `PATH` and
-//!   `CK_TEST_EXTRA` to stdout, which the supervisor sends to the service log.
-//!   `--stop` prefixes each line with `stop-`.
-//! - `--spawn-worker-on-port N` (Unix): spawn a worker in the same group that
-//!   reports its pid to the test on port N and lives until that socket closes.
+//! Flags: `--port N` (`stop\n` or SIGTERM/SIGINT stops it), `--ready-delay-ms`,
+//! `--exit-after-ms` (code 3), `--ignore-stop`, `--stop` (the Windows stop command),
+//! `--report-env`, `--spawn-worker-on-port` (Unix).
 
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr};
@@ -127,8 +113,7 @@ fn main() -> ExitCode {
 
 #[cfg(unix)]
 fn spawn_worker(port: u16) -> io::Result<()> {
-    // No new process group: this worker follows the leader's group. The test's
-    // socket owns its fallback lifetime even if the leader dies first.
+    // Same process group; the test's socket ends it if the leader dies.
     let _worker = std::process::Command::new(std::env::current_exe()?)
         .args(["--worker", "--port", &port.to_string()])
         .spawn()?;
@@ -139,8 +124,7 @@ fn spawn_worker(port: u16) -> io::Result<()> {
 fn worker_connection(port: u16) -> io::Result<()> {
     let mut stream = std::net::TcpStream::connect_timeout(&loopback(port), IO_TIMEOUT)?;
     stream.write_all(&std::process::id().to_ne_bytes())?;
-    // No data is expected. EOF also cleans up the worker if the test fails
-    // before the supervisor can signal it.
+    // EOF also cleans up if the test fails.
     if stream.read(&mut [0])? == 0 {
         Ok(())
     } else {
@@ -166,9 +150,7 @@ fn request_stop(port: u16) -> io::Result<()> {
     let mut stream = std::net::TcpStream::connect_timeout(&loopback(port), IO_TIMEOUT)?;
     stream.write_all(STOP_MESSAGE)?;
     stream.shutdown(Shutdown::Write)?;
-    // Wait until the service has read the message and closed the connection,
-    // so the message is not lost when this process exits. How the connection
-    // ends does not matter.
+    // Wait for the close so the message is not lost.
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     let _ = stream.read_to_end(&mut Vec::new());
     Ok(())
@@ -206,13 +188,12 @@ async fn run(
     ignore_stop: bool,
 ) -> ExitCode {
     let (stop_sender, mut stop_requests) = mpsc::unbounded_channel();
-    // First, so that a stop signal never meets its default action, which
-    // would end the process at once.
+    // First, so a stop signal is never handled by default.
     if let Err(error) = watch_signals(&stop_sender) {
         eprintln!("ck-test-service: cannot watch signals: {error}");
         return ExitCode::FAILURE;
     }
-    // Counted from the start, through the ready delay.
+    // Counted from the start.
     let unasked_exit = exit_timer(exit_after);
     tokio::pin!(unasked_exit);
 

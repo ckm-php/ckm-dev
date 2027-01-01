@@ -1,15 +1,5 @@
-//! The listening and connected ends of the IPC, the same API on every OS.
-//!
-//! - **Unix:** a tokio Unix socket, 0600 inside a 0700 folder. Both ends
-//!   compare `peer_cred().uid()` with `ck_sys::unix::effective_uid()`, and a
-//!   client checks a `/tmp` fallback folder before it connects.
-//! - **Windows:** a tokio named pipe made by `ck_sys::windows::private_pipe_server`.
-//!   The server checks the client's token SID; the client checks the server's
-//!   and that the current user owns the pipe.
-//!
-//! Clients never delete a socket. "Not found" or "connection refused" means
-//! nothing listens: no supervisor (or, for the window's socket, no window)
-//! is running.
+//! Both ends of the IPC, same API on every OS: a 0600 Unix socket or a named pipe, peer checked.
+//! Clients never delete a socket; "not found" or "refused" means nothing listens.
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -23,48 +13,36 @@ use crate::ipc::protocol::{HelloReply, PROTOCOL, Request, Response};
 use crate::ipc::{MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES};
 use crate::supervisor::lock::InstanceLock;
 
-/// The listening end (the supervisor's, or on Unix the open window's):
-/// accepts connections from the current user only.
+/// Accepts connections from the current user only.
 #[derive(Debug)]
 pub struct Listener {
     inner: sys::Listener,
 }
 
 impl Listener {
-    /// Starts listening on `endpoint`. Call inside a tokio runtime with I/O.
-    ///
-    /// Holding `lock` proves this process is the one supervisor, which is the
-    /// only process allowed to remove a stale socket before binding. On Unix
-    /// it creates the `/tmp` fallback folder when the endpoint uses one.
+    /// Starts listening. Holding `lock` proves this is the one supervisor, which alone may remove a
+    /// stale socket.
     pub fn bind(endpoint: &Endpoint, lock: &InstanceLock) -> Result<Self> {
-        // The borrow is the proof; nothing is read from the lock.
+        // The borrow is the proof.
         let _ = lock;
         Self::bind_without_lock(endpoint)
     }
 
-    /// [`Listener::bind`] for the open window's socket (`app_instance`):
-    /// the same folder, mode, stale-socket and peer rules, with the
-    /// window's lock as the proof that this process may remove a stale
-    /// `app.sock`.
+    /// [`Listener::bind`] for the window's socket, with the window's lock as proof.
     #[cfg(unix)]
     pub(crate) fn bind_window(endpoint: &Endpoint, lock: &AppLock) -> Result<Self> {
-        // The borrow is the proof; nothing is read from the lock.
+        // The borrow is the proof.
         let _ = lock;
         Self::bind_without_lock(endpoint)
     }
 
-    /// [`Listener::bind`] without the proof, so unit tests can listen without
-    /// a supervisor. It may remove a stale socket, so outside tests only
-    /// `bind` and `bind_window` (each with its lock) call it.
+    /// Without the proof, for unit tests: it may remove a stale socket.
     fn bind_without_lock(endpoint: &Endpoint) -> Result<Self> {
         sys::Listener::bind(endpoint).map(|inner| Self { inner })
     }
 
-    /// Waits for the next connection and checks its peer.
-    ///
-    /// A peer that is not the current user gives
-    /// [`Error::PeerRejected`](crate::Error::PeerRejected) after its connection
-    /// is closed; the caller logs it and keeps accepting.
+    /// A peer that is not the current user gets
+    /// [`Error::PeerRejected`](crate::Error::PeerRejected); keep accepting.
     pub async fn accept(&mut self) -> Result<Connection> {
         self.inner
             .accept()
@@ -85,13 +63,8 @@ pub struct Connection {
 }
 
 impl Connection {
-    /// Client end: connects to `endpoint` and checks that the server runs as
-    /// the current user.
-    ///
-    /// No listener gives
+    /// Connects and checks the server runs as the current user. No listener gives
     /// [`Error::SupervisorUnavailable`](crate::Error::SupervisorUnavailable).
-    /// On Unix a `/tmp` fallback folder that is not private gives
-    /// [`Error::NotPrivate`](crate::Error::NotPrivate) before connecting.
     pub async fn open(endpoint: &Endpoint) -> Result<Self> {
         sys::connect(endpoint).await.map(|stream| Self { stream })
     }
@@ -108,11 +81,8 @@ impl Connection {
     }
 }
 
-/// The client handshake: sends `hello` and reads the reply.
-///
-/// A different `protocol` gives
-/// [`Error::VersionMismatch`](crate::Error::VersionMismatch), and a `data_dir`
-/// other than `endpoint.data` gives
+/// Sends `hello`.
+/// Errors: [`Error::VersionMismatch`](crate::Error::VersionMismatch),
 /// [`Error::WrongSupervisor`](crate::Error::WrongSupervisor).
 pub async fn handshake(connection: &mut Connection, endpoint: &Endpoint) -> Result<HelloReply> {
     let reply = exchange_hello(connection).await?;
@@ -120,8 +90,7 @@ pub async fn handshake(connection: &mut Connection, endpoint: &Endpoint) -> Resu
     Ok(reply)
 }
 
-/// Like [`handshake`], but returns the validated same-folder reply even when
-/// its protocol differs. Shutdown and its exit probes need the pid.
+/// Like [`handshake`] but accepts another protocol: shutdown needs the pid.
 pub(crate) async fn handshake_for_shutdown(
     connection: &mut Connection,
     endpoint: &Endpoint,
@@ -149,11 +118,7 @@ async fn exchange_hello(connection: &mut Connection) -> Result<HelloReply> {
         .map_err(Error::from)
 }
 
-/// Checks a `hello` reply against the endpoint this client derived.
-///
-/// The data folder is checked first, so `VersionMismatch` always means the
-/// supervisor serves this data folder: a caller may still send it `shutdown`,
-/// which never changes between versions.
+/// Data folder first, so `VersionMismatch` always means our folder, and `shutdown` is safe.
 fn check_hello(reply: &HelloReply, endpoint: &Endpoint) -> Result<()> {
     if reply.data_dir != endpoint.data {
         return Err(Error::WrongSupervisor {
@@ -223,16 +188,13 @@ mod unix {
             }
             remove_stale_socket(&socket)?;
 
-            // The socket is not created under a tightened umask, because the
-            // umask is process-wide and other threads may be creating files.
-            // Its folder was checked above to be a real 0700 folder of this
-            // user, so no other user can reach the socket between `bind` and
-            // `set_permissions`; 0600 is a second barrier behind the folder.
+            // Not created under a tightened umask (process-wide). The checked 0700 folder protects
+            // it until 0600 is set.
             let listener =
                 UnixListener::bind(&socket).map_err(|e| Error::io("listen on", &socket, e))?;
             if let Err(e) = fs::set_permissions(&socket, Permissions::from_mode(SOCKET_MODE)) {
                 drop(listener);
-                // Best effort: the permissions error is the one worth reporting.
+                // Best effort: report the permissions error.
                 let _ = fs::remove_file(&socket);
                 return Err(Error::io("set permissions on", &socket, e));
             }
@@ -244,16 +206,14 @@ mod unix {
             })
         }
 
-        /// Cancel safe: the only `.await` comes first, and the peer check
-        /// after it does not wait.
+        /// Cancel safe: the only `.await` comes first.
         pub(super) async fn accept(&mut self) -> Result<Stream> {
             let (stream, _) = self
                 .listener
                 .accept()
                 .await
                 .map_err(|e| Error::os("accept a connection", e))?;
-            // Fails closed: on any error below, `stream` is dropped here,
-            // which closes the connection before the caller sees the error.
+            // Fails closed: any error below drops `stream`.
             let peer = stream
                 .peer_cred()
                 .map_err(|e| Error::os("read the user of a connection", e))?;
@@ -314,8 +274,7 @@ mod unix {
         frame::read_frame(stream, limit).await
     }
 
-    /// The peer rule on both ends: the same uid as this process, and no
-    /// exception for root.
+    /// Same uid as this process, no exception for root.
     pub(super) fn check_peer_uid(peer: u32, own: u32) -> Result<()> {
         if peer == own {
             Ok(())
@@ -324,13 +283,8 @@ mod unix {
         }
     }
 
-    /// The client's check of the `/tmp` folder before it connects through
-    /// it: a missing folder means no supervisor; a link, or a folder another
-    /// user owns or may enter, is refused, so the client never talks to a
-    /// socket someone else planted.
-    ///
-    /// Absence is judged after a failed check, so a folder that a stopping
-    /// supervisor removes during the check still means "not running".
+    /// A missing folder means no supervisor; a link or another user's folder is refused. Absence is
+    /// judged after the check, so a folder removed meanwhile still means "not running".
     fn check_fallback_dir(dir: &Path) -> Result<()> {
         let checked = layout::check_private_dir(dir);
         if checked.is_err()
@@ -341,19 +295,14 @@ mod unix {
         checked
     }
 
-    /// Creates the `/tmp` folder for a long data path (0700), or reuses it,
-    /// then checks with `lstat` that it is a real folder of this user with
-    /// mode 0700. An existing folder that breaks a rule is refused, never
+    /// Creates or reuses the 0700 `/tmp` folder. A folder that breaks a rule is refused, never
     /// repaired: another user may have planted it.
     pub(super) fn prepare_fallback_dir(dir: &Path) -> Result<()> {
         layout::create_private_dir(dir)?;
         layout::check_private_dir(dir)
     }
 
-    /// Removes a socket left by a supervisor (or window) that died. Only the
-    /// holder of the socket's lock gets here (through `Listener::bind` or
-    /// `Listener::bind_window`), so a live server's socket is never removed.
-    /// Anything that is not a socket is left alone.
+    /// Removes a dead owner's socket; only the lock holder gets here. Non-sockets are left alone.
     fn remove_stale_socket(socket: &Path) -> Result<()> {
         match fs::symlink_metadata(socket) {
             Ok(meta) if meta.file_type().is_socket() => {
@@ -398,8 +347,7 @@ mod windows {
     use crate::ipc::endpoint::Endpoint;
     use crate::ipc::frame;
 
-    /// How long a client retries a busy pipe. The supervisor always keeps one
-    /// instance waiting, so "busy" lasts only until it makes the next one.
+    /// The supervisor keeps one instance waiting, so "busy" is brief.
     const BUSY_WAIT: Duration = Duration::from_secs(1);
     const BUSY_RETRY: Duration = Duration::from_millis(20);
 
@@ -412,8 +360,7 @@ mod windows {
     #[derive(Debug)]
     pub(super) struct Listener {
         name: String,
-        /// The instance waiting for the next client. There is always one, so
-        /// the pipe name never lapses and no other process can take it.
+        /// Always one waiting, so the pipe name never lapses.
         next: NamedPipeServer,
     }
 
@@ -429,44 +376,37 @@ mod windows {
                     ))
                 })?
                 .to_owned();
-            // `first_instance` fails when any process already owns the name,
-            // so nobody can have squatted on it.
+            // `first_instance` fails if the name is taken, so no squatting.
             let next = private_pipe_server(&name, true)
                 .map_err(|e| Error::io("create the pipe", &endpoint.address, e))?;
             Ok(Self { name, next })
         }
 
-        /// Cancel safe: the only `.await` comes first (tokio's `connect` is
-        /// cancel safe), and nothing after it waits.
+        /// Cancel safe: the only `.await` comes first.
         pub(super) async fn accept(&mut self) -> Result<Stream> {
             self.next
                 .connect()
                 .await
                 .map_err(|e| Error::os("wait for a connection", e))?;
 
-            // The next instance exists before this one is handed off.
+            // Make the next instance before handing this one off.
             let fresh = match private_pipe_server(&self.name, false) {
                 Ok(fresh) => fresh,
                 Err(e) => {
-                    // Keep this instance, and so the name, but drop its client.
-                    // Best effort: the creation error is the one worth reporting.
+                    // Keep the name but drop the client.
                     let _ = self.next.disconnect();
                     return Err(Error::os("create the next pipe instance", e));
                 }
             };
             let pipe = std::mem::replace(&mut self.next, fresh);
 
-            // A client that cannot be checked (for example, one that has
-            // already exited) is refused like one of another user, so the
-            // caller logs it and keeps accepting. `pipe` is dropped here,
-            // which closes the client's connection.
+            // A client that cannot be checked is refused; dropping `pipe` closes it.
             match pipe_client_is_current_user(&pipe) {
                 Ok(true) => Ok(Stream::Server(pipe)),
                 Ok(false) | Err(_) => Err(Error::PeerRejected),
             }
         }
 
-        /// Dropping the last instance removes the pipe name; there is no file.
         pub(super) fn close(self) -> Result<()> {
             drop(self);
             Ok(())
@@ -490,7 +430,7 @@ mod windows {
                 Err(e) => return Err(Error::io("connect to", &endpoint.address, e)),
             }
         };
-        // A server that cannot be checked is refused like one of another user.
+        // Refused like another user's.
         match pipe_server_is_current_user(&pipe) {
             Ok(true) => Ok(Stream::Client(pipe)),
             Ok(false) | Err(_) => Err(Error::PeerRejected),
@@ -547,13 +487,11 @@ mod tests {
             check_hello(&reply(PROTOCOL + 1, data.clone()), &endpoint),
             Err(Error::VersionMismatch { ours: PROTOCOL, theirs }) if theirs == PROTOCOL + 1
         ));
-        // A protocol 1 engine (v0.1.0) has a `ServiceStatus` without the
-        // restart fields, so it must read as another version.
+        // A protocol 1 engine lacks the restart fields, so it must read as another version.
         assert!(matches!(
             check_hello(&reply(1, data), &endpoint),
             Err(Error::VersionMismatch { theirs: 1, .. })
         ));
-        // Another data folder wins over another version.
         let other = std::env::temp_dir().join("ck-dev-other");
         assert!(matches!(
             check_hello(&reply(PROTOCOL + 1, other), &endpoint),
@@ -575,8 +513,7 @@ mod tests {
         use crate::paths::{Paths, Profile};
         use crate::test_support::TempDir;
 
-        /// A temporary folder that also removes, on drop, any `/tmp` socket
-        /// folder a test endpoint used.
+        /// Also removes `/tmp` socket folders on drop.
         struct Scratch {
             root: TempDir,
             fallback_dirs: Vec<PathBuf>,
@@ -594,8 +531,6 @@ mod tests {
                 self.root.path()
             }
 
-            /// Lays out a profile whose data folder is `<root>/<name>` and
-            /// returns its endpoint.
             fn endpoint(&mut self, name: &str) -> Endpoint {
                 let paths = Paths {
                     home: self.path().to_path_buf(),
@@ -625,8 +560,7 @@ mod tests {
         #[tokio::test]
         async fn the_socket_is_private_and_serves_the_same_user() {
             let mut scratch = Scratch::new("sock");
-            // The socket sits in `run/` unless the temp folder itself is long
-            // enough to push it to the `/tmp` fallback; both must be private.
+            // `run/` or the `/tmp` fallback; both must be private.
             let endpoint = scratch.endpoint("d");
             let mut listener = Listener::bind_without_lock(&endpoint).unwrap();
 
@@ -636,7 +570,6 @@ mod tests {
             let folder = endpoint.address.parent().unwrap();
             assert_eq!(mode(folder), 0o700);
 
-            // Same uid: accepted at both ends, and frames flow.
             let (server, client) = tokio::join!(listener.accept(), Connection::open(&endpoint));
             let (mut server, mut client) = (server.unwrap(), client.unwrap());
             let request = json!({"op": "status"});
@@ -659,7 +592,6 @@ mod tests {
             let nothing = Connection::open(&endpoint).await;
             assert!(matches!(nothing, Err(Error::SupervisorUnavailable { .. })));
 
-            // A supervisor that died leaves its socket behind.
             drop(Listener::bind_without_lock(&endpoint).unwrap());
             let left = fs::symlink_metadata(&endpoint.address).unwrap();
             assert!(left.file_type().is_socket());
@@ -689,7 +621,7 @@ mod tests {
             assert_eq!(mode(&fresh), 0o700);
             prepare_fallback_dir(&fresh).unwrap();
 
-            // A link is refused even when it points at a private folder.
+            // A link is refused even to a private folder.
             let link = scratch.path().join("link");
             symlink(&fresh, &link).unwrap();
             assert!(matches!(
@@ -697,7 +629,6 @@ mod tests {
                 Err(Error::NotPrivate { .. })
             ));
 
-            // A folder others can enter is refused, and left unchanged.
             let open = scratch.path().join("open");
             fs::create_dir(&open).unwrap();
             fs::set_permissions(&open, fs::Permissions::from_mode(0o755)).unwrap();
@@ -711,8 +642,7 @@ mod tests {
         #[tokio::test]
         async fn a_client_checks_the_fallback_folder_before_connecting() {
             let scratch = Scratch::new("client-fallback");
-            // Built by hand: these folders are short enough that `locate`
-            // would never choose a fallback for them.
+            // Too short for `locate` to choose them.
             let at = |dir: &Path| Endpoint {
                 data: scratch.path().join("d"),
                 address: dir.join("ck.sock"),

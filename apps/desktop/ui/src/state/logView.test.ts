@@ -34,7 +34,7 @@ describe('appendChunk', () => {
     const rotated = appendChunk(start, chunk([line('new')], 4, { reset: true }));
     expect(rotated.lines.map((l) => l.text)).toEqual(['new']);
     expect(rotated.offset).toBe(4);
-    // New keys, so React never reuses an old row for a new line.
+    // So React never reuses a row.
     expect(rotated.lines[0]?.key).toBe(2);
   });
 });

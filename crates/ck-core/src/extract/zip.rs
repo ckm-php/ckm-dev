@@ -1,25 +1,5 @@
-//! Reads a zip archive entry by entry into a [`Tree`].
-//!
-//! Before any entry is read, the `zip` crate's `validate_header_consistency`
-//! refuses duplicate names, entries whose bytes (headers included) overlap
-//! each other or run into the central directory, local headers that disagree
-//! with the central directory, and local headers it does not list.
-//! `ZipArchive::new` parses the whole central directory before the entry cap
-//! can be checked, so that step is bounded only by the archive's pinned size.
-//!
-//! Each entry:
-//!
-//! - is named by the raw bytes the crate keeps (after an Info-ZIP Unicode
-//!   Path field, which the crate checks against the header's name). A name
-//!   that is not UTF-8, such as one in a legacy code page, is refused;
-//! - is refused when it is encrypted or uses a method other than Stored or
-//!   Deflate;
-//! - is a folder when its name ends in `/`, its Unix mode (if any) is a
-//!   folder or a file, and it holds no data. Otherwise the mode makes it a
-//!   file or a link; any other type, or a folder mode without the `/`, is
-//!   refused;
-//! - must inflate to exactly the size it declares. The crate also fails a
-//!   read past that size and a CRC mismatch.
+//! Reads a zip entry by entry. The crate's header consistency check refuses duplicates and overlaps
+//! first; encrypted, unusual or wrongly sized entries refuse the archive.
 
 use std::fs::File;
 use std::io::Read;
@@ -36,7 +16,6 @@ const TYPE_FILE: u32 = 0o100000;
 const TYPE_FOLDER: u32 = 0o040000;
 const TYPE_LINK: u32 = 0o120000;
 
-/// Reads every entry of the zip in `file` into `tree`.
 pub(super) fn read(file: &mut File, tree: &mut Tree<'_>) -> Result<()> {
     let mut archive = ZipArchive::new(file).map_err(invalid)?;
     tree.check_entries(u64::try_from(archive.len()).unwrap_or(u64::MAX))?;
@@ -65,7 +44,6 @@ pub(super) fn read(file: &mut File, tree: &mut Tree<'_>) -> Result<()> {
     Ok(())
 }
 
-/// What the central directory says about one entry.
 struct Meta {
     name: Vec<u8>,
     encrypted: bool,
@@ -86,7 +64,6 @@ impl Meta {
         })
     }
 
-    /// Checks the encryption flag and the method, then gives the entry's type.
     fn kind(&self) -> Result<Kind> {
         if self.encrypted {
             return Err(refused(&self.name, "is encrypted"));
@@ -125,7 +102,6 @@ impl Meta {
         }
     }
 
-    /// The name of a file or link.
     fn path(&self) -> Result<EntryPath> {
         EntryPath::parse(&self.name)?.ok_or_else(|| refused(&self.name, "has no name"))
     }
@@ -134,7 +110,6 @@ impl Meta {
         self.mode.is_some_and(|mode| mode & 0o111 != 0)
     }
 
-    /// A link's target: its data, at most [`MAX_PATH_BYTES`] bytes.
     fn read_target(&self, archive: &mut ZipArchive<&mut File>, index: usize) -> Result<Vec<u8>> {
         let cap = MAX_PATH_BYTES as u64;
         if self.size > cap {

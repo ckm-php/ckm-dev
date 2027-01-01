@@ -1,12 +1,10 @@
-/** One rejected bridge call, as Tauri delivers it: the core's
- * `{code, message}` error body (a rewrite save adds `unchanged`). */
+/** The core's `{code, message}`; rewrite saves add `unchanged`. */
 export interface BridgeFailure {
   code: string;
   message: string;
 }
 
-/** The message to show the user for a rejected bridge call, whatever
- * actually crossed the bridge. */
+/** Handles whatever crossed the bridge. */
 export function errorMessage(reason: unknown): string {
   if (typeof reason === 'object' && reason !== null && 'message' in reason) {
     const message = (reason as BridgeFailure).message;
@@ -17,8 +15,7 @@ export function errorMessage(reason: unknown): string {
   return 'The app core could not be reached.';
 }
 
-/** Whether the core marked a rejected save as refused before anything was
- * written. */
+/** Whether the core marked a rejected save as refused before anything was written. */
 export function nothingChanged(reason: unknown): boolean {
   return (
     typeof reason === 'object' &&

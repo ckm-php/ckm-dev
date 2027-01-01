@@ -1,9 +1,7 @@
 # shellcheck shell=bash
-# zlib: shared, linked by PHP (zlib), libxml2 and curl. Sourced by
-# deps/all.sh.
+# Shared zlib for PHP, libxml2 and curl.
 
-# ck_dep_zlib: zlib's own configure script, not autoconf: it takes CC,
-# CFLAGS and LDFLAGS from the environment and refuses unknown options.
+# zlib's own configure: flags from the environment, no unknown options.
 ck_dep_zlib() {
   local version src jobs
   version=$(ck_dep_version zlib)

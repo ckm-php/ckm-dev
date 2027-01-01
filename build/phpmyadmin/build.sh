@@ -1,9 +1,6 @@
 #!/usr/bin/env bash
-# Repacks the pinned upstream phpMyAdmin release as our runtime archive:
-# fetch and verify the pin, unpack its one top folder as the archive root
-# (the runtime folder is Nginx's root), drop setup/ and examples/, put our
-# vendor_config.php in place, audit the tree statically and pack it with
-# ck-release. No phpMyAdmin code is run.
+# Repacks the pinned phpMyAdmin release: one top folder as root, without setup/ and examples/,
+# with our vendor_config.php; audit and pack. No phpMyAdmin code runs.
 
 pma_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 # shellcheck source=../php/lib/common.sh
@@ -11,9 +8,7 @@ pma_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 # shellcheck source=../php/lib/fetch.sh
 . "$pma_dir/../php/lib/fetch.sh"
 
-# Upstream's libraries/vendor_config.php that our copy was made from. A new
-# upstream version that changes it stops the build until our copy is
-# redone from the new file.
+# Upstream's vendor_config.php our copy is based on; a change stops the build.
 readonly PMA_UPSTREAM_VENDOR_CONFIG=1c5f8344ff3fdb03ab5679b2535d8eb682a84fccf099e58472a5b87521b3f5c9
 
 if [[ $# -ne 1 || ${1:-} != /* ]]; then
@@ -47,9 +42,7 @@ IFS=$'\t' read -r _ _ url sha size _ _ file <<<"$line"
 [ "$file" = "phpMyAdmin-$upstream-all-languages.tar.xz" ] || ck_die "unexpected phpMyAdmin archive name: $file"
 archive=$(ck_fetch phpmyadmin "$upstream" "$url" "$sha" "$size" "$file")
 
-# ck_unpack refuses absolute paths, '..', links out of the tree, special
-# files and more than one top folder; the folder it moves into place is the
-# archive's one top folder, so its contents become the runtime root.
+# ck_unpack refuses unsafe paths and links; the top folder becomes the root.
 top=$(tar -tf "$archive" | awk -F / '{ print $1 }' | LC_ALL=C sort -u) || ck_die "cannot list $archive"
 [ "$top" = "phpMyAdmin-$upstream-all-languages" ] || ck_die "unexpected top folder in $archive: ${top//$'\n'/ }"
 tree="$work/runtime"

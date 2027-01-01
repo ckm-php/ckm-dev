@@ -1,8 +1,5 @@
-//! T16: [`HttpTransport`] against the loopback test server.
-//!
-//! In the crate, not in `tests/`, so a stalled body can use a short read
-//! timeout through the private constructor. Debug builds only: the policy of
-//! a release build refuses plain HTTP to loopback.
+//! [`HttpTransport`] against the loopback server; in the crate so tests can shorten the read
+//! timeout.
 
 use std::env;
 use std::io::{ErrorKind, Read, Write};
@@ -25,10 +22,8 @@ mod server;
 
 use self::server::{Reply, TestServer};
 
-/// A stall this long fails a body; far below [`READ_TIMEOUT`].
 const SHORT: Duration = Duration::from_secs(1);
 
-/// The debug test profile's rules, which allow plain HTTP to loopback.
 fn test_policy() -> TransportPolicy {
     TransportPolicy::current(Profile::Isolated)
 }
@@ -45,8 +40,6 @@ fn get(transport: &HttpTransport, url: &str, total_timeout: Option<Duration>) ->
     })
 }
 
-/// The error of a request that should have failed. `Response` has no
-/// `Debug`, so `unwrap_err` is not available.
 fn failure(result: Result<Response>) -> Error {
     match result {
         Ok(response) => panic!("the request succeeded with {}", response.status),
@@ -60,7 +53,6 @@ fn read_all(mut response: Response) -> Vec<u8> {
     bytes
 }
 
-/// Every query and user name here holds SECRET, which no error may show.
 fn assert_hides_secret(error: &Error) {
     for text in [error.to_string(), format!("{error:?}")] {
         assert!(!text.contains("SECRET"), "{text}");
@@ -77,12 +69,11 @@ fn gzip(bytes: &[u8]) -> Vec<u8> {
 fn a_redirect_comes_back_unfollowed_and_ck_core_refuses_one_off_loopback() {
     let server = TestServer::start();
     let transport = client();
-    // ureq's default reads a proxy from the environment, which a test cannot
-    // set safely; the agent must have none, and follow no redirect.
+    // The environment proxy cannot be set safely here, so check none and no redirects.
     let config = transport.agent.config();
     assert!(config.proxy().is_none());
     assert_eq!(config.max_redirects(), 0);
-    // On the same server, so a redirect that ureq followed would be recorded.
+    // A followed redirect would be recorded.
     server.reply("/start", Reply::redirect(302, "/next"));
     server.reply("/next", Reply::ok(b"next".to_vec()));
 
@@ -91,12 +82,8 @@ fn a_redirect_comes_back_unfollowed_and_ck_core_refuses_one_off_loopback() {
     assert_eq!(response.location.as_deref(), Some("/next"));
     assert_eq!(server.request_lines(), ["GET /start HTTP/1.1"]);
 
-    // Through ck-core's catalog fetch, each hop is checked before it is
-    // requested. These never leave the machine even if that check broke:
-    // `localhost` is this server, and `.invalid` never resolves.
-    //
-    // The bodies here are not envelopes, so `refresh` refuses them before
-    // the disk is touched: the data folder is never created.
+    // Each hop is checked first; none leaves the machine even if that broke. Refused bodies never
+    // create the data folder.
     let paths = Paths {
         home: env::temp_dir(),
         data: env::temp_dir().join(format!("ck-net-unused-{}", std::process::id())),
@@ -132,8 +119,6 @@ fn a_redirect_comes_back_unfollowed_and_ck_core_refuses_one_off_loopback() {
         assert_hides_secret(&error);
     }
 
-    // A redirect to the literal loopback address is followed, by ck-core:
-    // `/next` is requested, and its body is then refused as no envelope.
     server.reply("/hop", Reply::redirect(307, &server.url("/next")));
     let error = fetch("/hop").unwrap_err();
     assert!(matches!(error, Error::CatalogInvalid { .. }), "{error:?}");
@@ -158,8 +143,6 @@ fn a_stalled_body_fails_after_the_read_timeout_or_the_total_timeout() {
         Reply::ok(b"0123456789".to_vec()).stalling_after(3),
     );
 
-    // A short limit on each read; then the standard one, under a short
-    // total timeout.
     let cases = [
         (
             HttpTransport::with_read_timeout(&test_policy(), SHORT),
@@ -176,7 +159,6 @@ fn a_stalled_body_fails_after_the_read_timeout_or_the_total_timeout() {
         let error = response.body.read_to_end(&mut bytes).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::TimedOut, "{total_timeout:?}");
         assert_eq!(bytes, b"012", "{total_timeout:?}");
-        // The short limit fired, not READ_TIMEOUT.
         assert!(
             started.elapsed() < READ_TIMEOUT / 2,
             "{total_timeout:?}: {:?}",
@@ -209,12 +191,10 @@ fn the_body_and_its_length_come_back_as_sent() {
         Reply::ok(b"abc".to_vec()).header("Content-Length", "4"),
     );
 
-    // Never decoded.
     let response = get(&transport, &server.url("/gzip"), None).unwrap();
     assert_eq!(response.content_length, Some(gzipped.len() as u64));
     assert_eq!(read_all(response), gzipped);
 
-    // No length: the body runs to the end of the connection.
     let response = get(&transport, &server.url("/no-length"), None).unwrap();
     assert_eq!(response.content_length, None);
     assert_eq!(read_all(response), b"until the end");
@@ -254,8 +234,7 @@ fn requests_ask_for_identity_and_carry_no_cookie_or_credentials() {
         assert_eq!(request.header("authorization"), None, "{request:?}");
     }
 
-    // ureq would send these as an `Authorization` header, so the URL is
-    // refused before anything is sent.
+    // Refused before anything is sent.
     let with_user = format!("http://user:SECRET@127.0.0.1:{}/third", server.port());
     let error = failure(get(&transport, &with_user, None));
     assert!(matches!(error, Error::DownloadFailed { .. }), "{error:?}");
@@ -267,16 +246,12 @@ fn requests_ask_for_identity_and_carry_no_cookie_or_credentials() {
 fn transport_errors_are_errors_that_never_show_the_query() {
     let server = TestServer::start();
 
-    // HTTPS to the plain listener: the ring provider and the platform
-    // verifier are set up at run time, then the handshake fails. On a
-    // computer with no CA certificates the set-up fails instead.
+    // Without CA certificates the set-up fails instead.
     let https = format!("https://127.0.0.1:{}/catalog?token=SECRET", server.port());
     let error = failure(get(&client(), &https, None));
     assert!(matches!(error, Error::DownloadFailed { .. }), "{error:?}");
     assert_hides_secret(&error);
 
-    // The standard profile's agent is HTTPS only, and ureq's own error for
-    // this names the whole URL.
     let https_only = HttpTransport::new(&TransportPolicy::current(Profile::Standard));
     let error = failure(get(&https_only, &server.url("/x?token=SECRET"), None));
     assert!(matches!(error, Error::DownloadFailed { .. }), "{error:?}");

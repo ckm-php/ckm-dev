@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Build and pack a relocatable Nginx runtime from the verified source pins.
 
 nginx_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 # shellcheck source=../php/lib/common.sh
@@ -31,7 +30,7 @@ esac
 
 # shellcheck disable=SC2119 # Export all pins, then select the two exact inputs.
 ck_pins_load
-# Restrict the build to the named input versions even when other pins coexist.
+# Only the named input versions.
 CK_PINS=$(awk -F '\t' -v nginx="$upstream" -v pcre="$pcre_version" '
   ($1 == "nginx" && $2 == nginx) || ($1 == "pcre2" && $2 == pcre)
 ' <<<"$CK_PINS")
@@ -40,13 +39,8 @@ pcre=$(ck_fetch_unpack pcre2 "$work/src")
 jobs=$(ck_jobs)
 (
   cd "$src"
-  # `--with-http_ssl_module` is round 23's requirement: the HTTPS server
-  # blocks the generated config carries are nothing without it. The TLS
-  # library is the system OpenSSL the host distro ships (the deb's Depends
-  # and the audit's allow-list carry it), like the MySQL build's libaio.
-  # Linux only for now (D26): macOS HTTPS is deferred with the rest of its
-  # round, and the macOS artifact keeps the round-17 module set, so its
-  # build and audit stay exactly as they are.
+  # HTTPS needs http_ssl_module, linked to the system OpenSSL. Linux only (D26); macOS keeps its
+  # module set.
   ssl_flags=(--with-http_ssl_module --with-http_v2_module)
   if [ "$os" != "linux" ]; then
     ssl_flags=()

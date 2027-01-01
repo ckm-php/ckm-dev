@@ -5,7 +5,22 @@ import {
   formatElapsed,
   operationLabel,
   parseVersion,
+  singleRunner,
 } from './operation';
+
+describe('singleRunner', () => {
+  test('says a call made while another runs did nothing', async () => {
+    const runner = singleRunner();
+    let ran = 0;
+    const first = runner.run(async () => {
+      ran += 1;
+    });
+    expect(await runner.run(async () => void (ran += 1))).toBe(false);
+    expect(await first).toBe(true);
+    expect(ran).toBe(1);
+    expect(runner.busy()).toBe(false);
+  });
+});
 
 describe('operationLabel', () => {
   test('names the action and its exact target', () => {

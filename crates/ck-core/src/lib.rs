@@ -27,17 +27,18 @@ pub mod php_settings;
 pub mod portcheck;
 pub mod ports;
 pub mod postgresql_auth;
+mod proc_run;
 pub mod runtime;
+pub mod runtime_kinds;
 pub mod service;
 pub mod service_settings;
 pub mod settings;
-/// The combined hosts-and-trust helper: Linux only, like the two it joins.
+/// Linux only.
 #[cfg(target_os = "linux")]
 pub mod setup;
 pub mod site;
 pub mod supervisor;
-/// The system trust store: Linux only so far (D26). The profile check
-/// and the helpers that call it are Linux commands too.
+/// The system trust store: Linux only so far (D26).
 #[cfg(target_os = "linux")]
 pub mod trust;
 pub mod uninstall;

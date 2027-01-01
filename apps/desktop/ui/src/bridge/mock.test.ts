@@ -1,8 +1,8 @@
 import { afterAll, afterEach, describe, expect, test, vi } from 'vitest';
+import { startSiteServices } from './index';
 import { mockBridge } from './mock';
 
-// The mock keeps module-level state; the flows below build on each other so
-// the whole surface is covered once, then the additions are cleaned up.
+// The mock's state is module-level; the flows build on each other.
 afterAll(async () => {
   await mockBridge.stopAll();
   await mockBridge.uninstallRuntime('mysql', '8.4.13.1-ck1').catch(() => undefined);
@@ -22,7 +22,7 @@ describe('the mock bridge', () => {
   });
 
   test('Start all starts the engine and what the sites need', async () => {
-    // No sites yet: the database and the front door only, not the PHP line.
+    // No sites yet: database and Nginx only.
     const status = await mockBridge.startAll();
     expect(status.supervisor?.pid).toBeGreaterThan(0);
     const state = (id: string) => status.services.find((service) => service.id === id)?.state;
@@ -60,7 +60,6 @@ describe('the mock bridge', () => {
     await expect(mockBridge.installRuntime('php', '8.5.14-ck1')).rejects.toThrow(
       'update it instead',
     );
-    // Another PHP line is a slot of its own, and a present version is reported as such.
     expect((await mockBridge.installRuntime('php', '8.4.2-ck1')).outcome).toBe('installed');
     expect((await mockBridge.installRuntime('php', '8.4.2-ck1')).outcome).toBe('already-present');
     await mockBridge.uninstallRuntime('php', '8.4.2-ck1');
@@ -75,7 +74,7 @@ describe('the mock bridge', () => {
       selected: true,
     });
     await expect(mockBridge.installRuntime('php', null)).rejects.toThrow('needs a version');
-    // Its service is registered, stopped, so the Database page can start it.
+    // Registered stopped, so the Database page can start it.
     const mysql = (await mockBridge.status()).services.find((service) => service.id === 'mysql');
     expect(mysql).toMatchObject({ state: 'stopped', port: 13306, protected: true });
     expect((await mockBridge.startService('mysql')).state).toBe('running');
@@ -92,7 +91,7 @@ describe('the mock bridge', () => {
     expect(nginx).toEqual([{ name: 'nginx', version: '1.30.8-ck2', selected: true }]);
     await expect(mockBridge.updateRuntime('nginx', '1.30.8-ck1')).rejects.toThrow('older');
     expect((await mockBridge.updateRuntime('nginx', '1.30.8-ck2')).outcome).toBe('current');
-    // Put the starting state back for the catalog tests below.
+    // Restore the start state.
     await mockBridge.uninstallRuntime('nginx', '1.30.8-ck2');
     await mockBridge.installRuntime('nginx', '1.30.8-ck1');
   });
@@ -113,7 +112,7 @@ describe('the mock bridge sites and syncs', () => {
     const sites = await mockBridge.sites();
     expect(sites).toHaveLength(1);
     expect(sites[0].domain).toBe('alpha.test');
-    // The mock has php 8.5.13-ck1 installed, so that is the default line.
+    // 8.5.13 is installed, so it is the default.
     expect(sites[0].php_line).toBe('8.5');
     expect(sites[0].php_installed).toBe(true);
     await expect(mockBridge.siteAdd('alpha', '/mock/alpha', null, 'clean_urls')).rejects.toThrow(
@@ -123,10 +122,10 @@ describe('the mock bridge sites and syncs', () => {
 
   test('the hosts status follows the site list, not the lines', async () => {
     await mockBridge.systemSetup();
-    // A line change leaves the domains alone, so the block stays current.
+    // A line change keeps domains, so the block stays current.
     await mockBridge.siteLine('alpha', '8.5');
     expect((await mockBridge.hostsStatus()).status).toBe('current');
-    // A new domain is a new hosts line: the block is out of date.
+    // A new domain makes the block stale.
     await mockBridge.siteAdd('beta', '/mock/beta', '8.5', 'clean_urls');
     expect((await mockBridge.hostsStatus()).status).toBe('needs_sync');
     expect((await mockBridge.systemSetup()).hosts).toBe('synced');
@@ -225,6 +224,23 @@ describe('the mock catalog and one-click actions', () => {
     await mockBridge.stopAll();
   });
 
+  test("a site save starts the site's services and leaves a stopped database stopped", async () => {
+    await mockBridge.installRuntime('mysql', null);
+    await mockBridge.siteAdd('saved', '/mock/saved', '8.5', 'clean_urls');
+    await mockBridge.startService('nginx');
+    const applied = await mockBridge.applyRestart();
+
+    expect(await startSiteServices(mockBridge, 'saved', applied.services)).toEqual([]);
+
+    const { services } = await mockBridge.status();
+    const state = (id: string) => services.find((service) => service.id === id)?.state;
+    expect(state('php-8-5')).toBe('running');
+    expect(state('mysql')).toBe('stopped');
+    await mockBridge.stopAll();
+    await mockBridge.siteRemove('saved');
+    await mockBridge.uninstallRuntime('mysql', '8.4.13.1-ck1');
+  });
+
   test('a scaffolded site carries a certificate date and opens over HTTPS', async () => {
     const site = await mockBridge.siteScaffold('starter', '/mock/starter', null, 'clean_urls');
     expect(site.certificate_expires).toBe(1_924_905_600);
@@ -245,7 +261,7 @@ describe('the mock catalog and one-click actions', () => {
 });
 
 describe('the mock app update', () => {
-  // The mock reads the switch from the page's query string at each call.
+  // The mock reads the switch per call.
   const pin = (phase: string) =>
     vi.stubGlobal('window', { location: { search: `?mock-app-update=${phase}` } });
   afterEach(() => {

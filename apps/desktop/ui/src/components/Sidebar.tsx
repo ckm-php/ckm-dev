@@ -6,26 +6,21 @@ export interface NavItem {
   id: string;
   label: string;
   icon: IconType;
-  /** Link target, for example `#/sites`. */
   href: string;
-  /** Small trailing content such as an update count or dot. */
   badge?: ReactNode;
-  /** Items with the same section sit together; a divider separates one section from the next. */
+  /** A divider separates sections. */
   section?: string;
 }
 
 export interface SidebarProps {
   items: NavItem[];
   activeId: string;
-  /** Rendered beside the brand, for the engine switch. */
+  /** Beside the brand. */
   top?: ReactNode;
-  /** Rendered at the bottom, for the "Mock data" label. */
   footer?: ReactNode;
-  /** Product name at the very top. */
   brand?: ReactNode;
 }
 
-/** Consecutive items of one section, in order. */
 function sections(items: NavItem[]): NavItem[][] {
   const groups: NavItem[][] = [];
   for (const item of items) {

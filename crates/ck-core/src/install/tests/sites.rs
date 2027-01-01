@@ -13,16 +13,8 @@ use crate::service::restart::NginxCheck;
 use crate::service::{Manager, ServiceId, ServiceState};
 use crate::{layout, logs, site};
 
-/// Round 23's contract: one real Nginx serves every site on its own PHP
-/// line by `Host`, exactly as the generated config spells it. Two small
-/// FastCGI peers stand in for the two installed lines — the routing, not
-/// PHP itself, is what this proves; the PHP build jobs prove the lines.
-/// A site whose line is not installed answers 503, phpMyAdmin answers on
-/// `localhost`, and a host nothing serves gets its connection closed by
-/// the default server. Each request is written to its own site's access
-/// log, which the log reader returns by the site's id. A custom URL
-/// rewrite serves, and `nginx -t` passes a good candidate while this Nginx
-/// holds its port and refuses a bad one by line.
+/// One real Nginx serves every site on its own PHP line by `Host` (FastCGI peers stand in for PHP),
+/// plus the 503 and 444 cases, per-site logs and `nginx -t` on a candidate.
 #[tokio::test]
 #[ignore = "requires a locally built or CI-built Nginx candidate and its descriptor"]
 async fn nginx_routes_each_site_to_its_own_line_by_host() {
@@ -52,10 +44,7 @@ async fn nginx_routes_each_site_to_its_own_line_by_host() {
         .unwrap();
     let paths = &setup.paths;
 
-    // The site roots, inside the profile's home: real folders with an
-    // index.php, so the generated `try_files` finds what it hands to PHP.
-    // The missing-line site's root exists too — the store requires one —
-    // but holds nothing, because its 503 stub never reads from it.
+    // The 503 site's root exists because the store requires it.
     let alpha_root = paths.home.join("alpha");
     let zulu_root = paths.home.join("zulu");
     let legacy_root = paths.home.join("legacy");
@@ -66,13 +55,10 @@ async fn nginx_routes_each_site_to_its_own_line_by_host() {
     fs::create_dir_all(&custom_root).unwrap();
     fs::write(alpha_root.join("index.php"), b"<?php echo 'alpha';").unwrap();
     fs::write(zulu_root.join("index.php"), b"<?php echo 'zulu';").unwrap();
-    // zulu has no front controller: `/api/config` runs `api/config.php`,
-    // and `/api` (a folder) still redirects to `/api/`.
+    // No front controller: `/api/config` runs `api/config.php`; `/api` redirects.
     fs::create_dir_all(zulu_root.join("api")).unwrap();
     fs::write(zulu_root.join("api/config.php"), b"<?php echo 'config';").unwrap();
 
-    // Sites on two installed lines, one with its own rewrite rules, one on
-    // a missing line, plus the phpMyAdmin files the default server serves.
     let sites = vec![
         site::Site {
             slug: "alpha".to_owned(),
@@ -122,12 +108,9 @@ async fn nginx_routes_each_site_to_its_own_line_by_host() {
     let installed = installed_php(&["8.5.13-ck1", "8.4.8"]);
     config::generate(paths, &installed, &sites).unwrap();
     let conf = config::nginx_conf_path(paths);
-    // After the generation, the default server's folder exists.
     let web = paths.web_dir().join("phpmyadmin");
     fs::write(web.join("index.html"), b"ck-nginx-static").unwrap();
 
-    // Two FastCGI peers on free ports answer for the two lines, so every
-    // site's request can be told apart by which peer served it.
     let first = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let alpha_port = first.local_addr().unwrap().port();
     let second = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -135,8 +118,7 @@ async fn nginx_routes_each_site_to_its_own_line_by_host() {
     let alpha_peer = tokio::spawn(fastcgi_says(first, "line 8.5", 1));
     let zulu_peer = tokio::spawn(fastcgi_says(second, "line 8.4", 2));
 
-    // The web port moves to a free port too, away from both peers, and
-    // the two upstream ports the config pins move to the peers.
+    // Move the web and upstream ports to free ones.
     let (reserve, web_port) = loop {
         let reserve = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let port = reserve.local_addr().unwrap().port();
@@ -146,7 +128,6 @@ async fn nginx_routes_each_site_to_its_own_line_by_host() {
     };
     let contents = fs::read_to_string(&conf).unwrap();
     let moved = |contents: &str| {
-        // The prefix covers the default server's line too.
         let mut rendered = contents.replace(
             &format!("listen 127.0.0.1:{}", ports::WEB),
             &format!("listen 127.0.0.1:{web_port}"),
@@ -184,8 +165,7 @@ async fn nginx_routes_each_site_to_its_own_line_by_host() {
         let legacy_page = request_site(web_port, "legacy.test", "/").await?;
         let custom_page = request_site(web_port, "custom.test", "/ping").await?;
         let admin_page = request_site(web_port, "localhost", "/").await?;
-        // The default server answers 444: the connection closes with no
-        // response, which a reset reads as too.
+        // 444 closes the connection, which may read as a reset.
         let unknown_page = request_site(web_port, "other.test", "/")
             .await
             .unwrap_or_default();
@@ -200,7 +180,6 @@ async fn nginx_routes_each_site_to_its_own_line_by_host() {
     })
     .await;
 
-    // A candidate is checked beside the running Nginx, on its own port.
     let candidate = paths.run_dir().join("candidate.conf");
     let check = NginxCheck {
         program,
@@ -208,7 +187,8 @@ async fn nginx_routes_each_site_to_its_own_line_by_host() {
         conf: candidate.clone(),
     };
     let write_candidate = |sites: &[site::Site]| {
-        let text = moved(&config::render_nginx_conf(paths, &installed, sites).unwrap());
+        let conf = config::render_nginx_marked(paths, &installed, sites).unwrap();
+        let text = moved(&conf.text);
         layout::write_atomic(&candidate, text.as_bytes()).unwrap();
         text
     };
@@ -284,8 +264,6 @@ async fn nginx_routes_each_site_to_its_own_line_by_host() {
         "an unknown host gets no page: {unknown_page}"
     );
 
-    // Each site's request lands in that site's own access log, read back
-    // through the log reader; the unknown host lands in none.
     for (slug, status) in [("alpha", " 200 "), ("zulu", " 200 "), ("legacy", " 503 ")] {
         let id = format!("site:{slug}:access");
         let chunk = logs::tail(paths, &id, logs::MAX_READ_BYTES).unwrap();
@@ -313,7 +291,6 @@ async fn nginx_routes_each_site_to_its_own_line_by_host() {
         .unwrap();
 }
 
-/// One HTTP request naming the site it asks for, the way a browser does.
 async fn request_site(port: u16, host: &str, path: &str) -> std::io::Result<String> {
     let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await?;
     stream
@@ -326,9 +303,7 @@ async fn request_site(port: u16, host: &str, path: &str) -> std::io::Result<Stri
     Ok(response)
 }
 
-/// The FastCGI peer's half: for each of `requests` connections, reads one
-/// request's records, then answers with `marker` as the page body, so each
-/// site's line can be told apart.
+/// Each peer answers with its marker, so lines can be told apart.
 async fn fastcgi_says(
     listener: TcpListener,
     marker: &'static str,

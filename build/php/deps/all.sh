@@ -1,24 +1,11 @@
 # shellcheck shell=bash
-# Builds a library stack from pinned source into its deps prefix.
+# Builds a library stack from pinned source: source this file, then `ck_deps_build <stack>`.
 #
-# Source this file (it sources common.sh, fetch.sh, the platform file and
-# every recipe), then call `ck_deps_build <stack>`. Recipes are not meant to
-# be sourced alone: they use the ck_dep_* helpers below.
-#
-# Each deps/<name>.sh defines ck_dep_<name> (no arguments). It builds <name>
-# for $CK_STACK into $CK_DEPS_PREFIX, from the stack's pin, and writes the
-# stamp <prefix>/.stamps/<name>-<version> last. With the stamp present it
-# does nothing, so a restored prefix is reused. Shared libraries for what
-# PHP links; static build tools; no docs, man pages, static archives of the
-# libraries or libtool .la files. libpq.sh builds the postgresql pin, so its
-# <name> in the stamp is postgresql.
-#
-# Recipes run every configure, make and install step through ck_dep_run,
-# which dies on failure. Call ck_deps_build and the recipes as plain
-# commands, never in an `if`, `&&` or `||`: bash turns `set -e` off inside a
-# function called there.
+# Each deps/<name>.sh defines ck_dep_<name>, which writes a stamp last and is skipped when
+# present. Shared libraries PHP links, static build tools. Call these as plain commands,
+# never in `if`, `&&` or `||`, where `set -e` is off.
 
-# Each library file returns early when it is already loaded.
+# Each library returns early if loaded.
 # shellcheck source=../lib/common.sh
 . "$(dirname "${BASH_SOURCE[0]}")/../lib/common.sh"
 # shellcheck source=../lib/fetch.sh
@@ -26,7 +13,6 @@
 # shellcheck source=/dev/null
 . "$CK_REPO_ROOT/build/php/lib/platform-$(ck_os).sh"
 
-# ck_dep_version <name>: prints the stack's pinned version of <name>.
 ck_dep_version() {
   local pin name version
   pin=$(ck_pin "$1")
@@ -37,7 +23,6 @@ ck_dep_version() {
   echo "$version"
 }
 
-# ck_dep_is_built <name> <version>: true when the stamp exists.
 ck_dep_is_built() {
   if [ -e "$CK_DEPS_PREFIX/.stamps/$1-$2" ]; then
     ck_log "deps: $1 $2 already built for $CK_STACK"
@@ -46,9 +31,7 @@ ck_dep_is_built() {
   return 1
 }
 
-# ck_dep_unpack <name> <version>: removes any earlier tree of this pin, which
-# ck_fetch_unpack would reuse, so every build starts from a fresh source
-# tree; then fetches, verifies and unpacks it. Prints the source folder.
+# Removes any old tree first, so each build starts fresh.
 ck_dep_unpack() {
   local parent src
   parent=$(ck_src_dir "$CK_STACK")
@@ -59,26 +42,20 @@ ck_dep_unpack() {
   echo "$src"
 }
 
-# ck_dep_run <dir> <argv...>: runs one command in <dir> and dies if it
-# fails. The explicit check does not rely on `set -e` stopping at a failed
-# subshell, which bash 3.2 does not promise.
+# Explicit check: bash 3.2 may not stop on a failed subshell.
 ck_dep_run() {
   local dir=$1
   shift
   (cd "$dir" && ck_run "$@") || ck_die "deps: $1 failed in $dir"
 }
 
-# ck_dep_need <file>: exits 1 unless the file exists, naming it, so a changed
-# archive layout fails clearly.
+# So a changed archive layout fails clearly.
 ck_dep_need() {
   [ -f "$1" ] || ck_die "deps: missing $1 (did the archive layout change?)"
 }
 
-# ck_dep_finish <name> <version> <check...>: removes docs, man pages, static
-# archives and libtool .la files from the prefix, checks what the recipe
-# installed, then writes the stamp. A check with a slash is a path under the
-# prefix that must be executable (bin/pkgconf); any other check is a library
-# that must exist as lib/<check>.<so|dylib> (libz).
+# Strips docs and static files, checks what was installed, then stamps. A check with `/` is
+# an executable; otherwise a lib/<name>.so.
 ck_dep_finish() {
   local name=$1 version=$2 prefix=$CK_DEPS_PREFIX ext check
   shift 2
@@ -119,20 +96,14 @@ ck_dep_finish() {
 # shellcheck source=libpq.sh
 . "$CK_REPO_ROOT/build/php/deps/libpq.sh"
 
-# ck_stack_builds <name>: true when the PHP stack builds the pin <name>
-# (it has a builder here). The lock also pins other runtimes' inputs
-# (nginx, mysql, pcre2, libaio), which `lock export --stack` lists too.
-# The postgresql pin is built only as far as libpq (libpq.sh).
+# The lock also pins other runtimes' inputs; postgresql is built as libpq only.
 ck_stack_builds() {
   local recipe=$1
   if [ "$recipe" = postgresql ]; then recipe=libpq; fi
   [ -f "$CK_REPO_ROOT/build/php/deps/$recipe.sh" ]
 }
 
-# ck_deps_build <legacy|current>: sets the hermetic build environment and the
-# platform flags (left exported for the PHP stage), loads the stack's pins,
-# then builds every library in dependency order: tools first, then zlib and
-# OpenSSL, which curl, libxml2 and libpq link.
+# Sets the hermetic environment, then builds in dependency order.
 ck_deps_build() {
   local os
   ck_check_stack "${1:-}"

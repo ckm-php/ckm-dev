@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# GitHub can assign an untagged-* name to a draft. Use only the ID returned
-# by creation, and set the intended tag explicitly when publishing.
+# A draft may be named untagged-*: use only the returned ID and set the tag on publish.
 
 RD_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 # shellcheck source=lib/common.sh
@@ -16,8 +15,6 @@ ck_require_cmd gh jq
 [[ ${GITHUB_RUN_ID:-} =~ ^[1-9][0-9]*$ && ${GITHUB_RUN_ATTEMPT:-} =~ ^[1-9][0-9]*$ ]] ||
   ck_die "release drafts: invalid workflow run"
 rd_runtime=${RELEASE_RUNTIME:-php}
-# The workflow that publishes and attests the runtime: its own pair, or the
-# shared repack pair.
 rd_signer="$rd_runtime-publish.yml"
 case "$rd_runtime" in
   php)
@@ -32,7 +29,7 @@ case "$rd_runtime" in
     ;;
   mysql)
     rd_title=MySQL
-    # MySQL's refresh shape: four dotted numbers (8.4.13.1-ck1).
+    # MySQL versions have four numbers.
     rd_version_re=$(ck_release_version_re 4)
     rd_tags_re="^mysql-$rd_version_re$"
     ;;
@@ -73,7 +70,7 @@ case "$rd_runtime" in
     ;;
   postgresql)
     rd_title=PostgreSQL
-    # PostgreSQL's versions have two dotted numbers (18.7-20261230-01).
+    # PostgreSQL versions have two.
     rd_version_re=$(ck_release_version_re 2)
     rd_tags_re="^postgresql-$rd_version_re$"
     ;;
@@ -86,9 +83,7 @@ rd_state="${RUNNER_TEMP:?}/release-ids"
 rd_set="$RUNNER_TEMP/release-set"
 rd_digits='^[1-9][0-9]*$'
 
-# rd_platforms <tag>: the platforms whose archives the tag's set folder holds,
-# as the release text names them. Only what is published is named, so a
-# release built while an OS was paused (D37) never claims it.
+# Only published platforms are named (D37).
 rd_platforms() {
   local tag=$1 archive platform label text='' count=0 last=''
   for archive in "$rd_set/$tag/$tag"-*.tar.gz; do
@@ -148,8 +143,7 @@ rd_preflight() {
   releases=$(gh api "$rd_repo/releases?per_page=100" --paginate \
     --jq '.[] | [.tag_name, (if .draft then .name else "" end)] | @tsv')
   for tag in $TAGS; do
-    # A leftover immutable-release draft may list its temporary tag, not
-    # its intended one. Its release title is still the one we gave it.
+    # A leftover draft may have a temporary tag; the title is still ours.
     if awk -F '\t' -v tag="$tag" -v title="$rd_title ${tag#"$rd_runtime"-}" \
       '$1 == tag || $2 == title { found=1 } END { exit !found }' <<<"$releases"; then
       ck_die "release drafts: a release or draft for $tag already exists"
@@ -225,7 +219,7 @@ rd_verify_assets() {
       select(.[0] | type == "number") |
       select(.[1] | type == "string") | @tsv
     ' <<<"$snapshot")
-    # Keep a rejected item from being silently dropped by the query.
+    # So a rejected item is not silently dropped.
     [[ $(jq -r 'length' <<<"$snapshot") = "$(wc -l <<<"$files" | tr -d ' ')" ]] ||
       ck_die "release drafts: invalid asset list for $tag"
     uploaded="$RUNNER_TEMP/uploaded/$tag"

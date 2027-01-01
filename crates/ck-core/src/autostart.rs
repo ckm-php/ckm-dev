@@ -1,44 +1,28 @@
-//! Start at login (Linux): the user's own XDG autostart entry,
-//! [`Paths::autostart_file`], which runs the app with [`BACKGROUND_ARG`].
-//!
-//! - **Ours only:** the entry carries the [`MARKER_KEY`] key, and only a
-//!   file with it is ever rewritten or removed.
-//! - **Enabled** is false when the file is missing, not ours, or the
-//!   desktop turned it off (`Hidden=true` or
-//!   `X-GNOME-Autostart-enabled=false`).
-//! - **Writes** are atomic and never through a link: a link at the entry
-//!   or as the `autostart` folder is refused. A debug build in the
-//!   standard profile refuses to write or remove, so a development build
-//!   never registers itself or removes the installed app's entry.
-//! - **macOS and Windows** are not supported yet (D26) and answer so.
+//! Start at login (Linux) through an XDG autostart entry marked with [`MARKER_KEY`]; only our own
+//! file is rewritten or removed. macOS and Windows are not supported yet (D26).
 
 use std::path::Path;
 
 use crate::error::Result;
 use crate::paths::Paths;
 
-/// The argument a login launch carries: the window starts hidden.
+/// A login launch starts the window hidden.
 pub const BACKGROUND_ARG: &str = "--background";
 
 /// The key that marks the entry as CK Dev's own.
 pub const MARKER_KEY: &str = "X-CK-Dev";
 
-/// Whether the entry exists, is ours and is not turned off. Anything odd
-/// at the path (a link, a foreign or oversized file) reads as off, never
-/// as an error, so the Settings page always loads.
+/// Anything odd at the path reads as off, never as an error.
 pub fn is_enabled(paths: &Paths) -> Result<bool> {
     imp::is_enabled(paths)
 }
 
-/// Writes the entry so that `program` (the app's own executable) starts at
-/// login with [`BACKGROUND_ARG`]. A foreign file or a link at the path is
-/// refused and left as it is.
+/// Writes the login entry for `program`. A foreign file or link is refused.
 pub fn enable(paths: &Paths, program: &Path) -> Result<()> {
     imp::enable(paths, program)
 }
 
-/// Removes the entry when it is ours; a missing or foreign entry is left
-/// alone and is not an error. Returns whether a file was removed.
+/// Removes our entry; returns whether a file was removed.
 pub fn disable(paths: &Paths) -> Result<bool> {
     imp::disable(paths)
 }
@@ -58,7 +42,7 @@ mod imp {
     /// An entry larger than this is not one we wrote.
     const MAX_ENTRY_BYTES: u64 = 64 * 1024;
 
-    /// The icon name the package installs (`hicolor/<size>/apps/`).
+    /// The installed icon name.
     const ICON: &str = "ck-desktop";
 
     pub(super) fn is_enabled(paths: &Paths) -> Result<bool> {
@@ -99,8 +83,7 @@ mod imp {
         }
     }
 
-    /// A debug build in the standard profile never writes or removes the
-    /// real entry; a test profile (`CK_DEV_HOME`) and a release build may.
+    /// A debug build never touches the real user's entry.
     pub(super) fn may_change(build: BuildKind, profile: Profile) -> Result<()> {
         if build == BuildKind::Debug && profile == Profile::Standard {
             return Err(Error::Internal(
@@ -116,8 +99,7 @@ mod imp {
     #[derive(Debug)]
     pub(super) enum Found {
         Missing,
-        /// A link, a folder, an oversized or unreadable-as-text file, or an
-        /// entry without our key.
+        /// A link, folder, oversized or unreadable file, or one without our key.
         Foreign,
         Ours(Entry),
     }
@@ -136,13 +118,12 @@ mod imp {
         }
     }
 
-    /// Reads the entry without following a link at its path.
+    /// Never follows a link.
     pub(super) fn inspect(file: &Path) -> Result<Found> {
         let opened = match ck_sys::unix::open_no_follow(file) {
             Ok(opened) => opened,
             Err(e) => {
-                // `O_NOFOLLOW` fails on a link (dangling or not); a link is
-                // never ours, so it is foreign rather than an error.
+                // `O_NOFOLLOW` fails on any link, which is foreign, not an error.
                 return match fs::symlink_metadata(file) {
                     Ok(meta) if meta.file_type().is_symlink() => Ok(Found::Foreign),
                     Err(_) if e.kind() == io::ErrorKind::NotFound => Ok(Found::Missing),
@@ -175,7 +156,7 @@ mod imp {
         })
     }
 
-    /// The keys that matter, read from the `[Desktop Entry]` group only.
+    /// Reads the `[Desktop Entry]` group only.
     pub(super) fn parse(text: &str) -> Entry {
         let mut entry = Entry::default();
         let mut in_main_group = false;
@@ -221,13 +202,8 @@ mod imp {
         ))
     }
 
-    /// `program` as the first `Exec` argument, always quoted. The Desktop
-    /// Entry spec's quoting rule puts a backslash before `"`, `` ` ``, `$`
-    /// and `\` inside the quotes; the string-value rule, applied to the
-    /// file first, then needs every backslash doubled; and a literal `%`
-    /// is `%%`. A path that is relative, not UTF-8 or holds a control
-    /// character (a newline would add a key to a login-time launcher) is
-    /// refused.
+    /// `program` as a quoted `Exec` argument, with the spec's two escaping layers and `%%`. Control
+    /// characters are refused: a newline would add a key.
     pub(super) fn exec_program(program: &Path) -> Result<String> {
         let refuse = |reason: &str| {
             Err(Error::Internal(format!(
@@ -264,8 +240,7 @@ mod imp {
         Ok(exec)
     }
 
-    /// Creates the `autostart` folder when missing (with its parents) and
-    /// refuses a link or a file in its place.
+    /// A link or file in place of the folder is refused.
     fn ensure_real_folder(folder: &Path) -> Result<()> {
         match fs::symlink_metadata(folder) {
             Ok(meta) if meta.is_dir() => return Ok(()),
@@ -344,7 +319,6 @@ mod tests {
 
     fn entry_path(paths: &Paths) -> PathBuf {
         let file = paths.autostart_file().unwrap();
-        // The test profile's entry, never the real `~/.config`.
         assert!(file.starts_with(&paths.home), "{}", file.display());
         file
     }
@@ -361,9 +335,7 @@ mod tests {
         assert!(text.contains("\nType=Application\n"), "{text}");
         assert!(parse(&text).enabled());
 
-        // Spaces stay inside the quotes; `"`, `` ` ``, `$` and `\` get the
-        // quoting backslash, every backslash is doubled for the string
-        // level, and `%` is `%%`.
+        // Both escaping layers, and `%` is `%%`.
         assert_eq!(
             exec_program(Path::new("/opt/my apps/ck")).unwrap(),
             r#""/opt/my apps/ck""#
@@ -373,8 +345,7 @@ mod tests {
             r#""/opt/a\\"b\\`c\\$d\\\\e%%f""#
         );
 
-        // A newline would add keys to a login-time launcher; a relative path
-        // depends on the session's folder.
+        // A newline would add keys; a relative path depends on the session's folder.
         for bad in ["/opt/ck\nHidden=true", "/opt/ck\tx", "ck-desktop"] {
             assert!(
                 exec_program(Path::new(bad)).is_err(),

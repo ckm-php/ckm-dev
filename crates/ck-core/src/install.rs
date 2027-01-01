@@ -1,16 +1,9 @@
-//! Installing and removing runtime versions: one folder per version,
-//! `runtimes/<name>/<version>/`. An install never touches another version's
-//! folder, and an uninstall removes only its own. There is no `current`
-//! pointer.
-//!
-//! Each version has one lock, `downloads/<name>-<version>.lock`, taken with a
-//! single `try_lock`. It covers the fetch, the check, the unpack and the
-//! rename; a second caller gets [`Error::RuntimeBusy`] at once. Every
-//! function here expects `layout::ensure` to have created the data folders.
+//! Installing and removing versions: one folder per `runtimes/<name>/<version>/`, never touching
+//! another. A per-version lock covers fetch, unpack and rename. Callers run `layout::ensure` first.
 
 use std::fs::{self, File, TryLockError};
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
 
 use crate::catalog::Catalog;
@@ -28,17 +21,13 @@ use self::unix as sys;
 #[cfg(windows)]
 use self::windows as sys;
 
-/// How many times an install creates `runtimes/<name>/` and renames into it.
-/// An uninstall of a sibling version holds another lock, so it may remove
-/// the empty folder between the two.
+/// A sibling's uninstall may remove the empty parent folder between the two.
 const PARENT_TRIES: u32 = 3;
 
 /// What [`install`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InstallOutcome {
-    /// The version was downloaded and unpacked into this folder.
     Installed(PathBuf),
-    /// The folder already existed; nothing was fetched or changed.
     AlreadyPresent(PathBuf),
 }
 
@@ -49,30 +38,10 @@ pub struct InstalledRuntime {
     pub version: RuntimeVersion,
 }
 
-/// Installs `name` `version` from `catalog` into `runtimes/<name>/<version>/`.
-///
-/// 1. When the folder exists, returns [`InstallOutcome::AlreadyPresent`]
-///    without reading the catalog, fetching or locking. An installed version
-///    stays usable when the catalog has expired or no longer lists it, so an
-///    already installed runtime keeps working offline (D5).
-/// 2. Takes the artifact for this computer from [`Catalog::artifact`], which
-///    refuses an expired catalog at `now`. This comes before the lock, so an
-///    expired catalog requests, locks and changes nothing.
-/// 3. Checks that `runtimes/`, `downloads/` and `runtimes/.staging/`
-///    are private folders ([`Error::NotPrivate`]), then takes the version's
-///    lock.
-/// 4. Under the lock, checks the folder again, then removes this version's
-///    leftovers ([`crate::layout::is_leftover`]) from both folders.
-/// 5. Fetches under `TransportPolicy::current(paths.profile)`, unpacks into a
-///    new [`Paths::new_staging_dir`], and renames it into place.
-///    `runtimes/<name>/` must be a private folder too. On Unix, the folders
-///    that hold the new entry are synced after the rename. On Windows
-///    the rename is retried for a bounded time while another process has a
-///    file inside open.
-///
-/// Any failure removes the staging folder and the archive. Nothing at the
-/// version's path is ever replaced: anything there other than a folder is
-/// an error.
+/// Installs `name` `version` from the catalog. An existing folder is returned without reading the
+/// catalog, so it works offline (D5). Otherwise: refuse an expired catalog before locking, fetch,
+/// unpack into staging and rename into place. A failure leaves nothing behind and nothing is ever
+/// replaced.
 pub fn install(
     paths: &Paths,
     catalog: &Catalog,
@@ -103,27 +72,19 @@ pub fn install(
     let policy = TransportPolicy::current(paths.profile);
     let archive = fetch_artifact(transport, &policy, paths, name, version, artifact)?;
     let staging = paths.new_staging_dir(name, version);
-    // `unpack` removes `staging` itself when it fails, and drops the archive,
-    // which removes its file, either way.
     extract::unpack(archive, &staging)?;
-    flatten_official_wrapper(&staging, name)?;
-    if let Err(error) = move_into_place(paths, name, &staging, &dest) {
-        // Best effort: the move error is the one worth reporting, and the
-        // next install of this version removes a staging folder left behind.
+    if let Err(error) = flatten_official_wrapper(&staging, name)
+        .and_then(|()| move_into_place(paths, name, &staging, &dest))
+    {
+        // Best effort: the next install removes leftovers.
         let _ = fs::remove_dir_all(&staging);
         return Err(error);
     }
     Ok(InstallOutcome::Installed(dest))
 }
 
-/// The official-archive layout: upstream tarballs wrap their whole tree in
-/// one folder named for the runtime (`mysql-8.4.13.1-linux-…-x86_64/`),
-/// while our own archives keep `bin/` and its siblings at the root. After
-/// every entry passed the extraction rules, a single real folder named
-/// `<name>-…` unpacks as the root; anything else — more entries, a root
-/// file, a link, or a folder the runtime is not named after — is kept
-/// exactly as it unpacked. The move is plain renames inside the staging
-/// folder, so a failure cleans up like any other unpack failure.
+/// Official tarballs wrap their tree in one `<name>-…` folder; that single folder is unpacked as
+/// the root.
 fn flatten_official_wrapper(staging: &Path, name: &RuntimeName) -> Result<()> {
     let wrapper_prefix = format!("{}-", name.as_str());
     let entries: Vec<_> = fs::read_dir(staging)
@@ -142,8 +103,7 @@ fn flatten_official_wrapper(staging: &Path, name: &RuntimeName) -> Result<()> {
     if !is_named || !meta.is_dir() || meta.file_type().is_symlink() {
         return Ok(());
     }
-    // Read the wrapper's children before moving any, so the listing is not
-    // disturbed mid-move.
+    // List first, so moving does not disturb the listing.
     let children: Vec<_> = fs::read_dir(&wrapper)
         .map_err(|e| Error::io("read", &wrapper, e))?
         .collect::<std::result::Result<_, _>>()
@@ -154,6 +114,7 @@ fn flatten_official_wrapper(staging: &Path, name: &RuntimeName) -> Result<()> {
         fs::rename(&from, &to).map_err(|e| Error::io("move up", &from, e))?;
     }
     fs::remove_dir(&wrapper).map_err(|e| Error::io("remove", &wrapper, e))?;
+    check_links(staging)?;
     #[cfg(unix)]
     {
         fs::File::open(staging)
@@ -163,20 +124,59 @@ fn flatten_official_wrapper(staging: &Path, name: &RuntimeName) -> Result<()> {
     Ok(())
 }
 
-/// Removes `name` `version` under its lock: removes what an earlier failed
-/// install or uninstall of it left in `runtimes/.staging/`, renames the
-/// folder there, deletes it, then removes `runtimes/<name>/` when it is
-/// empty. [`Error::NotInstalled`] when the folder does not exist.
-///
-/// The rename comes first, so the version is either whole in place or gone
-/// from `runtimes/<name>/`. When the delete fails after it, the error says
-/// the version is uninstalled and names what is left in `runtimes/.staging/`;
-/// the next install or uninstall of this version removes it.
+/// Links moved up a level are checked again.
+fn check_links(root: &Path) -> Result<()> {
+    let mut folders = vec![(root.to_path_buf(), 0)];
+    while let Some((folder, depth)) = folders.pop() {
+        for entry in fs::read_dir(&folder).map_err(|e| Error::io("read", &folder, e))? {
+            let entry = entry.map_err(|e| Error::io("read", &folder, e))?;
+            let path = entry.path();
+            let kind = entry
+                .file_type()
+                .map_err(|e| Error::io("inspect", &path, e))?;
+            if kind.is_dir() {
+                folders.push((path, depth + 1));
+            } else if kind.is_symlink() {
+                let target = fs::read_link(&path).map_err(|e| Error::io("read", &path, e))?;
+                if !stays_inside(depth, &target) {
+                    return Err(Error::ArchiveEntryRefused {
+                        entry: path
+                            .strip_prefix(root)
+                            .unwrap_or(&path)
+                            .to_string_lossy()
+                            .into_owned(),
+                        reason: format!(
+                            "is a link to {:?}, which leads out of the version folder",
+                            target.to_string_lossy()
+                        ),
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether `target` never climbs above the version folder.
+fn stays_inside(depth: usize, target: &Path) -> bool {
+    target
+        .components()
+        .try_fold(depth, |depth, part| match part {
+            Component::ParentDir => depth.checked_sub(1),
+            Component::Normal(_) => Some(depth + 1),
+            Component::CurDir => Some(depth),
+            Component::RootDir | Component::Prefix(_) => None,
+        })
+        .is_some()
+}
+
+/// Removes a version under its lock: rename into staging, then delete, so it is never half
+/// installed.
+/// Errors: [`Error::NotInstalled`].
 pub fn uninstall(paths: &Paths, name: &RuntimeName, version: &RuntimeVersion) -> Result<()> {
     sys::check_private_folders(paths)?;
     let _lock = RuntimeLock::try_acquire(paths, name, version)?;
-    // Check the version path before touching staging, so a link or file at
-    // `runtimes/<name>/` is rejected without cleaning up through it.
+    // So a link at `runtimes/<name>/` is rejected before cleaning through it.
     let installed = installed_path(paths, name, version)?;
     remove_leftovers(&paths.staging_dir(), name, version)?;
     let Some(dest) = installed else {
@@ -198,15 +198,10 @@ pub fn uninstall(paths: &Paths, name: &RuntimeName, version: &RuntimeVersion) ->
     deleted.and(emptied)
 }
 
-/// The installed versions, sorted: each `runtimes/<name>/<version>/` folder
-/// whose names are valid. `.staging` and anything else is skipped.
-///
-/// Only real folders count at both levels: links and files are skipped and
-/// never followed.
+/// The installed versions, sorted. Only real folders count; links are never followed.
 pub fn installed(paths: &Paths) -> Result<Vec<InstalledRuntime>> {
     let mut found = Vec::new();
     for folder in folders_in(&paths.runtimes_dir())? {
-        // `.staging` is not a valid runtime name, so it is skipped here.
         let Ok(name) = RuntimeName::new(folder) else {
             continue;
         };
@@ -223,23 +218,17 @@ pub fn installed(paths: &Paths) -> Result<Vec<InstalledRuntime>> {
     Ok(found)
 }
 
-/// Holds `downloads/<name>-<version>.lock` until dropped. The file stays
-/// empty, and it is never removed: a process that opened it before the
-/// removal would lock a file that no later process sees.
+/// Never removed: a process that opened it would lock a file nobody else sees.
 struct RuntimeLock {
     _file: File,
 }
 
 impl RuntimeLock {
-    /// Opens (creating 0600) and tries once to lock the version's lock file.
-    /// [`Error::RuntimeBusy`] when another install or uninstall holds it.
-    ///
-    /// The lock belongs to this open file (`flock` on Unix, `LockFileEx` on
-    /// Windows), so a second call in the same process is refused too.
+    /// Tries the lock once; [`Error::RuntimeBusy`] when held. Per open file, so the same process is
+    /// refused too.
     fn try_acquire(paths: &Paths, name: &RuntimeName, version: &RuntimeVersion) -> Result<Self> {
         let path = paths.runtime_lock_file(name, version);
-        // Creating needs write access, and Windows locks only handles opened
-        // for reading or writing. Nothing is ever written.
+        // Write access is needed to create it, and Windows locks only read or write handles.
         let file = layout::private_file_options()
             .read(true)
             .write(true)
@@ -258,13 +247,8 @@ impl RuntimeLock {
     }
 }
 
-/// The folder of one installed version, if it is there.
-///
-/// This checks the path on disk, not the strings in [`installed`]: on a
-/// case-insensitive volume, a request for `8.5-CK1` resolves to an installed
-/// `8.5-ck1` and needs no catalog. Every folder from `runtimes/` down must be
-/// a real directory; a link or a file at any level is an error, so nothing
-/// planted through a link is treated as installed or replaced.
+/// The folder of an installed version. Checks the disk, so case-insensitive volumes resolve; every
+/// level must be a real directory.
 pub fn installed_path(
     paths: &Paths,
     name: &RuntimeName,
@@ -282,8 +266,6 @@ pub fn installed_path(
     }
 }
 
-/// Whether `path` is a real folder or absent. A link or any other entry is an
-/// error; the path itself is never followed.
 fn real_dir(path: &Path) -> Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => Ok(true),
@@ -303,9 +285,7 @@ fn real_dir(path: &Path) -> Result<bool> {
     }
 }
 
-/// Removes what any process left in `dir` for `name` `version`: part files
-/// in `downloads/`, staging folders in `runtimes/.staging/`. Only the holder
-/// of the version's lock calls it, so nothing it removes is in use.
+/// Removes this version's leftovers; only the lock holder calls it.
 fn remove_leftovers(dir: &Path, name: &RuntimeName, version: &RuntimeVersion) -> Result<()> {
     let entries = fs::read_dir(dir).map_err(|e| Error::io("list", dir, e))?;
     for entry in entries {
@@ -314,7 +294,7 @@ fn remove_leftovers(dir: &Path, name: &RuntimeName, version: &RuntimeVersion) ->
             continue;
         }
         let path = entry.path();
-        // `file_type` does not follow a link, so a link is removed itself.
+        // `file_type` does not follow a link.
         let file_type = entry
             .file_type()
             .map_err(|e| Error::io("inspect", &path, e))?;
@@ -332,13 +312,8 @@ fn remove_leftovers(dir: &Path, name: &RuntimeName, version: &RuntimeVersion) ->
     Ok(())
 }
 
-/// Renames the unpacked `staging` folder to `dest`, creating
-/// `runtimes/<name>/` (created and checked as a private folder) when
-/// it is missing, then syncs the folders that hold the new entries (Unix).
-///
-/// The caller holds the version's lock and found nothing at `dest`. A rename
-/// onto an existing empty folder would replace it on Unix, so that check
-/// under the lock is what keeps an existing version safe.
+/// Renames `staging` to `dest`. The lock holder found nothing at `dest`, which matters because Unix
+/// rename replaces an empty folder.
 fn move_into_place(paths: &Paths, name: &RuntimeName, staging: &Path, dest: &Path) -> Result<()> {
     let versions = paths.runtime_versions_dir(name);
     let mut tries = 0;
@@ -356,17 +331,13 @@ fn move_into_place(paths: &Paths, name: &RuntimeName, staging: &Path, dest: &Pat
             Err(error) => return Err(error),
         }
     }
-    // `runtimes/` too, because `runtimes/<name>/` may be new. Best effort:
-    // the version is already in place, so a failure here is not a failed
-    // install.
+    // Best effort: the version is already in place.
     for dir in [versions, paths.runtimes_dir()] {
         let _ = sys::sync_dir(&dir);
     }
     Ok(())
 }
 
-/// Removes `dir` when it is empty. A folder that is not empty, or already
-/// gone, is left as it is.
 fn remove_if_empty(dir: &Path) -> Result<()> {
     match fs::remove_dir(dir) {
         Ok(()) => Ok(()),
@@ -382,8 +353,6 @@ fn remove_if_empty(dir: &Path) -> Result<()> {
     }
 }
 
-/// The names of the real folders directly inside `dir`, skipping links,
-/// files and names that are not UTF-8. A missing `dir` has none.
 fn folders_in(dir: &Path) -> Result<Vec<String>> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -393,7 +362,6 @@ fn folders_in(dir: &Path) -> Result<Vec<String>> {
     let mut folders = Vec::new();
     for entry in entries {
         let entry = entry.map_err(|e| Error::io("list", dir, e))?;
-        // `file_type` does not follow a link.
         let file_type = entry
             .file_type()
             .map_err(|e| Error::io("inspect", entry.path(), e))?;
@@ -417,27 +385,21 @@ mod unix {
     use crate::layout;
     use crate::paths::Paths;
 
-    /// `runtimes/`, `downloads/` and `runtimes/.staging/` must be real
-    /// folders, owned by this user, mode 0700, before anything is created or
-    /// removed in them.
+    /// Must be real folders owned by this user, mode 0700.
     pub(super) fn check_private_folders(paths: &Paths) -> Result<()> {
         layout::check_private_dir(&paths.runtimes_dir())?;
         layout::check_private_dir(&paths.downloads_dir())?;
         layout::check_private_dir(&paths.staging_dir())
     }
 
-    /// `runtimes/<name>/`, checked the same way before a version is renamed
-    /// into it.
     pub(super) fn check_private_folder(dir: &Path) -> Result<()> {
         layout::check_private_dir(dir)
     }
 
-    /// One `rename`: atomic within the data folder.
     pub(super) fn rename_dir(from: &Path, to: &Path) -> io::Result<()> {
         fs::rename(from, to)
     }
 
-    /// Makes the entries of `dir` durable, such as a rename into it.
     pub(super) fn sync_dir(dir: &Path) -> io::Result<()> {
         File::open(dir)?.sync_all()
     }
@@ -455,32 +417,26 @@ mod windows {
     use crate::layout;
     use crate::paths::Paths;
 
-    /// Win32 `ERROR_ACCESS_DENIED` and `ERROR_SHARING_VIOLATION`: another
-    /// process, such as a virus scanner or the search indexer, has a file
-    /// inside the folder open; which one Windows gives depends on how it was
-    /// opened. `ck-core` has no `windows-sys`, and `io::Error::raw_os_error`
-    /// gives an `i32`.
+    /// Windows errors while another process (virus scanner, indexer) has a file open. `ck-core` has
+    /// no `windows-sys`.
     const ERROR_ACCESS_DENIED: i32 = 5;
     const ERROR_SHARING_VIOLATION: i32 = 32;
 
-    /// At most about one second of retries.
+    /// About one second in total.
     const RENAME_TRIES: u32 = 10;
     const RENAME_PAUSE: Duration = Duration::from_millis(100);
 
-    /// Check each managed folder before taking the lock or touching leftovers.
     pub(super) fn check_private_folders(paths: &Paths) -> Result<()> {
         layout::check_private_dir(&paths.downloads_dir())?;
         layout::check_private_dir(&paths.runtimes_dir())?;
         layout::check_private_dir(&paths.staging_dir())
     }
 
-    /// The same check for `runtimes/<name>/` before a rename into it.
     pub(super) fn check_private_folder(dir: &Path) -> Result<()> {
         layout::check_private_dir(dir)
     }
 
-    /// A rename, retried for a bounded time while another process has a file
-    /// inside open.
+    /// Retried while another process has a file open.
     pub(super) fn rename_dir(from: &Path, to: &Path) -> io::Result<()> {
         let mut tries = 1;
         loop {
@@ -499,8 +455,7 @@ mod windows {
         }
     }
 
-    /// Nothing to do: Windows cannot sync a folder, and every file was
-    /// synced before the rename.
+    /// Windows cannot sync a folder.
     pub(super) fn sync_dir(_dir: &Path) -> io::Result<()> {
         Ok(())
     }
@@ -567,17 +522,15 @@ mod tests {
         RuntimeVersion::new(text).unwrap()
     }
 
-    /// On the first-hop host, so the policy lets the fake answer it.
+    /// On the first-hop host, so the policy accepts it.
     fn artifact_url(name: &str, version: &str) -> String {
         format!("https://github.com/example/runtimes/releases/download/v1/{name}-{version}.tar.gz")
     }
 
-    /// A tar.gz holding `bin/tool`, whose contents are `text`.
     fn archive(text: &str) -> Vec<u8> {
         wrapped_archive("bin/tool", text)
     }
 
-    /// A tar.gz holding one entry at `name`, whose contents are `text`.
     fn wrapped_archive(name: &str, text: &str) -> Vec<u8> {
         let mut header = Header::new_ustar();
         header.set_entry_type(EntryType::Regular);
@@ -590,9 +543,7 @@ mod tests {
         builder.into_inner().unwrap().finish().unwrap()
     }
 
-    /// An isolated data folder, a fake that serves each php version's
-    /// archive, and a catalog accepted at [`NOW`] that pins them for this
-    /// computer.
+    /// An isolated data folder with a pinned catalog served by the fake.
     struct Setup {
         paths: Paths,
         trust: Trust,
@@ -610,16 +561,12 @@ mod tests {
             Self::for_runtime_at(TempDir::new("install"), name, versions)
         }
 
-        /// The same profile under the shortest unique temp path: the real
-        /// MySQL refuses a socket path over 107 bytes, which the default
-        /// unique name can exceed when the temp folder is deep.
+        /// A short temp path: MySQL refuses socket paths over 107 bytes.
         #[cfg(unix)]
         fn for_runtime_short(name: &str, versions: &[(&str, Vec<u8>)]) -> Self {
             Self::for_runtime_at(TempDir::new_short(), name, versions)
         }
 
-        /// [`Self::for_runtime_short`] for several runtimes: `(name,
-        /// version, archive)` each.
         #[cfg(target_os = "linux")]
         fn for_runtimes_short(runtimes: &[(&str, &str, Vec<u8>)]) -> Self {
             Self::for_set_at(TempDir::new_short(), runtimes)
@@ -640,7 +587,6 @@ mod tests {
                 profile: Profile::Isolated,
             };
             layout::ensure(&paths).unwrap();
-            // The artifact must be for the computer the test runs on.
             let platform = Platform::current().expect("a v1 computer");
             let transport = FakeTransport::new();
             let runtimes = runtimes
@@ -704,8 +650,6 @@ mod tests {
             name_of(&self.paths.runtime_lock_file(&php(), &ver(version)))
         }
 
-        /// The same paths as the standard profile, whose registry runs the
-        /// real services.
         #[cfg(unix)]
         fn standard(&self) -> Paths {
             Paths {
@@ -726,10 +670,7 @@ mod tests {
         }
     }
 
-    /// A locally or CI-built candidate archive named by `CK_<NAME>_ARCHIVE`:
-    /// its version and bytes, after its descriptor (`CK_<NAME>_DESCRIPTOR`,
-    /// else the `.json` beside the archive) names the same runtime, this
-    /// computer and the archive's exact SHA-256 and size.
+    /// A locally or CI-built archive named by `CK_<NAME>_ARCHIVE`, checked against its descriptor.
     #[cfg(unix)]
     fn candidate(name: &str) -> (String, Vec<u8>) {
         use crate::catalog::schema::Sha256Digest;
@@ -755,8 +696,7 @@ mod tests {
         (descriptor["version"].as_str().unwrap().to_owned(), bytes)
     }
 
-    /// A loopback port free now and not one of the fixed ones, so a
-    /// contract test never touches a port a real CK Dev may hold.
+    /// A free port that is not a fixed one, so real CK Dev ports are never touched.
     #[cfg(unix)]
     fn free_port() -> u16 {
         loop {
@@ -775,10 +715,8 @@ mod tests {
         }
     }
 
-    /// Stops a service a failed contract test left running: on drop, the
-    /// pid in its record gets `SIGTERM` (a protected store saves and
-    /// exits), and the guard waits for it to go. Only that pid is
-    /// signalled, never a name.
+    /// Stops a service a failed test left running: `SIGTERM` to the recorded pid only, never by
+    /// name.
     #[cfg(unix)]
     struct Reaper {
         record: PathBuf,
@@ -810,7 +748,7 @@ mod tests {
                 .arg("-TERM")
                 .arg(pid.to_string())
                 .status();
-            // Gone, or exited and waiting for its parent (this test) to reap it.
+            // Gone, or a zombie waiting for this test to reap it.
             let stat = PathBuf::from(format!("/proc/{pid}/stat"));
             for _ in 0..150 {
                 match fs::read_to_string(&stat) {
@@ -859,11 +797,9 @@ mod tests {
             assert_eq!(selected, [ver(version)]);
         };
 
-        // Simulate a profile created by M3a, with no saved selection.
+        // A profile with no saved selection.
         setup.install(old).unwrap();
         assert_selected(old);
-        // One patch per line (round 25): a second is refused before any
-        // request, and the update path is named.
         let requests = setup.requests();
         let refused = service.install("php", staged, || at(NOW)).unwrap_err();
         assert!(
@@ -923,9 +859,7 @@ mod tests {
             profile: Profile::Standard,
             ..setup.paths.clone()
         };
-        // The registry runs the one-time initialization when its completion
-        // marker is missing and the datadir is empty; a fixture runtime has
-        // no real mysqld, so the profile stands as fully initialized.
+        // A fixture has no real `mysqld`, so mark the datadir initialized.
         fs::write(
             crate::config::mysql_initialized_path(&standard),
             b"initialized\n",
@@ -956,8 +890,7 @@ mod tests {
         };
 
         service.install("mysql", old, || at(NOW)).unwrap();
-        // One MySQL (round 25): a second install is refused, so the newer
-        // binary never silently takes over the same databases.
+        // A second MySQL is refused so it never silently takes over the databases.
         let refused = service.install("mysql", new, || at(NOW)).unwrap_err();
         assert!(
             refused
@@ -966,25 +899,20 @@ mod tests {
             "{refused}"
         );
         verify_selected(old);
-        // Update installs the newer four-part version and selects it.
         service.update("mysql", new, || at(NOW)).unwrap();
         verify_selected(new);
-        // The selected version refuses to go while a sibling stays.
         assert!(uninstall_runtime(&setup.paths, "mysql", new).is_err());
         verify_selected(new);
 
         let requests = setup.requests();
-        // Update refuses to move to an older version; `use` rolls back.
         assert!(service.update("mysql", old, || at(NOW)).is_err());
         assert_eq!(setup.requests(), requests);
         select_runtime(&setup.paths, "mysql", old).unwrap();
         verify_selected(old);
         select_runtime(&setup.paths, "mysql", new).unwrap();
         verify_selected(new);
-        // A non-selected sibling uninstalls freely.
         uninstall_runtime(&setup.paths, "mysql", old).unwrap();
         verify_selected(new);
-        // The last remaining version goes even though it is selected.
         uninstall_runtime(&setup.paths, "mysql", new).unwrap();
         assert!(registry::load(&standard).unwrap().is_empty());
         assert_eq!(setup.requests(), requests);
@@ -1033,31 +961,24 @@ mod tests {
         assert!(update.installed_next);
         assert_eq!(update.service_id().unwrap().as_str(), "nginx");
         assert_eq!(fs::read_to_string(&selection).unwrap(), format!("{new}\n"));
-        // The marker is what a crash leaves for the next launch.
         assert_eq!(
             pending(&setup.paths).unwrap(),
             std::slice::from_ref(&update)
         );
-        // Neither a second update nor the cleanup touches a pending slot,
-        // and the old version, no longer selected, stays for the rollback.
         assert!(service.begin_update("nginx", new, || at(NOW)).is_err());
         assert!(prune_extras(&setup.paths, &[]).unwrap().is_empty());
         let err = uninstall(&setup.paths, "nginx", old).unwrap_err();
         assert!(err.to_string().contains("unfinished update"), "{err}");
 
-        // A failed check: the old selection comes back first, then the new
-        // folder goes. A second rollback finds nothing left to do.
         rollback(&setup.paths, &update).unwrap();
         assert_eq!(fs::read_to_string(&selection).unwrap(), format!("{old}\n"));
         assert!(setup.paths.runtime_dir(&nginx, &ver(old)).is_dir());
         assert!(is_gone(&setup.paths.runtime_dir(&nginx, &ver(new))));
         assert!(pending(&setup.paths).unwrap().is_empty());
         rollback(&setup.paths, &update).unwrap();
-        // The old version runs again, so finishing would remove it: refused.
         assert!(finish(&setup.paths, &update).is_err());
         assert!(setup.paths.runtime_dir(&nginx, &ver(old)).is_dir());
 
-        // A passed check: the old version goes, the new one stays selected.
         let update = service
             .begin_update("nginx", new, || at(NOW))
             .unwrap()
@@ -1069,8 +990,7 @@ mod tests {
         assert!(pending(&setup.paths).unwrap().is_empty());
     }
 
-    /// A PHP patch that was already on disk before the update is the
-    /// user's: a rollback selects the old patch again and leaves it.
+    /// A patch already on disk is the user's: rollback leaves it.
     #[cfg(unix)]
     #[test]
     fn a_rollback_keeps_a_php_patch_the_update_did_not_install() {
@@ -1080,7 +1000,6 @@ mod tests {
         let old = "8.5.12-ck1";
         let new = "8.5.13-ck1";
         let setup = Setup::new(&[(old, archive(old)), (new, archive(new))]);
-        // Two patches from before round 25, the older one selected.
         setup.install(old).unwrap();
         setup.install(new).unwrap();
         select(&setup.paths, "php", old).unwrap();
@@ -1103,9 +1022,6 @@ mod tests {
         assert!(pending(&setup.paths).unwrap().is_empty());
     }
 
-    /// Nginx, MySQL, Valkey, Mailpit, phpMyAdmin and Composer install their
-    /// newest catalog version when none is named, PostgreSQL the newest of
-    /// its held major; PHP needs a version, refused before any request.
     #[cfg(unix)]
     #[test]
     fn a_version_less_install_takes_the_newest_single_slot_and_refuses_php() {
@@ -1148,7 +1064,7 @@ mod tests {
             );
         }
 
-        // A published 19 waits: a fresh install takes the newest 18.
+        // A published 19 waits.
         let versions = ["18.6-20261201-01", "18.7-20261230-01", "19.0-20261230-01"];
         let setup = Setup::for_runtime(
             "postgresql",
@@ -1165,11 +1081,7 @@ mod tests {
         );
     }
 
-    /// MySQL and Valkey updates stay within their line, so a newer server
-    /// never writes data the older one cannot read back after a rollback;
-    /// Mailpit and phpMyAdmin move to any newer version, replacing the old
-    /// one. phpMyAdmin holds one version too, and its update is checked by
-    /// Nginx, which serves it.
+    /// Lines never change, so a rollback can still read the data.
     #[cfg(unix)]
     #[test]
     fn a_mysql_or_valkey_update_stays_within_its_line_and_the_others_take_any_newer() {
@@ -1245,10 +1157,6 @@ mod tests {
         }
     }
 
-    /// Adminer is a single slot that Nginx serves: refused before any
-    /// request while no PHP 8.0 or newer is installed, then one version,
-    /// a second refused, an update checked by Nginx, and an uninstall that
-    /// clears its selection.
     #[cfg(unix)]
     #[test]
     fn adminer_needs_php_8_and_holds_one_version() {
@@ -1270,8 +1178,6 @@ mod tests {
         assert_eq!(setup.requests(), 0);
 
         fs::create_dir_all(php_dir("8.5.14-20261230-01")).unwrap();
-        // `ck install adminer`: the newest; the update below then goes to
-        // that version, so this test starts from the older one.
         let newest = service.install_newest("adminer", || at(NOW)).unwrap();
         assert_eq!(newest.0, ver(next));
         uninstall(&setup.paths, "adminer", next).unwrap();
@@ -1298,10 +1204,7 @@ mod tests {
         assert!(is_gone(&setup.paths.runtime_dir(&adminer, &ver(next))));
     }
 
-    /// A tool's update installs the newest catalog version and removes the
-    /// older ones, and nothing else: it runs while the engine holds its
-    /// lock, writes no marker and no selection, and leaves a version newer
-    /// than the catalog's on disk.
+    /// A tool update runs while the engine holds its lock and leaves newer versions alone.
     #[cfg(unix)]
     #[test]
     fn a_tool_update_replaces_older_versions_without_touching_the_engine() {
@@ -1337,19 +1240,11 @@ mod tests {
             fs::read_dir(setup.paths.state_dir()).unwrap().count(),
             state
         );
-        // Again: nothing is left to remove.
         let (_, removed) = service.update_tool("composer", || at(NOW)).unwrap();
         assert!(removed.is_empty());
-        // Only a tool updates this way.
         assert!(service.update_tool("nginx", || at(NOW)).is_err());
     }
 
-    /// Node majors sit side by side, one patch each: a second patch of an
-    /// installed major is refused before any request, another major
-    /// installs, both with the engine's lock held. A major's update
-    /// installs its newest catalog patch and removes only its own older
-    /// one, and corepack's links in the major's npm `bin` follow it (Linux);
-    /// the version-less forms that would pick a major are refused.
     #[cfg(unix)]
     #[test]
     fn node_majors_install_side_by_side_and_update_within_themselves() {
@@ -1391,9 +1286,7 @@ mod tests {
         assert!(service.update_tool("node", || at(NOW)).is_err());
         assert!(service.update_line("node", "18", || at(NOW)).is_err());
 
-        // Links as `corepack enable` writes them (relative to the folder),
-        // one into the old patch whose file the new one has, one whose file
-        // it lacks, and one of the user's elsewhere.
+        // Links as `corepack enable` writes them.
         #[cfg(target_os = "linux")]
         let (bin, yarn) = {
             use std::os::unix::fs::symlink;
@@ -1442,7 +1335,6 @@ mod tests {
                 "{kept}"
             );
         }
-        // Already the newest: nothing installed, nothing removed.
         let (version, removed) = service.update_line("node", "22", || at(NOW)).unwrap();
         assert_eq!(version.as_str(), new22);
         assert!(removed.is_empty());
@@ -1499,7 +1391,6 @@ mod tests {
             .collect()
     }
 
-    /// The names in `dir`, sorted.
     fn names_in(dir: &Path) -> Vec<String> {
         let mut names: Vec<String> = fs::read_dir(dir)
             .unwrap()
@@ -1531,7 +1422,6 @@ mod tests {
             b"php 8.4.3"
         );
         assert_eq!(setup.requests(), 1);
-        // The archive and the staging folder are gone; the lock file stays.
         assert_eq!(
             names_in(&setup.paths.downloads_dir()),
             [setup.lock_name("8.4.3")]
@@ -1546,9 +1436,7 @@ mod tests {
 
         assert_eq!(installed(&setup.paths).unwrap(), installed_php(&["8.4.3"]));
 
-        // A link to a name's folder is never followed, and `.staging` is not
-        // a runtime. The shared presence check refuses that link too, so a
-        // request for `node 8.4.3` cannot be answered from the linked folder.
+        // A linked name folder is never followed.
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(
@@ -1600,8 +1488,7 @@ mod tests {
 
     #[test]
     fn an_official_wrapper_folder_unpacks_as_the_root() {
-        // The upstream MySQL shape: every entry under one folder named for
-        // the runtime, which the installer flattens into the version folder.
+        // The MySQL shape: one wrapper folder, flattened.
         let mysql = RuntimeName::new("mysql").unwrap();
         let setup = Setup::for_runtime(
             "mysql",
@@ -1622,10 +1509,43 @@ mod tests {
         );
     }
 
+    /// The link passes extraction but not after the flatten.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_that_leaves_the_version_folder_after_the_flatten_fails_the_install() {
+        let mut builder = Builder::new(GzEncoder::new(Vec::new(), Compression::default()));
+        let mut file = Header::new_ustar();
+        file.set_entry_type(EntryType::Regular);
+        file.set_mode(0o755);
+        file.set_size(6);
+        builder
+            .append_data(&mut file, "mysql-8.4.13.1/bin/mysqld", &b"server"[..])
+            .unwrap();
+        let mut link = Header::new_ustar();
+        link.set_entry_type(EntryType::Symlink);
+        link.set_mode(0o777);
+        link.set_size(0);
+        builder
+            .append_link(&mut link, "mysql-8.4.13.1/escape", "../outside")
+            .unwrap();
+        let bytes = builder.into_inner().unwrap().finish().unwrap();
+
+        let mysql = RuntimeName::new("mysql").unwrap();
+        let setup = Setup::for_runtime("mysql", &[("8.4.13.1-ck1", bytes)]);
+        let error = setup
+            .install_as("mysql", "8.4.13.1-ck1")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("leads out of the version folder"), "{error}");
+        assert!(names_in(&setup.paths.staging_dir()).is_empty());
+        assert!(is_gone(
+            &setup.paths.runtime_dir(&mysql, &ver("8.4.13.1-ck1"))
+        ));
+    }
+
     #[test]
     fn a_single_folder_the_runtime_is_not_named_after_stays() {
-        // Our own archive shape: `bin/` is a content folder, not a wrapper,
-        // even when it is the only root entry.
+        // `bin/` is content, not a wrapper.
         let setup = Setup::new(&[("8.4.3", archive("php 8.4.3"))]);
         let dir = setup.paths.runtime_dir(&php(), &ver("8.4.3"));
         assert_eq!(
@@ -1642,7 +1562,7 @@ mod tests {
     fn an_install_removes_its_own_leftovers_and_keeps_a_sibling_versions() {
         let setup = Setup::new(&[("8.4.3", archive("php 8.4.3"))]);
         let paths = &setup.paths;
-        // `8.4` is a prefix of `8.4.3`, so only an exact match may remove.
+        // Only an exact match may remove.
         let leave = |version: &str| {
             let part = paths.new_part_file(&php(), &ver(version));
             fs::write(&part, b"partial").unwrap();
@@ -1669,9 +1589,7 @@ mod tests {
 
     #[test]
     fn an_uninstall_removes_one_version_and_leaves_its_sibling() {
-        // No other test may fork while a version's lock is open: the child
-        // would keep it held after the drop, and the next call on that
-        // version would be refused as busy.
+        // A forked child would keep the lock after the drop.
         let _spawns = test_support::spawn_guard();
         let setup = Setup::new(&[
             ("8.4.3", archive("php 8.4.3")),
@@ -1703,7 +1621,6 @@ mod tests {
             "{result:?}"
         );
 
-        // The last version takes its name's folder with it.
         setup.uninstall("8.4.2").unwrap();
         assert!(is_gone(&paths.runtime_versions_dir(&php())));
         assert_eq!(names_in(&paths.runtimes_dir()), [".staging"]);
@@ -1713,9 +1630,7 @@ mod tests {
 
     #[test]
     fn a_failed_install_leaves_nothing_behind() {
-        // An expired cached catalog installs nothing new: nothing is
-        // requested, locked or written. A version already installed needs no
-        // catalog, so it is still found.
+        // A version already installed needs no catalog.
         let expired = Setup::new(&[
             ("8.4.3", archive("php 8.4.3")),
             ("8.4.2", archive("php 8.4.2")),
@@ -1749,7 +1664,6 @@ mod tests {
         );
         assert_eq!(expired.requests(), 1);
 
-        // An archive that matches its pins but does not unpack.
         let corrupt = Setup::new(&[("8.4.3", b"not a tar.gz".to_vec())]);
         let result = corrupt.install("8.4.3");
         assert!(
@@ -1765,7 +1679,6 @@ mod tests {
         assert!(is_gone(&corrupt.paths.runtime_versions_dir(&php())));
         assert!(installed(&corrupt.paths).unwrap().is_empty());
 
-        // A name's folder that is not private is never renamed into.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1796,7 +1709,7 @@ mod tests {
         let held = from.join("held");
         fs::write(&held, b"x").unwrap();
 
-        // Held for 300 ms, well inside the retry budget of 10 x 100 ms.
+        // Held 300 ms, inside the 10 x 100 ms retry budget.
         let (opened, wait) = mpsc::channel();
         let holder = thread::spawn(move || {
             let file = fs::File::open(&held).unwrap();

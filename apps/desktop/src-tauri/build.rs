@@ -1,8 +1,7 @@
 use tauri_build::{AppManifest, Attributes};
 
 fn main() {
-    // Declaring the app's commands makes Tauri generate an `allow-…` permission
-    // for each, so a capability must grant them explicitly.
+    // Declaring commands makes Tauri require an `allow-` permission for each.
     let manifest = AppManifest::new().commands(&[
         "app_info",
         "paths_info",
@@ -44,6 +43,7 @@ fn main() {
         "trust_status",
         "trust_remove",
         "system_setup",
+        "repair_https",
         "app_quit",
         "logs_tail",
         "logs_read",

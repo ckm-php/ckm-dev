@@ -15,23 +15,17 @@ import type { CatalogState } from '../../state/useCatalog';
 
 interface UpdateCardProps {
   bridge: Bridge;
-  /** The app's own update with its phase; null while there is none. */
   appUpdate: AppUpdate | null;
   catalog: CatalogState;
-  /** The running version; null until the app info arrives. */
   version: string | null;
-  /** A runtime install or update runs, so the check waits. */
+  /** The check waits. */
   installing: boolean;
 }
 
-/**
- * The app's own update on About: the offer with its notes and each install phase as the app core
- * reports it, or the result of the last check with "Check for updates". The card renders from
- * what App holds, so it shows the same after the page is left and opened again.
- */
+/** Renders from App's state, so it survives page changes. */
 export function UpdateCard({ bridge, appUpdate, catalog, version, installing }: UpdateCardProps) {
   const toast = useToast();
-  // Between the click and the first phase: the install waits for the engine's other actions.
+  // Waiting for other engine actions.
   const [starting, setStarting] = useState(false);
   const view = appUpdateView(appUpdate, {
     version,
@@ -46,9 +40,7 @@ export function UpdateCard({ bridge, appUpdate, catalog, version, installing }: 
     bridge
       .installAppUpdate()
       .catch(async (reason: unknown) => {
-        // A stop after the start shows this very reason in the card; a refusal before it (no
-        // offer, already running) leaves the card as it was, even with an older error, so only
-        // that one is a toast.
+        // Only a refusal before the start needs a toast; later failures show in the card.
         const now = await bridge.appUpdate().catch(() => null);
         if (now?.error !== errorMessage(reason)) failed(reason);
       })
@@ -57,7 +49,7 @@ export function UpdateCard({ bridge, appUpdate, catalog, version, installing }: 
 
   const check = () => {
     catalog.refresh().catch((reason: unknown) => {
-      // Without an offer the card shows the failure itself.
+      // Without an offer the card shows it itself.
       if (appUpdate !== null) failed(reason);
     });
   };

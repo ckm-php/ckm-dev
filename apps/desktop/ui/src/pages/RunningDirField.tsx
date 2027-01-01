@@ -1,13 +1,12 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { runningDirChoices, toWebDir, webDirProblem } from '../state/siteForm';
 
-/** The select's value for Custom path; a backslash, which no running directory may hold. */
+/** A backslash, which no running directory may hold. */
 const CUSTOM = '\\custom';
 
 interface RunningDirFieldProps {
-  /** The running directory as stored. */
   value: string;
-  /** The folder's subfolders; null until a detect answers. */
+  /** Null until a detect answers. */
   subfolders: readonly string[] | null;
   hint: string;
   onChange: (value: string) => void;
@@ -19,11 +18,11 @@ export function RunningDirField({ value, subfolders, hint, onChange }: RunningDi
   const hintId = useId();
   const inputRef = useRef<HTMLInputElement>(null);
   const focusInput = useRef(false);
-  // The last detect's subfolders, so typing a new folder does not hide a custom path.
+  // So typing a new folder does not hide a custom path.
   const [known, setKnown] = useState(subfolders);
   if (subfolders !== null && subfolders !== known) setKnown(subfolders);
   const [typed, setTyped] = useState<string | null>(null);
-  // Text left from before the value was changed from outside (a new folder) no longer counts.
+  // Text from before an outside value change is ignored.
   const text = typed !== null && toWebDir(typed) === value ? typed : null;
   const custom = text !== null || (known !== null && value !== '' && !known.includes(value));
   const shown = text ?? (value === '' ? '' : `/${value}`);

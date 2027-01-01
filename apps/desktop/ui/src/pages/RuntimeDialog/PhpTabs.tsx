@@ -38,19 +38,15 @@ type PhpTab = 'settings' | 'fpm' | 'extensions';
 
 interface PhpSettingsTabProps {
   bridge: Bridge;
-  /** `8.5`. */
   line: string;
   tab: PhpTab;
   run: StatusState['run'];
   busy: boolean;
 }
 
-/**
- * One PHP line's Settings, FPM or Extensions tab. Each reads the line's settings when it opens
- * and saves them whole with only its own part changed, so a save never drops another tab's part.
- */
+/** Saves the whole settings with only its part changed. */
 export function PhpSettingsTab({ bridge, line, tab, run, busy }: PhpSettingsTabProps) {
-  // `revision` remounts the form on each new read, so its draft starts from what is stored.
+  // `revision` remounts the form on each read.
   const [loaded, setLoaded] = useState<{
     info: PhpSettingsInfo;
     revision: number;
@@ -90,7 +86,6 @@ export function PhpSettingsTab({ bridge, line, tab, run, busy }: PhpSettingsTabP
 interface PhpFormProps {
   bridge: Bridge;
   info: PhpSettingsInfo;
-  /** The form was read again after a save. */
   saved: boolean;
   run: StatusState['run'];
   busy: boolean;
@@ -119,7 +114,6 @@ const INI_NOTES: Partial<Record<PhpIniNumber, string>> = {
   max_input_time: '0: no limit.',
 };
 
-/** The php.ini form and the Additional directives. */
 function PhpIniForm({ bridge, info, saved, run, busy, onSaved }: PhpFormProps) {
   const [initial] = useState(() => phpIniDraft(info.settings));
   const [draft, setDraft] = useState(initial);
@@ -158,7 +152,7 @@ function PhpIniForm({ bridge, info, saved, run, busy, onSaved }: PhpFormProps) {
             value={draft[key]}
             onChange={(value) => set(key, value)}
             rule={PHP_INI_RULES[key]}
-            // max_input_time has no default of its own: PHP follows the execution time.
+            // max_input_time follows the execution time.
             placeholder={defaults[key] !== undefined ? String(defaults[key]) : 'As execution time'}
             problem={problems[key]}
             note={INI_NOTES[key]}
@@ -254,7 +248,6 @@ const SPARE_FIELDS: readonly (keyof FpmDraft)[] = [
   'max_spare_servers',
 ];
 
-/** How PHP-FPM runs its workers. */
 function FpmForm({ bridge, info, saved, run, busy, onSaved }: PhpFormProps) {
   const [initial] = useState(() => fpmDraft(info.settings));
   const [draft, setDraft] = useState(initial);
@@ -322,7 +315,7 @@ const CLASS_TEXT: Record<PhpExtensionInfo['class'], string> = {
   optional: 'Off by default.',
 };
 
-/** Each extension's switch; the built-in ones are always on. */
+/** Built-in extensions are always on. */
 function ExtensionsForm({ bridge, info, saved, run, busy, onSaved }: PhpFormProps) {
   const [initial] = useState(() => extensionsDraft(info.extensions));
   const [draft, setDraft] = useState(initial);

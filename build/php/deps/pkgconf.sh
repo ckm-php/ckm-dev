@@ -1,12 +1,8 @@
 # shellcheck shell=bash
-# pkgconf: the stack's pkg-config, a static build tool that is never shipped.
-# Sourced by deps/all.sh.
+# The stack's static pkg-config; never shipped.
 
-# ck_dep_pkgconf: installs <prefix>/bin/pkgconf (ck_hermetic_env's
-# PKG_CONFIG) and a pkg-config alias, for configure scripts that look the
-# tool up by name. It reads only PKG_CONFIG_LIBDIR, and its compiled-in
-# search path is the prefix's own. The system folders are the real system
-# ones, so pkgconf never drops the prefix's -I and -L flags from its output.
+# Installs pkgconf and a pkg-config alias that search only the prefix; system folders stay real,
+# so its -I and -L flags are kept.
 ck_dep_pkgconf() {
   local version src jobs prefix=$CK_DEPS_PREFIX
   version=$(ck_dep_version pkgconf)

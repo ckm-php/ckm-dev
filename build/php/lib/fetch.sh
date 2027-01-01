@@ -1,10 +1,6 @@
 # shellcheck shell=bash
-# Pinned downloads and safe unpacking for the PHP build. Source it after
-# lib/common.sh. The function names are frozen: see build/php/README.md.
-#
-# Every function checks each step itself and calls ck_die on failure, so it
-# behaves the same when a caller runs it under `if`, `||` or `!`, where bash
-# turns `set -e` off. Nothing here sets a trap, so a caller's traps survive.
+# Pinned downloads and safe unpacking. Every function checks and calls ck_die itself, so it
+# works even where `set -e` is off. No traps are set.
 
 if [ -n "${CK_FETCH_SH_LOADED:-}" ]; then
   return 0
@@ -15,12 +11,9 @@ if [ -z "${CK_COMMON_SH_LOADED:-}" ]; then
 fi
 CK_FETCH_SH_LOADED=1
 
-# The pins of the current build step, set by ck_pins_load.
 CK_PINS=
 
-# ck_pins_load <lock export args...>: runs `ck-release lock export` with the
-# arguments and keeps its lines in CK_PINS. Dies when the export fails or
-# prints nothing.
+# Loads `lock export` lines into CK_PINS.
 ck_pins_load() {
   local pins
   pins=$(ck_release lock export "$@") || ck_die "ck-release lock export $* failed"
@@ -28,9 +21,7 @@ ck_pins_load() {
   CK_PINS=$pins
 }
 
-# ck_pin <name>: prints the one CK_PINS line for <name>, eight tab-separated
-# fields: name version url sha256 size license signature file. Dies when the
-# name is missing, appears twice, or its line is malformed.
+# Prints the one pin line: name version url sha256 size license signature file.
 ck_pin() {
   local want=${1:-} found='' count=0 line name rest tab=$'\t'
   [ -n "$want" ] || ck_die "ck_pin: no name"
@@ -44,7 +35,6 @@ ck_pin() {
   done <<<"$CK_PINS"
   [ "$count" -gt 0 ] || ck_die "no pin for $want in the loaded pins"
   [ "$count" -eq 1 ] || ck_die "$count pins for $want in the loaded pins; expected one"
-  # Exactly eight non-empty fields.
   rest=$found
   count=0
   while :; do
@@ -64,7 +54,6 @@ ck_pin() {
   printf '%s\n' "$found"
 }
 
-# ck_sha256 <file>: prints the file's SHA256 in lower-case hex.
 ck_sha256() {
   local file=${1:-} os out
   [ -f "$file" ] || ck_die "ck_sha256: not a file: $file"
@@ -78,7 +67,6 @@ ck_sha256() {
   printf '%s\n' "$out"
 }
 
-# ck_size <file>: prints the file's size in bytes.
 ck_size() {
   local file=${1:-} out
   [ -f "$file" ] || ck_die "ck_size: not a file: $file"
@@ -90,15 +78,12 @@ ck_size() {
   printf '%s\n' "$out"
 }
 
-# ck_is_sha256 <text>: true when text is 64 lower-case hex characters.
 ck_is_sha256() {
   local re='^[0-9a-f]{64}$'
   [[ ${1:-} =~ $re ]]
 }
 
-# ck_download <url> <out> <max-bytes>: fetches an HTTPS URL into <out> with
-# curl, HTTPS on every redirect hop, TLS 1.2 or later, and no ~/.curlrc.
-# Removes <out> and dies on failure.
+# HTTPS on every hop, TLS 1.2+, no ~/.curlrc.
 ck_download() {
   local url=${1:-} out=${2:-} max=${3:-}
   case "$url" in
@@ -118,8 +103,7 @@ ck_download() {
   [ -f "$out" ] || ck_die "download wrote no file: $url"
 }
 
-# ck_verify_file <file> <sha256> <size>: dies, after deleting the file,
-# unless it has exactly that size and SHA256.
+# Deletes the file on a mismatch.
 ck_verify_file() {
   local file=${1:-} sha=${2:-} size=${3:-} actual
   actual=$(ck_size "$file") || exit 1
@@ -134,8 +118,7 @@ ck_verify_file() {
   fi
 }
 
-# ck_check_pin_fields <name> <version> <url> <sha256> <size> <file>: dies
-# unless the fields are safe to build a cache path and download from.
+# Fields must be safe for a cache path and a download.
 ck_check_pin_fields() {
   local name=${1:-} version=${2:-} url=${3:-} sha=${4:-} size=${5:-} file=${6:-}
   local name_re='^[a-z0-9][a-z0-9-]{0,31}$'
@@ -156,11 +139,8 @@ ck_check_pin_fields() {
   esac
 }
 
-# ck_fetch <name> <version> <url> <sha256> <size> <file>: makes sure
-# <cache>/<name>-<version>/<file> exists and matches the pin, and prints its
-# path. A cached file is checked again every time; a mismatch deletes it and
-# dies, and is never fixed by downloading again. A new download goes to a
-# temporary file in the same folder and is renamed only once it matches.
+# Caches and rechecks every time; a mismatch deletes and dies, never re-downloads.
+# Downloads to a temp file, renamed only once it matches.
 ck_fetch() {
   [ "$#" -eq 6 ] || ck_die "ck_fetch: expected 6 arguments, got $#"
   local name=$1 version=$2 url=$3 sha=$4 size=$5 file=$6 cache dir path temp
@@ -188,13 +168,8 @@ ck_fetch() {
   printf '%s\n' "$path"
 }
 
-# ck_unpack <archive> <dest>: unpacks a .tar.gz, .tgz, .tar.xz or .tar.bz2
-# whose members all sit under one top-level folder, and makes that folder
-# <dest>. <dest> must not exist. Refuses members with an absolute path or a
-# `..` part (checked in the listing before anything is written), links that
-# are absolute, dangling or resolve outside the tree, and special files.
-# Unpacks into a temporary folder beside <dest> and renames it into place, so
-# an existing <dest> is always complete.
+# Unpacks a one-top-folder tarball. Refuses absolute or `..` members, escaping links and
+# special files; renamed into place, so <dest> is always complete.
 ck_unpack() {
   [ "$#" -eq 2 ] || ck_die "ck_unpack: expected 2 arguments, got $#"
   local archive=$1 dest=$2 parent listing member top='' staging root real link target
@@ -263,7 +238,6 @@ ck_unpack() {
   rm -rf -- "$staging"
 }
 
-# ck_unpack_fail <staging> <message...>: deletes the staging folder and dies.
 ck_unpack_fail() {
   local staging=$1
   shift
@@ -273,8 +247,7 @@ ck_unpack_fail() {
   ck_die "$@"
 }
 
-# ck_link_inside <link> <real root>: true when the link's target exists and,
-# with every link on the way resolved, lies inside the root.
+# The link must resolve inside the root.
 ck_link_inside() {
   local link=$1 root=$2 dir target full resolved
   dir=$(dirname -- "$link") || return 1
@@ -293,9 +266,7 @@ ck_link_inside() {
   return 1
 }
 
-# ck_fetch_unpack <name> <parent>: fetches and checks the loaded pin for
-# <name>, unpacks it as <parent>/<name>-<version>/ and prints that path. A
-# folder already there is reused.
+# Reuses an existing folder.
 ck_fetch_unpack() {
   [ "$#" -eq 2 ] || ck_die "ck_fetch_unpack: expected 2 arguments, got $#"
   local want=$1 parent=$2 line name version url sha size file archive dest

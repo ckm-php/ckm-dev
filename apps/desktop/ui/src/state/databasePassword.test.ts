@@ -25,6 +25,7 @@ describe('the database password tab', () => {
       changePassword({
         run: async (action) => {
           await action();
+          return true;
         },
         action: () => calls.set('long-enough'),
         read: calls.status,
@@ -39,7 +40,6 @@ describe('the database password tab', () => {
     expect(onDone).toHaveBeenCalledTimes(1);
     expect(onError).not.toHaveBeenCalled();
 
-    // The password is in place although the change failed.
     held = none;
     fail = true;
     onChange.mockClear();

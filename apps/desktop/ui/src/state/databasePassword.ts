@@ -21,10 +21,8 @@ export function passwordCalls(bridge: Bridge, database: PasswordDatabase) {
 
 interface PasswordCopy {
   name: string;
-  /** What 127.0.0.1 asks for now. */
   asks: string;
   asksNothing: string;
-  /** Shown under the sentence, one paragraph each. */
   notes: readonly string[];
   setMessage: string;
   removeMessage: string;
@@ -59,14 +57,14 @@ export const PASSWORD_COPY: Readonly<Record<PasswordDatabase, PasswordCopy>> = {
 interface PasswordChange {
   run: StatusState['run'];
   action: () => Promise<PasswordStatus>;
-  /** Reads the choice again after a failure. */
+  /** Reread after a failure. */
   read: () => Promise<PasswordStatus>;
   onChange: (status: PasswordStatus) => void;
   onDone: () => void;
   onError: (reason: unknown) => void;
 }
 
-/** Runs a set or a removal, then hands on the choice that holds now, also when it failed. */
+/** Hands on the choice that holds, also after failure. */
 export function changePassword({
   run,
   action,
@@ -78,9 +76,12 @@ export function changePassword({
   return run(async () => {
     onChange(await action());
     onDone();
-  }).catch((reason: unknown) => {
-    onError(reason);
-    // A change can fail after the password is in place, so the tab shows what holds now.
-    return read().then(onChange, () => undefined);
-  });
+  }).then(
+    () => undefined,
+    (reason: unknown) => {
+      onError(reason);
+      // A change can fail after the password took effect.
+      return read().then(onChange, () => undefined);
+    },
+  );
 }

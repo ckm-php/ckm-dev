@@ -7,14 +7,10 @@ import { SlotActions } from './runtime/SlotActions';
 import type { RuntimePageProps } from './runtime/props';
 import '../styles/topic.css';
 
-/** Mailpit's SMTP address: PHP's mail() and an app's SMTP settings both send here (D38). */
+/** D38. */
 const SMTP_ADDRESS = '127.0.0.1:11025';
 
-/**
- * Mailpit: its state and controls with Open inbox, where mail goes, the lines an app's `.env`
- * needs, its log, then its version and Uninstall. The inbox opens in the browser; the window's
- * CSP keeps it out of the page.
- */
+/** The inbox opens in the browser; the CSP keeps it out of the window. */
 export function MailPage({ bridge, catalog, statusState, actions }: RuntimePageProps) {
   const { listing } = catalog;
   const mailpit =
@@ -59,7 +55,7 @@ export function MailPage({ bridge, catalog, statusState, actions }: RuntimePageP
                 run={statusState.run}
                 busy={busy}
                 extra={
-                  // Open inbox starts Mailpit when stopped; Start stays the main button until then.
+                  // Open inbox starts Mailpit itself.
                   <Button
                     variant={running ? 'primary' : 'secondary'}
                     icon={ExternalLink}

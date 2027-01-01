@@ -1,6 +1,4 @@
-//! macOS process identity through libproc (`proc_pidinfo`, `proc_pidpath`).
-//!
-//! Linux reads the same facts from `/proc` with safe std code.
+//! macOS process identity through libproc; Linux reads the same from `/proc`.
 
 use std::ffi::OsStr;
 use std::io;
@@ -10,9 +8,7 @@ use std::path::PathBuf;
 
 use crate::unix::{Owner, Pid};
 
-/// The start time of `pid`, in microseconds since the Unix epoch.
-///
-/// `Ok(None)` when no such process exists or it is a zombie.
+/// Microseconds since the epoch; `Ok(None)` for no process or a zombie.
 pub fn process_start_time(pid: Pid) -> io::Result<Option<u64>> {
     let Some(info) = bsd_info(pid, false)?.filter(|info| info.pbi_status != libc::SZOMB) else {
         return Ok(None);
@@ -25,15 +21,12 @@ pub fn process_start_time(pid: Pid) -> io::Result<Option<u64>> {
     Ok(Some(micros))
 }
 
-/// Reads the kernel-reported credentials for `pid`, including for an unreaped
-/// child that still pins its group. `None` if it no longer exists.
+/// Also reads an unreaped child that still pins its group.
 pub fn process_owner(pid: Pid) -> io::Result<Option<Owner>> {
     let Some(short) = short_bsd_info(pid, true)? else {
         return Ok(None);
     };
-    // A zombie loses the credential reference the full record reads. Its short
-    // record still carries the three uids, which is enough for the identity
-    // check made before its process group is cleaned up.
+    // A zombie loses the full record's credentials; the short record keeps the uids.
     if short.pbsi_status == libc::SZOMB {
         return Ok(Some(Owner {
             real: short.pbsi_ruid,
@@ -48,8 +41,7 @@ pub fn process_owner(pid: Pid) -> io::Result<Option<Owner>> {
             saved: info.pbi_svuid,
         })),
         Err(error) if error.raw_os_error() == Some(libc::EPERM) => {
-            // The process may have become a zombie between the two lookups.
-            // Only then is the short record an acceptable substitute.
+            // It may have become a zombie between the lookups.
             match short_bsd_info(pid, true)? {
                 Some(info) if info.pbsi_status == libc::SZOMB => Ok(Some(Owner {
                     real: info.pbsi_ruid,
@@ -63,9 +55,8 @@ pub fn process_owner(pid: Pid) -> io::Result<Option<Owner>> {
     }
 }
 
-/// Whether a process group contains exactly its pinned leader and no other
-/// pid, including unreaped zombies. A full buffer, an empty result and any
-/// extra pid all answer `false`; a failed lookup is an error.
+/// Only the leader left, with no other pid, zombies included. A full buffer or empty result is
+/// `false`.
 #[allow(
     unsafe_code,
     reason = "libproc has no safe wrapper for process-group membership"
@@ -75,9 +66,7 @@ pub(super) fn group_has_only_leader(leader: Pid) -> io::Result<bool> {
     let mut pids = [0 as libc::pid_t; CAPACITY];
     let size = libc::c_int::try_from(CAPACITY * mem::size_of::<libc::pid_t>())
         .map_err(io::Error::other)?;
-    // SAFETY: `pids` is writable, correctly aligned storage for `size` bytes,
-    // exactly its capacity of pid_t entries. `proc_listpgrppids` writes at
-    // most that many pids and reports how many it wrote.
+    // SAFETY: `pids` is writable, aligned storage of exactly `size` bytes; at most that is written.
     let count = unsafe {
         libc::proc_listpgrppids(
             leader.as_raw(),
@@ -95,20 +84,15 @@ pub(super) fn group_has_only_leader(leader: Pid) -> io::Result<bool> {
     Ok(count == 1 && pids[0] == leader.as_raw())
 }
 
-/// Safety contract: calls `proc_pidinfo(PROC_PIDTBSDINFO)` with a zeroed
-/// `proc_bsdinfo` owned by this function and its exact size, and reads the
-/// struct only when the call reports that it filled all of it.
 #[allow(unsafe_code, reason = "libproc has no safe wrapper in std or libc")]
 fn bsd_info(pid: Pid, include_exited: bool) -> io::Result<Option<libc::proc_bsdinfo>> {
-    // SAFETY: `proc_bsdinfo` holds only integers and integer arrays, for which
-    // all-zero bytes are a valid value.
+    // SAFETY: `proc_bsdinfo` is all integers, so all-zero is valid.
     let mut info: libc::proc_bsdinfo = unsafe { mem::zeroed() };
     let size =
         libc::c_int::try_from(mem::size_of::<libc::proc_bsdinfo>()).map_err(io::Error::other)?;
     let buffer = (&raw mut info).cast::<libc::c_void>();
-    // SAFETY: `buffer` points at `info`, which this function owns and which is
-    // exactly `size` bytes long.
-    // A nonzero argument to PROC_PIDTBSDINFO includes unreaped zombies.
+    // SAFETY: `buffer` points at `info`, owned here and `size` bytes long.
+    // A nonzero argument includes unreaped zombies.
     let written = unsafe {
         libc::proc_pidinfo(
             pid.as_raw(),
@@ -129,24 +113,16 @@ fn bsd_info(pid: Pid, include_exited: bool) -> io::Result<Option<libc::proc_bsdi
     Ok(Some(info))
 }
 
-/// Reads the short BSD record, which macOS exempts from the same-user check
-/// and which keeps the uids of an unreaped zombie. Live processes use the full
-/// record in [`process_owner`] instead.
-///
-/// Safety contract: calls `proc_pidinfo(PROC_PIDT_SHORTBSDINFO)` with a zeroed
-/// `proc_bsdshortinfo` owned by this function and its exact size, and reads the
-/// struct only when the call reports that it filled all of it.
+/// The short record skips the same-user check and keeps a zombie's uids.
 #[allow(unsafe_code, reason = "libproc has no safe wrapper in std or libc")]
 fn short_bsd_info(pid: Pid, include_exited: bool) -> io::Result<Option<libc::proc_bsdshortinfo>> {
-    // SAFETY: `proc_bsdshortinfo` holds only integers and integer arrays, for
-    // which all-zero bytes are a valid value.
+    // SAFETY: `proc_bsdshortinfo` is all integers, so all-zero is valid.
     let mut info: libc::proc_bsdshortinfo = unsafe { mem::zeroed() };
     let size = libc::c_int::try_from(mem::size_of::<libc::proc_bsdshortinfo>())
         .map_err(io::Error::other)?;
     let buffer = (&raw mut info).cast::<libc::c_void>();
-    // SAFETY: `buffer` points at `info`, which this function owns and which is
-    // exactly `size` bytes long.
-    // A nonzero argument to PROC_PIDT_SHORTBSDINFO includes unreaped zombies.
+    // SAFETY: `buffer` points at `info`, owned here and `size` bytes long.
+    // A nonzero argument includes unreaped zombies.
     let written = unsafe {
         libc::proc_pidinfo(
             pid.as_raw(),
@@ -167,20 +143,13 @@ fn short_bsd_info(pid: Pid, include_exited: bool) -> io::Result<Option<libc::pro
     Ok(Some(info))
 }
 
-/// The absolute path of the executable that `pid` runs.
-///
-/// `Ok(None)` when no such process exists.
-///
-/// Safety contract: calls `proc_pidpath` with a buffer of
-/// `PROC_PIDPATHINFO_MAXSIZE` bytes owned by this function, and reads only the
-/// length the call returns.
+/// `Ok(None)` when no such process.
 #[allow(unsafe_code, reason = "libproc has no safe wrapper in std or libc")]
 pub fn process_exe(pid: Pid) -> io::Result<Option<PathBuf>> {
     let capacity = u32::try_from(libc::PROC_PIDPATHINFO_MAXSIZE).map_err(io::Error::other)?;
     let mut path = vec![0_u8; usize::try_from(capacity).map_err(io::Error::other)?];
     let buffer = path.as_mut_ptr().cast::<libc::c_void>();
-    // SAFETY: `buffer` points at `path`, which this function owns and which is
-    // exactly `capacity` bytes long.
+    // SAFETY: `buffer` points at `path`, owned here and `capacity` bytes long.
     let length = unsafe { libc::proc_pidpath(pid.as_raw(), buffer, capacity) };
     if length <= 0 {
         return gone_or_error();
@@ -194,7 +163,7 @@ pub fn process_exe(pid: Pid) -> io::Result<Option<PathBuf>> {
     Ok(Some(PathBuf::from(OsStr::from_bytes(bytes))))
 }
 
-/// Maps a failed libproc call: `ESRCH` means the process is gone.
+/// `ESRCH` means the process is gone.
 fn gone_or_error<T>() -> io::Result<Option<T>> {
     let error = io::Error::last_os_error();
     if error.raw_os_error() == Some(libc::ESRCH) {
@@ -275,16 +244,14 @@ mod tests {
             let mut command = Command::new("sleep");
             command.arg("30");
             let join_leader_group = move || {
-                // SAFETY: `setpgid` touches no Rust memory and only changes the
-                // calling child, which has just forked and not yet execed.
+                // SAFETY: `setpgid` touches no memory and only changes this freshly forked child.
                 if unsafe { libc::setpgid(0, leader_pid.as_raw()) } == -1 {
                     Err(io::Error::last_os_error())
                 } else {
                     Ok(())
                 }
             };
-            // SAFETY: `pre_exec` runs after fork and before exec in the child;
-            // the callback owns only a copied pid and raw OS calls.
+            // SAFETY: runs between fork and exec; it holds only a copied pid and raw calls.
             unsafe {
                 command.pre_exec(join_leader_group);
             }

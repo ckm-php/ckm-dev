@@ -12,10 +12,9 @@ import { Button } from './Button';
 export interface ConfirmOptions {
   title: string;
   message?: ReactNode;
-  /** Label of the confirming button; defaults to "Confirm". */
   confirmLabel?: string;
   cancelLabel?: string;
-  /** Red confirm button, for deleting or stopping things. */
+  /** For deleting or stopping. */
   destructive?: boolean;
 }
 
@@ -24,10 +23,7 @@ export interface ConfirmDialogProps extends ConfirmOptions {
   onResult: (confirmed: boolean) => void;
 }
 
-/**
- * A modal built on native `<dialog>.showModal()`, so focus trapping, Escape and the backdrop come
- * from the platform. Escape (the `cancel` event) counts as "no". Focus starts on Cancel.
- */
+/** Native `showModal()`; Escape is "no" and focus starts on Cancel. */
 function ConfirmDialog({
   open,
   title,
@@ -119,7 +115,7 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
   );
 }
 
-/** Returns `confirm(options)`, which resolves `true` only when the user presses the confirm button. */
+/** Resolves `true` only on confirm. */
 export function useConfirm(): ConfirmFn {
   const confirm = useContext(ConfirmContext);
   if (!confirm) throw new Error('useConfirm must be used inside <ConfirmProvider>');

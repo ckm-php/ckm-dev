@@ -1,9 +1,5 @@
-//! The `--json` documents, the text output, and how errors are printed.
-//!
-//! Every document is one line of JSON on stdout: `{"schema":1,"ok":true,…}`
-//! with the body's fields beside `schema` and `ok`, or
-//! `{"schema":1,"ok":false,"error":{"code":…,"message":…}}`. Without `--json`,
-//! errors go to stderr as `ck: <message>`.
+//! The `--json` documents, text output and error printing.
+//! Each document is one line: `{"schema":1,"ok":...}`; text errors go to stderr.
 
 use std::io::{self, Write as _};
 use std::path::PathBuf;
@@ -23,8 +19,7 @@ use serde::Serialize;
 /// The version of every `--json` document.
 pub const SCHEMA: u32 = 1;
 
-/// A table cell for a value a service does not have, such as the pid of a
-/// stopped service.
+/// Cell for a value a service lacks.
 const EMPTY_CELL: &str = "-";
 
 /// One `--json` document.
@@ -49,15 +44,14 @@ pub struct PathsBody {
     pub profile: Profile,
     pub home: PathBuf,
     pub data: PathBuf,
-    /// `null` until the data folder exists, because the endpoint comes from
-    /// its canonical path.
+    /// `null` until the data folder exists.
     pub endpoint: Option<String>,
 }
 
 /// Body of `ck status --json`.
 #[derive(Serialize)]
 pub struct StatusBody {
-    /// `null` when no supervisor is running; `services` is then empty.
+    /// `null` when no supervisor runs.
     pub supervisor: Option<SupervisorBody>,
     pub services: Vec<ServiceStatus>,
 }
@@ -78,7 +72,6 @@ pub struct ServiceBody {
 /// Body of `ck supervisor stop --json`.
 #[derive(Serialize)]
 pub struct SupervisorStopBody {
-    /// False when no supervisor was running.
     pub was_running: bool,
 }
 
@@ -123,8 +116,7 @@ pub struct InstallBody {
     pub name: String,
     pub version: String,
     pub outcome: &'static str,
-    /// A lossy string, so an unusual path cannot fail serialization after the
-    /// install has already succeeded.
+    /// Lossy, so an unusual path cannot fail after a successful install.
     pub path: String,
 }
 
@@ -181,8 +173,7 @@ pub struct InstalledBody {
     pub runtimes: Vec<RuntimeBody>,
 }
 
-/// Body of `ck php set` and `ck php ext enable|disable --json`: the
-/// line's settings as they are now kept.
+/// Body of `ck php set` and `ck php ext enable|disable --json`.
 #[derive(Serialize)]
 pub struct PhpSettingsBody {
     pub line: String,
@@ -201,32 +192,25 @@ pub struct PhpExtensionsBody {
 pub struct SiteBody {
     pub slug: String,
     pub domain: String,
-    /// The site directory.
     pub root: String,
-    /// The running directory inside it, empty for the site directory
-    /// itself.
+    /// Empty means the site directory.
     pub web_dir: String,
     pub php_line: String,
     pub php_installed: bool,
-    /// The Node major the terminal commands use in its folder; absent when
-    /// none is set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub node: Option<String>,
-    /// Its start-up command, without the script; absent when it has none.
+    /// Without the script.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub startup: Option<StartupBody>,
-    /// The URL rewrite preset's id, `custom` for the user's own rules.
+    /// `custom` for the user's own rules.
     pub rewrite: &'static str,
-    /// Whether the site answers over HTTPS too.
     pub https: bool,
-    /// Why the site answers 503 instead of being served, naming the folder
-    /// rule it breaks; absent when it is served.
+    /// Why the site answers 503.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub folder_problem: Option<String>,
 }
 
-/// A site's start-up command as the site commands report it: the service
-/// `ck start`, `stop` and `status` name, and its port when it has one.
+/// A site's start-up command: its service name and optional port.
 #[derive(Serialize)]
 pub struct StartupBody {
     pub service: String,
@@ -247,9 +231,7 @@ pub struct SyncBody {
     pub status: String,
 }
 
-/// Body of `ck trust status --json`: the one-word summary plus every store
-/// on its own, because "the system store is current" is not the same answer
-/// as "your browsers trust it".
+/// Every store separately: a current system store is not trusting browsers.
 #[cfg(target_os = "linux")]
 #[derive(Serialize)]
 pub struct TrustBody<'a> {
@@ -259,9 +241,7 @@ pub struct TrustBody<'a> {
     pub stores: &'a TrustStores,
 }
 
-/// Body of `ck trust sync --json` and `ck trust remove --json`: the result,
-/// and each user store that could not be changed (every store is
-/// best-effort, so the others and the system store still were).
+/// Each user store is best effort.
 #[cfg(target_os = "linux")]
 #[derive(Serialize)]
 pub struct TrustSyncBody<'a> {
@@ -288,7 +268,6 @@ pub fn trust_lines(stores: &TrustStores) -> Vec<String> {
     lines
 }
 
-/// The text word for one store's verdict.
 #[cfg(target_os = "linux")]
 const fn trust_word(status: StoreStatus) -> &'static str {
     match status {
@@ -311,8 +290,7 @@ pub fn print_ok<T: Serialize>(body: T) -> Result<()> {
     print_line(&text)
 }
 
-/// Writes `text` and a newline to stdout. A closed pipe gives an error rather
-/// than the panic that `println!` would give.
+/// Returns an error on a closed pipe instead of panicking like `println!`.
 pub fn print_line(text: &str) -> Result<()> {
     let mut stdout = io::stdout().lock();
     writeln!(stdout, "{text}")
@@ -320,8 +298,7 @@ pub fn print_line(text: &str) -> Result<()> {
         .map_err(|e| Error::os("write to stdout", e))
 }
 
-/// Prints `error` as a JSON document on stdout, or as `ck: <message>` on
-/// stderr. When stdout cannot take the document, the message goes to stderr.
+/// Falls back to stderr if stdout fails.
 pub fn print_error(error: &Error, json: bool) {
     if json {
         let document = Document {
@@ -337,14 +314,12 @@ pub fn print_error(error: &Error, json: bool) {
             return;
         }
     }
-    // Nothing is left to report a failure to, so it is ignored.
+    // Nothing left to report to.
     let _ = writeln!(io::stderr().lock(), "{}: {error}", branding::COMMAND);
 }
 
-/// Prints a warning about a command that otherwise succeeded on stderr, as
-/// `ck: warning: <text>`, so a `--json` document on stdout stays one line.
+/// On stderr, so `--json` stdout stays one line.
 pub fn print_warning(text: &str) {
-    // A warning that cannot be written has nowhere else to go.
     let _ = writeln!(
         io::stderr().lock(),
         "{}: warning: {text}",
@@ -379,11 +354,7 @@ pub const fn state_name(state: ServiceState) -> &'static str {
     }
 }
 
-/// A service's state as the text output shows it: its state name, or what
-/// restart on crash (D39) makes of it. A `failed` service whose restart
-/// waits is `restarting`, one that was restarted and failed again without
-/// one waiting is `crashed`, and a service restarted since the user last
-/// started it says how often, as `running (restarted 2 times)`.
+/// State text including restart on crash (D39): `restarting`, `crashed` or `running (restarted N times)`.
 pub fn state_text(service: &ServiceStatus) -> String {
     let state = state_name(service.state);
     match (
@@ -399,8 +370,7 @@ pub fn state_text(service: &ServiceStatus) -> String {
     }
 }
 
-/// One service after `ck start` or `ck stop`, such as
-/// `mysql: running (pid 4242, port 13306)` or `php-8-5: stopped (port 19085)`.
+/// Such as `mysql: running (pid 4242, port 13306)`.
 pub fn service_line(service: &ServiceStatus) -> String {
     let state = state_text(service);
     let port = port_text(service.port);
@@ -410,7 +380,7 @@ pub fn service_line(service: &ServiceStatus) -> String {
     }
 }
 
-/// `port 13306`, or `no port` for a service that declares none (0).
+/// Port 0 means none.
 fn port_text(port: u16) -> String {
     if port == 0 {
         "no port".to_owned()
@@ -427,7 +397,7 @@ pub fn apply_headline(report: &RestartReport) -> String {
     if report.restarted.is_empty() {
         return "Supervisor: restarted; nothing was running".to_owned();
     }
-    // A service that did not come back is not "back": its own line names it.
+    // Failed services are named on their own lines.
     let back: Vec<&str> = report
         .restarted
         .iter()
@@ -455,8 +425,7 @@ pub fn install_line(body: &InstallBody) -> String {
     )
 }
 
-/// The text `ck installed` prints: one `name version` line each, or a note
-/// when nothing is installed.
+/// The text `ck installed` prints.
 #[cfg(feature = "net")]
 pub fn installed_lines(body: &InstalledBody) -> String {
     if body.runtimes.is_empty() {
@@ -472,8 +441,7 @@ pub fn installed_lines(body: &InstalledBody) -> String {
         .join("\n")
 }
 
-/// The `ck status` table: a header row, then one row per service. Columns
-/// are left-aligned and two spaces apart, and no line ends in spaces.
+/// The `ck status` table: a header row, then one row per service.
 pub fn status_table(services: &[ServiceStatus]) -> String {
     let header = ["SERVICE", "STATE", "PID", "PORT", "SINCE"].map(String::from);
     let rows: Vec<[String; 5]> = std::iter::once(header)
@@ -499,8 +467,7 @@ pub fn status_table(services: &[ServiceStatus]) -> String {
     table(&rows)
 }
 
-/// The text `ck php ext list` prints: a header row, then one
-/// `NAME CLASS STATE` row per extension of the line's build.
+/// The table `ck php ext list` prints.
 pub fn extension_table(extensions: &[ExtensionInfo]) -> String {
     let header = ["EXTENSION", "CLASS", "STATE"].map(String::from);
     let rows: Vec<[String; 3]> = std::iter::once(header)
@@ -517,10 +484,9 @@ pub fn extension_table(extensions: &[ExtensionInfo]) -> String {
     table(&rows)
 }
 
-/// Rows as columns, left-aligned and two spaces apart; no line ends in
-/// spaces.
+/// No trailing spaces.
 fn table<const N: usize>(rows: &[[String; N]]) -> String {
-    // `format!` pads by `char`, so widths are counted the same way.
+    // `format!` pads by `char`, so count chars.
     let mut widths = [0; N];
     for row in rows {
         for (width, cell) in widths.iter_mut().zip(row) {
@@ -593,9 +559,7 @@ mod tests {
     }
 }
 
-/// The text `ck status`, `ck start` and `ck stop` print for the real
-/// services (M3a). These tests need no `net` feature, so they also run in
-/// the cross-target clippy configurations.
+/// No `net` feature needed, so cross-target clippy runs these.
 #[cfg(test)]
 mod status_tests {
     use ck_core::ports;
@@ -605,8 +569,6 @@ mod status_tests {
 
     use super::*;
 
-    /// One service as the supervisor reports it, with the fields the text
-    /// output reads; the rest never reaches a line or a cell.
     fn service(
         id: &str,
         state: ServiceState,
@@ -636,7 +598,6 @@ mod status_tests {
         assert_eq!(state_text(&mysql), "restarting");
         mysql.restart_at = None;
         assert_eq!(state_text(&mysql), "crashed");
-        // A plain failure, never restarted, stays `failed`.
         mysql.restarts = 0;
         assert_eq!(state_text(&mysql), "failed");
 
@@ -655,11 +616,8 @@ mod status_tests {
 
     #[test]
     fn service_line_names_the_real_service_ids() {
-        // The registry registers `nginx`, `mysql` and one `php-<line>` per
-        // installed PHP line, each on the fixed port its adapter binds (D15).
         let php_port = ports::php_fpm("8.5").unwrap();
 
-        // A live service names its pid.
         let mysql = service(
             "mysql",
             ServiceState::Running,
@@ -672,13 +630,11 @@ mod status_tests {
             format!("mysql: running (pid 4242, port {})", ports::MYSQL)
         );
 
-        // A stopped service has no pid, so the line drops it.
         let php = service("php-8-5", ServiceState::Stopped, None, php_port, None);
         assert_eq!(
             service_line(&php),
             format!("php-8-5: stopped (port {php_port})")
         );
-        // A site's start-up command may declare no port at all.
         let command = service(
             "site-myapp-0a1b2c3d",
             ServiceState::Running,
@@ -691,7 +647,6 @@ mod status_tests {
             "site-myapp-0a1b2c3d: running (pid 7, no port)"
         );
 
-        // Every state renders by name; Nginx is the web front door.
         for (state, name) in [
             (ServiceState::Stopped, "stopped"),
             (ServiceState::Starting, "starting"),
@@ -724,7 +679,7 @@ mod status_tests {
             apply_headline(&report(true, &["nginx", "php-8-5"])),
             "Supervisor: restarted; back: nginx, php-8-5"
         );
-        // L6: a service that failed to come back is not listed as back.
+        // L6: a failed service is not listed as back.
         let failed = |restarted: &[&str], failed: &[&str]| RestartReport {
             failed: failed
                 .iter()
@@ -779,9 +734,7 @@ mod status_tests {
 
     #[test]
     fn status_table_rows_show_the_real_services() {
-        // The port numbers are D15's own, so the exact spacing is pinned
-        // with them: columns are left-aligned, two spaces apart, and no
-        // line ends in spaces.
+        // Pins D15's ports and the exact spacing.
         let php_port = ports::php_fpm("8.5").unwrap();
         let services = [
             service(

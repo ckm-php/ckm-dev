@@ -1,9 +1,5 @@
-//! Downloads (D3): which URLs may be requested ([`policy`]), the HTTP call
-//! as a trait ([`transport`]), and fetching to a checked file ([`fetch`],
-//! [`verified`]).
-//!
-//! Everything is synchronous; async callers use `spawn_blocking`. There are
-//! no retries, no resumed downloads and no cache.
+//! Downloads (D3): URL policy, the transport trait and fetching to a checked file. Synchronous;
+//! async callers use `spawn_blocking`.
 
 pub mod fetch;
 pub mod policy;

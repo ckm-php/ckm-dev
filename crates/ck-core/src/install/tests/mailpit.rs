@@ -8,16 +8,9 @@ use crate::runtime;
 use crate::service::{Manager, ServiceId, ServiceState, adapters};
 use crate::supervisor::registry;
 
-/// Runs the real Mailpit candidate end to end through the supervisor's
-/// registry and manager, in an isolated profile whose data folder has a
-/// space in it, on two free loopback ports: both ports come up, the exact
-/// shell command PHP's `sendmail_path` runs delivers a message the HTTP API
-/// lists, the inbox answers 403 to a foreign `Host` name and 200 to
-/// `localhost`, the SIGTERM stop ends it, and the message is still there
-/// after a restart.
-///
-/// `#[ignore]` unless `CK_MAILPIT_ARCHIVE` names the candidate the build
-/// packed (its descriptor beside it, or `CK_MAILPIT_DESCRIPTOR`).
+/// The real Mailpit candidate through the registry and manager: both ports, PHP's `sendmail_path`
+/// delivery, Host check, SIGTERM stop and persistence. `#[ignore]` unless `CK_MAILPIT_ARCHIVE` is
+/// set.
 #[test]
 #[ignore = "requires a locally built or CI-built Mailpit candidate"]
 fn mailpit_candidate_runs_through_the_service_manager() {
@@ -41,7 +34,6 @@ fn mailpit_candidate_runs_through_the_service_manager() {
         .expect("the mailpit service registers");
     assert!(!registered.protected);
     assert_eq!(registered, adapters::mailpit(&standard, &dir).unwrap());
-    // The registered service on free ports instead of the fixed ones.
     let (smtp, ui) = loop {
         let (smtp, ui) = (free_port(), free_port());
         if smtp != ui {
@@ -63,7 +55,6 @@ fn mailpit_candidate_runs_through_the_service_manager() {
                 .await
                 .unwrap_or_else(|error| panic!("{error}\n{}", log_tail(&standard)));
             assert_eq!(status.state, ServiceState::Running);
-            // Readiness waited for both ports.
             TcpStream::connect(("127.0.0.1", smtp)).unwrap();
             TcpStream::connect(("127.0.0.1", ui)).unwrap();
             check();
@@ -74,14 +65,12 @@ fn mailpit_candidate_runs_through_the_service_manager() {
 
     run(&|| {
         assert_eq!(messages(ui), 0);
-        // A name, not an address: Mailpit always admits an IP literal.
+        // A name, not an IP: Mailpit always admits IP literals.
         let foreign = get(ui, &format!("evil.example:{ui}"));
         assert!(foreign.starts_with("HTTP/1.0 403 "), "{foreign}");
         let named = get(ui, &format!("localhost:{ui}"));
         assert!(named.starts_with("HTTP/1.0 200 "), "{named}");
-        // What PHP's mail() does: the sendmail_path value through /bin/sh,
-        // the recipients only in the headers, the message on stdin, and the
-        // cleared environment PHP-FPM's workers have.
+        // Like PHP's `mail()`: `/bin/sh`, stdin, cleared environment.
         let mut child = Command::new("/bin/sh")
             .env_clear()
             .arg("-c")
@@ -96,7 +85,6 @@ fn mailpit_candidate_runs_through_the_service_manager() {
             .take()
             .unwrap()
             .write_all(
-                // Only the headers a bare mail($to, $subject, $body) writes.
                 b"To: someone@example.test\r\nSubject: ck contract\r\n\r\n\
                   Hello from the contract test.\r\n",
             )
@@ -114,9 +102,7 @@ fn mailpit_candidate_runs_through_the_service_manager() {
     assert!(standard.mailpit_data_dir().join("mailpit.db").is_file());
 }
 
-/// The reply to `GET /api/v1/messages` on the inbox port with this `Host`.
-/// HTTP/1.0, so the reply is never chunked and the server closes the
-/// connection.
+/// HTTP/1.0, so the reply is never chunked.
 fn get(ui: u16, host: &str) -> String {
     let mut stream = TcpStream::connect(("127.0.0.1", ui)).unwrap();
     write!(
@@ -129,7 +115,6 @@ fn get(ui: u16, host: &str) -> String {
     reply
 }
 
-/// `total` from the inbox's message list.
 fn messages(ui: u16) -> u64 {
     let reply = get(ui, &format!("127.0.0.1:{ui}"));
     assert!(reply.starts_with("HTTP/1.0 200 "), "{reply}");
@@ -140,7 +125,6 @@ fn messages(ui: u16) -> u64 {
         .unwrap_or_else(|| panic!("no total: {body}"))
 }
 
-/// [`messages`] once it reaches `want`, or after 10 seconds.
 fn wait_for_messages(ui: u16, want: u64) -> u64 {
     for _ in 0..50 {
         let total = messages(ui);
@@ -152,7 +136,6 @@ fn wait_for_messages(ui: u16, want: u64) -> u64 {
     messages(ui)
 }
 
-/// The tail of the mailpit service log, for failure messages.
 fn log_tail(standard: &Paths) -> String {
     let path = standard.service_log(&ServiceId::new("mailpit").unwrap());
     match fs::read_to_string(&path) {

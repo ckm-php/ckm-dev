@@ -1,45 +1,5 @@
-//! Runtime lifecycle shared by the CLI and the desktop bridge.
-//!
-//! [`RuntimeService`] is the only app-facing place that takes a signed
-//! catalog and installs from it. It uses the trust the caller passes, the
-//! transport the caller passes and a catalog URL; it never reads a key and
-//! never writes to `catalog/`. An installed version is returned before
-//! any catalog request, so installed runtimes keep working when the catalog is
-//! expired or no longer lists them.
-//!
-//! **One version per slot (D32).** A slot is Nginx, MySQL, PostgreSQL,
-//! Valkey, Mailpit, phpMyAdmin, Adminer or one PHP line. On Linux and macOS a slot holds one version: a second
-//! install is refused ("update it instead"), and an update replaces the old
-//! version in two steps around a check the caller runs:
-//!
-//! 1. [`RuntimeService::begin_update`] pins the old selection, writes
-//!    `state/<slot>.pending`, installs the new version and selects it.
-//! 2. The caller restarts the engine and checks the slot's service, then
-//!    calls [`finish`] (removes the old version and the marker) or
-//!    [`rollback`] (selects the old version again, then removes the new one
-//!    when the update installed it).
-//!
-//! The selection is always written before anything is deleted, so an
-//! interrupted step never leaves a selection naming a missing folder.
-//! [`pending`] lists the markers a crash left, for the next launch to
-//! resolve. At launch, each single slot (`SINGLE_SLOTS`) keeps its newest
-//! installed version (MySQL, PostgreSQL and Valkey within their line):
-//! [`switch_targets`] names a slot whose newest allowed version is not the
-//! selected one, [`begin_switch`] is the offline first half of the update
-//! to it, and [`prune_extras`] then removes only versions older than the
-//! selection, never a newer one. PHP
-//! patches already on disk are left for the user. Windows has no slots
-//! yet (D26): installs there are not refused and the launch rule
-//! does nothing.
-//!
-//! **Tools (`TOOLS`: Composer and Node)** have no slot and no service.
-//! Installing one never stops the engine; [`RuntimeService::update_tool`]
-//! installs the newest catalog version, then removes the older ones, with
-//! no marker. The version in use is the newest installed one. Node is a
-//! tool with lines ([`version::major_lined`]): one patch per major, side by
-//! side; a second patch of an installed major is refused ("update it
-//! instead"), and [`RuntimeService::update_line`] replaces only that
-//! major's patch.
+//! Runtime lifecycle over the verified catalog. A slot holds one version (D32), updated by
+//! [`RuntimeService::begin_update`] then [`finish`] or [`rollback`]; tools have no slot or service.
 
 use std::path::PathBuf;
 use std::time::SystemTime;
@@ -56,6 +16,7 @@ use crate::install::{self, InstallOutcome, InstalledRuntime};
 use crate::launchers;
 use crate::layout;
 use crate::paths::Paths;
+use crate::runtime_kinds::{self, Kind, RuntimeKind};
 use crate::service::spec::ServiceId;
 use crate::supervisor::{lock::InstanceLock, registry};
 use crate::version::{self, PatchVersion};
@@ -69,41 +30,31 @@ pub struct RuntimeService<'a> {
     catalog_url: &'a str,
 }
 
-/// An update that has installed and selected its new version and waits for
-/// the caller's check: [`finish`] keeps it, [`rollback`] undoes it. It is
-/// also what `state/<slot>.pending` records, so [`pending`] can hand an
-/// interrupted one to the next launch.
+/// An installed and selected update awaiting the check; recorded in `state/<slot>.pending`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingUpdate {
     pub name: RuntimeName,
-    /// The version selected before the update; [`finish`] removes it.
+    /// Removed by [`finish`].
     pub previous: RuntimeVersion,
-    /// The version the update installed and selected; [`rollback`] removes
-    /// it when the update installed it.
+    /// Removed by [`rollback`] if the update installed it.
     pub next: RuntimeVersion,
-    /// Whether the update installed `next` itself. A PHP patch that was
-    /// already on disk is the user's, so a rollback leaves it.
+    /// A patch already on disk is the user's; rollback leaves it.
     pub installed_next: bool,
 }
 
 impl PendingUpdate {
-    /// The service that checks this slot: `nginx`, `mysql`, `valkey`,
-    /// `mailpit` or `php-<line>`; `nginx` for phpMyAdmin and Adminer, which
-    /// it serves.
+    /// The service that checks the slot (`nginx` for phpMyAdmin and Adminer).
     pub fn service_id(&self) -> Result<ServiceId> {
         self.slot()?.service_id()
     }
 
-    /// Whether `next` is the slot's selected version, so a service running
-    /// the slot runs `next`.
+    /// Whether `next` is the slot's selected version, so its service runs `next`.
     pub fn next_selected(&self, paths: &Paths) -> Result<bool> {
         let installed = install::installed(paths)?;
         Ok(self.slot()?.selected(paths, &installed)?.as_ref() == Some(&self.next))
     }
 
-    /// Whether the update can only go forward: `previous` is gone while
-    /// `next` is installed and selected, so a rollback has nothing to go
-    /// back to and [`finish`] just drops the marker.
+    /// `previous` is gone and `next` selected: only [`finish`] is possible.
     pub fn only_next_remains(&self, paths: &Paths) -> Result<bool> {
         Ok(
             install::installed_path(paths, &self.name, &self.previous)?.is_none()
@@ -125,7 +76,6 @@ impl PendingUpdate {
     }
 }
 
-/// `state/<slot>.pending`.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Marker {
@@ -136,17 +86,13 @@ struct Marker {
     installed_next: bool,
 }
 
-/// The marker's schema version.
 const MARKER_VERSION: u32 = 1;
 
-/// The one PostgreSQL major CK Dev runs (D53): a later major needs a new
-/// data folder and a dump and restore, so neither a fresh install nor an
-/// update moves past it while the catalog lists a newer one.
+/// Only this major (D53): a newer one needs a dump and restore.
 pub(crate) const POSTGRESQL_MAJOR: &str = "18";
 
 impl<'a> RuntimeService<'a> {
-    /// Creates the data folders and binds the install path to one profile,
-    /// trust set, transport and catalog URL.
+    /// Creates the data folders and binds installs to one profile, trust set and transport.
     pub fn new(
         paths: &'a Paths,
         trust: &'a Trust,
@@ -162,20 +108,9 @@ impl<'a> RuntimeService<'a> {
         })
     }
 
-    /// Installs `name` `version` after refreshing the signed catalog.
-    ///
-    /// Adminer is refused before any request while no PHP 8.0 or newer is
-    /// installed ([`check_install`]).
-    ///
-    /// A version already on disk returns [`InstallOutcome::AlreadyPresent`]
-    /// without fetching the catalog. On Linux and macOS a slot that already
-    /// holds another version (a single slot, or the same PHP line) is refused
-    /// before any request: "… is already installed; update it instead".
-    /// Another PHP line is a slot of its own (D11). `clock` is sampled once
-    /// after the fetch, for the catalog's expiry check, and again before the
-    /// artifact is selected. A refresh failure is returned to the caller:
-    /// the cached catalog is left on disk but this call does not fall back
-    /// to it.
+    /// Installs `name` `version` after refreshing the catalog. An installed version returns without
+    /// fetching; an occupied slot is refused before any request. A refresh failure never falls back
+    /// to the cache.
     pub fn install<F>(&self, name: &str, version: &str, clock: F) -> Result<InstallOutcome>
     where
         F: Fn() -> SystemTime,
@@ -188,11 +123,8 @@ impl<'a> RuntimeService<'a> {
         )
     }
 
-    /// Installs the newest version of a single slot (`SINGLE_SLOTS`) or a
-    /// tool (`TOOLS`) the signed catalog offers this computer, and returns
-    /// it with the outcome; for PostgreSQL the newest of
-    /// [`POSTGRESQL_MAJOR`]. PHP, Node and every other runtime need an
-    /// explicit version: a PHP line or a Node major is the user's choice.
+    /// The newest version of a slot or tool (PostgreSQL: of [`POSTGRESQL_MAJOR`]). PHP and Node
+    /// need an explicit version.
     pub fn install_newest<F>(
         &self,
         name: &str,
@@ -203,7 +135,7 @@ impl<'a> RuntimeService<'a> {
     {
         let name = RuntimeName::new(name)?;
         check_install(self.paths, name.as_str())?;
-        let unnamed_allowed = SINGLE_SLOTS.contains(&name.as_str())
+        let unnamed_allowed = VersionSlot::single(name.as_str()).is_some()
             || (is_tool(name.as_str()) && !version::major_lined(name.as_str()));
         if !unnamed_allowed {
             return Err(Error::Internal(format!(
@@ -247,8 +179,7 @@ impl<'a> RuntimeService<'a> {
             return self.install_version(name, version, catalog, clock);
         }
         let (slot, _) = VersionSlot::new(name, version)?;
-        // Checked before the lock too, so a refused install says so even
-        // while the engine runs; checked again under it.
+        // Checked before the lock too, so the refusal shows while the engine runs.
         refuse_occupied(self.paths, name, &slot)?;
         let _lock = maintenance_lock(self.paths, &slot)?;
         if let Some(path) = install::installed_path(self.paths, name, version)? {
@@ -258,10 +189,7 @@ impl<'a> RuntimeService<'a> {
         self.install_version(name, version, catalog, clock)
     }
 
-    /// An update only for the install tests' fixtures: the
-    /// window and the CLI update through `service::restart::update_in_place`.
-    /// [`Self::begin_update`] without the check, so the old version stays on
-    /// disk beside the new selection and no marker is left.
+    /// [`Self::begin_update`] without the check, for test fixtures.
     #[cfg(all(test, unix))]
     pub(crate) fn update<F>(&self, name: &str, version: &str, clock: F) -> Result<()>
     where
@@ -273,22 +201,9 @@ impl<'a> RuntimeService<'a> {
         Ok(())
     }
 
-    /// The first half of an update, with the supervisor stopped: installs
-    /// `version` and selects it, recording `state/<slot>.pending`. `None`
-    /// when `version` is already the selected one. A version already on
-    /// disk is used as it is, with no catalog request ([`begin_switch`]
-    /// without the install).
-    ///
-    /// Refused unless `version` is newer than the selected version of its
-    /// slot. PHP, MySQL, PostgreSQL and Valkey stay within their line
-    /// (MySQL 8.4 moves only to a newer 8.4, PostgreSQL 18 to a newer 18);
-    /// Nginx, Mailpit, phpMyAdmin and Adminer move to any newer version. An update already
-    /// pending for the slot is refused until it is finished or rolled back.
-    ///
-    /// Order: the old selection is pinned, the marker is written, the new
-    /// version is installed, then selected. A failed install removes the
-    /// marker and leaves the old selection; a crash leaves the marker for
-    /// [`pending`].
+    /// Installs and selects a newer `version` with the supervisor stopped, recording
+    /// `state/<slot>.pending`; `None` if already selected. PHP, MySQL, PostgreSQL and Valkey stay
+    /// within their line.
     pub fn begin_update<F>(
         &self,
         name: &str,
@@ -337,18 +252,13 @@ impl<'a> RuntimeService<'a> {
         install::install(self.paths, &catalog, self.transport, name, version, clock())
     }
 
-    /// The installed versions, sorted. This touches no catalog and no network.
+    /// No catalog, no network.
     pub fn installed(&self) -> Result<Vec<InstalledRuntime>> {
         install::installed(self.paths)
     }
 
-    /// Brings a tool (`TOOLS`) to the newest version the signed catalog
-    /// offers this computer: installs it (verified like every install),
-    /// then removes every installed version older than it, and returns the
-    /// version with what was removed. A version newer than the catalog's is
-    /// left. The engine is never stopped and no marker is written: no
-    /// service runs a tool, and a removal that fails leaves an older
-    /// version that the newest one still wins over.
+    /// Installs the newest catalog version of a tool and removes older ones; a newer installed one
+    /// is kept. Never stops the engine.
     pub fn update_tool<F>(
         &self,
         name: &str,
@@ -376,14 +286,7 @@ impl<'a> RuntimeService<'a> {
         Ok((newest, removed))
     }
 
-    /// Brings one line of a tool with lines (Node's major, `"22"`) to the
-    /// newest patch the signed catalog offers this computer in that line:
-    /// installs it, then removes that line's older patch, and returns the
-    /// version in use with what was removed. The other lines stay. Refused
-    /// when the line is not installed. An installed patch at or above the
-    /// catalog's newest is kept as it is, with nothing installed, so a line
-    /// never holds two patches. No service runs a tool, so the engine is
-    /// never stopped.
+    /// Like [`Self::update_tool`] for one Node major; other majors stay.
     pub fn update_line<F>(
         &self,
         name: &str,
@@ -419,8 +322,7 @@ impl<'a> RuntimeService<'a> {
         }
         self.install_version(&name, &newest, Some(catalog), clock)?;
         if name.as_str() == "node" {
-            // Best effort, before the old folder goes: the update is done
-            // either way, and `corepack enable` writes the links again.
+            // Best effort: `corepack enable` writes the links again.
             let _ = launchers::repoint_node_links(
                 self.paths,
                 line,
@@ -434,18 +336,13 @@ impl<'a> RuntimeService<'a> {
     }
 }
 
-/// [`RuntimeService::begin_update`] for a version already on disk, with no
-/// catalog and no network: the launch's switch to the newest installed
-/// version. The same rules, marker and order; refused before the marker
-/// when `version` is not installed. The update never installed `version`,
-/// so a [`rollback`] leaves it on disk.
+/// [`RuntimeService::begin_update`] for a version on disk, offline: the launch's switch to the
+/// newest installed.
 pub fn begin_switch(paths: &Paths, name: &str, version: &str) -> Result<Option<PendingUpdate>> {
     refreshed(paths, begin(paths, name, version, None))
 }
 
-/// Removes every installed version of `name` that `kept` is an update of
-/// ([`update_allowed`]), and returns them: every older Composer, but only
-/// the older patches of `kept`'s own Node major, so the other majors stay.
+/// Only versions `kept` updates, so other Node majors stay.
 fn remove_older(
     paths: &Paths,
     name: &RuntimeName,
@@ -464,20 +361,16 @@ fn remove_older(
     Ok(removed)
 }
 
-/// `result`, after the terminal commands' scripts are rewritten for what is
-/// now installed and selected. Done whatever the result, because a failed
-/// step may have changed either. A failed rewrite is not the change's
-/// failure: the scripts are written again at the next start or launch.
+/// Rewrites the command scripts whatever the result; a failed rewrite is repaired at the next
+/// start.
 fn refreshed<T>(paths: &Paths, result: Result<T>) -> Result<T> {
     let _ = launchers::refresh(paths);
     result
 }
 
-/// The installer an update uses for a version not on disk; `None` for a
-/// switch, which refuses one.
+/// `None` for a switch, which needs the version on disk.
 type Fetch<'a> = Option<&'a dyn Fn(&RuntimeName, &RuntimeVersion) -> Result<()>>;
 
-/// The one body of [`RuntimeService::begin_update`] and [`begin_switch`].
 fn begin(
     paths: &Paths,
     name: &str,
@@ -524,9 +417,7 @@ fn begin(
         });
     }
 
-    // The old selection is written first, so a profile that relied on
-    // the newest-version default keeps running the old version if this
-    // stops anywhere below.
+    // Old selection first, so a crash keeps the old version running.
     write_selection(paths, &slot, &current)?;
     let update = PendingUpdate {
         installed_next: !on_disk,
@@ -538,15 +429,12 @@ fn begin(
     if let Some(fetch) = fetch
         && let Err(error) = fetch(&update.name, &update.next)
     {
-        // The install removed its own staging, so the old selection is
-        // all that is left. The marker would only send a later launch
-        // to roll back nothing.
+        // Nothing to undo but the marker.
         let _ = remove_marker(paths, &slot);
         return Err(error);
     }
     if let Err(error) = write_selection(paths, &slot, &update.next) {
-        // Still the old selection: undo the install while the lock is
-        // held. Best effort; the marker stays if this fails.
+        // Undo while the lock is held; the marker stays if this fails.
         if undo(paths, &slot, &update).is_ok() {
             let _ = remove_marker(paths, &slot);
         }
@@ -555,13 +443,8 @@ fn begin(
     Ok(Some(update))
 }
 
-/// Undoes [`RuntimeService::begin_update`] or [`begin_switch`] with the
-/// supervisor stopped:
-/// selects `previous` again, then removes `next` when the update installed
-/// it, then removes the marker. Safe to repeat. Refused while the
-/// supervisor runs or the slot's service has a record, and when `previous`
-/// is no longer installed (a selection must never name a missing folder);
-/// the marker then stays.
+/// Undoes an update: selects `previous`, removes `next` if it installed it, drops the marker.
+/// Refused while the engine runs or `previous` is gone.
 pub fn rollback(paths: &Paths, update: &PendingUpdate) -> Result<()> {
     let slot = update.slot()?;
     let _lock = maintenance_lock(paths, &slot)?;
@@ -570,11 +453,8 @@ pub fn rollback(paths: &Paths, update: &PendingUpdate) -> Result<()> {
     remove_marker(paths, &slot)
 }
 
-/// Keeps a checked update: removes `previous` and the marker. Safe to
-/// repeat, and safe while the supervisor runs, because `previous` is no
-/// longer selected; refused when `next` is not the selected version, so the
-/// version that runs is never the one removed. The caller has seen the
-/// slot's service reach `Running` on `next`.
+/// Keeps a checked update. Refused unless `next` is selected, so the running version is never
+/// removed.
 pub fn finish(paths: &Paths, update: &PendingUpdate) -> Result<()> {
     let slot = update.slot()?;
     let installed = install::installed(paths)?;
@@ -590,8 +470,7 @@ pub fn finish(paths: &Paths, update: &PendingUpdate) -> Result<()> {
     remove_marker(paths, &slot)
 }
 
-/// The updates an interrupted run left: one per `state/<slot>.pending`.
-/// A marker that cannot be read is an error, never skipped.
+/// One per `state/<slot>.pending`; an unreadable one is an error.
 pub fn pending(paths: &Paths) -> Result<Vec<PendingUpdate>> {
     let dir = paths.state_dir();
     let entries = match fs::read_dir(&dir) {
@@ -626,20 +505,8 @@ pub fn pending(paths: &Paths) -> Result<Vec<PendingUpdate>> {
     Ok(found)
 }
 
-/// Removes the single slots' versions older than the selected one, and
-/// returns what it removed. A version newer than the selected one is never
-/// removed, and a slot that still holds a newer version its update rule
-/// allows ([`switch_targets`]) is left whole: the launch switches to that
-/// version first, and a switch whose check failed keeps both. PHP is never
-/// touched: patches already on disk are the user's (owner decision, round
-/// 25). The selected version is written to its selection file first, and
-/// a slot with an unfinished update is skipped, so its rollback target
-/// stays. A slot whose service is in `active` (running, starting or
-/// stopping) is skipped too: it may still run a version that was selected
-/// before, and its folder is not removed under it. The selection is read
-/// again just before each removal, so a version selected in the meantime
-/// stays. A slot without a selection file is left whole. Does nothing on
-/// Windows, which has no selection files yet (D26).
+/// Removes slot versions older than the selection; never a newer one, never PHP. Skips slots with a
+/// pending update or a running service. Nothing on Windows (D26).
 pub fn prune_extras(paths: &Paths, active: &[ServiceId]) -> Result<Vec<InstalledRuntime>> {
     let mut removed = Vec::new();
     if !cfg!(unix) {
@@ -650,8 +517,7 @@ pub fn prune_extras(paths: &Paths, active: &[ServiceId]) -> Result<Vec<Installed
         if active.contains(&slot.service_id()?) || read_marker(paths, &slot)?.is_some() {
             continue;
         }
-        // Without a selection file nothing chose a version yet, so none is
-        // an extra.
+        // Without a selection nothing is an extra.
         if fs::symlink_metadata(slot.selection_path(paths)).is_err() {
             continue;
         }
@@ -688,13 +554,8 @@ pub fn prune_extras(paths: &Paths, active: &[ServiceId]) -> Result<Vec<Installed
     Ok(removed)
 }
 
-/// The launch's switches: for each single slot, the newest installed
-/// version the update rule allows from the selected one, when it is newer
-/// (any newer Nginx, Mailpit, phpMyAdmin or Adminer; MySQL and Valkey within their line),
-/// compared as numbers.
-/// A slot whose service is in `skip` (it is up, so the Update action does
-/// this on request) or that has an unfinished update has none. Reads only;
-/// nothing on Windows (D26).
+/// For each single slot, the newest installed version the update rule allows; skips running or
+/// pending slots. Nothing on Windows (D26).
 pub fn switch_targets(paths: &Paths, skip: &[ServiceId]) -> Result<Vec<InstalledRuntime>> {
     let mut targets = Vec::new();
     if !cfg!(unix) {
@@ -712,9 +573,6 @@ pub fn switch_targets(paths: &Paths, skip: &[ServiceId]) -> Result<Vec<Installed
     Ok(targets)
 }
 
-/// The newest installed version of `slot` the update rule allows from its
-/// selection, when there is one. A folder name that is not a patch version
-/// is never a target.
 fn newer_allowed<'a>(
     paths: &Paths,
     slot: &VersionSlot,
@@ -738,11 +596,7 @@ fn newer_allowed<'a>(
         .map(|(_, runtime)| runtime))
 }
 
-/// Whether installing `name` (`version`, or the newest when `None`) would
-/// add a version to an empty slot, which takes the maintenance lock, so the
-/// engine has to stop around it. False when the slot already holds a
-/// version (the install is then present or refused), for a runtime without
-/// slots, and for a name or version the install refuses on its own.
+/// Only an install into an empty slot needs the engine stopped.
 pub fn install_changes_slot(paths: &Paths, name: &str, version: Option<&str>) -> Result<bool> {
     let Ok(name) = RuntimeName::new(name) else {
         return Ok(false);
@@ -752,7 +606,7 @@ pub fn install_changes_slot(paths: &Paths, name: &str, version: Option<&str>) ->
     }
     let installed = install::installed(paths)?;
     let Some(version) = version else {
-        return Ok(SINGLE_SLOTS.contains(&name.as_str())
+        return Ok(VersionSlot::single(name.as_str()).is_some()
             && !installed.iter().any(|runtime| runtime.name == name));
     };
     let Ok(version) = RuntimeVersion::new(version) else {
@@ -764,9 +618,7 @@ pub fn install_changes_slot(paths: &Paths, name: &str, version: Option<&str>) ->
     Ok(!installed.iter().any(|runtime| slot.includes(runtime)))
 }
 
-/// Whether `name` has version slots here, so selecting, uninstalling or
-/// updating it changes what the engine runs: PHP and the single slots on
-/// Linux and macOS.
+/// Whether `name` has version slots, so changing it changes what the engine runs.
 pub fn has_version_slots(name: &str) -> bool {
     RuntimeName::new(name).is_ok_and(|name| has_slots(&name))
 }
@@ -790,10 +642,7 @@ pub fn select(paths: &Paths, name: &str, version: &str) -> Result<()> {
     refreshed(paths, write_selection(paths, &slot, &version))
 }
 
-/// Removes an installed version of a slot offline. Removing a selected version
-/// with siblings requires an explicit switch first, and a version an
-/// unfinished update names stays until that update is resolved. A tool's
-/// version is removed directly: no service runs it.
+/// Refuses a selected version with siblings, and one an update names.
 pub fn uninstall(paths: &Paths, name: &str, version: &str) -> Result<()> {
     let name = RuntimeName::new(name)?;
     let version = RuntimeVersion::new(version)?;
@@ -828,8 +677,7 @@ pub fn uninstall(paths: &Paths, name: &str, version: &str) -> Result<()> {
                  uninstall the others first"
             )));
         }
-        // Clear before removal: if removal fails, the only installed patch
-        // remains selected by default. A later fresh install has no stale pin.
+        // Cleared first: if removal fails, the remaining patch is the default.
         let path = slot.selection_path(paths);
         match fs::remove_file(&path) {
             Ok(()) => {}
@@ -840,16 +688,13 @@ pub fn uninstall(paths: &Paths, name: &str, version: &str) -> Result<()> {
     refreshed(paths, install::uninstall(paths, &name, &version))
 }
 
-/// Lists installed versions, marking the selected PHP patches, the
-/// selected version of each single slot and the newest version of each
-/// tool.
+/// Installed versions, marking selected PHP patches, slot versions and newest tools.
 pub fn installed_with_selection(paths: &Paths) -> Result<Vec<(InstalledRuntime, bool)>> {
     let mut installed = install::installed(paths)?;
     let (php, singles) = match selected_versions(paths, &installed) {
         Ok(selected) => selected,
         Err(error) => {
-            // An update can publish its new selection just after the first
-            // directory scan. Retry only if the installed versions changed.
+            // A new selection may land after the first scan; retry if versions changed.
             let refreshed = install::installed(paths)?;
             if refreshed == installed {
                 return Err(error);
@@ -872,9 +717,6 @@ pub fn installed_with_selection(paths: &Paths) -> Result<Vec<(InstalledRuntime, 
         .collect())
 }
 
-/// The selected PHP patch of each line, and the selected version of each
-/// single slot and the newest of each tool that has one installed (of each
-/// installed line, for a tool with lines).
 type Selections = (Vec<config::PhpLine>, Vec<(&'static str, RuntimeVersion)>);
 
 fn selected_versions(paths: &Paths, installed: &[InstalledRuntime]) -> Result<Selections> {
@@ -882,12 +724,14 @@ fn selected_versions(paths: &Paths, installed: &[InstalledRuntime]) -> Result<Se
         return Ok((Vec::new(), Vec::new()));
     }
     let mut singles = Vec::new();
-    for name in SINGLE_SLOTS {
+    for runtime in runtime_kinds::of_kind(Kind::Slot) {
+        let name = runtime.name;
         if let Some(selected) = registry::selected(paths, installed, name)? {
             singles.push((name, selected.version.clone()));
         }
     }
-    for name in TOOLS {
+    for runtime in runtime_kinds::of_kind(Kind::Tool) {
+        let name = runtime.name;
         if version::major_lined(name) {
             for (_, newest) in newest_by_line(installed, name) {
                 singles.push((name, newest.version.clone()));
@@ -899,23 +743,7 @@ fn selected_versions(paths: &Paths, installed: &[InstalledRuntime]) -> Result<Se
     Ok((config::php_lines(paths, installed)?, singles))
 }
 
-/// The runtimes that hold one version in one slot, beside the PHP lines, in
-/// the order the launch handles them. Each installs its newest catalog
-/// version when none is named, and selects it in `state/<name>.active`.
-pub(crate) const SINGLE_SLOTS: [&str; 7] = [
-    "nginx",
-    "mysql",
-    "postgresql",
-    "valkey",
-    "mailpit",
-    "phpmyadmin",
-    "adminer",
-];
-
-/// Refuses, before anything stops or is fetched, an install whose
-/// requirement is missing: Adminer needs a PHP 8.0 or newer installed
-/// (`adminer::check_install`). Every other runtime passes. The CLI and the
-/// window call it before they stop the engine for an install.
+/// Refuses, before anything stops or is fetched, a missing requirement (Adminer needs PHP 8.0+).
 pub fn check_install(paths: &Paths, name: &str) -> Result<()> {
     match name {
         "adminer" => crate::adminer::check_install(paths),
@@ -923,14 +751,7 @@ pub fn check_install(paths: &Paths, name: &str) -> Result<()> {
     }
 }
 
-/// The runtimes that are tools: no slot, no service, no selection file.
-/// The newest installed version is the one in use; for a tool with lines
-/// ([`version::major_lined`]: Node), the newest of each line.
-pub const TOOLS: [&str; 2] = ["composer", "node"];
-
-/// The newest installed version of each line of `name`, by line, the
-/// lines in ascending numeric order: for Node, the patch each installed
-/// major runs. A folder name that is not a version of `name` is left out.
+/// The patch each installed line (Node major) runs.
 pub(crate) fn newest_by_line<'a>(
     installed: &'a [InstalledRuntime],
     name: &str,
@@ -957,8 +778,6 @@ pub(crate) fn newest_by_line<'a>(
         .collect()
 }
 
-/// Refuses a second patch in a line of a tool with lines (a Node major)
-/// that already holds one: the same message a slot gives.
 fn refuse_line_taken(paths: &Paths, name: &RuntimeName, version: &RuntimeVersion) -> Result<()> {
     let wanted = version_number(name, version)?;
     let line = version::line_of(name.as_str(), &wanted);
@@ -975,21 +794,14 @@ fn refuse_line_taken(paths: &Paths, name: &RuntimeName, version: &RuntimeVersion
     }
 }
 
-/// Whether `name` is a tool (`TOOLS`): a change to it never stops the
-/// engine.
+/// Whether `name` is a tool (`Kind::Tool`): a change to it never stops the engine.
 pub fn is_tool(name: &str) -> bool {
-    TOOLS.contains(&name)
+    runtime_kinds::find(name).is_some_and(|runtime| runtime.kind == Kind::Tool)
 }
 
 enum VersionSlot {
     Php(String),
-    Nginx,
-    Mysql,
-    Postgresql,
-    Valkey,
-    Mailpit,
-    Phpmyadmin,
-    Adminer,
+    Single(&'static RuntimeKind),
 }
 
 impl VersionSlot {
@@ -1014,36 +826,20 @@ impl VersionSlot {
         Ok((slot, parsed))
     }
 
-    /// The single slot named `name`; `None` for PHP and every other runtime.
     fn single(name: &str) -> Option<Self> {
-        match name {
-            "nginx" => Some(Self::Nginx),
-            "mysql" => Some(Self::Mysql),
-            "postgresql" => Some(Self::Postgresql),
-            "valkey" => Some(Self::Valkey),
-            "mailpit" => Some(Self::Mailpit),
-            "phpmyadmin" => Some(Self::Phpmyadmin),
-            "adminer" => Some(Self::Adminer),
-            _ => None,
-        }
+        runtime_kinds::find(name)
+            .filter(|runtime| runtime.kind == Kind::Slot)
+            .map(Self::Single)
     }
 
-    /// Every single slot, in [`SINGLE_SLOTS`] order.
     fn singles() -> impl Iterator<Item = Self> {
-        SINGLE_SLOTS.into_iter().filter_map(Self::single)
+        runtime_kinds::of_kind(Kind::Slot).map(Self::Single)
     }
 
-    /// The runtime the slot holds.
     fn name(&self) -> &'static str {
         match self {
             Self::Php(_) => "php",
-            Self::Nginx => "nginx",
-            Self::Mysql => "mysql",
-            Self::Postgresql => "postgresql",
-            Self::Valkey => "valkey",
-            Self::Mailpit => "mailpit",
-            Self::Phpmyadmin => "phpmyadmin",
-            Self::Adminer => "adminer",
+            Self::Single(runtime) => runtime.name,
         }
     }
 
@@ -1073,9 +869,7 @@ impl VersionSlot {
         }
     }
 
-    /// The slot's file stem in `state/`: a single slot's runtime name or
-    /// `php-<line>`, shared by its `.active` selection and its `.pending`
-    /// marker.
+    /// Shared by its `.active` and `.pending` files.
     fn stem(&self) -> String {
         match self {
             Self::Php(line) => format!("php-{line}"),
@@ -1090,15 +884,11 @@ impl VersionSlot {
         }
     }
 
-    /// The service that runs the slot, whose record the maintenance lock
-    /// checks and whose start an update checks: a single slot's service id
-    /// is its runtime name, except phpMyAdmin's and Adminer's, which Nginx
-    /// serves.
+    /// phpMyAdmin and Adminer are served by Nginx.
     fn service_id(&self) -> Result<ServiceId> {
         match self {
             Self::Php(line) => ServiceId::new(format!("php-{}", line.replace('.', "-"))),
-            Self::Phpmyadmin | Self::Adminer => ServiceId::new("nginx"),
-            _ => ServiceId::new(self.name()),
+            Self::Single(runtime) => ServiceId::new(runtime.service.unwrap_or(runtime.name)),
         }
     }
 }
@@ -1108,10 +898,7 @@ fn version_number(name: &RuntimeName, version: &RuntimeVersion) -> Result<PatchV
         .ok_or_else(|| Error::Internal(format!("{name} {version} must be an exact patch version")))
 }
 
-/// The guard every slot change holds: the supervisor's instance lock, so no
-/// engine runs while a selection or a version folder changes. Callers stop
-/// the engine around the change (`service::restart`), so this refuses only
-/// when an engine started in between.
+/// The supervisor's instance lock, so no engine runs during the change.
 fn maintenance_lock(paths: &Paths, slot: &VersionSlot) -> Result<InstanceLock> {
     layout::ensure(paths)?;
     let lock = InstanceLock::try_acquire(paths)?.ok_or_else(|| {
@@ -1123,8 +910,7 @@ fn maintenance_lock(paths: &Paths, slot: &VersionSlot) -> Result<InstanceLock> {
     let id = slot.service_id()?;
     let record = paths.record_file(&id);
     match fs::symlink_metadata(&record) {
-        // A prior supervisor crash can leave a service alive after the lock
-        // is released. Let the normal adoption path reconcile its record.
+        // A crashed supervisor may leave a service alive; adoption reconciles it.
         Ok(_) => Err(Error::Internal(format!(
             "{id} still has a service record from an earlier run, so nothing was changed; \
              start and stop {id} once, then try again"
@@ -1141,7 +927,6 @@ fn write_selection(paths: &Paths, slot: &VersionSlot, version: &RuntimeVersion) 
     )
 }
 
-/// Refuses a second version in a slot that already holds one.
 fn refuse_occupied(paths: &Paths, name: &RuntimeName, slot: &VersionSlot) -> Result<()> {
     let installed = install::installed(paths)?;
     if !installed.iter().any(|runtime| slot.includes(runtime)) {
@@ -1155,30 +940,22 @@ fn refuse_occupied(paths: &Paths, name: &RuntimeName, slot: &VersionSlot) -> Res
     )))
 }
 
-/// Whether `name` has version slots here: PHP and the single slots, on
-/// Linux and macOS. Windows has none (D26).
+/// Windows has no slots (D26).
 fn has_slots(name: &RuntimeName) -> bool {
-    cfg!(unix) && (name.as_str() == "php" || SINGLE_SLOTS.contains(&name.as_str()))
+    cfg!(unix) && (name.as_str() == "php" || VersionSlot::single(name.as_str()).is_some())
 }
 
-/// The update rule `begin_update`, `update_tool` and the Runtimes listing
-/// share: a newer version, within the same line ([`version::line_of`]) for
-/// PHP, MySQL, Valkey, Node and PostgreSQL (MySQL 8.4 moves only to a newer
-/// 8.4, Node 22 and PostgreSQL 18 only within their major; a newer Valkey
-/// may write a snapshot the older one cannot read, which would break a
-/// rollback), any newer version for Nginx, Mailpit, phpMyAdmin, Adminer and
-/// the other tools. PostgreSQL also never leaves [`POSTGRESQL_MAJOR`].
+/// The update rule: newer, within the line for PHP, MySQL, Valkey, Node and PostgreSQL (a newer
+/// Valkey may write snapshots the older cannot read).
 pub(crate) fn update_allowed(name: &str, current: &PatchVersion, candidate: &PatchVersion) -> bool {
-    let any_line = !version::major_lined(name)
-        && (matches!(name, "nginx" | "mailpit" | "phpmyadmin" | "adminer") || is_tool(name));
+    let any_line = runtime_kinds::find(name).is_some_and(|runtime| runtime.any_line_update);
     let held = name != "postgresql" || version::line_of(name, candidate) == POSTGRESQL_MAJOR;
     candidate > current
         && held
         && (any_line || version::line_of(name, candidate) == version::line_of(name, current))
 }
 
-/// Selects `previous` again, then removes `next` when the update installed
-/// it. The selection comes first, so nothing ever selects a missing folder.
+/// Selection first, so nothing selects a missing folder.
 fn undo(paths: &Paths, slot: &VersionSlot, update: &PendingUpdate) -> Result<()> {
     if install::installed_path(paths, &update.name, &update.previous)?.is_none() {
         return Err(Error::Internal(format!(
@@ -1193,7 +970,6 @@ fn undo(paths: &Paths, slot: &VersionSlot, update: &PendingUpdate) -> Result<()>
     Ok(())
 }
 
-/// Removes one version folder; one that is already gone is not an error.
 fn remove_version(paths: &Paths, name: &RuntimeName, version: &RuntimeVersion) -> Result<()> {
     match install::uninstall(paths, name, version) {
         Ok(()) | Err(Error::NotInstalled { .. }) => Ok(()),
@@ -1280,7 +1056,6 @@ mod tests {
     const FIXTURE_ARTIFACT_URL: &str =
         "https://github.com/example/runtimes/releases/download/v1/demo.tar.gz";
 
-    /// A signed catalog and artifact that expire 60 seconds after `NOW`.
     struct Fixture {
         _root: TempDir,
         paths: Paths,
@@ -1343,8 +1118,7 @@ mod tests {
         UNIX_EPOCH + Duration::from_secs(unix_seconds)
     }
 
-    /// An isolated profile with these runtime folders planted, nothing in
-    /// them: the slot rules read only the folder names.
+    /// The slot rules read only folder names.
     #[cfg(unix)]
     fn planted(name: &str, runtimes: &[(&str, &str)]) -> (TempDir, Paths) {
         let root = TempDir::new(name);
@@ -1372,12 +1146,6 @@ mod tests {
             .collect()
     }
 
-    /// Prune keeps the selected Nginx and MySQL versions and removes only
-    /// older ones: a version newer than the selection is never removed,
-    /// and a slot that still has a newer version its update rule allows is
-    /// left whole for the launch's switch. It pins the selection, skips a
-    /// slot with an unfinished update or a service still up, and never
-    /// removes a PHP patch (owner decision).
     #[cfg(unix)]
     #[test]
     fn prune_keeps_the_selected_versions_and_never_touches_php() {
@@ -1387,7 +1155,7 @@ mod tests {
             data: root.path().join("data"),
             profile: Profile::Isolated,
         };
-        // A first launch prunes before the data folder exists: nothing to do.
+        // Nothing to prune before the data folder exists.
         assert!(prune_extras(&fresh, &[]).unwrap().is_empty());
 
         let (_root, paths) = planted(
@@ -1405,11 +1173,8 @@ mod tests {
             ],
         );
         let all = versions(&paths);
-        // No selection file yet: nothing chose a version, so nothing goes.
         assert!(prune_extras(&paths, &[]).unwrap().is_empty());
         assert_eq!(versions(&paths), all);
-        // Nginx selects its older build, and the newer one on disk is the
-        // one to keep.
         fs::write(registry::selection_path(&paths, "nginx"), "1.30.8-ck1\n").unwrap();
         fs::write(registry::selection_path(&paths, "mysql"), "8.4.13-ck1\n").unwrap();
         let unfinished = PendingUpdate {
@@ -1418,21 +1183,18 @@ mod tests {
             next: RuntimeVersion::new("8.4.14-ck1").unwrap(),
             installed_next: true,
         };
-        write_marker(&paths, &VersionSlot::Mysql, &unfinished).unwrap();
+        write_marker(&paths, &VersionSlot::single("mysql").unwrap(), &unfinished).unwrap();
 
-        // A running Nginx may still run a version selected before: skipped.
+        // A running Nginx may still run a previously selected version.
         let nginx = ServiceId::new("nginx").unwrap();
         assert!(
             prune_extras(&paths, std::slice::from_ref(&nginx))
                 .unwrap()
                 .is_empty()
         );
-        // Nginx still has a newer version than its selection: nothing goes,
-        // and least of all `ck2`. MySQL waits for its update.
         assert!(prune_extras(&paths, &[]).unwrap().is_empty());
         assert_eq!(versions(&paths), all);
 
-        // Once the launch switched to `ck2`, the older builds go.
         fs::write(registry::selection_path(&paths, "nginx"), "1.30.8-ck2\n").unwrap();
         let removed = prune_extras(&paths, &[]).unwrap();
         assert_eq!(
@@ -1443,10 +1205,8 @@ mod tests {
             ["1.30.7-ck1", "1.30.8-ck1"]
         );
 
-        // Once the MySQL update is resolved on 8.4.14, the older versions
-        // go; 9.1 is newer than the kept one and outside its line, so it
-        // stays. PHP still keeps both patches.
-        remove_marker(&paths, &VersionSlot::Mysql).unwrap();
+        // 9.1 is outside MySQL's line, so it stays.
+        remove_marker(&paths, &VersionSlot::single("mysql").unwrap()).unwrap();
         fs::write(registry::selection_path(&paths, "mysql"), "8.4.14-ck1\n").unwrap();
         prune_extras(&paths, &[]).unwrap();
         assert_eq!(
@@ -1466,10 +1226,7 @@ mod tests {
         assert!(prune_extras(&paths, &[]).unwrap().is_empty());
     }
 
-    /// A dated build is newer than every `-ck<N>` of its version: with the
-    /// `-ck<N>` selected it is the switch target and nothing is pruned, and
-    /// once it is selected the `-ck<N>` folder goes. A dated PHP patch has
-    /// a slot like any other.
+    /// A dated build is newer than every `-ck<N>` of its version.
     #[cfg(unix)]
     #[test]
     fn prune_removes_the_ck_build_below_a_dated_one_and_never_the_dated() {
@@ -1499,9 +1256,6 @@ mod tests {
         assert_eq!(slot.stem(), "php-8.5");
     }
 
-    /// Node and PostgreSQL update only within their major, and a Node
-    /// update removes only the older patches of its own major, so the other
-    /// majors stay; Composer still loses every older version.
     #[cfg(unix)]
     #[test]
     fn node_and_postgresql_stay_within_their_major() {
@@ -1577,12 +1331,6 @@ mod tests {
         );
     }
 
-    /// The launch's switch targets: for each single slot, the newest
-    /// installed version the update rule allows from the selection,
-    /// compared as numbers (`1.30.10` beats `1.30.9`), MySQL and Valkey
-    /// within their line, Mailpit and phpMyAdmin across lines. A slot whose
-    /// service is up or that has an unfinished update has none (Nginx's,
-    /// for phpMyAdmin), and PHP never has one.
     #[cfg(unix)]
     #[test]
     fn the_launch_targets_the_newest_version_the_update_rule_allows() {
@@ -1634,7 +1382,7 @@ mod tests {
                 "phpmyadmin 6.0.0-ck1",
             ]
         );
-        // Nginx serves phpMyAdmin, so a running Nginx holds both slots.
+        // Nginx serves phpMyAdmin.
         let up = [
             ServiceId::new("nginx").unwrap(),
             ServiceId::new("valkey").unwrap(),
@@ -1647,14 +1395,13 @@ mod tests {
             next: RuntimeVersion::new("8.4.14-ck1").unwrap(),
             installed_next: true,
         };
-        write_marker(&paths, &VersionSlot::Mysql, &unfinished).unwrap();
+        write_marker(&paths, &VersionSlot::single("mysql").unwrap(), &unfinished).unwrap();
         assert_eq!(
             targets(&up[1..]),
             ["nginx 1.30.10-ck1", "phpmyadmin 6.0.0-ck1"]
         );
-        // Already on the newest: nothing to switch.
         fs::write(registry::selection_path(&paths, "nginx"), "1.30.10-ck1\n").unwrap();
-        remove_marker(&paths, &VersionSlot::Mysql).unwrap();
+        remove_marker(&paths, &VersionSlot::single("mysql").unwrap()).unwrap();
         fs::write(registry::selection_path(&paths, "mysql"), "8.4.14-ck1\n").unwrap();
         fs::write(registry::selection_path(&paths, "valkey"), "9.2.3-ck1\n").unwrap();
         fs::write(registry::selection_path(&paths, "mailpit"), "1.36.0-ck1\n").unwrap();
@@ -1664,7 +1411,6 @@ mod tests {
         )
         .unwrap();
         assert!(targets(&[]).is_empty());
-        // A first launch has nothing on disk.
         let root = TempDir::new("switch-targets-fresh");
         let fresh = Paths {
             home: root.path().to_path_buf(),
@@ -1674,9 +1420,6 @@ mod tests {
         assert!(switch_targets(&fresh, &[]).unwrap().is_empty());
     }
 
-    /// Only an install into an empty slot needs the engine stopped; a
-    /// second version is refused before the lock, so it says "update it
-    /// instead" even while the engine runs, and fetches nothing.
     #[cfg(unix)]
     #[test]
     fn only_an_empty_slot_needs_the_engine_stopped() {
@@ -1727,7 +1470,7 @@ mod tests {
             service.install("nginx", "1.30.8-ck1", || at(NOW)),
             Ok(InstallOutcome::AlreadyPresent(_))
         ));
-        // One Valkey too, even within its line.
+        // One Valkey even within a line.
         let refused = service
             .install("valkey", "9.2.3-ck1", || at(NOW))
             .unwrap_err();
@@ -1740,9 +1483,7 @@ mod tests {
         assert!(fixture.transport.requests().is_empty());
     }
 
-    /// The catalog is accepted before it expires, then the clock advances
-    /// before the artifact is chosen. The cache is written, but no artifact
-    /// is requested from that expired catalog.
+    /// The expired catalog's artifact is never requested.
     #[test]
     fn a_clock_that_advances_after_the_refresh_installs_nothing_after_expiry() {
         let fixture = Fixture::new();
@@ -1773,9 +1514,7 @@ mod tests {
         );
     }
 
-    /// Advances the shared clock while the catalog body is being read, so a
-    /// sample taken before the fetch would see a live catalog and a sample
-    /// taken after it sees an expired one.
+    /// Advances the clock during the fetch.
     struct ExpiringTransport<'a> {
         inner: &'a FakeTransport,
         clock: Arc<AtomicU64>,
@@ -1807,8 +1546,6 @@ mod tests {
         }
     }
 
-    /// If the clock reaches `expires` while the fetch is in progress,
-    /// `accept` refuses the catalog before any cache or artifact write.
     #[test]
     fn a_catalog_that_expires_during_the_fetch_is_not_cached_or_installed() {
         let fixture = Fixture::new();

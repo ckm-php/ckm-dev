@@ -1,89 +1,6 @@
-//! Generated service configs under `<data>/config/` (M3a, round 15).
-//!
-//! ```text
-//! <data>/config/php-<line>.ini             one ini per installed PHP line
-//! <data>/config/php-fpm.d/<line>.conf      one FPM pool per installed PHP line; Adminer's
-//!                                           line adds Adminer's own pool
-//! <data>/config/nginx.conf                  Nginx on the web port, loopback only,
-//!                                           with one server block per site (D11)
-//! <data>/config/mysql.cnf                   MySQL on its fixed port, loopback only
-//! <data>/config/postgresql.conf            PostgreSQL on its fixed port, loopback
-//!                                           and a private socket only; only while
-//!                                           PostgreSQL is installed (Unix)
-//! <data>/config/pg_hba.conf                 PostgreSQL's logins: trust on that socket,
-//!                                           trust or a password on 127.0.0.1 only
-//! <data>/config/valkey.conf                 Valkey on its fixed port, loopback only;
-//!                                           only while Valkey is installed
-//! <data>/config/phpmyadmin/config.inc.php   phpMyAdmin pointing at MySQL; our
-//!                                           phpMyAdmin build reads it from the
-//!                                           CK_PMA_CONFIG FastCGI parameter
-//! <data>/config/site-commands/<id>.sh       each site's start-up script, as the
-//!                                           user wrote it (Unix; the registry
-//!                                           writes these, not [`generate`])
-//! ```
-//!
-//! The renderer is pure: the same data folder, the same installed runtimes,
-//! the same site list and the same phpMyAdmin secret give the same bytes, on
-//! every OS and on every run. [`generate`] writes what it rendered atomically
-//! and privately through [`layout::write_atomic`], after creating the folders
-//! the files land in the same way [`layout::ensure`] creates its own.
-//!
-//! The service registry (M3a checkpoint 3) reads the same list of PHP lines
-//! through [`php_lines`] and starts every service with the files named
-//! here, through the path helpers below, so the generated configs and the
-//! registered specs can never drift apart.
-//!
-//! Rules every file follows:
-//!
-//! - Every service binds `127.0.0.1` only (D20).
-//! - The D24 relocation contract: the ini carries `extension_dir`,
-//!   `openssl.cafile`, `curl.cainfo` and `include_path`, and the adapter
-//!   starts PHP-FPM in the foreground with
-//!   `php-fpm -p <prefix> -y <conf> -c <ini> -F`. Nothing about an install
-//!   location is baked into any file; every path is this profile's own,
-//!   spelled absolutely.
-//! - PHP-FPM listens on loopback TCP, not a Unix socket, so the manager's
-//!   readiness probe can connect to it. The one exception is Adminer's own
-//!   pool beside it, on a private socket (0600) in `<data>/run`: only Nginx
-//!   reaches it, and no new port is taken.
-//! - Paths inside the files are forward-slashed on every OS: the ini, cnf
-//!   and conf formats treat a backslash as an escape, and PHP, Nginx and
-//!   MySQL all accept forward slashes on Windows.
-//! - Every path is validated, quoted and escaped by the `ConfigPath`
-//!   renderer before it lands in a file. A data path that is not valid
-//!   UTF-8, or that holds a control character such as a newline, is
-//!   refused rather than written; quoting follows each format (Nginx and
-//!   PHP expand `$`, so it is escaped there, while a MySQL option file and
-//!   a single-quoted PHP string do not).
-//! - One ini and one pool per PHP minor line, because each line's `ext/`
-//!   and CA bundle are its own. The ini loads the build's default
-//!   extensions (D9) with the user's choices laid over them, sorted, as its
-//!   `ck-runtime.json` lists them (`php_manifest`): `extension=<name>` for
-//!   each whose `ext/<name>.so` exists, and a shared opcache (7.4 to 8.4)
-//!   as `zend_extension=` by its absolute path. A default that is missing
-//!   is skipped with a note; an enabled one that is missing refuses.
-//! - The user's PHP settings (`php_settings`, re-checked here) render only
-//!   what the user set. The ini reads, in order: the typed fields, then
-//!   `date.timezone` (the user's or UTC), then `sendmail_path` while
-//!   Mailpit is installed (Unix), then the additional directives, then the
-//!   D24 contract keys and the extension lines. PHP keeps the last value of
-//!   a key, so ours win over a directive, and a directive's own
-//!   `sendmail_path` wins over Mailpit's.
-//! - The Nginx and MySQL settings (`service_settings`, re-checked here)
-//!   are numbers and a switch only. Nginx's go into the http block, never
-//!   a listen, name, root or log line; MySQL's come first in `[mysqld]`,
-//!   above the fixed bind address, port and paths. Unset fields render
-//!   nothing, so a profile with no settings gets the same bytes as before.
-//!
-//! The one input that must not be deterministic is phpMyAdmin's
-//! `blowfish_secret`:
-//! 32 random bytes in `<data>/state/phpmyadmin-secret`, created on first
-//! use and reused after that, so it is the same across regenerations.
-//!
-//! [`generate`] expects [`layout::ensure`] to have created the data
-//! folders, like the install module does. A failure stops at the file that
-//! failed; every file already written is whole, and the next call
-//! regenerates all of them.
+//! Generated service configs under `<data>/config/`. Every service binds 127.0.0.1 only (D20),
+//! and rendering is pure: the same inputs give the same bytes on every OS. Paths are written
+//! through `ConfigPath`, which validates and escapes them.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -100,6 +17,7 @@ use crate::paths::Paths;
 use crate::php_manifest;
 use crate::php_settings::{self, ErrorReporting, PhpIni, PhpSettings, PmMode};
 use crate::ports;
+pub(crate) use crate::proc_run::{run_bounded_with_input, run_bounded_within};
 use crate::service::spec::ServiceId;
 use crate::service_settings::{
     self, MysqlSettings, NginxSettings, PostgresqlSettings, Service, invalid_store,
@@ -108,31 +26,12 @@ use crate::site::{Rewrite, Site};
 use crate::supervisor::registry;
 use crate::version::PatchVersion;
 
-/// Generates every service config for the installed runtimes and the
-/// user's sites.
+/// Generates every service config for the installed runtimes and the user's sites.
 ///
-/// The files name only what this call's inputs spell: the data folder, the
-/// installed runtimes, the site list, the settings stores and phpMyAdmin's
-/// stored secret. A store that does not parse or breaks a rule refuses the
-/// call before any file is written, naming the store. A line
-/// with no fixed FPM port is an error, never a silently different port
-/// (D15, D20); a site whose line is not installed, or whose folder is
-/// missing on disk, renders a 503 stub rather than failing the whole
-/// config.
+/// Returns notes for the supervisor's log about extensions or `sendmail_path` left out.
 ///
-/// `valkey.conf` is written only while Valkey is installed, and
-/// `postgresql.conf` and `pg_hba.conf` only while PostgreSQL is (Unix),
-/// the logins following the stored password choice
-/// ([`render_postgresql_hba`]).
-/// Every PHP line's ini sends mail to the selected Mailpit while one is
-/// installed (Unix; [`sendmail_command`]). While phpMyAdmin is installed, Nginx's
-/// localhost server serves its selected version ([`render_nginx`]); while
-/// Adminer is, and can run ([`web_tools`]), Nginx serves it on its own name
-/// and its PHP line's FPM file adds Adminer's pool.
-///
-/// Returns one note for each default PHP extension that is not loaded and
-/// why, and one when Mailpit's path cannot be put in `sendmail_path`, for
-/// the supervisor's log; neither ever fails the call.
+/// Errors: a bad settings store refuses before any file is written. A line with no fixed
+/// FPM port is an error, never another port (D15, D20).
 pub fn generate(
     paths: &Paths,
     installed: &[InstalledRuntime],
@@ -182,26 +81,21 @@ pub fn generate(
             render_postgresql_hba(postgresql_password),
         ));
     }
-    // The folders the files land in. Their parents exist ([`layout::ensure`]);
-    // a folder that already exists is checked, never repaired.
+    // A folder that already exists is checked, never repaired.
     for (path, _) in &files {
         layout::ensure_private_dir(path.parent().expect("a file path has a parent"))?;
     }
-    // phpMyAdmin's TempDir is not a generated file, but the generated config
-    // names it, so it is created the same private way.
+    // The generated config names phpMyAdmin's TempDir, so it is created privately too.
     layout::ensure_private_dir(&phpmyadmin_web_dir(paths))?;
     layout::ensure_private_dir(&phpmyadmin_tmp_dir(paths))?;
-    // Adminer's pool keeps its sessions and its failed-login counter here,
-    // never in a /tmp other users share.
+    // Adminer keeps its sessions and failed-login counter here, never in a shared /tmp.
     if tools.adminer.is_some() {
         layout::ensure_private_dir(&adminer_web_dir(paths))?;
         layout::ensure_private_dir(&adminer_sessions_dir(paths))?;
         layout::ensure_private_dir(&adminer_tmp_dir(paths))?;
     }
-    // Each site's server block names its own logs. Nginx refuses a whole
-    // config whose log folder is missing, which would stop every site, so
-    // the folder is made here, before the file that names it. A log at the
-    // rotation size is rotated at this start, the only time it rotates.
+    // Nginx refuses the whole config if a log folder is missing, so make it before the file
+    // that names it. Logs are rotated only at this start.
     layout::ensure_private_dir(&paths.logs_dir())?;
     layout::ensure_private_dir(&paths.site_logs_dir())?;
     for site in sites {
@@ -214,26 +108,14 @@ pub fn generate(
     Ok(notes)
 }
 
-/// The `nginx.conf` [`generate`] writes for these inputs, written nowhere:
-/// what a new URL rewrite is checked on and applied with while the engine
-/// runs. Reads only.
-pub fn render_nginx_conf(
-    paths: &Paths,
-    installed: &[InstalledRuntime],
-    sites: &[Site],
-) -> Result<String> {
-    Ok(render_nginx_marked(paths, installed, sites)?.text)
-}
-
 /// A rendered `nginx.conf`, and where it holds the sites' custom rules.
 pub(crate) struct NginxConf {
     pub(crate) text: String,
-    /// A site's slug and the lines of `text` (1-based) its custom rules
-    /// fill, once for each of its server blocks.
+    /// A site's slug and the 1-based lines of its custom rules, once per server block.
     pub(crate) custom_rules: Vec<(String, Range<usize>)>,
 }
 
-/// [`render_nginx_conf`], with the lines of the sites' custom rules.
+/// The `nginx.conf` [`generate`] would write, without writing it. Reads only.
 pub(crate) fn render_nginx_marked(
     paths: &Paths,
     installed: &[InstalledRuntime],
@@ -260,10 +142,8 @@ pub fn write_nginx_conf(paths: &Paths, contents: &str) -> Result<()> {
     layout::write_atomic(&nginx_conf_path(paths), contents.as_bytes())
 }
 
-/// The slugs of the sites that answer 503. Their folders are checked when
-/// the config is built rather than in [`render_nginx`], which only builds
-/// strings from what it is given; a site that fails the check, for any
-/// reason, is not served.
+/// The slugs of the sites that answer 503. Folders are checked here because
+/// [`render_nginx`] only builds strings.
 fn unready_sites<'a>(paths: &Paths, sites: &'a [Site]) -> Vec<&'a str> {
     sites
         .iter()
@@ -298,10 +178,8 @@ pub(crate) struct AdminerServe {
     pub(crate) redis: bool,
 }
 
-/// The web tools for the installed runtimes. Adminer is served only on
-/// Unix, on the newest PHP line of 8.0 or newer (`adminer::php_line`),
-/// and only while its socket path fits; otherwise it is not served at all
-/// and its Open names why (`adminer::open_plan`).
+/// Adminer is served only on Unix, on the newest PHP 8.0+ line, and only while its socket
+/// path fits.
 pub(crate) fn web_tools(
     paths: &Paths,
     installed: &[InstalledRuntime],
@@ -331,12 +209,8 @@ pub(crate) fn web_tools(
     })
 }
 
-/// One installed PHP line to serve: its selected installed patch and the
-/// folder that patch is installed in.
-///
-/// The service registry reads the same list, so the generated configs and
-/// the registered `php-<line>` services always agree on which patch of
-/// each line runs.
+/// One installed PHP line: its selected patch and folder. The service registry reads the
+/// same list, so configs and services agree.
 pub(crate) struct PhpLine {
     /// The minor line, as the port map and the file names spell it ("8.5").
     pub(crate) line: String,
@@ -345,21 +219,14 @@ pub(crate) struct PhpLine {
     pub(crate) root: PathBuf,
     /// The user's settings for the line; nothing set from [`php_lines`].
     pub(crate) settings: PhpSettings,
-    /// The extensions the line's ini loads. Empty from [`php_lines`];
-    /// [`php_lines_configured`] reads them from the build's manifest
-    /// before anything renders, so that [`render`] stays pure and the
-    /// other callers read no manifest.
+    /// Empty from [`php_lines`]; read before rendering so that [`render`] stays pure.
     pub(crate) extensions: php_manifest::Extensions,
-    /// The shell command of `sendmail_path` ([`sendmail_command`]) while
-    /// Mailpit is installed; [`generate`] sets it.
+    /// The `sendmail_path` command while Mailpit is installed; [`generate`] sets it.
     pub(crate) sendmail: Option<String>,
 }
 
-/// [`php_lines`], each with its stored settings and the extensions they
-/// load. Reads only, so the preflight runs it too: a store that fails a
-/// rule, or an enabled extension the build cannot load, is an error
-/// naming the store, before anything stops. A line in the store that is
-/// not installed is not checked against any build.
+/// [`php_lines`] with stored settings and extensions. Reads only, so the preflight can fail
+/// on a bad store before anything stops.
 pub(crate) fn php_lines_configured(
     paths: &Paths,
     installed: &[InstalledRuntime],
@@ -389,9 +256,8 @@ pub(crate) struct ServiceStores {
     pub(crate) postgresql: PostgresqlSettings,
 }
 
-/// Reads and checks the service settings stores. Reads only, so the
-/// preflight runs it too: a store that does not parse or breaks a rule is
-/// an error naming the file, before anything stops.
+/// Reads and checks the service settings stores. Reads only, so the preflight can fail
+/// before anything stops.
 pub(crate) fn service_stores(paths: &Paths) -> Result<ServiceStores> {
     Ok(ServiceStores {
         nginx: service_settings::load_nginx(paths)?,
@@ -400,16 +266,9 @@ pub(crate) fn service_stores(paths: &Paths) -> Result<ServiceStores> {
     })
 }
 
-/// The installed PHP lines, sorted by line. Profiles without an explicit
-/// selection for a line retain the newest-patch default.
-///
-/// Only versions in the shape the builds ship (D24) can be ordered or
-/// mapped to a line; anything else installed under `php` is skipped, the
-/// same way an unparseable folder name is skipped when the install layout
-/// is listed. A line with no fixed FPM port is an error.
+/// The installed PHP lines, sorted, each at its selected or newest patch. Versions not in
+/// the build shape (D24) are skipped.
 pub(crate) fn php_lines(paths: &Paths, installed: &[InstalledRuntime]) -> Result<Vec<PhpLine>> {
-    // (major, minor) -> (rank, version, root), so each line keeps
-    // its highest version and build.
     let mut newest: BTreeMap<(u32, u32), (PatchVersion, RuntimeVersion, PathBuf)> = BTreeMap::new();
     for runtime in installed {
         if runtime.name.as_str() != "php" {
@@ -512,15 +371,7 @@ pub(crate) fn check_php_port(line: &str) -> Result<()> {
     Ok(())
 }
 
-/// Every generated file, in write order: (path, contents), except
-/// `valkey.conf`, which [`generate`] adds while Valkey is installed. Pure:
-/// builds strings only, so the same inputs give the same bytes on every OS.
-/// `tools` are the web tools Nginx serves ([`web_tools`]).
-///
-/// The service adapters start each service with these exact files, so every
-/// path is built by the helper that also names it for them. A path that is
-/// not valid UTF-8 or holds a control character is refused here, before any
-/// file is written.
+/// Every generated file as (path, contents), in write order, except `valkey.conf`. Pure.
 fn render(
     paths: &Paths,
     php: &[PhpLine],
@@ -623,8 +474,8 @@ pub(crate) fn site_command_path(paths: &Paths, id: &ServiceId) -> PathBuf {
     site_commands_dir(paths).join(format!("{id}.sh"))
 }
 
-/// Writes one start-up script, private (0600 in a 0700 folder), as the
-/// user wrote it: never built, interpolated or logged here.
+/// Writes one start-up script, private (0600), as the user wrote it: never interpolated
+/// or logged.
 #[cfg(unix)]
 pub(crate) fn write_site_command(paths: &Paths, id: &ServiceId, script: &str) -> Result<PathBuf> {
     layout::ensure_private_dir(&site_commands_dir(paths))?;
@@ -633,10 +484,8 @@ pub(crate) fn write_site_command(paths: &Paths, id: &ServiceId, script: &str) ->
     Ok(path)
 }
 
-/// Removes every start-up script but `keep`'s, so a command the user took
-/// away leaves no copy of its script behind. Only `*.sh` entries are
-/// touched (a link is removed, never followed); a missing folder has
-/// nothing to remove. Returns what could not be removed, in words.
+/// Removes every start-up script but `keep`'s. Only `*.sh` entries are touched, and a link
+/// is never followed. Returns what could not be removed.
 #[cfg(unix)]
 pub(crate) fn prune_site_commands(paths: &Paths, keep: &[ServiceId]) -> Vec<String> {
     let dir = site_commands_dir(paths);
@@ -668,48 +517,18 @@ pub(crate) fn mailpit_program(root: &Path) -> PathBuf {
     root.join("bin").join("mailpit")
 }
 
-/// The state marker that the one-time MySQL initialization completed: the
-/// datadir is fully built, `root@localhost` exists, and the loopback root
-/// `root@127.0.0.1` the fixed port serves (D15) is granted. Written once,
-/// after the bootstrap cycle's clean shutdown; an uninstall never removes
-/// it, because an uninstall never removes the databases.
+/// Marks that MySQL's one-time initialization completed. Uninstall never removes it,
+/// because it never removes the databases.
 pub(crate) fn mysql_initialized_path(paths: &Paths) -> PathBuf {
     paths.state_dir().join("mysql.initialized")
 }
 
-/// One-time MySQL initialization: when a MySQL runtime will run and the
-/// datadir is ours to build, two steps build it, each a few seconds and
-/// once per profile; a failure rolls the datadir back and refuses the
-/// supervisor start with the log's tail.
+/// One-time MySQL initialization: `--initialize-insecure`, then a bootstrap run that creates
+/// `root@127.0.0.1` with no password, since apps connect over TCP (D15).
 ///
-/// 1. `mysqld --defaults-file=<the generated config> --initialize-insecure`
-///    builds the system schema, creating `root@localhost` with no password.
-/// 2. A one-time bootstrap cycle — the server started on the same config,
-///    one grant through the `[client]` socket, a clean shutdown — creates
-///    `root@127.0.0.1` with no password too. The fixed loopback port (D15)
-///    is how a dev machine's apps reach the server, and with
-///    `skip-name-resolve` a TCP connection's host is `127.0.0.1`, so
-///    without that account the port answers nothing but refusal 1130. An
-///    empty-password root on a loopback-only, same-user server is the
-///    XAMPP convention; the user may set a password on it afterwards
-///    ([`crate::mysql_auth`]), and a datadir built here clears that flag.
-///
-/// The datadir alone cannot say whether step 2 ran — it is non-empty the
-/// moment step 1 finishes — so the gate is [`mysql_initialized_path`],
-/// written only after the whole cycle succeeds. A datadir that holds data
-/// without the marker is never built over and never run: the registry
-/// refuses such a start outright, because a half-initialized server would
-/// come up healthy and leave every app facing refusal 1130 with nothing
-/// in any log. A failure of step 2 rolls back the datadir this call just
-/// built, so a later start rebuilds it whole rather than resuming a half.
-///
-/// The stop contract keeps using the socket: `[client]` carries no host,
-/// so `mysqladmin --defaults-file=<config> -u root shutdown` speaks to
-/// `root@localhost` with no credentials.
-///
-/// `mysql` is the runtime the registry is about to run — the selected
-/// version when a selection exists, else the newest — so the binary that
-/// builds the schema is the same one that will open it.
+/// The datadir alone cannot show the second step ran, so [`mysql_initialized_path`] is the
+/// gate. Data without the marker is never built over or run. A failure rolls back the
+/// datadir this call built.
 pub(crate) fn ensure_mysql_initialized(
     paths: &Paths,
     mysql: Option<&InstalledRuntime>,
@@ -723,8 +542,7 @@ pub(crate) fn ensure_mysql_initialized(
     match mysql_init(paths)? {
         DataInit::Done => return Ok(()),
         DataInit::Build { stale_marker } => {
-            // A marker whose databases were removed: the owner removed them
-            // for a reason, and an empty datadir is ours to build.
+            // An empty datadir means the owner removed the databases, so it is ours to build.
             if stale_marker {
                 let marker = mysql_initialized_path(paths);
                 fs::remove_file(&marker).map_err(|e| Error::io("remove", &marker, e))?;
@@ -735,9 +553,7 @@ pub(crate) fn ensure_mysql_initialized(
             // The datadir built here gives root@127.0.0.1 no password.
             crate::mysql_auth::forget(paths)?;
         }
-        // Data CK Dev never finished initializing: foreign, corrupt, or
-        // the relic of a cycle whose rollback failed. Not ours to touch,
-        // and never something to run: refuse, with the way out named.
+        // Data CK Dev never finished initializing: never touched, never run.
         DataInit::Foreign => {
             return Err(Error::Internal(format!(
                 "the MySQL datadir {} holds data that CK Dev never finished initializing; \
@@ -767,13 +583,9 @@ pub(crate) fn ensure_mysql_initialized(
         return Err(mysql_init_error(&output.stderr));
     }
 
-    // The bootstrap cycle: the same config, so the same datadir, socket and
-    // log. The server is this function's own child, never the manager's, so
-    // a failed step ends it rather than leaving it running.
+    // The server is this function's own child, so a failed step ends it.
     let socket = paths.run_dir().join("mysql.sock");
-    // A socket file left by a crashed run would fool the wait below: the
-    // bootstrap's readiness is "this child created the socket", so the
-    // stale file goes first. mysqld replaces the file at bind anyway.
+    // Readiness is "the socket exists", so a stale socket from a crash goes first.
     let _ = fs::remove_file(&socket);
     let mut child = server("")
         .stdout(Stdio::null())
@@ -784,8 +596,7 @@ pub(crate) fn ensure_mysql_initialized(
     if let Err(error) = result {
         let _ = child.kill();
         let _ = child.wait();
-        // Roll back the datadir this call just built, so a later start
-        // rebuilds it whole instead of resuming a half-built one.
+        // Roll back so a later start rebuilds the datadir whole.
         if let Err(rollback) = rollback_datadir(&datadir) {
             return Err(Error::Internal(format!(
                 "{error}; and rolling the datadir back failed: {rollback}"
@@ -798,15 +609,12 @@ pub(crate) fn ensure_mysql_initialized(
     Ok(())
 }
 
-/// What a one-time database initialization (MySQL's, PostgreSQL's) owes
-/// this profile, from the state marker and the data folder alone. The
-/// marker is the only completion record; the folder's emptiness is the only
-/// "ours to build" signal.
+/// What a one-time database initialization owes this profile. Only the marker records
+/// completion.
 enum DataInit {
     /// Fully built: the marker exists and the folder holds the databases.
     Done,
-    /// Ours to build: no marker (or one whose databases were removed) and
-    /// a folder that is missing or empty.
+    /// No marker (or a stale one) and a missing or empty folder.
     Build { stale_marker: bool },
     /// Data without a completed initialization: never built over, never run.
     Foreign,
@@ -842,27 +650,18 @@ fn mysql_init(paths: &Paths) -> Result<DataInit> {
     data_init(&paths.mysql_data_dir(), &mysql_initialized_path(paths))
 }
 
-/// True when a supervisor start in this profile may first run the one-time
-/// MySQL initialization (see [`ensure_mysql_initialized`]): no completion
-/// marker, and a datadir that is missing or empty. The client grants such a
-/// start a longer wait. Deliberately one-sided: with no MySQL runtime
-/// installed the wait is simply unused, and data in the datadir keeps the
-/// standard wait — such a start refuses at the registry before any server
-/// is spawned.
+/// True when a start may first run MySQL initialization, so the client waits longer.
 pub(crate) fn mysql_init_pending(paths: &Paths) -> bool {
     matches!(mysql_init(paths), Ok(DataInit::Build { .. }))
 }
 
-/// Removes the half-built datadir of a failed cycle and leaves the empty
-/// folder the layout owns, so the next start initializes from scratch.
+/// Removes the half-built datadir and leaves the empty folder.
 fn rollback_datadir(datadir: &Path) -> Result<()> {
     fs::remove_dir_all(datadir).map_err(|e| Error::io("remove", datadir, e))?;
     layout::create_private_dir(datadir)
 }
 
-/// Waits for the bootstrap server's socket, grants the loopback root, and
-/// shuts the server down cleanly. `server` is running when this is called
-/// and must be gone when it returns.
+/// `server` is running when called and must be gone on return.
 fn bootstrap_loopback_root(
     paths: &Paths,
     root: &Path,
@@ -873,8 +672,7 @@ fn bootstrap_loopback_root(
 
     let deadline = Instant::now() + BOOTSTRAP_TIMEOUT;
     loop {
-        // The child exiting before the socket appears is the error itself:
-        // a port conflict, a bad datadir, anything the log already says.
+        // An early child exit is the error; the log says why (port in use, bad datadir).
         if server
             .try_wait()
             .map_err(|e| Error::io("inspect", root, e))?
@@ -898,10 +696,8 @@ fn bootstrap_loopback_root(
         std::thread::sleep(BOOTSTRAP_POLL);
     }
 
-    // The loopback root: everything an app on this machine needs, granted
-    // to the one host a TCP connection can come from (D20: loopback only).
-    // A socket that exists can still refuse for a moment, so a first failed
-    // attempt is retried, not fatal.
+    // The only host a TCP connection can come from (D20). A new socket may refuse briefly,
+    // so one failed attempt is retried.
     let grant = "CREATE USER IF NOT EXISTS 'root'@'127.0.0.1' IDENTIFIED BY ''; \
                  GRANT ALL PRIVILEGES ON *.* TO 'root'@'127.0.0.1' WITH GRANT OPTION;";
     let mut last_error = None;
@@ -931,8 +727,7 @@ fn bootstrap_loopback_root(
         return Err(error);
     }
 
-    // The same stop contract the manager uses: the [client] socket, root,
-    // no credentials.
+    // The manager's stop contract: the [client] socket, root, no password.
     let mut shutdown = Command::new(root.join("bin").join("mysqladmin"));
     shutdown
         .arg(format!(
@@ -962,125 +757,13 @@ fn bootstrap_loopback_root(
     }
 }
 
-/// Runs `command` to completion within [`BOOTSTRAP_TIMEOUT`], killing it on
-/// the deadline: the bootstrap's own children obey the same bound the
-/// manager imposes on the service itself.
+/// Runs `command`, killing it after [`BOOTSTRAP_TIMEOUT`].
 fn run_bounded(command: Command, what: &'static str, root: &Path) -> Result<std::process::Output> {
     run_bounded_within(command, what, root, BOOTSTRAP_TIMEOUT)
 }
 
-/// Runs `command` to completion within `timeout`, killing it on the
-/// deadline. Its stdout and stderr are read on their own threads while it
-/// runs, so a child that prints more than a pipe holds never blocks; each
-/// keeps its first [`BOUNDED_OUTPUT_CAP`] bytes and the rest is read and
-/// dropped. On the deadline the readers are left to end with the pipes:
-/// a grandchild that still holds one must not hold this up.
-pub(crate) fn run_bounded_within(
-    command: Command,
-    what: &'static str,
-    root: &Path,
-    timeout: std::time::Duration,
-) -> Result<std::process::Output> {
-    run_bounded_feeding(command, None, what, root, timeout)
-}
-
-/// [`run_bounded_within`], with `input` written to the child's stdin on its
-/// own thread and the pipe closed after it, so a secret never needs an
-/// argument. A child that exits without reading it all is not an error
-/// here: its exit status says what happened.
-pub(crate) fn run_bounded_with_input(
-    command: Command,
-    input: Vec<u8>,
-    what: &'static str,
-    root: &Path,
-    timeout: std::time::Duration,
-) -> Result<std::process::Output> {
-    run_bounded_feeding(command, Some(input), what, root, timeout)
-}
-
-fn run_bounded_feeding(
-    mut command: Command,
-    input: Option<Vec<u8>>,
-    what: &'static str,
-    root: &Path,
-    timeout: std::time::Duration,
-) -> Result<std::process::Output> {
-    use std::io::Write as _;
-    use std::process::Stdio;
-
-    command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    if input.is_some() {
-        command.stdin(Stdio::piped());
-    }
-    let mut child = command.spawn().map_err(|e| Error::io(what, root, e))?;
-    if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
-        std::thread::spawn(move || {
-            let _ = stdin.write_all(&input);
-        });
-    }
-    let stdout = child.stdout.take().map(drain_capped);
-    let stderr = child.stderr.take().map(drain_capped);
-    let deadline = std::time::Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {}
-            Err(e) => return Err(Error::io(what, root, e)),
-        }
-        if std::time::Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(Error::Internal(format!(
-                "{what} did not finish within {} s",
-                timeout.as_secs()
-            )));
-        }
-        std::thread::sleep(BOOTSTRAP_POLL);
-    };
-    let collect = |reader: Option<std::thread::JoinHandle<io::Result<Vec<u8>>>>| match reader {
-        None => Ok(Vec::new()),
-        Some(reader) => reader
-            .join()
-            .unwrap_or_else(|_| Err(io::Error::other("the output reader panicked")))
-            .map_err(|e| Error::io(what, root, e)),
-    };
-    Ok(std::process::Output {
-        status,
-        stdout: collect(stdout)?,
-        stderr: collect(stderr)?,
-    })
-}
-
-/// Reads `pipe` to its end on a new thread, keeping the first
-/// [`BOUNDED_OUTPUT_CAP`] bytes.
-fn drain_capped<R: io::Read + Send + 'static>(
-    mut pipe: R,
-) -> std::thread::JoinHandle<io::Result<Vec<u8>>> {
-    std::thread::spawn(move || {
-        let mut kept = Vec::new();
-        let mut chunk = [0_u8; 16 * 1024];
-        loop {
-            match pipe.read(&mut chunk) {
-                Ok(0) => return Ok(kept),
-                Ok(read) => {
-                    let room = BOUNDED_OUTPUT_CAP.saturating_sub(kept.len());
-                    kept.extend_from_slice(&chunk[..read.min(room)]);
-                }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(e),
-            }
-        }
-    })
-}
-
-/// The most [`run_bounded_within`] keeps of each output stream.
-const BOUNDED_OUTPUT_CAP: usize = 256 * 1024;
-
-/// How long any one bootstrap step may take: the initialize run, the
-/// server's socket, a client call, the shutdown. The service itself gets
-/// the same patience from its adapter.
+/// Time limit for one bootstrap step.
 const BOOTSTRAP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-/// How often the bootstrap polls a child or a socket while it waits.
 const BOOTSTRAP_POLL: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// The initialization error a mysqld or client run reports: the last line
@@ -1100,7 +783,6 @@ fn mysql_log_tail(paths: &Paths) -> String {
     let id = ServiceId::new("mysql").expect("\"mysql\" is a valid service id");
     let path = paths.service_log(&id);
     match fs::read_to_string(&path) {
-        // The newest lines last, as a log reads.
         Ok(log) => {
             let mut lines: Vec<&str> = log.lines().rev().take(4).collect();
             lines.reverse();
@@ -1110,21 +792,15 @@ fn mysql_log_tail(paths: &Paths) -> String {
     }
 }
 
-/// The state marker that the one-time PostgreSQL initialization of one
-/// major completed: its data folder was built whole by `initdb`. Written
-/// once, just before the built folder is moved into place; an uninstall
-/// never removes it, because an uninstall never removes the databases.
+/// Marks that one major's PostgreSQL initialization completed. Uninstall never removes it.
 pub(crate) fn postgresql_initialized_path(paths: &Paths, major: &str) -> PathBuf {
     paths
         .state_dir()
         .join(format!("postgresql-{major}.initialized"))
 }
 
-/// Whether 127.0.0.1 asks for PostgreSQL's password: the stored flag
-/// counts only for the selected PostgreSQL's cluster, and only once that
-/// cluster is built. Another major's flag, or a cluster about to be built
-/// (whose `postgres` has no password), renders `trust` and Adminer's
-/// passwordless mode from this start on.
+/// Whether 127.0.0.1 asks for a password: the stored flag counts only for the selected
+/// major once its cluster is built.
 pub(crate) fn postgresql_password(
     paths: &Paths,
     installed: &[InstalledRuntime],
@@ -1162,27 +838,11 @@ pub(crate) fn postgresql_major(runtime: &InstalledRuntime) -> Result<String> {
         })
 }
 
-/// One-time PostgreSQL initialization of the major `postgresql` runs, with
-/// MySQL's three states ([`DataInit`]): done (the marker and a data
-/// folder that holds data), ours to build (no data), or foreign data,
-/// which is refused and never built over. A build clears the stored
-/// password choice for its major, because the new cluster's `postgres` has
-/// no password; the start rendered `pg_hba.conf` without it already.
+/// One-time PostgreSQL initialization, with the same states as MySQL's ([`DataInit`]).
 ///
-/// The build runs `initdb` (superuser `postgres`, no password, UTF-8, the
-/// built-in `C.UTF-8` locale and libc's `C`, so no host locale is needed)
-/// into a staging folder beside the data folder, checks again that the data
-/// folder holds nothing (else the build is dropped and the data refused as
-/// foreign), writes the marker, then renames the staging folder into
-/// place. A crash before the marker
-/// leaves only the staging folder, which the next build removes; a crash
-/// between the marker and the rename leaves a marker without data, which
-/// the next start treats as ours to build again, and a move that fails
-/// takes the marker back out, or reports that it could not. `initdb`
-/// binds no port.
-///
-/// `postgresql` is the runtime the registry is about to run, so the binary
-/// that builds the folder is the one that opens it.
+/// `initdb` builds into a staging folder, then the marker is written and the folder renamed
+/// into place, so a crash leaves nothing that reads as done. Foreign data is never built
+/// over. A new cluster clears its major's password choice.
 pub(crate) fn ensure_postgresql_initialized(
     paths: &Paths,
     postgresql: Option<&InstalledRuntime>,
@@ -1203,10 +863,7 @@ pub(crate) fn ensure_postgresql_initialized(
         }
         DataInit::Foreign => return Err(postgresql_foreign(&datadir)),
     }
-    // The cluster about to be built has no password, so its flag goes.
-    // This start already rendered no password for it
-    // ([`postgresql_password`]); another major's flag stays with its
-    // cluster.
+    // The new cluster has no password, so clear its flag. Other majors keep theirs.
     if service_settings::load_postgresql(paths)?.password_for(&major) {
         service_settings::save_postgresql(paths, PostgresqlSettings::default())?;
     }
@@ -1247,14 +904,13 @@ pub(crate) fn ensure_postgresql_initialized(
             escape_untrusted(last)
         )));
     }
-    // Data that landed in the folder while initdb ran is someone else's:
-    // no marker is written beside it.
+    // Data that appeared while initdb ran is someone else's: write no marker.
     if holds_data(&datadir)? {
         remove_tree_if_present(&staging)?;
         return Err(postgresql_foreign(&datadir));
     }
     layout::write_atomic(&marker, b"initialized\n")?;
-    // An empty folder (one the user emptied) gives way to the built one.
+    // An empty folder gives way to the built one.
     let moved = match fs::remove_dir(&datadir) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -1264,10 +920,7 @@ pub(crate) fn ensure_postgresql_initialized(
     take_back_marker(moved, &marker)
 }
 
-/// Refuses a link, or anything but a folder, at `dir`, as the layout
-/// refuses one at `db/mysql`: the server would follow it to data elsewhere.
-/// Nothing there is fine. The server checks the folder's owner and mode
-/// itself.
+/// Refuses a link or non-folder: the server would follow it to data elsewhere.
 fn refuse_linked_dir(dir: &Path) -> Result<()> {
     let reason = match fs::symlink_metadata(dir) {
         Ok(meta) if meta.file_type().is_symlink() => "it is a symbolic link",
@@ -1290,9 +943,7 @@ fn postgresql_foreign(datadir: &Path) -> Error {
     ))
 }
 
-/// After a failed move the marker must not stay beside whatever the folder
-/// holds, which would then read as done; when it cannot be removed, that
-/// is the error to report.
+/// A marker left after a failed move would read as done.
 fn take_back_marker(moved: Result<()>, marker: &Path) -> Result<()> {
     let Err(error) = moved else {
         return Ok(());
@@ -1308,9 +959,8 @@ fn take_back_marker(moved: Result<()>, marker: &Path) -> Result<()> {
     }
 }
 
-/// True when the next supervisor start in this profile runs the one-time
-/// PostgreSQL initialization first (see [`ensure_postgresql_initialized`]),
-/// so the client grants it the longer wait. False when it cannot tell.
+/// True when the next start initializes PostgreSQL, so the client waits longer.
+/// False when it cannot tell.
 pub(crate) fn postgresql_init_pending(paths: &Paths) -> bool {
     let Ok(installed) = crate::install::installed(paths) else {
         return false;
@@ -1333,7 +983,6 @@ pub(crate) fn postgresql_init_pending(paths: &Paths) -> bool {
 /// How long `initdb` may take: it writes and syncs a few dozen MB.
 const INITDB_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Removes `dir` and everything in it; one that is not there is fine.
 fn remove_tree_if_present(dir: &Path) -> Result<()> {
     match fs::remove_dir_all(dir) {
         Ok(()) => Ok(()),
@@ -1342,13 +991,8 @@ fn remove_tree_if_present(dir: &Path) -> Result<()> {
     }
 }
 
-/// `<data>/config/php-<line>.ini`: the line's ini. In order: the fields
-/// the user set, `date.timezone` (the user's, or UTC so the machine's own
-/// zone does not leak in), the user's additional directives, then the D24
-/// relocation contract and the extensions (D9). PHP keeps the last value
-/// of a key, so the contract keys win over a directive.
-///
-/// The settings are checked again here, so nothing unchecked is rendered.
+/// The line's ini. PHP keeps the last value of a key, so the D24 contract keys come after
+/// the user's directives. Settings are re-checked here.
 fn render_php_ini(paths: &Paths, line: &PhpLine) -> Result<String> {
     let settings = &line.settings;
     settings.validate().map_err(|invalid| {
@@ -1367,7 +1011,6 @@ fn render_php_ini(paths: &Paths, line: &PhpLine) -> Result<String> {
         version = line.version,
     );
     let mut typed = php_ini_fields(&settings.ini);
-    // Quoted, though `check_timezone` already allows no quote, `$` or `\`.
     if let Some(zone) = &settings.ini.date_timezone {
         typed.push_str(&format!("date.timezone = \"{zone}\"\n"));
     }
@@ -1388,9 +1031,7 @@ fn render_php_ini(paths: &Paths, line: &PhpLine) -> Result<String> {
              sendmail_path = \"{command}\"\n"
         ));
     }
-    // Line by line (`lines` drops each `\r`), trimmed, blank lines left
-    // out, each ending in a newline, so the last can never run into the
-    // contract keys below.
+    // Each line ends in a newline, so the last cannot run into the contract keys.
     let directives: Vec<&str> = settings
         .directives
         .lines()
@@ -1435,9 +1076,7 @@ include_path = "."
     Ok(ini)
 }
 
-/// The typed php.ini fields the user set, one `key = value` line each in
-/// PHP's own syntax, `date.timezone` aside. Every value is a number, a
-/// fixed word or a fixed constant expression, so none needs quoting.
+/// Every value is a number or a fixed word or constant, so none needs quoting.
 fn php_ini_fields(ini: &PhpIni) -> String {
     let megabytes = |mb: u32| format!("{mb}M");
     let switch = |on: bool| if on { "On" } else { "Off" }.to_owned();
@@ -1480,13 +1119,8 @@ fn php_ini_fields(ini: &PhpIni) -> String {
         .collect()
 }
 
-/// `<data>/config/php-fpm.d/<line>.conf`: the line's FPM pool. The pid and
-/// log names use the line's service id, so FPM's own files sit beside the
-/// manager's records and logs for the same service.
-///
-/// The pool's `pm` keys are the user's or the defaults
-/// (`php_settings::FpmPool::effective`); only the keys the mode reads are
-/// written, so nothing depends on how FPM treats an unused one.
+/// The line's FPM pool, on loopback TCP so the readiness probe can connect. Only the `pm`
+/// keys the mode reads are written.
 fn render_php_fpm(paths: &Paths, line: &PhpLine, adminer: Option<&AdminerServe>) -> Result<String> {
     let fpm = &line.settings.fpm;
     fpm.validate().map_err(|invalid| {
@@ -1547,14 +1181,9 @@ catch_workers_output = yes
     ))
 }
 
-/// Adminer's own pool, in the FPM file of the line that runs it: its
-/// private socket, and session and temporary folders of its own (0700).
-/// A pool of its own, because PHP-FPM keeps the values a FastCGI request
-/// sets (`PHP_ADMIN_VALUE`) in the worker for the requests after it, which
-/// would move the sites' sessions too. Adminer keeps its failed-login
-/// counter in the temporary folder and unserializes what it finds there,
-/// so a shared `/tmp` is never used. Workers start on demand and leave
-/// when idle, so the pool costs nothing until Adminer is opened.
+/// Adminer's own pool, because FPM keeps `PHP_ADMIN_VALUE` in a worker for later requests,
+/// which would move the sites' sessions. Adminer unserializes files in its temporary
+/// folder, so never a shared `/tmp`.
 fn render_adminer_pool(paths: &Paths, adminer: &AdminerServe) -> Result<String> {
     let socket = ConfigPath::new(&adminer.socket)?.php();
     let sessions = ConfigPath::new(&adminer_sessions_dir(paths))?.php();
@@ -1576,27 +1205,9 @@ catch_workers_output = yes
     ))
 }
 
-/// `<data>/config/nginx.conf`: Nginx serving phpMyAdmin on the web port,
-/// with one upstream per installed PHP line. `missing` names the sites
-/// whose folders break a folder rule; each answers 503 with
-/// [`FOLDER_STUB`].
-///
-/// The localhost server (HTTP only) serves `phpmyadmin`, the selected
-/// phpMyAdmin's folder, on the newest PHP line, and passes that server's
-/// PHP alone the `CK_PMA_CONFIG` parameter naming the generated
-/// `config.inc.php`; phpMyAdmin's `examples` and `sql` folders join the
-/// denied ones (`doc` stays served: the static help its pages link to).
-/// With none installed it serves the empty
-/// `<data>/web/phpmyadmin`, and the file is what it was before phpMyAdmin
-/// could be installed.
-///
-/// While Adminer is served ([`web_tools`]), its own server block follows
-/// ([`render_adminer_server`]); without it the file is what it was before
-/// Adminer could be installed.
-///
-/// `settings` are checked again here, so nothing unchecked is rendered.
-/// They are numbers only and reach the http block alone: no listen, name,
-/// root or log line depends on them.
+/// `nginx.conf`: phpMyAdmin (or an empty folder) on localhost, Adminer's block when served,
+/// and one server block per site. `missing` sites answer 503. Settings are re-checked and
+/// reach the http block only.
 fn render_nginx(
     paths: &Paths,
     php: &[PhpLine],
@@ -1634,17 +1245,11 @@ fn render_nginx_parts(
     if upstreams.is_empty() {
         upstreams = "    # No PHP line is installed yet, so there is no upstream.\n".to_owned();
     }
-    // The sites, in slug order, so the same store always renders the same
-    // bytes whatever order the store keeps. Each site answers on the web
-    // port, and, when its HTTPS is on and the provider has issued its
-    // certificate pair, on D15's HTTPS port too; a build without a
-    // provider renders no HTTPS block at all, because no file would exist
-    // behind the names. A site with HTTPS off gets no HTTPS block even
-    // when an old pair is still on disk.
+    // Slug order keeps the bytes stable. HTTPS needs the site's HTTPS on and its certificate
+    // pair issued.
     let mut sorted: Vec<&Site> = sites.iter().collect();
     sorted.sort_unstable_by(|a, b| a.slug.cmp(&b.slug));
     let mut site_servers = String::new();
-    // Counted from the start of `site_servers`, then moved to the file's.
     let mut custom_rules = Vec::new();
     let mut any_https = false;
     for site in sorted {
@@ -1814,15 +1419,8 @@ http {{
     Ok(NginxConf { text, custom_rules })
 }
 
-/// The http block's limits from the Nginx settings: `client_max_body_size`
-/// (64m when unset), then `keepalive_timeout` only when it is set, so an
-/// unset store renders the same bytes as before (Nginx's own 75 s).
-///
-/// The body size is the http level's, which phpMyAdmin's server inherits.
-/// A site whose PHP line sets its upload limits carries its own
-/// `client_max_body_size` in its server block ([`site_php_limits`]), and
-/// Nginx takes the innermost one, so such a site follows its line, not
-/// this value.
+/// The http block's limits. A site with its own upload limits overrides the body size
+/// ([`site_php_limits`]).
 fn nginx_http_limits(settings: &NginxSettings) -> String {
     let body = settings
         .client_max_body_size_mb
@@ -1835,26 +1433,13 @@ fn nginx_http_limits(settings: &NginxSettings) -> String {
     limits
 }
 
-/// The body of a site that is not served: static, with no path in it, and
-/// the same for every folder rule, because the visitor may not be the
-/// site's owner. The window names the rule ([`Site::folder_problem_kind`]).
+/// Static, with no path: the visitor may not be the site's owner.
 const FOLDER_STUB: &str = "This site's folder can't be served. Open CK Dev to see why.";
 
-/// One site's server block (D11): `<slug>.test` on the web port, or on
-/// D15's HTTPS port when `https` is set, with the site's running directory
-/// as the root and PHP served by the site's line. A site whose folders
-/// break a folder rule answers 503 with [`FOLDER_STUB`], and one whose PHP
-/// line is not installed answers 503 until the line is: the app shows
-/// what is missing, and fixing it heals the site at the next supervisor
-/// start. Dotfiles such as `.env` or `.htaccess` are never served from a
-/// site root.
+/// One site's server block (D11). It answers 503 if its folders break a rule or its PHP
+/// line is missing. Dotfiles are never served.
 ///
-/// The HTTPS twin renders only when the caller has checked the site's
-/// certificate pair exists, so the `ssl_certificate` lines always name
-/// files that exist; the HTTP block never depends on them.
-///
-/// With the block come the lines of it (1-based) that hold the site's custom
-/// rules, when it has any.
+/// Also returns the 1-based lines that hold the custom rules.
 fn render_site_server(
     paths: &Paths,
     site: &Site,
@@ -1864,8 +1449,7 @@ fn render_site_server(
 ) -> Result<(String, Option<Range<usize>>)> {
     ports::php_fpm(&site.php_line)
         .expect("site validation refused a PHP line with no fixed FPM port");
-    // A site that is not served never names its folder: the stub answers
-    // 503 for every path, and the path may be one Nginx cannot read.
+    // An unserved site never names its folder, which Nginx may not be able to read.
     let root = if folder_missing {
         String::new()
     } else {
@@ -1875,8 +1459,6 @@ fn render_site_server(
         )
     };
     let served = php.iter().find(|candidate| candidate.line == site.php_line);
-    // The site's own logs, shared by its HTTP and HTTPS blocks; the site's
-    // Logs tab reads them by the site's slug.
     let logs = format!(
         "\n        access_log {access};\n        error_log {error};\n",
         access = ConfigPath::new(&paths.site_access_log(&site.slug))?.nginx()?,
@@ -1920,7 +1502,7 @@ fn render_site_server(
         )
     };
     if folder_missing {
-        // A fixed text, never the path: the body is all a visitor sees.
+        // A fixed text, never the path.
         let block = format!(
             r#"{head}
         # The site's folders break a folder rule; every path answers 503
@@ -1961,9 +1543,8 @@ fn render_site_server(
         head = head,
         limits = site_php_limits(&served.line, &served.settings.ini),
     );
-    // The PHP location and the source deny come before the site's rules:
-    // Nginx takes the first matching regex location, so a rule's cannot
-    // shadow them.
+    // Nginx takes the first matching regex location, so these come before the site's rules
+    // and cannot be shadowed.
     block.push_str("        ");
     block.push_str(&php_fastcgi_location(&upstream_name(&site.php_line), ""));
     block.push_str(
@@ -2003,24 +1584,11 @@ const FASTCGI_READ_TIMEOUT: u32 = 300;
 /// `max_execution_time`, so PHP stops a script before Nginx gives up.
 const FASTCGI_READ_MARGIN: u32 = 60;
 
-/// The longest run a `max_execution_time` of 0 (no limit) stands for:
-/// Nginx has no "no limit" read timeout.
+/// `max_execution_time` 0 means a day: Nginx has no "no limit" read timeout.
 const NO_TIME_LIMIT: u32 = 86_400;
 
-/// A served site's Nginx limits that follow its PHP line's settings,
-/// rendered only when the user set the field they follow; otherwise the
-/// site inherits the http block's values ([`nginx_http_limits`]'s
-/// `client_max_body_size`, `fastcgi_read_timeout 300s`). A value set here
-/// overrides the http block's inside this server block only.
-///
-/// - `client_max_body_size` is the larger of `post_max_size` and
-///   `upload_max_filesize` (the store keeps post at least upload), so
-///   Nginx neither refuses a body PHP accepts nor passes one PHP drops.
-/// - `fastcgi_read_timeout` is `max_execution_time` (0 as a day) plus
-///   [`FASTCGI_READ_MARGIN`], and never below the http block's 300 s: on
-///   Linux `max_execution_time` counts CPU time only, so a script waiting
-///   on a database runs longer than it, and a lower timeout would cut off
-///   requests that run today.
+/// Nginx limits that follow the PHP line's settings, only when set. The read timeout never
+/// goes below 300 s, since on Linux `max_execution_time` counts CPU time only.
 fn site_php_limits(line: &str, ini: &PhpIni) -> String {
     let mut limits = String::new();
     if ini.post_max_size_mb.is_some() || ini.upload_max_filesize_mb.is_some() {
@@ -2043,12 +1611,7 @@ fn site_php_limits(line: &str, ini: &PhpIni) -> String {
     format!("\n        # PHP {line}'s upload and run-time limits, set in CK Dev.\n{limits}")
 }
 
-/// The PHP-FPM location every PHP-serving server block shares — the
-/// phpMyAdmin default server and each site's server — so the parameter list
-/// can never drift between them. `extra` is lines the block adds after the
-/// shared ones (phpMyAdmin's `CK_PMA_CONFIG`; nothing for a site). The
-/// caller owns the comment above the block and the block's first-line
-/// indent; the lines here carry their own.
+/// The PHP location shared by phpMyAdmin and every site; `extra` adds lines.
 fn php_fastcgi_location(upstream: &str, extra: &str) -> String {
     format!(
         r#"location ~* \.php(?:/|$) {{
@@ -2062,9 +1625,7 @@ fn php_fastcgi_location(upstream: &str, extra: &str) -> String {
     )
 }
 
-/// The FastCGI parameters every PHP location passes, with the script's
-/// file and name: one list, so the sites, phpMyAdmin and Adminer never
-/// drift apart.
+/// One parameter list for sites, phpMyAdmin and Adminer.
 fn fastcgi_params(script_filename: &str, script_name: &str) -> String {
     format!(
         r#"            fastcgi_param SCRIPT_FILENAME {script_filename};
@@ -2091,18 +1652,9 @@ fn fastcgi_params(script_filename: &str, script_name: &str) -> String {
     )
 }
 
-/// Adminer's server block on the web port (`build/adminer/README.md`):
-///
-/// - only its own name, [`crate::adminer::HOST`], and never the default
-///   server, so a page that points another name at 127.0.0.1 cannot reach
-///   it;
-/// - `/static/` from upstream's `adminer/static/`, and every other request
-///   to CK Dev's `index.php` entry by its fixed path, never one built from
-///   the URI, on the line's private Adminer pool;
-/// - the settings the entry reads as FastCGI parameters: PostgreSQL's port
-///   and login mode while PostgreSQL is installed, Valkey's port while
-///   Valkey is. They are settings, not secrets; the host is always
-///   127.0.0.1 (D20).
+/// Adminer's server block. It answers only its own name and is never the default server, so
+/// another name pointed at 127.0.0.1 cannot reach it. The script path is fixed, never built
+/// from the URI.
 fn render_adminer_server(adminer: &AdminerServe) -> Result<String> {
     let static_root = ConfigPath::new(&adminer.root.join("adminer"))?.nginx()?;
     let entry = ConfigPath::new(&adminer.root.join("index.php"))?.nginx()?;
@@ -2140,8 +1692,7 @@ fn render_adminer_server(adminer: &AdminerServe) -> Result<String> {
     ))
 }
 
-/// How Adminer's block begins: the comment's start, then, after its line,
-/// the lines [`adminer_server_opening`] gives.
+/// The start of Adminer's block comment.
 const ADMINER_HEADER: &str = "    # Adminer, on PHP ";
 
 fn adminer_server_opening() -> String {
@@ -2161,13 +1712,9 @@ fn adminer_pg_mode_line(password: bool) -> String {
     )
 }
 
-/// `conf`, a rendered `nginx.conf`, with only Adminer's PostgreSQL login
-/// mode set to `password`: every other byte stays, so pending changes to
-/// any other store wait for the next start. `None` when `conf` serves no
-/// Adminer that offers PostgreSQL, or already says `password`.
-///
-/// Adminer's block is the first one with its header: it is rendered
-/// before every site's block, so a site's custom rules cannot come first.
+/// `conf` with only Adminer's PostgreSQL login mode changed, so other pending changes wait
+/// for the next start. `None` when nothing changes. Adminer's header comes before any
+/// site's, so a custom rule cannot pose as it.
 pub(crate) fn with_adminer_pg_mode(conf: &str, password: bool) -> Option<String> {
     let header = conf.find(&format!("\n{ADMINER_HEADER}"))? + 1;
     let after_comment = header + conf[header..].find('\n')? + 1;
@@ -2189,20 +1736,8 @@ pub(crate) fn with_adminer_pg_mode(conf: &str, password: bool) -> Option<String>
     ))
 }
 
-/// `<data>/config/mysql.cnf`: MySQL on its fixed loopback port, with its
-/// datadir outside `runtimes/`, so upgrades and uninstalls never touch the
-/// databases. `[client]` carries the socket but no host, so MySQL's own
-/// tools connect through the local socket as `root@localhost` — the empty
-/// root the one-time initialization creates — and `mysqladmin shutdown`
-/// (the stop command) needs no credentials. The initialization also
-/// creates an empty-password `root@127.0.0.1` (the XAMPP convention), so a
-/// dev machine's apps reach the server at `-h 127.0.0.1` (D20: loopback
-/// only); the user may give that account a password ([`crate::mysql_auth`]).
-///
-/// `settings` are checked again here, so nothing unchecked is rendered.
-/// They are numbers only, and they come first in `[mysqld]`: MySQL takes
-/// the last value of an option, so the fixed bind address, port and paths
-/// after them always win.
+/// `mysql.cnf`, loopback only (D20). `[client]` has no host, so stop uses the socket as
+/// `root@localhost`. User settings come first: MySQL takes the last value, so ours win.
 fn render_mysql(paths: &Paths, settings: &MysqlSettings) -> Result<String> {
     render_mysql_on(paths, settings, ports::MYSQL)
 }
@@ -2260,9 +1795,6 @@ skip-name-resolve
     ))
 }
 
-/// The `[mysqld]` lines the user set, with a comment above them; nothing
-/// when none is set, so MySQL's own defaults apply and the file is the
-/// same bytes as before.
 fn mysql_settings_lines(settings: &MysqlSettings) -> String {
     let mut lines = String::new();
     if let Some(connections) = settings.max_connections {
@@ -2280,13 +1812,8 @@ fn mysql_settings_lines(settings: &MysqlSettings) -> String {
     format!("# Set in CK Dev. They come first, so the fixed lines below win.\n{lines}")
 }
 
-/// `<data>/config/valkey.conf`: Valkey on `port` (the fixed
-/// [`ports::VALKEY`]; a test passes a free one), loopback only (D20), in
-/// the foreground with its log on standard output, which the manager
-/// writes to the service log. Its data sits in `<data>/db/valkey`, outside
-/// `runtimes/`, so upgrades and uninstalls keep it. The three `enable-*`
-/// lines refuse, at run time, the commands that change where files land,
-/// load code or debug the server.
+/// `valkey.conf`, loopback only (D20). The `enable-*` lines refuse commands that change
+/// file locations, load code or debug the server.
 pub(crate) fn render_valkey(paths: &Paths, port: u16) -> Result<String> {
     let dir = ConfigPath::new(&paths.valkey_data_dir())?.valkey();
     Ok(format!(
@@ -2311,19 +1838,8 @@ enable-module-command no
     ))
 }
 
-/// The settings PostgreSQL must run with whatever else is set, as raw
-/// values in the order the config lists them: loopback TCP on `port`
-/// (D20), the private socket folder `<data>/run` (or none, see below), and
-/// the generated `pg_hba.conf`. The adapter passes each as `-c name=value`
-/// too: the command line outranks every config file, so `ALTER SYSTEM`
-/// (which writes `postgresql.auto.conf` in the data folder) cannot move
-/// the server off loopback or onto other logins.
-///
-/// The socket folder is one double-quoted element of PostgreSQL's
-/// directory list (a `"` doubled), so a space or a comma in the data path
-/// stays one folder. Without a socket folder ([`postgresql_socket_dir`])
-/// the list is empty: the server then listens on TCP only rather than
-/// refusing to start.
+/// Settings PostgreSQL must keep (D20). The adapter also passes each with `-c`, which
+/// outranks `ALTER SYSTEM`. With no socket folder the server listens on TCP only.
 pub(crate) fn postgresql_fixed(paths: &Paths, port: u16) -> Result<Vec<(&'static str, String)>> {
     let directories = match postgresql_socket_dir(paths, port)? {
         Some(run) => format!("\"{}\"", ConfigPath::new(&run)?.0.replace('"', "\"\"")),
@@ -2338,32 +1854,21 @@ pub(crate) fn postgresql_fixed(paths: &Paths, port: u16) -> Result<Vec<(&'static
     ])
 }
 
-/// The private folder PostgreSQL's socket is in, `<data>/run` (0700), or
-/// `None` when `<run>/.s.PGSQL.<port>` is longer than the kernel's socket
-/// address holds.
+/// `<data>/run`, or `None` when the socket path is too long for the kernel.
 pub(crate) fn postgresql_socket_dir(paths: &Paths, port: u16) -> Result<Option<PathBuf>> {
     let run = paths.run_dir();
     let socket = format!("{}/.s.PGSQL.{port}", ConfigPath::new(&run)?.0);
     Ok((socket.len() <= UNIX_SOCKET_PATH_MAX).then_some(run))
 }
 
-/// The longest socket path the kernel takes: `sun_path` less its NUL
-/// (108 bytes on Linux, 104 on macOS and the BSDs). PostgreSQL refuses a
-/// longer one and, with no socket at all, refuses to start.
+/// Longest socket path: `sun_path` less its NUL (108 on Linux, 104 on macOS and BSD).
 #[cfg(target_os = "linux")]
 const UNIX_SOCKET_PATH_MAX: usize = 107;
 #[cfg(not(target_os = "linux"))]
 const UNIX_SOCKET_PATH_MAX: usize = 103;
 
-/// `<data>/config/postgresql.conf`: PostgreSQL on `port` (the fixed
-/// [`ports::POSTGRESQL`]; a test passes a free one). The fixed settings
-/// ([`postgresql_fixed`]) come first; the rest are the small-machine
-/// values `initdb` would write, except that the time zone is UTC (as the
-/// PHP ini's default) and messages and formats use the C locale, so the
-/// file is the same on every machine. The log goes to standard error,
-/// which the manager writes to the service log. The data folder is not
-/// named here: the adapter passes it as `-D`, and its databases live
-/// outside `runtimes/`, so upgrades and uninstalls never touch them.
+/// `postgresql.conf`. UTC and the C locale keep the file the same on every machine. The
+/// data folder is passed with `-D`, not named here.
 pub(crate) fn render_postgresql(paths: &Paths, port: u16) -> Result<String> {
     let mut fixed = String::new();
     for (name, value) in postgresql_fixed(paths, port)? {
@@ -2406,11 +1911,8 @@ default_text_search_config = 'pg_catalog.english'
     ))
 }
 
-/// `<data>/config/pg_hba.conf`, for the private socket and 127.0.0.1, the
-/// only places the server listens (D20); nothing else may log in. The
-/// socket never asks for a password, so the app, the terminal commands
-/// and the stop need none. 127.0.0.1 asks for one (`scram-sha-256`) when
-/// `password` is set, and otherwise is `trust` too, as MySQL's empty root.
+/// `pg_hba.conf`: the private socket never asks for a password; 127.0.0.1 asks only when
+/// `password` is set (D20).
 pub(crate) fn render_postgresql_hba(password: bool) -> String {
     if password {
         return r#"# Generated by CK Dev. Do not edit: this file is regenerated at every start.
@@ -2450,14 +1952,9 @@ fn postgresql_string(value: &str) -> String {
     format!("'{}'", value.replace('\\', "\\\\").replace('\'', "''"))
 }
 
-/// The shell command PHP's `sendmail_path` runs to hand a message to the
-/// Mailpit at `program` on `smtp`. PHP runs the value through `/bin/sh`,
-/// so the path is single-quoted for the shell, and the ini double-quotes
-/// the whole command.
+/// The `sendmail_path` command for Mailpit. PHP runs it through `/bin/sh`.
 ///
-/// A path neither quoting can hold as written — a `'`, `"`, `\`, `$` or a
-/// control character, or one that is not valid UTF-8 — gets no command:
-/// the error is the note for the log, and PHP keeps its own default.
+/// Errors: a path that cannot be quoted safely returns a note for the log.
 pub(crate) fn sendmail_command(program: &Path, smtp: u16) -> std::result::Result<String, String> {
     let skip = |why: String| {
         format!("PHP's sendmail_path is left unset, so mail does not reach Mailpit: {why}")
@@ -2480,15 +1977,8 @@ pub(crate) fn sendmail_command(program: &Path, smtp: u16) -> std::result::Result
     Ok(format!("'{text}' sendmail -S 127.0.0.1:{smtp}"))
 }
 
-/// `<data>/config/phpmyadmin/config.inc.php`: phpMyAdmin pointing at
-/// MySQL through its private socket, logged in as `root@localhost`, which
-/// never has a password (config auth). So the page logs in by itself
-/// whether or not the user gave `root@127.0.0.1` a password: by the
-/// owner's choice it is a passwordless root door for anything that can
-/// reach `localhost:8900`, which Nginx's host allow-list limits to
-/// loopback names. PHP-FPM runs as the same user, so it reaches the socket
-/// in the private run folder. It keeps the profile's stored key, reports
-/// no errors and makes no call home.
+/// phpMyAdmin's config: logs in as `root@localhost` over MySQL's private socket (D59).
+/// Nginx's host allow-list limits this passwordless root to loopback names.
 fn render_phpmyadmin(paths: &Paths, secret: &[u8; 32]) -> Result<String> {
     let temp = ConfigPath::new(&phpmyadmin_tmp_dir(paths))?.php_code();
     let socket = ConfigPath::new(&paths.run_dir().join("mysql.sock"))?.php_code();
@@ -2523,9 +2013,7 @@ $cfg['PmaNoRelation_DisableWarning'] = true;
     ))
 }
 
-/// The service id of one PHP line: `php-8-5` for `8.5`. The registry
-/// (M3a checkpoint 3) registers the line's service under the same id, and
-/// FPM's pid and log names use it.
+/// The service id of one PHP line: `php-8-5` for `8.5`.
 pub(crate) fn fpm_service_id(line: &str) -> ServiceId {
     ServiceId::new(format!("php-{}", line.replace('.', "-")))
         .expect("a PHP line id is a valid service id")
@@ -2565,38 +2053,21 @@ fn adminer_tmp_dir(paths: &Paths) -> PathBuf {
     adminer_web_dir(paths).join("tmp")
 }
 
-/// `<data>/run/php-adminer.sock`, the private socket of Adminer's pool, or
-/// `None` when the path is longer than the kernel's socket address holds:
-/// PHP-FPM could not bind it and would stop the whole line, so Adminer is
-/// then not served.
+/// Adminer's private socket, or `None` when too long for the kernel: FPM could not bind it
+/// and would stop the whole line.
 pub(crate) fn adminer_socket(paths: &Paths) -> Result<Option<PathBuf>> {
     let socket = paths.run_dir().join("php-adminer.sock");
     let fits = ConfigPath::new(&socket)?.0.len() <= UNIX_SOCKET_PATH_MAX;
     Ok(fits.then_some(socket))
 }
 
-/// A path the generated configs will spell, validated and normalized, ready
-/// to be quoted for one config format.
-///
-/// The data folder can be anywhere the OS puts it — on macOS it is
-/// `~/Library/Application Support/ck-dev`, with a space — and, on a hostile
-/// input, it may hold quotes, backslashes, `$` or control characters. A
-/// value written unquoted or unescaped would break the file it lands in, or
-/// escape its own line. So every path the renderer writes goes through here:
-///
-/// - [`ConfigPath::new`] refuses a path that is not valid UTF-8 (nothing is
-///   silently replaced with U+FFFD) and one that holds a control character
-///   (a newline, carriage return or NUL could escape its line).
-/// - On Windows the `\` separator is turned into `/`; on Unix a literal
-///   backslash is a real filename character and is left alone, so the
-///   quoting helpers below can escape it.
-/// - The quoting helpers wrap the value the way each format reads it.
+/// A path validated for the generated configs. The data folder may hold spaces, quotes or
+/// `$`, so every path goes through here before it is quoted. On Windows `\` becomes `/`;
+/// on Unix a backslash is a filename character and stays.
 #[derive(Debug)]
 struct ConfigPath(String);
 
 impl ConfigPath {
-    /// Validates and normalizes `path`, a path in CK Dev's data folder,
-    /// for the generated configs.
     fn new(path: &Path) -> Result<Self> {
         Self::checked(path, "data folder")
     }
@@ -2623,11 +2094,7 @@ impl ConfigPath {
         Ok(Self(text.replace(std::path::MAIN_SEPARATOR_STR, "/")))
     }
 
-    /// Double-quoted for Nginx: `\` and `"` are escaped. Nginx expands
-    /// `$variables` in `root` and the log paths, quoted or not, and has no
-    /// escape for `$`, so a path holding one is refused: a site's folders
-    /// never get here with one (`Site::folders_ready`), and a data folder
-    /// with one fails the start with this error.
+    /// Double-quoted for Nginx. Errors: Nginx cannot escape `$`, so such a path is refused.
     fn nginx(&self) -> Result<String> {
         if self.0.contains('$') {
             return Err(Error::Internal(format!(
@@ -2645,28 +2112,22 @@ impl ConfigPath {
         Ok(format!("\"unix:{}", &quoted[1..]))
     }
 
-    /// Double-quoted for a MySQL option file, which does not expand
-    /// variables and where `\$` is not a valid escape: `\` and `"` are
-    /// escaped and `$` is left alone.
+    /// A MySQL option file expands nothing and `\$` is invalid there, so `$` stays.
     fn mysql(&self) -> String {
         self.double_quoted(&[])
     }
 
-    /// Double-quoted for valkey.conf, whose parser reads `\\` and `\"` as
-    /// escapes and expands nothing: `\` and `"` are escaped.
+    /// valkey.conf expands nothing: only `\` and `"` are escaped.
     fn valkey(&self) -> String {
         self.double_quoted(&[])
     }
 
-    /// Double-quoted for PHP-FPM conf and php.ini: `\`, `"` and `$` are
-    /// escaped.
+    /// PHP expands `$`, so it is escaped too.
     fn php(&self) -> String {
         self.double_quoted(&['$'])
     }
 
-    /// Single-quoted for PHP code (phpMyAdmin's `config.inc.php`): `\` and
-    /// `'` are escaped, and `$` is left alone because it is literal inside
-    /// single quotes.
+    /// Single-quoted PHP: `$` is literal, so only `\` and `'` are escaped.
     fn php_code(&self) -> String {
         let mut quoted = String::with_capacity(self.0.len() + 2);
         quoted.push('\'');
@@ -2680,7 +2141,6 @@ impl ConfigPath {
         quoted
     }
 
-    /// Double-quoted, always escaping `\` and `"` plus `extra`.
     fn double_quoted(&self, extra: &[char]) -> String {
         let mut quoted = String::with_capacity(self.0.len() + 2);
         quoted.push('"');
@@ -2695,9 +2155,7 @@ impl ConfigPath {
     }
 }
 
-/// phpMyAdmin's `blowfish_secret`: `<data>/state/phpmyadmin-secret`, 32
-/// random bytes, created once and reused across regenerations.
-/// A secret file of any other length is refused, not replaced.
+/// 32 random bytes, created once. A file of another length is refused, not replaced.
 fn phpmyadmin_secret(paths: &Paths) -> Result<[u8; 32]> {
     let path = paths.phpmyadmin_secret_file();
     match fs::read(&path) {
@@ -2719,7 +2177,6 @@ fn phpmyadmin_secret(paths: &Paths) -> Result<[u8; 32]> {
     }
 }
 
-/// `bytes` as lower-case hex, the form phpMyAdmin's `blowfish_secret` takes.
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
@@ -2731,33 +2188,6 @@ mod tests {
     use crate::paths::Profile;
     use crate::test_support::TempDir;
 
-    /// A child that prints more than a pipe holds on both streams (64 KiB
-    /// by default, about 1 MiB on some kernels) finishes well within its
-    /// time, and each stream is kept up to its cap.
-    #[cfg(unix)]
-    #[test]
-    fn a_child_that_prints_more_than_a_pipe_holds_finishes() {
-        let mut command = Command::new("sh");
-        command
-            .arg("-c")
-            .arg("yes stdout | head -c 8000000; yes stderr | head -c 8000000 >&2");
-        let output = run_bounded_within(
-            command,
-            "run the chatty child",
-            Path::new("/"),
-            std::time::Duration::from_secs(10),
-        )
-        .unwrap();
-        assert!(output.status.success());
-        assert_eq!(output.stdout.len(), BOUNDED_OUTPUT_CAP);
-        assert_eq!(output.stderr.len(), BOUNDED_OUTPUT_CAP);
-        assert!(output.stdout.starts_with(b"stdout\n"));
-        assert!(output.stderr.starts_with(b"stderr\n"));
-    }
-
-    /// A synthetic data folder with a space in it, like macOS's
-    /// `~/Library/Application Support`. `render` only builds strings, so
-    /// the test bytes are the same on every OS.
     fn fixture_paths() -> Paths {
         Paths {
             home: PathBuf::from("/ck-fixture-home"),
@@ -2766,7 +2196,6 @@ mod tests {
         }
     }
 
-    /// The installed runtimes a fixture lists. `name` may be any runtime.
     fn installed(name: &str, versions: &[&str]) -> Vec<InstalledRuntime> {
         let name = RuntimeName::new(name).unwrap();
         versions
@@ -2778,12 +2207,10 @@ mod tests {
             .collect()
     }
 
-    /// A fixed test key: bytes `0..=31`, hex `000102…1f`.
     fn test_secret() -> [u8; 32] {
         core::array::from_fn(|i| i as u8)
     }
 
-    /// An isolated profile with its data folders created.
     fn profile(tag: &str) -> (TempDir, Paths) {
         let root = TempDir::new(tag);
         let paths = Paths {
@@ -2795,7 +2222,6 @@ mod tests {
         (root, paths)
     }
 
-    /// Every file under `dir`, sorted, with its contents.
     fn tree(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
         fn walk(dir: &Path, out: &mut Vec<(PathBuf, Vec<u8>)>) {
             let mut entries: Vec<_> = fs::read_dir(dir).unwrap().collect();
@@ -2818,14 +2244,12 @@ mod tests {
 
     #[test]
     fn the_mysql_gate_reads_the_marker_not_the_datadir() {
-        // Done: the marker plus a datadir with data — nothing to build.
         let (_root, paths) = profile("mysql-gate-done");
         fs::write(mysql_initialized_path(&paths), b"initialized\n").unwrap();
         fs::write(paths.mysql_data_dir().join("mysql"), b"schema").unwrap();
         assert!(matches!(mysql_init(&paths).unwrap(), DataInit::Done));
         assert!(!mysql_init_pending(&paths));
 
-        // Build: the fresh profile, no marker, datadir empty.
         let (_root, paths) = profile("mysql-gate-build");
         assert!(matches!(
             mysql_init(&paths).unwrap(),
@@ -2835,8 +2259,7 @@ mod tests {
         ));
         assert!(mysql_init_pending(&paths));
 
-        // Build: a marker whose databases were removed — the emptiness is
-        // the owner's answer, so the stale marker goes.
+        // A marker whose databases were removed is stale.
         fs::write(mysql_initialized_path(&paths), b"initialized\n").unwrap();
         assert!(matches!(
             mysql_init(&paths).unwrap(),
@@ -2844,19 +2267,13 @@ mod tests {
         ));
         assert!(mysql_init_pending(&paths));
 
-        // Foreign: data with no marker — never built over, never run, and
-        // no init wait for a start that refuses at the registry. The
-        // marker is gone first, exactly as `ensure_mysql_initialized`
-        // removes a stale one before it rebuilds.
+        // The marker goes first, as `ensure_mysql_initialized` removes a stale one.
         fs::remove_file(mysql_initialized_path(&paths)).unwrap();
         fs::write(paths.mysql_data_dir().join("junk"), b"someone's data").unwrap();
         assert!(matches!(mysql_init(&paths).unwrap(), DataInit::Foreign));
         assert!(!mysql_init_pending(&paths));
     }
 
-    /// Both PostgreSQL files, byte for byte, for a data folder with a space
-    /// in it; a quote or backslash in the path is escaped as the conf
-    /// scanner and the directory list read it back.
     #[test]
     fn postgresql_configs_render_the_exact_bytes() {
         let paths = fixture_paths();
@@ -2911,7 +2328,6 @@ local   all       all                 trust
 host    all       all   127.0.0.1/32  trust
 "
         );
-        // With a password, only 127.0.0.1 asks for it.
         assert_eq!(
             render_postgresql_hba(true),
             "# Generated by CK Dev. Do not edit: this file is regenerated at every start.
@@ -2972,16 +2388,9 @@ host    all       all   127.0.0.1/32  scram-sha-256
                 .unwrap()
                 .contains("\nunix_socket_directories = ''\n")
         );
-        // A shorter port number leaves room for one more byte.
         assert!(!postgresql_fixed(&over, 5432).unwrap()[2].1.is_empty());
     }
 
-    /// MySQL's three states for PostgreSQL's data folder, with a fake
-    /// `initdb`: an empty folder is built once (in a staging folder, then
-    /// renamed) with our flags; a done folder is never built again; data
-    /// without the marker is refused and left as it is; a failed `initdb`
-    /// leaves no marker and no staging folder; a linked data folder is
-    /// refused.
     #[cfg(unix)]
     #[test]
     fn postgresql_initializes_once_and_never_over_foreign_data() {
@@ -3010,9 +2419,7 @@ host    all       all   127.0.0.1/32  scram-sha-256
         let marker = postgresql_initialized_path(&paths, "18");
         let staging = paths.postgresql_dir().join(".18.initdb");
 
-        // Ours to build: nothing there yet. A password choice left from an
-        // earlier cluster of this major is cleared; another major's stays
-        // with its cluster.
+        // A choice left from an earlier cluster of this major is cleared.
         let password = PostgresqlSettings {
             password: true,
             major: Some("18".to_owned()),
@@ -3025,7 +2432,6 @@ host    all       all   127.0.0.1/32  scram-sha-256
         ensure_postgresql_initialized(&paths, None).unwrap();
         assert!(!runs.exists(), "no PostgreSQL, nothing to build");
         assert!(service_settings::load_postgresql(&paths).unwrap().password);
-        // The start renders no password for the cluster about to be built.
         let installed = &runtimes;
         assert!(!postgresql_password(&paths, installed, &password).unwrap());
         service_settings::save_postgresql(&paths, other.clone()).unwrap();
@@ -3049,9 +2455,7 @@ host    all       all   127.0.0.1/32  scram-sha-256
         assert!(marker.is_file());
         assert!(!staging.exists());
 
-        // Done: a second start runs nothing, and keeps the choice. The
-        // built cluster's flag counts; another major's, or none, does not,
-        // while a flag from before the major was stored counts for it.
+        // A flag saved before the major was stored counts for the built cluster.
         service_settings::save_postgresql(&paths, password.clone()).unwrap();
         ensure_postgresql_initialized(&paths, Some(runtime)).unwrap();
         assert_eq!(fs::read_to_string(&runs).unwrap().lines().count(), 1);
@@ -3065,7 +2469,6 @@ host    all       all   127.0.0.1/32  scram-sha-256
         assert!(postgresql_password(&paths, installed, &legacy).unwrap());
         assert!(!postgresql_password(&paths, &[], &password).unwrap());
 
-        // Foreign: data without the marker is refused and kept.
         fs::remove_file(&marker).unwrap();
         let error = ensure_postgresql_initialized(&paths, Some(runtime)).unwrap_err();
         assert!(
@@ -3075,9 +2478,6 @@ host    all       all   127.0.0.1/32  scram-sha-256
         assert_eq!(fs::read(data.join("PG_VERSION")).unwrap(), b"18\n");
         assert_eq!(fs::read_to_string(&runs).unwrap().lines().count(), 1);
 
-        // A failed initdb leaves no marker and no staging folder, and the
-        // next start tries again; a stale marker over an emptied folder
-        // counts as ours to build.
         fs::remove_dir_all(&data).unwrap();
         fs::create_dir(&data).unwrap();
         fs::write(&marker, b"initialized\n").unwrap();
@@ -3092,8 +2492,6 @@ host    all       all   127.0.0.1/32  scram-sha-256
         assert!(marker.is_file());
         assert_eq!(fs::read(data.join("PG_VERSION")).unwrap(), b"18\n");
 
-        // Data that lands in the folder while initdb runs is refused as
-        // foreign before the marker is written, and the build is dropped.
         fs::remove_dir_all(&data).unwrap();
         fs::remove_file(&marker).unwrap();
         fake(
@@ -3114,8 +2512,7 @@ host    all       all   127.0.0.1/32  scram-sha-256
             "{error}"
         );
 
-        // After a failed move, a marker that is gone leaves the move's
-        // error; one that cannot be removed (here a folder) is reported.
+        // A folder in the marker's place makes it impossible to remove.
         let failed = || Err(Error::Internal("move failed".into()));
         let error = take_back_marker(failed(), &marker).unwrap_err();
         assert_eq!(error.to_string(), "move failed");
@@ -3129,8 +2526,6 @@ host    all       all   127.0.0.1/32  scram-sha-256
         take_back_marker(Ok(()), &stuck).unwrap();
         assert!(stuck.is_dir());
 
-        // A link at the data folder, as at `db/mysql`, is refused before
-        // anything is read or built through it.
         fs::remove_dir_all(&data).unwrap();
         let elsewhere = paths.state_dir().join("elsewhere");
         fs::create_dir(&elsewhere).unwrap();
@@ -3163,9 +2558,7 @@ host    all       all   127.0.0.1/32  scram-sha-256
             .runtime_dir(&runtime.name, &runtime.version)
             .join("bin");
         fs::create_dir_all(&bin).unwrap();
-        // A fake mysqld: the initialize step succeeds and builds the
-        // datadir, then the bootstrap server dies before its socket, as it
-        // would under a port conflict.
+        // This fake server dies before its socket, as on a port conflict.
         let script = r#"#!/bin/sh
 cnf=${1#--defaults-file=}
 datadir=$(sed -n 's/^datadir = "\(.*\)"$/\1/p' "$cnf")
@@ -3179,8 +2572,6 @@ esac
 
         let error = ensure_mysql_initialized(&paths, Some(runtime)).unwrap_err();
         assert!(error.to_string().contains("exited early"), "{error}");
-        // The datadir this cycle built is gone, and no marker was written:
-        // a later start rebuilds it whole instead of resuming a half.
         assert_eq!(
             fs::read_dir(paths.mysql_data_dir()).unwrap().count(),
             0,
@@ -3195,14 +2586,10 @@ esac
 
     #[test]
     fn config_paths_are_forward_slashed_and_quoted() {
-        // A plain Unix path is unchanged apart from the double quotes.
         assert_eq!(
             ConfigPath::new(Path::new("/data/config")).unwrap().php(),
             r#""/data/config""#
         );
-        // On Windows the `\` separator is turned into `/`; on Unix a literal
-        // backslash is a filename character, so it is left alone and only
-        // escaped by quoting.
         let path = ConfigPath::new(Path::new(r"C:\Users\Dev\ck-dev")).unwrap();
         if cfg!(windows) {
             assert_eq!(path.php(), r#""C:/Users/Dev/ck-dev""#);
@@ -3213,22 +2600,14 @@ esac
 
     #[test]
     fn quoting_escapes_quotes_backslashes_and_dollars_per_format() {
-        // Exercise the quoting helpers with an already-normalized Unix path.
         let path = ConfigPath(r#"/data/a"b\c$d'e"#.into());
-        // Nginx has no escape for `$`, so a path with one is refused; `\`
-        // and `"` are escaped.
         assert!(path.nginx().unwrap_err().to_string().contains('$'));
         assert_eq!(
             ConfigPath(r#"/data/a"b\c'e"#.into()).nginx().unwrap(),
             r#""/data/a\"b\\c'e""#
         );
-        // PHP-FPM/ini expand `$`, so it is escaped, as are `\` and `"`.
         assert_eq!(path.php(), r#""/data/a\"b\\c\$d'e""#);
-        // A MySQL option file does not expand variables and `\$` is not a
-        // valid escape there, so `$` is left alone.
         assert_eq!(path.mysql(), r#""/data/a\"b\\c$d'e""#);
-        // phpMyAdmin's config is PHP: single quotes, `\` and `'` escaped, `$`
-        // literal inside them.
         assert_eq!(path.php_code(), r#"'/data/a"b\\c$d\'e'"#);
     }
 
@@ -3243,8 +2622,6 @@ esac
                 "{control:?}: {result:?}"
             );
         }
-        // The error names the kind of path: CK Dev's own, or the user's site
-        // folder.
         let path = Path::new("/data/a\nb");
         let data = ConfigPath::new(path).unwrap_err().to_string();
         let site = ConfigPath::site(path).unwrap_err().to_string();
@@ -3264,12 +2641,9 @@ esac
             matches!(result, Err(Error::Internal(ref message)) if message.contains("not valid UTF-8")),
             "{result:?}"
         );
-        // On Windows every path is UTF-16 and its only non-UTF-8 shape, an
-        // unpaired surrogate, is not constructible here; the same `to_str`
-        // check covers it.
+        // A non-UTF-8 path cannot be built on Windows; the same `to_str` check covers it.
     }
 
-    /// Two PHP lines (one with a build revision) and one other runtime.
     #[test]
     fn a_fixture_set_renders_the_exact_bytes() {
         let paths = fixture_paths();
@@ -3560,8 +2934,6 @@ $cfg['PmaNoRelation_DisableWarning'] = true;
         }
     }
 
-    /// The macOS data folder has a space (`Application Support`); every path
-    /// value the files name is quoted, so that space cannot break the line.
     #[test]
     fn a_data_path_with_spaces_is_quoted_in_every_generated_file() {
         let paths = fixture_paths();
@@ -3600,8 +2972,6 @@ $cfg['PmaNoRelation_DisableWarning'] = true;
     #[test]
     fn each_line_serves_from_its_newest_patch_and_fixed_port() {
         let paths = fixture_paths();
-        // Three patches of 8.5 (one with a build revision), a stray line id
-        // with no patch, and another runtime entirely.
         let installed = [
             installed("php", &["8.5.13-ck2"]),
             installed("php", &["8.5.12", "8.5.13-ck1", "8.5"]),
@@ -3628,21 +2998,18 @@ $cfg['PmaNoRelation_DisableWarning'] = true;
                 .unwrap_or_else(|| panic!("no generated file named {name}"))
         };
 
-        // One ini and one pool per line, sorted by line.
         assert_eq!(
             php.iter()
                 .map(|line| line.line.as_str())
                 .collect::<Vec<_>>(),
             ["8.0", "8.4", "8.5"]
         );
-        // The newest patch of 8.5 is 8.5.13-ck2, not the plain 8.5.13-ck1.
         let ini = by_path("php-8.5.ini");
         assert!(ini.contains(
             "extension_dir = \"/ck-fixture/Application Support/runtimes/php/8.5.13-ck2/ext\""
         ));
         assert!(!ini.contains("8.5.13-ck1"));
 
-        // Every pool listens on loopback TCP, on its own fixed port.
         for (line, port) in [("8.0", 19_080), ("8.4", 19_084), ("8.5", 19_085)] {
             let conf = by_path(&format!("{line}.conf"));
             assert!(
@@ -3651,8 +3018,6 @@ $cfg['PmaNoRelation_DisableWarning'] = true;
             );
         }
 
-        // Nginx has one upstream per line and passes phpMyAdmin to the
-        // newest; every address every file names is loopback.
         let nginx = by_path("nginx.conf");
         for (line, port) in [("8.0", 19_080), ("8.4", 19_084), ("8.5", 19_085)] {
             let name = upstream_name(line);
@@ -3666,8 +3031,6 @@ $cfg['PmaNoRelation_DisableWarning'] = true;
         assert!(nginx.contains(&format!("listen 127.0.0.1:{};", ports::WEB)));
         let mysql = by_path("mysql.cnf");
         assert!(mysql.contains(&format!("port = {}", ports::MYSQL)));
-        // phpMyAdmin logs in through the private socket, so a password on
-        // 127.0.0.1 never locks it out.
         let phpmyadmin = by_path("config.inc.php");
         let socket = ConfigPath::new(&paths.run_dir().join("mysql.sock"))
             .unwrap()
@@ -3710,13 +3073,9 @@ $cfg['PmaNoRelation_DisableWarning'] = true;
         assert!(!nginx.contains("fastcgi_pass"));
         assert!(nginx.contains(r"location ~* \.php(?:/|$) {"));
         assert!(nginx.contains("# No PHP line is installed yet, so there is no upstream."));
-        // Every file is still generated, so a later PHP install only adds.
         assert_eq!(rendered.len(), 3);
     }
 
-    /// Sites render as one server block each, in slug order, each routed to
-    /// its own line's upstream; the default phpMyAdmin server keeps the
-    /// newest line, and a site whose line is not installed answers 503.
     #[test]
     fn sites_render_one_server_block_each() {
         let paths = fixture_paths();
@@ -3724,7 +3083,6 @@ $cfg['PmaNoRelation_DisableWarning'] = true;
         let php = php_lines(&paths, &installed).unwrap();
         let sites = vec![
             site("zulu", "/ck-fixture/projects/zulu", "8.5", false),
-            // Served from its running directory, not the site directory.
             Site {
                 web_dir: "public".to_owned(),
                 ..site("alpha", "/ck-fixture/projects/alpha", "8.4", true)
@@ -3747,29 +3105,23 @@ $cfg['PmaNoRelation_DisableWarning'] = true;
             .find(|(path, _)| path.ends_with("nginx.conf"))
             .unwrap();
 
-        // Slug order, not store order: alpha < legacy < zulu.
         let alpha = nginx.find("server_name alpha.test;").unwrap();
         let legacy = nginx.find("server_name legacy.test;").unwrap();
         let zulu = nginx.find("server_name zulu.test;").unwrap();
         assert!(alpha < legacy);
         assert!(legacy < zulu);
 
-        // Each site is served by its own line; phpMyAdmin keeps the newest
-        // installed line (8.5), so 8.5's upstream appears twice and 8.4's
-        // once.
+        // phpMyAdmin also uses 8.5, so that upstream appears twice.
         assert!(nginx.contains(r#"root "/ck-fixture/projects/alpha/public";"#));
         assert_eq!(nginx.matches("fastcgi_pass php_8_5;").count(), 2);
         assert_eq!(nginx.matches("fastcgi_pass php_8_4;").count(), 1);
 
-        // The front-controller fallback appears once, for alpha only.
         assert_eq!(
             nginx
                 .matches("try_files $uri $uri/ /index.php?$query_string;")
                 .count(),
             1
         );
-        // The other served site (zulu) maps an extensionless path to its
-        // .php file instead, through the PHP location's own file check.
         assert_eq!(
             nginx
                 .matches("error_page 404 = @php_extensionless;")
@@ -3778,8 +3130,6 @@ $cfg['PmaNoRelation_DisableWarning'] = true;
         );
         assert_eq!(nginx.matches("rewrite ^(.*[^/])$ $1.php last;").count(), 1);
 
-        // Each served site's rules follow its PHP location and its source
-        // deny, under the preset's name.
         for (slug, preset) in [("alpha", "front_controller"), ("zulu", "clean_urls")] {
             let start = nginx.find(&format!("    # Site {slug}:")).unwrap();
             let block = &nginx[start..start + nginx[start..].find("\n    }\n").unwrap()];
@@ -3792,13 +3142,8 @@ $cfg['PmaNoRelation_DisableWarning'] = true;
             assert!(php < deny && deny < rules && rules < location, "{block}");
         }
 
-        // The dotfile rule (`.env`, `.htaccess`) guards the default server
-        // and both served sites; the 503 stub needs no rules.
         assert_eq!(nginx.matches("location ~ /\\.").count(), 3);
 
-        // A site whose line is not installed answers 503 and hands no
-        // request to PHP. The slice runs from the stub's comment to the
-        // next site's, wherever that is.
         let legacy_block = nginx.find("    # Site legacy:").unwrap();
         let zulu_block = nginx.find("    # Site zulu:").unwrap();
         let stub = &nginx[legacy_block..zulu_block];
@@ -3806,8 +3151,6 @@ $cfg['PmaNoRelation_DisableWarning'] = true;
         assert!(stub.contains("every path answers 503"), "{stub}");
         assert!(!stub.contains("fastcgi_pass"), "{stub}");
 
-        // Every site, the 503 stub too, writes its own two logs under
-        // `logs/sites/`; the default server keeps its access log off.
         let logs = "/ck-fixture/Application Support/logs/sites";
         for slug in ["alpha", "legacy", "zulu"] {
             assert_eq!(
@@ -3829,9 +3172,6 @@ $cfg['PmaNoRelation_DisableWarning'] = true;
         assert_eq!(nginx.matches("access_log off;").count(), 1);
     }
 
-    /// Custom rules are indented into the site's block, and no rewrite is
-    /// only the comment. The candidate a rewrite is checked on is the file
-    /// the start writes.
     #[test]
     fn custom_rules_and_no_rewrite_render_in_the_site_block() {
         let (_root, paths) = profile("config-rewrite");
@@ -3848,8 +3188,7 @@ $cfg['PmaNoRelation_DisableWarning'] = true;
                 ..site("zulu", "/ck-fixture/projects/zulu", "8.5", false)
             },
         ];
-        // The folders do not exist, so both would be stubs on disk; `render`
-        // is told they are there.
+        // The folders do not exist; `render` is told they are there.
         let php = php_lines(&paths, &installed).unwrap();
         let nginx = render_nginx(
             &paths,
@@ -3876,11 +3215,11 @@ $cfg['PmaNoRelation_DisableWarning'] = true;
         generate(&paths, &installed, &sites).unwrap();
         assert_eq!(
             fs::read_to_string(nginx_conf_path(&paths)).unwrap(),
-            render_nginx_conf(&paths, &installed, &sites).unwrap()
+            render_nginx_marked(&paths, &installed, &sites)
+                .unwrap()
+                .text
         );
 
-        // A line that continues a quoted string keeps its bytes, and the
-        // custom rules' lines are told for each site that has any.
         let mut sites = sites;
         sites[0].rewrite = Rewrite::Custom {
             rules: "add_header X-Note \"one\ntwo\n  three\";\nreturn 204;\n".to_owned(),
@@ -3917,10 +3256,6 @@ $cfg['PmaNoRelation_DisableWarning'] = true;
         );
     }
 
-    /// The folder every site's log lines name exists once the configs are
-    /// generated, even when it was missing (Nginx refuses a config whose
-    /// log folder is missing, which would stop every site), and a site log
-    /// at the rotation size is rotated at that start.
     #[test]
     fn generated_site_logs_name_an_existing_folder_and_rotate_when_full() {
         let (_root, paths) = profile("config-site-logs");
@@ -3942,7 +3277,6 @@ $cfg['PmaNoRelation_DisableWarning'] = true;
                 PathBuf::from(quoted)
             })
             .collect();
-        // The engine's own error log and the site's two logs.
         assert_eq!(named.len(), 3, "{nginx}");
         assert!(named.contains(&full));
         for path in &named {
@@ -3963,8 +3297,6 @@ $cfg['PmaNoRelation_DisableWarning'] = true;
         );
     }
 
-    /// A site root is quoted for Nginx: `\` and `"` are escaped, so a
-    /// folder named with either cannot break the config.
     #[test]
     fn a_site_root_with_spaces_and_quotes_is_escaped() {
         let paths = fixture_paths();
@@ -3990,9 +3322,6 @@ $cfg['PmaNoRelation_DisableWarning'] = true;
         );
     }
 
-    /// A site whose running directory is missing answers 503 "Folder
-    /// missing" over HTTP and HTTPS and hands nothing to PHP, while the
-    /// other sites in the same config are served as usual.
     #[test]
     fn a_missing_folder_answers_503_and_the_others_still_serve() {
         let (root, paths) = profile("config-missing");
@@ -4005,7 +3334,6 @@ $cfg['PmaNoRelation_DisableWarning'] = true;
         let installed = installed("php", &["8.5.13-ck1"]);
         let sites = vec![
             site("here", here.to_str().unwrap(), "8.5", false),
-            // The site directory exists, its running directory does not.
             Site {
                 web_dir: "public".to_owned(),
                 ..site("gone", here.to_str().unwrap(), "8.5", false)
@@ -4030,11 +3358,6 @@ $cfg['PmaNoRelation_DisableWarning'] = true;
         assert!(!here_block.contains(FOLDER_STUB), "{here_block}");
     }
 
-    /// A stored site whose folders break a rule — a link out of its site
-    /// directory, a folder inside the data folder, or a `$` that Nginx
-    /// would read as a variable — answers
-    /// 503 like a missing folder, its path is never written into the
-    /// config, and the other sites still serve.
     #[cfg(unix)]
     #[test]
     fn a_site_that_breaks_a_folder_rule_answers_503_and_its_path_is_never_written() {
@@ -4080,8 +3403,6 @@ $cfg['PmaNoRelation_DisableWarning'] = true;
         assert!(here_block.contains("fastcgi_pass php_8_5;"), "{here_block}");
     }
 
-    /// A data folder whose path holds a `$` fails the generation with a
-    /// clear error instead of writing a config Nginx would misread.
     #[test]
     fn a_data_folder_with_a_dollar_is_refused() {
         let root = TempDir::new("config-dollar");
@@ -4098,9 +3419,6 @@ $cfg['PmaNoRelation_DisableWarning'] = true;
         assert!(!nginx_conf_path(&paths).exists());
     }
 
-    /// Unknown hosts never reach phpMyAdmin or a site: the web port's
-    /// default server closes the connection, and when any site answers
-    /// over HTTPS the HTTPS port's default server refuses the handshake.
     #[test]
     fn unknown_hosts_get_the_default_servers() {
         let paths = fixture_paths();
@@ -4137,7 +3455,6 @@ $cfg['PmaNoRelation_DisableWarning'] = true;
         );
     }
 
-    /// A site with the front controller, or with clean URLs.
     fn site(slug: &str, root: &str, line: &str, front_controller: bool) -> Site {
         Site {
             slug: slug.to_owned(),
@@ -4155,9 +3472,6 @@ $cfg['PmaNoRelation_DisableWarning'] = true;
         }
     }
 
-    /// A site with its certificate pair answers on D15's HTTPS port too,
-    /// naming exactly those two files; a site without the pair renders no
-    /// HTTPS block at all; and a missing PHP line stubs 503 over both.
     #[test]
     fn a_site_with_a_certificate_answers_over_https_too() {
         let dir = TempDir::new("config-certs");
@@ -4166,8 +3480,6 @@ $cfg['PmaNoRelation_DisableWarning'] = true;
             data: dir.path().join("data"),
             profile: Profile::Standard,
         };
-        // The provider creates the certificate folders on a data tree the
-        // supervisor has already built; the test builds the same chain.
         layout::ensure_private_dir(&paths.data).unwrap();
         layout::ensure_private_dir(&paths.ca_dir()).unwrap();
         layout::ensure_private_dir(&paths.ca_dir().join("sites")).unwrap();
@@ -4178,14 +3490,12 @@ $cfg['PmaNoRelation_DisableWarning'] = true;
         let php = php_lines(&paths, &installed("php", &["8.5.13-ck1"])).unwrap();
         let sites = vec![
             site("myapp", "/ck-fixture/projects/myapp", "8.5", false),
-            // No certificate pair: HTTP only.
             site("zulu", "/ck-fixture/projects/zulu", "8.5", false),
-            // HTTPS off: HTTP only, although its old pair is on disk.
+            // HTTPS off, although its old pair is on disk.
             Site {
                 https: false,
                 ..site("plain", "/ck-fixture/projects/plain", "8.5", false)
             },
-            // The line is not installed: 503 on both ports.
             site("legacy", "/ck-fixture/projects/legacy", "8.2", false),
         ];
         let rendered = render(
@@ -4216,8 +3526,6 @@ $cfg['PmaNoRelation_DisableWarning'] = true;
         );
         assert_eq!(nginx.matches("ssl_reject_handshake on;").count(), 1);
 
-        // The HTTPS block names exactly the issued pair, quoted the way
-        // every generated path is.
         let cert = ConfigPath::new(&paths.site_cert_file("myapp"))
             .unwrap()
             .nginx()
@@ -4229,14 +3537,9 @@ $cfg['PmaNoRelation_DisableWarning'] = true;
         assert!(nginx.contains(&format!("ssl_certificate {cert};")));
         assert!(nginx.contains(&format!("ssl_certificate_key {key};")));
 
-        // The served sites hand PHP over both ports where they have both
-        // (myapp), HTTP where they do not (zulu, plain), and phpMyAdmin
-        // keeps the default server: five handoffs to the one installed
-        // line.
         assert_eq!(nginx.matches("fastcgi_pass php_8_5;").count(), 5);
         assert_eq!(nginx.matches("return 503;").count(), 2);
 
-        // Both of myapp's blocks write to the same two logs.
         let access = ConfigPath::new(&paths.site_access_log("myapp"))
             .unwrap()
             .nginx()
@@ -4244,17 +3547,11 @@ $cfg['PmaNoRelation_DisableWarning'] = true;
         assert_eq!(nginx.matches(&format!("access_log {access};")).count(), 2);
     }
 
-    /// While phpMyAdmin is installed, the localhost server serves its
-    /// selected folder, passes `CK_PMA_CONFIG` there and nowhere else, and
-    /// denies its examples and sql folders (not doc); nothing else in the file
-    /// changes. With none installed the file stays as it was (the golden
-    /// bytes above).
     #[test]
     fn an_installed_phpmyadmin_is_served_with_its_config_on_localhost_only() {
         let (root, paths) = profile("config-phpmyadmin");
         let php = installed("php", &["8.5.13-ck1"]);
-        // A real folder, so the site renders its own PHP location for the
-        // parameter to stay out of.
+        // A real folder, so the site renders its own PHP location.
         let alpha = root.path().join("alpha");
         fs::create_dir_all(&alpha).unwrap();
         let sites = [site("alpha", alpha.to_str().unwrap(), "8.5", false)];
@@ -4283,8 +3580,7 @@ $cfg['PmaNoRelation_DisableWarning'] = true;
         let start = served.find("server_name localhost 127.0.0.1;").unwrap();
         let end = start + served[start..].find("\n    }\n").unwrap();
         assert!(served[start..end].contains(&param), "{served}");
-        // The localhost server comes before every site's, so the first PHP
-        // location is phpMyAdmin's.
+        // The localhost server comes first, so the first PHP location is phpMyAdmin's.
         let last_param = "            fastcgi_param REDIRECT_STATUS 200;\n";
         let expected = plain
             .replacen(
@@ -4301,12 +3597,6 @@ $cfg['PmaNoRelation_DisableWarning'] = true;
         assert_eq!(served, expected);
     }
 
-    /// While Adminer is installed on a PHP 8.0 or newer line, Nginx gains
-    /// exactly its own server block, before the sites, with PostgreSQL's
-    /// and Valkey's settings while they are installed and the login mode as
-    /// stored; that line's FPM file gains exactly Adminer's pool, on a
-    /// private socket with private folders; nothing else changes. With PHP
-    /// 7.4 alone, nothing is served and the files stay as they were.
     #[cfg(unix)]
     #[test]
     fn an_installed_adminer_gets_its_own_server_block_and_pool() {
@@ -4416,9 +3706,6 @@ catch_workers_output = yes
             layout::check_private_dir(&dir).unwrap();
         }
 
-        // A stored password on the built cluster turns the mode on; without
-        // PostgreSQL or Valkey their settings are left out, so the entry
-        // does not offer them.
         let password = PostgresqlSettings {
             password: true,
             major: Some("18".to_owned()),
@@ -4448,7 +3735,6 @@ catch_workers_output = yes
         assert!(alone.contains("server_name adminer.localhost;"), "{alone}");
         assert!(!alone.contains("CK_ADMINER_"), "{alone}");
 
-        // PHP 7.4 alone cannot run Adminer: nothing is served.
         let old = installed("php", &["7.4.33-ck1"]);
         let (plain_nginx, _, plain_74) = files(&old);
         let (nginx, _, fpm_74) = files(&[old, adminer].concat());
@@ -4465,7 +3751,6 @@ catch_workers_output = yes
         generate(&paths, &installed, &[]).unwrap();
         let after = tree(&paths.config_dir());
         assert_eq!(before, after);
-        // phpMyAdmin's scratch folder exists and stays private.
         layout::check_private_dir(&phpmyadmin_tmp_dir(&paths)).unwrap();
     }
 
@@ -4490,8 +3775,7 @@ catch_workers_output = yes
     #[test]
     fn a_planted_phpmyadmin_secret_is_reused() {
         let (_root, paths) = profile("config-secret");
-        // A stored key is never replaced: regeneration must not log the
-        // user out, and the bytes must stay deterministic.
+        // A stored key is never replaced, so users stay logged in.
         let planted = test_secret();
         layout::write_atomic(&paths.phpmyadmin_secret_file(), &planted).unwrap();
 
@@ -4514,7 +3798,6 @@ catch_workers_output = yes
                 .unwrap();
         assert!(config.contains(&format!("$cfg['blowfish_secret'] = '{}';", hex(&secret))));
 
-        // A second fresh profile draws its own key.
         let (_root2, other_paths) = profile("config-secret-fresh-2");
         generate(&other_paths, &installed("php", &["8.5.13-ck1"]), &[]).unwrap();
         let other = fs::read(other_paths.phpmyadmin_secret_file()).unwrap();
@@ -4530,7 +3813,6 @@ catch_workers_output = yes
             matches!(result, Err(Error::Internal(ref message)) if message.contains("phpmyadmin-secret")),
             "{result:?}"
         );
-        // Nothing was generated and the stored bytes are untouched.
         assert!(!paths.config_dir().join("nginx.conf").exists());
         assert_eq!(
             fs::read(paths.phpmyadmin_secret_file()).unwrap(),
@@ -4541,13 +3823,11 @@ catch_workers_output = yes
     #[test]
     fn a_failed_config_write_leaves_no_partial_file() {
         let (_root, paths) = profile("config-write-fail");
-        // A folder where nginx.conf would land: the atomic write refuses to
-        // rename over it, after php's files were written whole.
+        // A folder in place of nginx.conf makes the atomic write fail.
         fs::create_dir(paths.config_dir().join("nginx.conf")).unwrap();
 
         let result = generate(&paths, &installed("php", &["8.5.13-ck1"]), &[]);
         assert!(result.is_err(), "{result:?}");
-        // No temporary file is left beside the refused target.
         for (path, _) in tree(&paths.config_dir()) {
             assert!(
                 !path
@@ -4559,7 +3839,6 @@ catch_workers_output = yes
                 "{path:?}"
             );
         }
-        // The files written before it are whole, not partial.
         assert!(
             fs::read_to_string(paths.config_dir().join("php-8.5.ini"))
                 .unwrap()
@@ -4574,8 +3853,6 @@ catch_workers_output = yes
         );
     }
 
-    /// A PHP build installed in `paths`: its folder, `manifest` as its
-    /// `ck-runtime.json` when given, and an `ext/<name>.so` for each name.
     fn php_build(paths: &Paths, version: &str, manifest: Option<&[u8]>, so: &[&str]) -> PathBuf {
         let root = paths.runtime_dir(
             &RuntimeName::new("php").unwrap(),
@@ -4591,7 +3868,6 @@ catch_workers_output = yes
         root
     }
 
-    /// The ini lines that load an extension, in order.
     fn load_lines(ini: &str) -> Vec<&str> {
         ini.lines()
             .filter(|line| line.starts_with("extension=") || line.starts_with("zend_extension="))
@@ -4618,9 +3894,6 @@ catch_workers_output = yes
         let php = php_lines_configured(&paths, &installed("php", &["8.4.8"])).unwrap();
         let ini = render_php_ini(&paths, &php[0]).unwrap();
 
-        // Sorted and once each; opcache, shared before 8.5, loads as a Zend
-        // extension by its absolute path. intl has no file, the bad names
-        // are not names, and soap is optional: none of them is loaded.
         let opcache = ConfigPath::new(&root.join("ext").join("opcache.so"))
             .unwrap()
             .php();
@@ -4633,7 +3906,6 @@ catch_workers_output = yes
                 "extension=sodium".to_owned(),
             ]
         );
-        // Each skip is reported for the supervisor's log.
         let notes = php[0].extensions.notes.join("\n");
         for skipped in ["intl", "Bad-Name", "../x"] {
             assert!(notes.contains(skipped), "{skipped}: {notes}");
@@ -4661,15 +3933,12 @@ catch_workers_output = yes
             assert!(ini.ends_with("include_path = \".\"\n"), "{version}: {ini}");
             assert_eq!(php[0].extensions.notes.len(), 1, "{version}");
         }
-        // The notes reach the caller that logs them, naming the line.
         assert_eq!(
             generate(&paths, &installed("php", &["8.4.1"]), &[]).unwrap(),
             ["PHP 8.4 (8.4.1): no default extension is loaded: the build has no ck-runtime.json"]
         );
     }
 
-    /// The manifest is never read through a link: a build's own file is a
-    /// regular file, so a link is skipped like a missing manifest.
     #[cfg(unix)]
     #[test]
     fn a_linked_manifest_is_not_followed() {
@@ -4697,8 +3966,6 @@ catch_workers_output = yes
         assert!(!paths.config_dir().join("php-8.6.ini").exists());
     }
 
-    /// A 7.4–8.4-style build: opcache shared, two defaults, one optional,
-    /// and the built-in pdo.
     const SETTINGS_MANIFEST: &[u8] = br#"{"extensions": {
         "builtin": ["pdo"],
         "default": ["curl", "opcache", "intl"],
@@ -4727,8 +3994,7 @@ catch_workers_output = yes
                 date_timezone: Some("Asia/Yangon".to_owned()),
                 ..PhpIni::default()
             },
-            // CRLF, a blank line, and no newline at the end: the last line
-            // must still not run into the contract keys.
+            // CRLF, a blank line and no final newline.
             directives: "xdebug.mode = debug\r\n\r\n  extension_dir = /elsewhere".to_owned(),
             extensions: php_settings::ExtensionChoices {
                 enable: ["soap".to_owned()].into(),
@@ -4781,7 +4047,6 @@ extension=soap
             )
         );
 
-        // The other values of the fixed choices and memory_limit.
         let mut line = php.into_iter().next().unwrap();
         line.settings.ini = PhpIni {
             memory_limit_mb: Some(256),
@@ -4799,8 +4064,7 @@ extension=soap
             assert!(ini.contains(wanted), "{wanted:?}: {ini}");
         }
 
-        // A value that slipped past the store is refused at render time,
-        // naming the store.
+        // A value that got past the store is refused at render time.
         line.settings.directives = "zend_extension = /tmp/evil.so".to_owned();
         let error = render_php_ini(&paths, &line).unwrap_err().to_string();
         assert!(
@@ -4809,8 +4073,6 @@ extension=soap
         );
     }
 
-    /// The pool renders the user's values over the defaults, and only the
-    /// keys the chosen mode reads.
     #[test]
     fn the_fpm_pool_renders_the_users_values_over_the_defaults() {
         let paths = fixture_paths();
@@ -4821,7 +4083,6 @@ extension=soap
             let end = conf.find("; Worker stderr").unwrap();
             conf[start..end].to_owned()
         };
-        // Nothing set: the defaults, and no timeout line.
         assert_eq!(
             pool(&php[0]),
             "pm = dynamic\npm.max_children = 5\npm.start_servers = 2\n\
@@ -4848,7 +4109,6 @@ extension=soap
             };
             assert_eq!(pool(&php[0]), format!("pm = {word}\npm.max_children = 2\n"));
         }
-        // FPM's ordering is checked again at render time.
         php[0].settings.fpm = php_settings::FpmPool {
             max_children: Some(2),
             ..php_settings::FpmPool::default()
@@ -4856,9 +4116,6 @@ extension=soap
         assert!(render_php_fpm(&paths, &php[0], None).is_err());
     }
 
-    /// (default ∪ enable) − disable, and every choice the build cannot
-    /// honour refuses the start, naming the store; a stale disabled name
-    /// is only noted.
     #[test]
     fn the_extension_choices_are_checked_against_the_build() {
         let (root, paths) = profile("config-settings-ext");
@@ -4893,12 +4150,10 @@ extension=soap
         choose(&["soap"], &["curl", "opcache"]);
         assert_eq!(loaded().0, ["intl", "soap"]);
 
-        // A disabled name the build does not ship is only noted.
         choose(&[], &["xsl"]);
         let (names, notes) = loaded();
         assert_eq!(names, ["curl", "intl", "opcache"]);
         assert!(notes.iter().any(|note| note.contains("xsl")), "{notes:?}");
-        // ...but a save does not store it.
         let stale = php_settings::PhpSettings {
             extensions: php_settings::ExtensionChoices {
                 disable: ["xsl".to_owned()].into(),
@@ -4921,12 +4176,9 @@ extension=soap
                 .to_string();
             assert!(error.contains(why), "{enable:?} {disable:?}: {error}");
             assert!(error.contains(&store.display().to_string()), "{error}");
-            // Generation refuses before it writes any file.
             assert!(generate(&paths, &installed, &[]).is_err());
             assert!(!php_ini_path(&paths, "8.4").exists());
         }
-        // An `ftp.so` that is not a regular file, or (Unix) is a link to
-        // one, is not installed either.
         let so = build.join("ext").join("ftp.so");
         fs::create_dir(&so).unwrap();
         let outside = root.path().join("ftp.so");
@@ -4947,7 +4199,6 @@ extension=soap
             refused();
         }
 
-        // The form lists each extension with its class and state.
         choose(&["soap"], &["curl"]);
         let info = php_settings::info(&paths, "8.4").unwrap();
         let listed: Vec<(&str, php_settings::ExtensionClass, bool)> = info
@@ -4969,8 +4220,6 @@ extension=soap
         );
     }
 
-    /// A store that does not parse or breaks a rule refuses the render and
-    /// names the file.
     #[test]
     fn a_corrupt_settings_store_refuses_the_render_and_names_the_file() {
         let (_root, paths) = profile("config-settings-corrupt");
@@ -4992,8 +4241,6 @@ extension=soap
         }
     }
 
-    /// A served site follows its line's post_max_size and
-    /// max_execution_time when they are set, and only then.
     #[test]
     fn a_site_follows_its_lines_upload_and_time_limits() {
         let paths = fixture_paths();
@@ -5027,16 +4274,14 @@ extension=soap
                 .map(str::to_owned)
                 .collect::<Vec<_>>()
         };
-        // Nothing set: the http block's values apply.
         assert_eq!(limits(&block(&php, "alpha")), Vec::<String>::new());
 
-        // (upload, post, max_execution_time) -> the two lines.
         let cases = [
             (
                 (Some(64), Some(128), None),
                 vec!["client_max_body_size 128m;"],
             ),
-            // Only upload set: PHP's own post_max_size (8M) is larger.
+            // Only upload set: PHP's own post_max_size is 8M.
             ((Some(4), None, None), vec!["client_max_body_size 8m;"]),
             ((None, None, Some(600)), vec!["fastcgi_read_timeout 660s;"]),
             // Never below the http block's 300 s.
@@ -5056,15 +4301,10 @@ extension=soap
                 wanted,
                 "{upload:?} {post:?} {time:?}"
             );
-            // The other line's site is untouched.
             assert_eq!(limits(&block(&php, "zulu")), Vec::<String>::new());
         }
     }
 
-    /// The Nginx settings reach the http block only: the body size there
-    /// (phpMyAdmin inherits it), keep-alive when set, and no listen line
-    /// moves off loopback. A site whose line sets its upload limits keeps
-    /// its own body size.
     #[test]
     fn the_nginx_settings_render_into_the_http_block_only() {
         let paths = fixture_paths();
@@ -5092,8 +4332,6 @@ extension=soap
 
         let http = "    access_log off;\n    client_max_body_size 512m;\n    keepalive_timeout 15s;\n    # phpMyAdmin's imports run long.\n";
         assert!(nginx.contains(http), "{nginx}");
-        // Unset: the generated config's 64m, no keep-alive line; and
-        // nothing else differs.
         let http_unset = "    access_log off;\n    client_max_body_size 64m;\n    # phpMyAdmin's imports run long.\n";
         assert!(unset.contains(http_unset), "{unset}");
         assert_eq!(nginx.replacen(http, http_unset, 1), unset);
@@ -5103,8 +4341,6 @@ extension=soap
         {
             assert!(line.trim_start().starts_with("listen 127.0.0.1:"), "{line}");
         }
-        // Alpha's line sets post_max_size: its block overrides the http
-        // value; zulu and phpMyAdmin inherit it.
         let block = |name: &str| {
             let start = nginx.find(&format!("server_name {name};")).unwrap();
             let end = start + nginx[start..].find("\n    }\n").unwrap();
@@ -5114,7 +4350,6 @@ extension=soap
         assert!(!block("zulu.test").contains("client_max_body_size"));
         assert!(!block("localhost 127.0.0.1").contains("client_max_body_size"));
 
-        // A value outside its rule is refused here too, naming the store.
         let error = render_nginx(
             &paths,
             &php,
@@ -5134,9 +4369,6 @@ extension=soap
         );
     }
 
-    /// The MySQL settings come right after `[mysqld]`, before the one
-    /// fixed bind address, port and paths, which MySQL takes last and so
-    /// always win; unset fields render nothing.
     #[test]
     fn the_mysql_settings_render_before_the_fixed_lines() {
         let paths = fixture_paths();
@@ -5158,7 +4390,6 @@ extension=soap
         assert_eq!(cnf.matches("\nmysqlx = OFF\n").count(), 1);
         assert!(!cnf.contains("mysqlx_"), "{cnf}");
 
-        // One field: only its line.
         let one = render_mysql(
             &paths,
             &MysqlSettings {
@@ -5185,8 +4416,6 @@ extension=soap
         );
     }
 
-    /// A corrupt Nginx or MySQL store refuses the start before any file
-    /// is written, naming the store.
     #[test]
     fn a_corrupt_service_settings_store_refuses_the_render() {
         for (service, text) in [
@@ -5210,8 +4439,6 @@ extension=soap
         }
     }
 
-    /// Every generated config but phpMyAdmin's has a viewer id that names
-    /// exactly its path, and no id names phpMyAdmin's.
     #[test]
     fn the_viewer_ids_name_the_generated_paths() {
         use crate::config_view::ConfigId;
@@ -5243,7 +4470,7 @@ extension=soap
             }
         }
         assert_eq!(viewed.len(), rendered.len() - 1);
-        // valkey.conf is added by `generate`, outside `render`.
+        // `valkey.conf` is added by `generate`, outside `render`.
         assert_eq!(ConfigId::Valkey.path(&paths), valkey_conf_path(&paths));
     }
 
@@ -5271,7 +4498,6 @@ enable-debug-command no
 enable-module-command no
 "#
         );
-        // The port comes from the caller, so a test can pick a free one.
         assert!(
             render_valkey(&paths, 40_001)
                 .unwrap()
@@ -5279,7 +4505,6 @@ enable-module-command no
         );
     }
 
-    /// valkey.conf exists only while Valkey is installed.
     #[test]
     fn valkey_conf_is_generated_only_while_valkey_is_installed() {
         let (_root, paths) = profile("config-valkey");
@@ -5292,8 +4517,6 @@ enable-module-command no
         );
     }
 
-    /// Every line's ini sends mail to the selected Mailpit while one is
-    /// installed, before the user's directives so their own value wins.
     #[cfg(unix)]
     #[test]
     fn sendmail_path_names_mailpit_only_while_it_is_installed() {
@@ -5352,8 +4575,6 @@ enable-module-command no
         }
     }
 
-    /// A Mailpit path with a `'` leaves sendmail_path out, notes why and
-    /// still renders everything else.
     #[cfg(unix)]
     #[test]
     fn a_mailpit_path_with_a_quote_is_skipped_with_a_note() {

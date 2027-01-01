@@ -4,9 +4,7 @@ import { Banner } from './Banner';
 
 interface ErrorBannerProps {
   error: MappedError;
-  /** A heading above the short text; without it the short text is the heading. */
   title?: ReactNode;
-  /** Buttons such as Retry. */
   actions?: ReactNode;
   onDismiss?: () => void;
 }

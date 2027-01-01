@@ -1,20 +1,6 @@
-//! The signed catalog (D3, D6): accepting a new one, reading the cached one,
-//! and fetching one.
-//!
-//! [`accept`] checks, in this order: the size cap, the envelope, the
-//! signature, the payload, then expiry. Only then does it touch the disk.
-//! Under `state/catalog.lock` it compares the sequence with the stored state
-//! ([`state::decide`]), then writes the exact envelope bytes to
-//! `catalog/catalog.json` and then the new state, each with
-//! `layout::write_atomic`. The same sequence and payload again leaves the
-//! state alone, and rewrites `catalog.json` only when it is missing,
-//! unreadable, or holds other bytes with a sequence no higher than the
-//! offered one (a higher one is left by a failed state write). A refused
-//! catalog leaves both files as they were, so the cached catalog stays in
-//! use while it is not below the floor.
-//!
-//! Every function here expects `layout::ensure` to have created the data
-//! folders. App code passes [`Trust::release`]; tests pass their own keys.
+//! The signed catalog (D3, D6): accept, read the cache, fetch. Nothing is written until signature
+//! and expiry pass; a refused catalog leaves the cached one in use. Callers run `layout::ensure`
+//! first.
 
 pub mod envelope;
 pub mod listing;
@@ -39,9 +25,8 @@ use self::schema::{
 use self::state::{CatalogLock, CatalogState, Decision};
 use self::trust::Trust;
 
-/// A catalog whose signature, payload and sequence were checked.
-/// Only [`accept`] and [`cached`] build one, and an install takes one, so
-/// nothing installs from an unchecked catalog.
+/// A checked catalog. Only [`accept`] and [`cached`] build one, so nothing installs from an
+/// unchecked catalog.
 #[derive(Debug, Clone)]
 pub struct Catalog {
     payload: Payload,
@@ -62,19 +47,14 @@ impl Catalog {
         &self.payload.runtimes
     }
 
-    /// The app's own release entry, as signed. Whether it is offered (newer,
-    /// for this computer, catalog not expired) is
-    /// [`crate::app_update::offer`]'s rule.
+    /// The app's own release entry; [`crate::app_update::offer`] decides whether it is offered.
     pub fn app(&self) -> Option<&App> {
         self.payload.app.as_ref()
     }
 
     /// The artifact of `name` `version` for `platform`.
-    ///
-    /// [`Error::CatalogExpired`] when `now` is at or after `expires`: this is
-    /// the check that stops installs from an expired cached catalog, and it
-    /// shares one expiry rule with [`accept`]. [`Error::NotInCatalog`] when
-    /// the catalog has no such artifact.
+    /// Errors: [`Error::CatalogExpired`] at or after `expires`, [`Error::NotInCatalog`] when
+    /// absent.
     pub fn artifact(
         &self,
         name: &RuntimeName,
@@ -83,9 +63,8 @@ impl Catalog {
         now: SystemTime,
     ) -> Result<&Artifact> {
         check_expiry(self.payload.expires, now)?;
-        // One version may be split over several entries, so every entry is
-        // searched. The version matches exactly, so the folder is always
-        // named as the catalog spells it.
+        // A version may span several entries. The match is exact, so folders are named as the
+        // catalog spells them.
         self.payload
             .runtimes
             .iter()
@@ -100,13 +79,9 @@ impl Catalog {
     }
 }
 
-/// Checks `bytes` (a whole envelope) against `trust` and `now`, and stores it
-/// as the cached catalog when it is newer (see the module notes).
-///
-/// Errors: [`Error::CatalogInvalid`], [`Error::CatalogUntrusted`],
-/// [`Error::CatalogExpired`] (when `now` is at or after `expires`),
-/// [`Error::CatalogOutdated`], [`Error::CatalogConflict`], and
-/// [`Error::Timeout`] when the lock stays held.
+/// Checks a whole envelope and stores it as the cache when newer.
+/// Errors: [`Error::CatalogInvalid`], [`Error::CatalogUntrusted`], [`Error::CatalogExpired`],
+/// [`Error::CatalogOutdated`], [`Error::CatalogConflict`], [`Error::Timeout`].
 pub fn accept(paths: &Paths, trust: &Trust, bytes: &[u8], now: SystemTime) -> Result<Catalog> {
     let catalog = check(bytes, trust)?;
     check_expiry(catalog.expires(), now)?;
@@ -118,16 +93,13 @@ pub fn accept(paths: &Paths, trust: &Trust, bytes: &[u8], now: SystemTime) -> Re
     };
     let stored = state::read(paths)?;
     match state::decide(stored.as_ref(), &offered, trust.min_sequence())? {
-        // The catalog before the state: `cached` relies on the cached
-        // catalog never being older than the state.
+        // Catalog before state: `cached` relies on the cache never being older than the state.
         Decision::Store => {
             layout::write_atomic(&paths.catalog_file(), bytes)?;
             state::write(paths, &offered)?;
         }
-        // Repairs a cache that was deleted, unreadable, or holding the same
-        // payload in another envelope (such as one signed by a key a later
-        // release drops). A cache with a higher sequence is kept: it is left
-        // when a state write fails after its catalog write.
+        // Repairs a deleted, unreadable or re-enveloped cache. A higher-sequence cache (left by a
+        // failed state write) is kept.
         Decision::Unchanged => {
             let path = paths.catalog_file();
             let repair = match fs::read(&path) {
@@ -147,18 +119,11 @@ pub fn accept(paths: &Paths, trust: &Trust, bytes: &[u8], now: SystemTime) -> Re
     Ok(catalog)
 }
 
-/// The cached catalog, checked again: its signature against `trust`, its
-/// payload, and a sequence no lower than the stored state's or
-/// `trust.min_sequence()`. `Ok(None)` when none is cached. An expired catalog
-/// is returned, but [`Catalog::artifact`] refuses to install from it.
-///
-/// A cache below the floor (an app update raised it) gives
-/// [`Error::CatalogOutdated`] until a refresh stores a newer catalog.
-/// Installed versions stay usable, since using one needs no catalog.
+/// The cached catalog, checked again against `trust` and the floor. An expired one is returned but
+/// installs nothing.
+/// Errors: [`Error::CatalogOutdated`] when the cache is below the floor.
 pub fn cached(paths: &Paths, trust: &Trust) -> Result<Option<Catalog>> {
-    // The state is read first. `accept` writes the catalog before the state,
-    // so the catalog read next is never older than this state, even while an
-    // accept runs: no lock is needed.
+    // State first: `accept` writes the catalog before it, so no lock is needed.
     let stored = state::read(paths)?;
     let path = paths.catalog_file();
     let bytes = match fs::read(&path) {
@@ -179,12 +144,8 @@ pub fn cached(paths: &Paths, trust: &Trust) -> Result<Option<Catalog>> {
     Ok(Some(catalog))
 }
 
-/// Fetches the envelope at `url` through `transport`, under
-/// `TransportPolicy::current(paths.profile)`, at most
-/// [`envelope::MAX_CATALOG_BYTES`] and within [`CATALOG_TIMEOUT`], then
-/// [`accept`]s it. When it fails, the cached catalog stays on disk while it is
-/// not below the floor; this call returns the error and does not use that
-/// cache.
+/// Fetches `url` and [`accept`]s it. On failure the cached catalog stays on disk and the error is
+/// returned.
 pub fn refresh(
     paths: &Paths,
     trust: &Trust,
@@ -195,10 +156,8 @@ pub fn refresh(
     refresh_with(paths, trust, transport, url, || now)
 }
 
-/// [`refresh`] with an injected clock, sampled **after** the fetch and just
-/// before [`accept`], so a catalog that expires during a slow fetch is
-/// refused. Tests use a clock that advances between calls; app code passes
-/// [`SystemTime::now`].
+/// [`refresh`] with an injected clock, sampled after the fetch so a catalog expiring during it is
+/// refused.
 pub fn refresh_with<F>(
     paths: &Paths,
     trust: &Trust,
@@ -220,8 +179,7 @@ where
     accept(paths, trust, &bytes, clock())
 }
 
-/// The checks that [`accept`] and [`cached`] share: the envelope and its
-/// signature, then the payload.
+/// The checks [`accept`] and [`cached`] share.
 fn check(bytes: &[u8], trust: &Trust) -> Result<Catalog> {
     let payload_bytes = envelope::verify(bytes, trust.keys())?;
     let payload = schema::parse(&payload_bytes)?;
@@ -231,9 +189,7 @@ fn check(bytes: &[u8], trust: &Trust) -> Result<Catalog> {
     })
 }
 
-/// The one expiry rule, for [`accept`] and [`Catalog::artifact`]: nothing is
-/// accepted or installed at or after `expires`. A clock set before 1970
-/// reads as 1970.
+/// Refused at or after `expires`; a clock before 1970 reads as 1970.
 fn check_expiry(expires: u64, now: SystemTime) -> Result<()> {
     let now = now
         .duration_since(UNIX_EPOCH)
@@ -269,7 +225,6 @@ mod tests {
         UNIX_EPOCH + Duration::from_secs(unix_seconds)
     }
 
-    /// An isolated profile whose data folder does not exist yet.
     fn profile(root: &TempDir) -> Paths {
         Paths {
             home: root.path().to_path_buf(),
@@ -292,7 +247,6 @@ mod tests {
         .unwrap()
     }
 
-    /// php 8.4.3 for Linux x86_64.
     fn php() -> Value {
         json!([test_signing::runtime(
             "php",
@@ -303,7 +257,6 @@ mod tests {
         )])
     }
 
-    /// An `app` entry with one Linux x86_64 deb.
     fn app_entry() -> Value {
         json!({
             "version": "0.3.0",
@@ -327,7 +280,6 @@ mod tests {
         key.sign(SIGNING_CONTEXT, payload).to_bytes()
     }
 
-    /// A catalog of [`php`] at `sequence`, signed by `key`.
     fn php_catalog(key: &TestKey, sequence: u64) -> Vec<u8> {
         signed(key, &test_signing::payload(sequence, EXPIRES, php()))
     }
@@ -346,7 +298,6 @@ mod tests {
             serde_json::from_slice(&test_signing::payload(5, EXPIRES, php())).unwrap();
 
         type BreakRule = fn(&mut Value);
-        // An unknown envelope field is refused in `envelope`'s own tests.
         let cases: &[(&str, BreakRule)] = &[
             ("no expiry", |p: &mut Value| {
                 p.as_object_mut().unwrap().remove("expires");
@@ -508,7 +459,6 @@ mod tests {
             assert!(!paths.data.exists(), "{case}");
         }
 
-        // The signature is checked before the payload is read.
         let mut forged = key.sign(SIGNING_CONTEXT, b"not json");
         forged.signature[0] ^= 1;
         let result = accept(&paths, &trust, &forged.to_bytes(), at(NOW));
@@ -518,7 +468,6 @@ mod tests {
         );
         assert!(!paths.data.exists());
 
-        // Versions that differ by more than case are two versions.
         layout::ensure(&paths).unwrap();
         let mut two_versions = base;
         two_versions["runtimes"][0]["version"] = json!("8.4.3rc1");
@@ -542,8 +491,7 @@ mod tests {
         payload["runtimes"][0]["mirror"] = json!({"nested": [1, 2]});
         payload["runtimes"][0]["artifacts"][0]["mirror"] = json!(null);
         payload["runtimes"][0]["notes"] = json!("Security fixes.\n\nRebuilt.");
-        // Package kinds this app does not know, for other platforms, and
-        // unknown fields inside the app entry, never refuse the catalog.
+        // Unknown package kinds and fields in the app entry never refuse the catalog.
         let mut app = app_entry();
         app["mirror"] = json!("x");
         app["artifacts"][0]["mirror"] = json!(1);
@@ -551,7 +499,6 @@ mod tests {
         artifacts.push(app_artifact("windows", "x86_64", "msi"));
         artifacts.push(app_artifact("macos", "aarch64", "dmg"));
         artifacts.push(app_artifact("linux", "aarch64", "appimage"));
-        // Another kind beside this app's own package on the same platform.
         artifacts.push(app_artifact("linux", "x86_64", "appimage"));
         payload["app"] = app;
 
@@ -569,20 +516,17 @@ mod tests {
             .map(|artifact| artifact.kind.as_str())
             .collect();
         assert_eq!(kinds, ["deb", "msi", "dmg", "appimage", "appimage"]);
-        // This app still picks its own deb beside the AppImage.
         let linux = Platform {
             os: Os::Linux,
             arch: Arch::X86_64,
         };
         let package = crate::app_update::package_for(app, linux).unwrap();
         assert_eq!(package.kind, "deb");
-        // The cached copy reads back the same way.
         let catalog = cached(&paths, &trust).unwrap().unwrap();
         assert_eq!(catalog.sequence(), 5);
         assert!(catalog.runtimes()[0].notes.is_some());
         assert_eq!(catalog.app().map(|app| app.artifacts.len()), Some(5));
 
-        // A catalog without the entry has none.
         let six = php_catalog(&key, 6);
         assert!(
             accept(&paths, &trust, &six, at(NOW))
@@ -602,7 +546,6 @@ mod tests {
         let payload_five = test_signing::payload(5, EXPIRES, php());
         let five = signed(&first, &payload_five);
 
-        // First use.
         assert_eq!(
             accept(&paths, &trust, &five, at(NOW)).unwrap().sequence(),
             5
@@ -616,8 +559,7 @@ mod tests {
             })
         );
 
-        // The same payload in other envelope bytes: accepted, and the cache
-        // takes the new envelope; the state is untouched.
+        // Same payload in another envelope: the cache takes it, the state is untouched.
         let state_five = fs::read(paths.catalog_state_file()).unwrap();
         let five_again = signed(&second, &payload_five);
         assert_ne!(five_again, five);
@@ -630,7 +572,6 @@ mod tests {
         assert_eq!(fs::read(paths.catalog_file()).unwrap(), five_again);
         assert_eq!(fs::read(paths.catalog_state_file()).unwrap(), state_five);
 
-        // The same sequence with other contents.
         let five_other = signed(&first, &test_signing::payload(5, EXPIRES + 1, php()));
         let result = accept(&paths, &trust, &five_other, at(NOW));
         assert!(
@@ -639,12 +580,11 @@ mod tests {
         );
         assert_eq!(fs::read(paths.catalog_file()).unwrap(), five_again);
 
-        // A higher sequence.
         let six = php_catalog(&first, 6);
         assert_eq!(accept(&paths, &trust, &six, at(NOW)).unwrap().sequence(), 6);
         assert_eq!(fs::read(paths.catalog_file()).unwrap(), six);
 
-        // A lower sequence: refused, and the cached catalog stays in use.
+        // Lower sequence: refused, cache stays.
         let result = accept(&paths, &trust, &five, at(NOW));
         assert!(
             matches!(
@@ -691,7 +631,7 @@ mod tests {
         assert!(!paths.catalog_file().exists());
         assert_eq!(stored(&paths), None);
 
-        // An older app with a lower floor accepted 3; this one's floor is 10.
+        // An older app with a lower floor accepted 3; this floor is 10.
         accept(
             &paths,
             &trusting(&[&key], 0),
@@ -712,7 +652,6 @@ mod tests {
             "{result:?}"
         );
         assert_eq!(stored(&paths).map(|state| state.sequence), Some(3));
-        // The cached 3 installs nothing either, until a refresh succeeds.
         let result = cached(&paths, &floor_ten).map(|cached| cached.map(|c| c.sequence()));
         assert!(
             matches!(
@@ -824,7 +763,6 @@ mod tests {
             "{result:?}"
         );
 
-        // An older catalog put back in the cache.
         layout::write_atomic(&paths.catalog_file(), &five).unwrap();
         let result = cached(&paths, &trust);
         assert!(
@@ -845,7 +783,7 @@ mod tests {
         let paths = ensured(&root);
         let key = TestKey::generate();
         let trust = trusting(&[&key], 0);
-        // php 8.4.3 for Linux in one entry and for macOS in another.
+        // One version split over two entries.
         let runtimes = json!([
             test_signing::runtime(
                 "php",
@@ -872,7 +810,6 @@ mod tests {
         assert!(!paths.catalog_file().exists());
         accept(&paths, &trust, &bytes, at(EXPIRES - 1)).unwrap();
 
-        // Read back after it expired: it can be read, but installs nothing.
         let catalog = cached(&paths, &trust).unwrap().unwrap();
         let php = RuntimeName::new("php").unwrap();
         let version = RuntimeVersion::new("8.4.3").unwrap();
@@ -921,7 +858,6 @@ mod tests {
                 (older.join().unwrap(), newer.join().unwrap())
             });
 
-            // Whichever ran first, 5 is refused only for being older than 6.
             assert!(
                 matches!(
                     older,

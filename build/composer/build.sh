@@ -1,8 +1,5 @@
 #!/usr/bin/env bash
-# Repacks the pinned upstream composer.phar as our runtime archive: fetch and
-# verify the pin, audit the phar statically, lay out bin/composer.phar with
-# Composer's licence, and pack the tree with ck-release. Composer is never
-# run here: no PHP is built on the build machine.
+# Repacks the pinned composer.phar with its licence; Composer never runs.
 
 composer_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 # shellcheck source=../php/lib/common.sh

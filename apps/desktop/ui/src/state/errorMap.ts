@@ -6,7 +6,7 @@ export interface MappedError {
   details: string;
 }
 
-/** The short line for each stable core error code (`ck_core::ErrorCode`, snake_case). */
+/** By `ck_core::ErrorCode`. */
 const SHORT_TEXT: Record<string, string> = {
   supervisor_unavailable: 'The CK Dev engine is not running.',
   unknown_service: 'That service is not known to CK Dev.',
@@ -19,14 +19,13 @@ const SHORT_TEXT: Record<string, string> = {
 
 const MAX_SHORT = 120;
 
-/** The user never reads the internal name of the engine. */
+/** The internal engine name is never shown. */
 function plainWords(text: string): string {
   return text
     .replace(/\bthe supervisor\b/gi, 'the CK Dev engine')
     .replace(/\bsupervisor\b/gi, 'CK Dev engine');
 }
 
-/** The message's first clause, cut at a sentence end or `; `, and kept short. */
 function firstClause(message: string): string {
   const cut = message.split(/(?<=\.)\s|;\s/)[0] ?? message;
   const trimmed = cut.length > MAX_SHORT ? `${cut.slice(0, MAX_SHORT - 1).trimEnd()}…` : cut;
@@ -34,7 +33,7 @@ function firstClause(message: string): string {
   return /[.…!?]$/.test(sentence) ? sentence : `${sentence}.`;
 }
 
-/** How the core's "needs a newer PHP" refusal of Adminer starts: it is shown whole. */
+/** This refusal is shown whole. */
 const ADMINER_NEEDS_PHP = 'Adminer needs PHP ';
 
 /** Maps whatever a bridge call rejected with to a short text and the full details. */

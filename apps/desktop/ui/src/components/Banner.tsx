@@ -14,13 +14,11 @@ export interface BannerProps {
   kind?: BannerKind;
   title?: ReactNode;
   children?: ReactNode;
-  /** Buttons shown at the end of the banner. */
   actions?: ReactNode;
-  /** When given, a close button calls it. */
   onDismiss?: () => void;
 }
 
-/** An inline message. Danger banners use `role="alert"`, the others `role="status"`. */
+/** Danger is `role="alert"`, others `status`. */
 export function Banner({ kind = 'info', title, children, actions, onDismiss }: BannerProps) {
   const Icon = ICONS[kind];
   return (

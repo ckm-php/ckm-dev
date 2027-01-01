@@ -1,5 +1,5 @@
-//! The one error type of `ck-core`, the stable error codes it maps to, and the
-//! `{code, message}` body that carries them over IPC and in `--json` output.
+//! The error type of `ck-core`, its stable codes and the `{code, message}` body used over IPC and
+//! `--json`.
 
 use std::io;
 use std::path::PathBuf;
@@ -102,27 +102,21 @@ pub enum Error {
     )]
     InvalidServiceId(String),
 
-    /// A service definition that breaks a rule, such as a relative program path.
     #[error("service {service}: {reason}")]
     InvalidSpec { service: String, reason: String },
 
-    /// No registered service has this id.
     #[error("unknown service '{0}'")]
     UnknownService(String),
 
-    /// The service's port is taken. Ports are never reassigned.
     #[error("{service} cannot start: port {port} is already in use")]
     PortInUse { service: String, port: u16 },
 
-    /// The service did not become ready, or exited while starting.
     #[error("{service} failed to start: {reason}")]
     StartFailed { service: String, reason: String },
 
-    /// The service is still running after its stop timeout.
     #[error("{service} did not stop: {reason}")]
     StopFailed { service: String, reason: String },
 
-    /// Another start or stop of the same service is in progress.
     #[error("{service} is busy with another start or stop; try again")]
     Busy { service: String },
 
@@ -130,14 +124,11 @@ pub enum Error {
     #[error("process {pid} is not the recorded process: {reason}")]
     IdentityMismatch { pid: u32, reason: String },
 
-    /// A site definition that breaks a rule, such as a slug outside
-    /// `[a-z0-9-]` or a PHP line with no fixed FPM port.
     #[error("site {slug}: {reason}")]
     InvalidSite { slug: String, reason: String },
 
-    /// The site store that cannot be read as what it is. A corrupt
-    /// `sites.json` refuses the supervisor start instead of silently
-    /// dropping sites, so the error names the file to fix or delete.
+    /// A corrupt `sites.json` refuses the start rather than drop sites, so the error names the
+    /// file.
     #[error("the site list in {path} is not valid: {reason}")]
     SiteStoreInvalid { path: String, reason: String },
 
@@ -162,7 +153,6 @@ pub enum Error {
     #[error("catalog sequence {sequence} was already accepted with different contents")]
     CatalogConflict { sequence: u64 },
 
-    /// The catalog has no artifact for this runtime version on this computer.
     #[error("the catalog has no {name} {version} for {platform}")]
     NotInCatalog {
         name: String,
@@ -170,8 +160,7 @@ pub enum Error {
         platform: String,
     },
 
-    /// A URL that the transport policy refuses. `url` holds the scheme, host
-    /// and path only, because redirect URLs carry signed tokens.
+    /// `url` holds only scheme, host and path: redirect URLs carry tokens.
     #[error("{url} is not allowed: {reason}")]
     UrlRefused { url: String, reason: String },
 
@@ -215,10 +204,8 @@ pub enum Error {
     #[error("{name} {version} is not installed")]
     NotInstalled { name: String, version: String },
 
-    /// Apply & restart failed after it had stopped the supervisor (or while
-    /// stopping it). `running` is what was running before, so the window
-    /// and `ck apply` can say exactly what is down now; the code is the
-    /// underlying error's.
+    /// Apply & restart failed after stopping the supervisor. `running` says what is down now; the
+    /// code is the underlying error's.
     #[error(
         "{source} (the restart stopped partway; running before it: {})",
         service_list(.running)
@@ -242,9 +229,8 @@ fn service_list(services: &[String]) -> String {
     }
 }
 
-/// `text` from outside the app (a signed payload's parse error, an archive
-/// reader's error, a server's certificate names) with control characters,
-/// quotes and backslashes escaped, so it cannot drive a terminal when shown.
+/// Escapes control characters, quotes and backslashes in outside text, so it cannot drive a
+/// terminal.
 pub fn escape_untrusted(text: &str) -> String {
     text.escape_debug().collect()
 }
@@ -312,10 +298,8 @@ impl Error {
     }
 }
 
-/// Stable error codes: the `code` field over IPC and in `--json` output.
-///
-/// Exit code 0 means success and 2 is a usage error from argument parsing;
-/// every other exit code comes from [`ErrorCode::exit_code`].
+/// Stable error codes. Exit 0 is success and 2 is a usage error; other exits come from
+/// [`ErrorCode::exit_code`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCode {

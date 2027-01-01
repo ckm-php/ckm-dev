@@ -1,20 +1,8 @@
 # shellcheck shell=bash
-# The out-of-tree extension stage: builds the shared extensions that PHP's
-# own source does not hold (today `redis`, from phpredis) against the PHP
-# that ck_php_build just installed, and installs each .so into that
-# prefix's extension folder, where relocation copies it with PHP's own.
-# Sourced by build.sh after php.sh; build.sh runs ck_pecl_build between
-# ck_php_build and ck_php_relocate.
-#
-# Each source is a pin in catalog/sources.lock.json (`lock export --stack`
-# lists it), fetched and verified like every other input. A GitHub tag
-# archive has no upstream signature, so the commit it was cut from is
-# pinned here too and checked before the archive is unpacked.
-#
-# phpize runs autoconf, which the hermetic PATH may not hold, so the
-# autoconf it runs is named by absolute path, for phpize only.
-#
-# Call the functions as plain commands, never in an `if`, `&&` or `||`.
+# Builds out-of-tree shared extensions (today phpredis) against the PHP just built and installs
+# them into its extension folder. Sources are pinned, and the commit of each GitHub tag archive
+# is checked. phpize runs autoconf by absolute path.
+# Call the functions as plain commands, never in `if`, `&&` or `||`.
 
 if [ -n "${CK_PECL_SH_LOADED:-}" ]; then
   return 0
@@ -25,25 +13,19 @@ if [ -z "${CK_PHP_SH_LOADED:-}" ]; then
 fi
 CK_PECL_SH_LOADED=1
 
-# What ck_pecl_build built, read by relocate.sh: one line per extension,
-# seven tab-separated fields: extension, pin name, version, licence, source
-# SHA256, commit, unpacked source folder.
+# One tab-separated line per extension, read by relocate.sh.
 CK_PECL_BUILT=
 
-# The autoconf and autoheader phpize runs, set by ck_pecl_autotools.
 CK_PECL_AUTOCONF=
 CK_PECL_AUTOHEADER=
 
-# ck_pecl_source <extension>: prints the pin that builds an out-of-tree
-# extension, or nothing for one that PHP's own source builds.
 ck_pecl_source() {
   case "$1" in
     redis) echo phpredis ;;
   esac
 }
 
-# ck_pecl_commit <pin> <version>: prints the commit the pinned tag archive
-# was cut from. A new pin needs its commit recorded here in the same change.
+# A new pin records its commit here in the same change.
 ck_pecl_commit() {
   case "$1 $2" in
     # phpredis/phpredis tag 6.4.0.
@@ -52,24 +34,21 @@ ck_pecl_commit() {
   esac
 }
 
-# ck_pecl_flag <extension>: prints the extension's configure flag.
 ck_pecl_flag() {
   case "$1" in
-    # Session and JSON support are on by default; igbinary, msgpack and the
-    # lzf, zstd and lz4 compressors stay off, so redis.so links libc only.
+    # Optional serializers and compressors stay off, so redis.so links libc only.
     redis) echo --enable-redis ;;
     *) ck_die "pecl: no configure flag known for the extension $1" ;;
   esac
 }
 
-# ck_pecl_autotools: finds the autoconf and autoheader phpize runs.
 ck_pecl_autotools() {
   local os dir dirs
   os=$(ck_os)
   case "$os" in
-    # The PHP build workflow installs the autoconf package.
+    # The build workflow installs autoconf.
     linux) dirs=/usr/bin ;;
-    # Homebrew's; macOS builds are paused (D26) and this path is untested.
+    # Homebrew; macOS is paused (D26) and this is untested.
     macos) dirs=/opt/homebrew/bin ;;
   esac
   CK_PECL_AUTOCONF=
@@ -84,13 +63,10 @@ ck_pecl_autotools() {
   ck_die "pecl: phpize needs autoconf and autoheader in $dirs; install autoconf (on Ubuntu: apt-get install autoconf)"
 }
 
-# ck_pecl_build_one <line> <extension> <pin>: fetches, checks, builds and
-# installs one extension into the line's prefix.
 ck_pecl_build_one() {
   local line=$1 ext=$2 want=$3 os entry name version url sha size license file
   local archive expected commit parent src prefix flag cflags ldflags jobs extdir
-  # ck_php_build left the line's pins in CK_PINS; the stack's hold the
-  # source. Local, so ck_pin sees them and the caller's CK_PINS is kept.
+  # Local, so the caller's CK_PINS is kept.
   # shellcheck disable=SC2034 # read by ck_pin
   local CK_PINS=$CK_PHP_STACK_PINS
   os=$(ck_os)
@@ -104,7 +80,7 @@ ck_pecl_build_one() {
   [ "$commit" = "$expected" ] ||
     ck_die "pecl: the $name $version archive was made from commit $commit, expected $expected"
 
-  # Under the build root, so -ffile-prefix-map keeps the path out of the .so.
+  # Under the build root, so -ffile-prefix-map keeps the path out.
   parent="$(ck_php_dir "$line")/pecl"
   src="$parent/$name-$version"
   prefix=$(ck_php_prefix "$line")
@@ -120,7 +96,7 @@ ck_pecl_build_one() {
   ck_php_run "$src" env PHP_AUTOCONF="$CK_PECL_AUTOCONF" PHP_AUTOHEADER="$CK_PECL_AUTOHEADER" \
     "$prefix/bin/phpize"
   flag=$(ck_pecl_flag "$ext") || exit 1
-  # The same compiler flags as the PHP stage.
+  # Same flags as the PHP stage.
   cflags=$(ck_php_line_cflags "$line")
   # shellcheck disable=SC2153 # LDFLAGS comes from ck_platform_env
   ldflags=$LDFLAGS
@@ -139,9 +115,7 @@ ck_pecl_build_one() {
   ck_log "pecl: $ext ($name $version) installed into $extdir"
 }
 
-# ck_pecl_build <line>: builds every out-of-tree extension the line's
-# default or optional class names. Runs after ck_php_build <line>, in the
-# same process.
+# Runs after ck_php_build in the same process.
 ck_pecl_build() {
   local line=${1:-} name pin
   local -a names

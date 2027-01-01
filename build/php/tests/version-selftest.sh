@@ -1,12 +1,6 @@
 #!/usr/bin/env bash
-# No-network tests of build/php/lib/version.sh:
-#   - the release version patterns agree with every row of
-#     fixtures/release-versions.tsv, which ck-release's tests check against
-#     the app's parser, so the shell never accepts more than the app, under
-#     LC_ALL=C and under a UTF-8 locale when one is installed;
-#   - ck_release_upstream and common.sh's ck_check_release_version;
-#   - no other copy of the build-part pattern, and no suffix strip that only
-#     knows -ck builds, is left under build/ or .github/workflows/.
+# No-network tests of lib/version.sh against fixtures/release-versions.tsv (also read by
+# ck-release), in C and UTF-8 locales, and that no other copy of the pattern exists.
 #
 # Usage: build/php/tests/version-selftest.sh
 
@@ -17,8 +11,7 @@ LIB="$TEST_DIR/../lib/version.sh"
 FIXTURE="$TEST_DIR/fixtures/release-versions.tsv"
 REPO_ROOT=$(cd "$TEST_DIR/../../.." && pwd -P)
 
-# It stands alone (release.sh and php-publish.yml source it without
-# common.sh), and a second source is a no-op.
+# Stands alone; a second source is a no-op.
 # shellcheck source=../lib/version.sh
 . "$LIB"
 # shellcheck source=../lib/version.sh
@@ -36,7 +29,6 @@ re2=$(ck_release_version_re 2)
 re3=$(ck_release_version_re 3)
 re4=$(ck_release_version_re 4)
 
-# t_matches <2|3|4> <version>: whether the anchored pattern accepts it.
 t_matches() {
   local re
   case "$1" in
@@ -48,8 +40,7 @@ t_matches() {
   [[ $2 =~ ^${re}$ ]]
 }
 
-# t_fixture <locale>: every fixture row agrees with the patterns under
-# LC_ALL=<locale>, set in the function's own subshell.
+# LC_ALL is set in the function's subshell.
 t_fixture() (
   LC_ALL=$1
   export LC_ALL
@@ -81,8 +72,7 @@ t_fixture() (
 )
 
 t_fixture C
-# In a UTF-8 locale a bracket range can match other scripts' digits; the
-# patterns must refuse them there too.
+# UTF-8 ranges can match other scripts' digits.
 utf8=''
 if command -v locale >/dev/null 2>&1; then
   utf8=$(locale -a 2>/dev/null | awk '
@@ -97,7 +87,7 @@ else
   printf 'version self-test: no UTF-8 locale installed; the fixture ran under LC_ALL=C only\n'
 fi
 
-# Shell-only: the anchors hold across a line feed.
+# Anchors must hold across a line feed.
 if t_matches 3 $'8.5.13-ck3\n'; then t_fail "a trailing line feed is accepted"; fi
 if t_matches 3 $'x\n8.5.13-ck3'; then t_fail "a leading line is accepted"; fi
 if ck_release_version_re 5 >/dev/null 2>&1; then t_fail "ck_release_version_re 5 is accepted"; fi
@@ -108,7 +98,7 @@ if ck_release_version_re 1 >/dev/null 2>&1; then t_fail "ck_release_version_re 1
 [ "$(ck_release_upstream 8.4.13.1-ck1)" = 8.4.13.1 ] || t_fail "upstream of a four-number version"
 [ "$(ck_release_upstream 18.7-20261230-01)" = 18.7 ] || t_fail "upstream of a two-number version"
 
-# ck_check_release_version, through common.sh as the build scripts use it.
+# Through common.sh, as the builds use it.
 t_check() {
   bash -c '. "$1"; ck_check_release_version "$2" "$3" Nginx' _ \
     "$TEST_DIR/../lib/common.sh" "$1" "$2" 2>"$T_TMP/stderr"
@@ -120,9 +110,7 @@ grep -qF 'invalid Nginx version: 1.30.8-ck0' "$T_TMP/stderr" ||
   t_fail "ck_check_release_version did not name the version: $(cat "$T_TMP/stderr")"
 printf 'version self-test: ck_release_upstream and ck_check_release_version OK\n'
 
-# Every version check goes through version.sh: no copy of the build-part
-# pattern and no strip that knows only one build shape. The needles are
-# written so that this file does not match them.
+# Needles are written so this file does not match them.
 status=0
 (cd "$REPO_ROOT" && grep -rnIE -e 'ck\[1-9\]' -e 'ck\[1234' -e '%[-]ck' build .github/workflows) >"$T_TMP/hits" || status=$?
 [ "$status" -le 1 ] || t_fail "the search under build/ and .github/workflows/ failed"

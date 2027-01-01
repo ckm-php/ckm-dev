@@ -6,21 +6,14 @@ export interface ListRowProps {
   icon?: IconType;
   title: ReactNode;
   subtitle?: ReactNode;
-  /** Status pills, buttons and other trailing content. */
   trailing?: ReactNode;
-  /**
-   * Where the row goes: the whole row becomes the link (with a hover and a chevron), while the
-   * trailing buttons stay above it and keep their own clicks. A chevron means "go to", a button
-   * means "do".
-   */
+  /** The whole row becomes the link; trailing buttons keep their clicks. */
   href?: string;
-  /** The link's accessible name when the title alone does not say where it goes. */
   linkLabel?: string;
-  /** The row whose details show below it: tinted, and read out as the current one. */
   current?: boolean;
 }
 
-/** One row in a `Card flush` list. Rendered as an `<li>`, so wrap rows in `<ul className="list">`. */
+/** Wrap rows in `<ul className="list">`. */
 export function ListRow({
   icon: Icon,
   title,
@@ -30,7 +23,7 @@ export function ListRow({
   linkLabel,
   current = false,
 }: ListRowProps) {
-  // On the link when there is one, so it is read out where the focus lands.
+  // On the link, where focus lands.
   const currentAttr = current ? ('true' as const) : undefined;
   return (
     <li

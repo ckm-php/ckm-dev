@@ -1,25 +1,9 @@
 # shellcheck shell=bash
-# OpenSSL: shared libssl and libcrypto, linked by PHP (openssl) and curl.
-# The legacy stack pins the 1.1.1 series, the current stack 3.x
-# (catalog/php-lines.json). Sourced by deps/all.sh.
+# Shared libssl and libcrypto for PHP and curl (1.1.1 legacy, 3.x current).
 
-# ck_dep_openssl: Configure takes CC, CFLAGS and LDFLAGS from the environment
-# (ck_platform_env) only while its command line holds no compiler or linker
-# flag, so only the target and options go there.
-#
-# - OPENSSLDIR, the default config file and CA store that libcrypto reads at
-#   every start, is <null folder>/ssl (ck_platform_null_dir), which no account
-#   can create, so the "no config file" default always holds. install_sw
-#   writes nothing there; PHP gets its CA bundle from openssl.cafile.
-# - 3.x: no-module builds the legacy provider into libcrypto, so loading it
-#   needs no module path, and no engine or provider files are built.
-#   no-docs skips the man pages.
-# - 1.1.1: no-dynamic-engine builds the bundled engines into libcrypto, and
-#   its default target builds no docs.
-# - install_sw installs only libraries, headers, pkg-config files and the
-#   openssl tool: no docs and nothing under OPENSSLDIR. The tool and
-#   c_rehash are removed again, so they never shadow the system's on the
-#   hermetic PATH, where <prefix>/bin comes first.
+# Configure takes CC and flags from the environment only without them on the command line.
+# OPENSSLDIR points in the null folder; 3.x builds the legacy provider in, 1.1.1 the engines.
+# The tool and c_rehash are removed so they never shadow the system's.
 ck_dep_openssl() {
   local version src jobs os cpu target null
   local -a args

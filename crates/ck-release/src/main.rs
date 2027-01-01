@@ -1,7 +1,4 @@
-//! `ck-release`: the release tool of the PHP build pipeline. Never shipped.
-//!
-//! Exit codes: 0 ok, 1 any failure (one `ck-release: <message>` line on
-//! stderr), 2 usage (from clap). Data goes to stdout only.
+//! `ck-release`, the release tool. Exit 0 ok, 1 failure, 2 usage; data on stdout.
 
 use std::env;
 use std::io::{self, Write as _};
@@ -396,7 +393,7 @@ fn run(command: Command) -> Result<()> {
             let mut inputs = Inputs::load(&lock_path, &manifest_path)?;
             match command {
                 LockCommand::Check { release } => {
-                    // A warning, not a failure: only a release is refused.
+                    // A warning: only a release is refused.
                     let today = OffsetDateTime::now_utc().date();
                     inputs.manifest.check_lines_on(&release, today)?;
                     for warning in inputs.manifest.security_warnings(today) {
@@ -588,9 +585,9 @@ fn run(command: Command) -> Result<()> {
             previous,
             first: _,
         } => {
-            // Before the key is read: a CI run never gets that far.
+            // Before the key is read.
             key::refuse_in_ci(|name| env::var_os(name))?;
-            // No `--key` means the owner's default key A (D28).
+            // D28.
             let key = key.unwrap_or_else(|| KeySource::File(key::default_path()));
             let secret = key::load(&key)?;
             let previous = previous
@@ -643,7 +640,7 @@ fn run(command: Command) -> Result<()> {
                     info.line.validate_on(today)?;
                     (info.php.version.as_str().to_owned(), info.version)
                 }
-                // `check_usage` refuses php without a line before `run`.
+                // `check_usage` refuses php without a line.
                 (true, None) => {
                     return Err(Error::Invalid(
                         "`version next php` needs the PHP line".to_owned(),
@@ -1017,7 +1014,7 @@ mod tests {
             _ => panic!("not sign"),
         }
         assert!(sign(&["--previous", "c.json"]).is_ok());
-        // Without `--key`, the owner's default key A is read (D28).
+        // D28.
         let default = Cli::try_parse_from([
             "ck-release",
             "sign",

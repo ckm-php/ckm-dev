@@ -32,7 +32,6 @@ function site(slug: string, root: string): SiteInfo {
   };
 }
 
-/** The site as the core stores what the add form sent. */
 function added(...args: Parameters<FlowBridge['siteAdd']>): SiteInfo {
   const [slug, root, phpLine, rewrite, webDir = '', https = true] = args;
   return {
@@ -48,8 +47,10 @@ function running(id: string): ServiceInfo {
   return { id, state: 'running', pid: 1, port: 1, since: null, protected: false };
 }
 
-/** A fake app core that records each call and can fail a named call once. */
-function fakeBridge(options: { installed?: InstalledInfo[]; failOnce?: string } = {}) {
+/** Records calls and can fail one once. */
+function fakeBridge(
+  options: { installed?: InstalledInfo[]; failOnce?: string; ranBefore?: boolean } = {},
+) {
   const calls: string[] = [];
   const installed = [...(options.installed ?? [])];
   const sites: SiteInfo[] = [];
@@ -90,6 +91,9 @@ function fakeBridge(options: { installed?: InstalledInfo[]; failOnce?: string } 
         notes: null,
         installed: false,
         selected: false,
+        newest: version !== '8.4.9-ck1',
+        own_service: true,
+        tool: false,
       })),
     }),
     installRuntime: async (name, version) => {
@@ -104,8 +108,28 @@ function fakeBridge(options: { installed?: InstalledInfo[]; failOnce?: string } 
     },
     applyRestart: async () => {
       call('applyRestart');
-      return { supervisor_was_running: true, restarted: [], failed: [], services: [] };
+      const stopped = ['mysql', 'php-8-4', 'nginx'].map((id) => ({
+        ...running(id),
+        state: 'stopped' as const,
+      }));
+      return {
+        supervisor_was_running: true,
+        first_run: !options.ranBefore,
+        restarted: [],
+        failed: [],
+        services: options.ranBefore ? stopped : [],
+      };
     },
+    startService: async (id) => {
+      call(`startService ${id}`);
+      return running(id);
+    },
+    status: async () => ({
+      supervisor: null,
+      services: [running('nginx'), running('php-8-4')],
+      boot_error: null,
+      upgrade: null,
+    }),
     startAll: async () => {
       call('startAll');
       return {
@@ -128,12 +152,18 @@ describe('the Add site flow', () => {
     expect(calls).toEqual([
       'siteAdd myapp',
       'install nginx newest',
-      // The newest patch of the chosen line, not the newest PHP.
       'install php 8.4.10-ck1',
       'systemSetup',
       'applyRestart',
       'startAll',
     ]);
+  });
+
+  test('after the first run starts only what serves the site, never a stopped database', async () => {
+    const { bridge, calls } = fakeBridge({ ranBefore: true });
+    const state = await runFlow(createFlow(request), bridge);
+    expect(isDone(state)).toBe(true);
+    expect(calls.slice(-3)).toEqual(['applyRestart', 'startService php-8-4', 'startService nginx']);
   });
 
   test('saves the running directory and the SSL choice with the site', async () => {
@@ -231,11 +261,10 @@ describe('the App-level Add site store', () => {
 
     const running = store.run(createFlow(request), bridge);
     expect(store.getSnapshot().busy).toBe(true);
-    // A second press while the first runs adds nothing.
     expect(await store.run(createFlow({ ...request, slug: 'other' }), bridge)).toBeNull();
     const failed = await running;
 
-    // No page subscribed to it: the store alone carried the flow to its failed step.
+    // No subscriber: the store alone carried it.
     expect(failedStep(failed!)?.id).toBe('setup');
     const after = store.getSnapshot();
     expect(after).toMatchObject({ busy: false, runs: 1 });
@@ -244,7 +273,6 @@ describe('the App-level Add site store', () => {
     expect(seen).toContainEqual(['done', 'running', 'pending', 'pending']);
     unsubscribe();
 
-    // Retry resumes from the failed step; Close hides the finished flow.
     const retried = await store.run(after.flow!, bridge);
     expect(isDone(retried!)).toBe(true);
     expect(calls.filter((call) => call === 'systemSetup')).toHaveLength(2);

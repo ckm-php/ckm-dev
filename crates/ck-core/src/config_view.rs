@@ -1,14 +1,5 @@
-//! The read-only config viewer behind the runtime dialog's Config tab.
-//!
-//! - **Ids, never paths:** `php-ini:<line>`, `php-fpm:<line>`, `nginx`,
-//!   `mysql`, `postgresql`, `postgresql-hba` and `valkey`. Each maps to one generated file under `<data>/config/`
-//!   (the config module's path helpers), and a line must be one with a
-//!   fixed FPM port, so no id can name another file.
-//! - **Never phpMyAdmin's config:** it holds the cookie key, and no id
-//!   names it.
-//! - **Reads** open the file without following a link, require a regular
-//!   file and refuse one over [`MAX_VIEW_BYTES`] rather than show part of
-//!   it.
+//! The read-only config viewer. Ids name fixed generated files, never paths; phpMyAdmin's config is
+//! excluded because it holds the cookie key. Reads never follow links.
 
 use std::fmt;
 use std::io::Read as _;
@@ -23,8 +14,7 @@ use crate::layout;
 use crate::paths::Paths;
 use crate::ports;
 
-/// The largest config shown. A generated one is a few KiB; nginx.conf
-/// grows by about 1 KiB per site.
+/// The largest config shown.
 pub const MAX_VIEW_BYTES: u64 = 512 * 1024;
 
 const PHP_INI_PREFIX: &str = "php-ini:";
@@ -33,19 +23,12 @@ const PHP_FPM_PREFIX: &str = "php-fpm:";
 /// A config the viewer can show.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigId {
-    /// `<data>/config/php-<line>.ini`
     PhpIni(String),
-    /// `<data>/config/php-fpm.d/<line>.conf`
     PhpFpm(String),
-    /// `<data>/config/nginx.conf`
     Nginx,
-    /// `<data>/config/mysql.cnf`
     Mysql,
-    /// `<data>/config/postgresql.conf`
     Postgresql,
-    /// `<data>/config/pg_hba.conf`
     PostgresqlHba,
-    /// `<data>/config/valkey.conf`
     Valkey,
 }
 
@@ -106,8 +89,7 @@ impl fmt::Display for ConfigId {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ConfigText {
     pub id: String,
-    /// `None` when the file has not been generated yet (the engine has not
-    /// started since its runtime was installed).
+    /// `None` until the engine has generated the file.
     pub text: Option<String>,
 }
 

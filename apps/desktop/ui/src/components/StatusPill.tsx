@@ -10,7 +10,7 @@ const LABELS: Record<Status, string> = {
   unknown: 'Unknown',
 };
 
-/** A coloured dot and a word. The word carries the meaning, so colour is never the only cue. */
+/** The word carries the meaning, not only colour. */
 export function StatusPill({ status, label }: { status: Status; label?: string }) {
   return (
     <span className={cx('status-pill', `status-${status}`)}>

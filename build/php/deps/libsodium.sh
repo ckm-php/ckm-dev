@@ -1,9 +1,7 @@
 # shellcheck shell=bash
-# libsodium: shared, linked by PHP (sodium). Sourced by deps/all.sh.
+# Shared libsodium for PHP.
 
-# ck_dep_libsodium: a plain autoconf build with the default, portable
-# optimisation; --enable-opt, which optimises for the build machine's CPU,
-# stays off.
+# --enable-opt stays off: it targets the build machine's CPU.
 ck_dep_libsodium() {
   local version src jobs
   version=$(ck_dep_version libsodium)

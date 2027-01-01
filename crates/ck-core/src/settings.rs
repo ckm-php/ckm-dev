@@ -1,30 +1,6 @@
-//! The window's settings: `<data>/state/settings.json`.
-//!
-//! ```json
-//! {"close_to_tray":true,"restore_at_login":true,"terminal":"konsole","terminal_commands":false,"theme":"system"}
-//! ```
-//!
-//! - **`terminal`** is written only when it is not [`TERMINAL_SYSTEM`], and
-//!   **`terminal_commands`** only when it is off, so an app version from
-//!   before either field can still read the file while it holds the
-//!   default.
-//! - **The page's save** ([`save_from_page`]) keeps both of those as
-//!   stored: each has its own command. A file that exists but cannot be
-//!   read fails the save, so a damaged file never turns the terminal
-//!   commands back on.
-//! - **Missing file or field:** its default ([`Settings::default`]), so a
-//!   first run and an older file both read.
-//! - **Unknown field:** refused, like every store the app keeps.
-//! - **Writes** are atomic ([`layout::write_atomic`]), and every change is
-//!   one [`update`]: load, change and save under one lock for the whole
-//!   process, so two writers (the page's save and the terminal commands
-//!   switch) never put back each other's old value. The lock is per
-//!   process: the app and a `ck` command are not serialised against each
-//!   other.
-//!
-//! Start at login is not stored here: it is whether the autostart entry
-//! exists (the `autostart` module), so the file and the switch never
-//! disagree.
+//! The window's settings (`state/settings.json`). `terminal` and `terminal_commands` are written
+//! only when not default, so older app versions can read the file. Unknown fields are refused;
+//! every change goes through [`update`] under a process-wide lock.
 
 use std::fs;
 use std::io;
@@ -39,7 +15,7 @@ use crate::paths::Paths;
 /// The stored word for "the system order" of terminals.
 pub const TERMINAL_SYSTEM: &str = "system";
 
-/// The window's colour scheme. `System` follows the desktop's.
+/// The window's colour scheme.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Theme {
@@ -53,18 +29,13 @@ pub enum Theme {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
-    /// Closing the window hides it in the tray (only when a tray exists).
+    /// Only when a tray exists.
     pub close_to_tray: bool,
     pub theme: Theme,
-    /// A launch at login (`--background`) brings back the services the
-    /// user last left running, like a normal launch.
+    /// A login launch (`--background`) restores the services like a normal launch.
     pub restore_at_login: bool,
-    /// Open terminal's terminal: `system` (the system order) or one id of
-    /// the desktop's list; an unknown id or one not installed reads as
-    /// `system`.
     pub terminal: String,
-    /// `php`, `composer` and the other tools by their own names in every
-    /// terminal (the `launchers` module); on by default.
+    /// On by default.
     pub terminal_commands: bool,
 }
 
@@ -91,12 +62,9 @@ pub fn load(paths: &Paths) -> Result<Settings> {
     serde_json::from_slice(&bytes).map_err(|source| Error::BadFile { path, source })
 }
 
-/// Held from the load to the save of every [`update`].
 static WRITE: Mutex<()> = Mutex::new(());
 
-/// Loads the settings, lets `change` edit them and stores the result when
-/// it differs, all under one lock; returns them as stored. A file that
-/// cannot be read or parsed is an error, and nothing is written.
+/// Load, change, save under one lock; an unreadable file is an error and nothing is written.
 pub fn update(paths: &Paths, change: impl FnOnce(&mut Settings)) -> Result<Settings> {
     let _one = WRITE.lock().unwrap_or_else(PoisonError::into_inner);
     let stored = load(paths)?;
@@ -108,13 +76,12 @@ pub fn update(paths: &Paths, change: impl FnOnce(&mut Settings)) -> Result<Setti
     Ok(changed)
 }
 
-/// Stores `settings`, creating the data folder privately first. Only
-/// [`update`] calls it, under the lock.
+/// Only [`update`] calls it.
 fn save(paths: &Paths, settings: &Settings) -> Result<()> {
     layout::ensure(paths)?;
     let encode = |e: serde_json::Error| Error::Internal(format!("cannot encode the settings: {e}"));
     let mut value = serde_json::to_value(settings).map_err(encode)?;
-    // Not `skip_serializing_if`: the window is sent the same struct whole.
+    // Not `skip_serializing_if`: the window gets the same struct whole.
     if let Some(fields) = value.as_object_mut() {
         if settings.terminal == TERMINAL_SYSTEM {
             fields.remove("terminal");
@@ -128,12 +95,8 @@ fn save(paths: &Paths, settings: &Settings) -> Result<()> {
     layout::write_atomic(&paths.settings_file(), &bytes)
 }
 
-/// Stores what the Settings page sent and returns it as stored. The
-/// terminal and the terminal commands switch are kept as stored: they
-/// change only through their own commands, so a page that sends an older
-/// or missing value never resets them. A missing file keeps their
-/// defaults; one that cannot be read or parsed is an error, and nothing is
-/// written.
+/// Saves the Settings page, keeping the terminal and switch as stored so an older page never resets
+/// them.
 pub fn save_from_page(paths: &Paths, page: Settings) -> Result<Settings> {
     update(paths, |stored| {
         *stored = Settings {
@@ -159,7 +122,6 @@ mod tests {
             profile: Profile::Isolated,
         };
 
-        // No file: the defaults, and nothing is created.
         let defaults = load(&paths).unwrap();
         assert_eq!(
             defaults,
@@ -173,7 +135,6 @@ mod tests {
         );
         assert!(!paths.data.exists());
 
-        // A save creates the private folders and writes the lowercase words.
         let stored = || -> serde_json::Value {
             serde_json::from_slice(&fs::read(paths.settings_file()).unwrap()).unwrap()
         };
@@ -195,7 +156,6 @@ mod tests {
         );
         assert_eq!(load(&paths).unwrap(), chosen);
 
-        // A chosen terminal is kept in the file.
         let chosen = Settings {
             terminal: "konsole".to_owned(),
             ..chosen
@@ -204,7 +164,6 @@ mod tests {
         assert_eq!(stored()["terminal"], "konsole");
         assert_eq!(load(&paths).unwrap(), chosen);
 
-        // The terminal commands switch is stored only when off.
         let off = Settings {
             terminal_commands: false,
             ..chosen.clone()
@@ -213,8 +172,6 @@ mod tests {
         assert_eq!(stored()["terminal_commands"], false);
         assert_eq!(load(&paths).unwrap(), off);
 
-        // The page's save keeps the stored terminal and switch, whatever
-        // it sends.
         let page = Settings {
             theme: Theme::Light,
             terminal: TERMINAL_SYSTEM.to_owned(),
@@ -231,7 +188,6 @@ mod tests {
         );
         assert_eq!(load(&paths).unwrap(), saved);
 
-        // A file written before a field existed reads that field's default.
         fs::write(paths.settings_file(), br#"{"theme":"light"}"#).unwrap();
         assert_eq!(
             load(&paths).unwrap(),
@@ -241,8 +197,6 @@ mod tests {
             }
         );
 
-        // An unknown field or theme word is an error, never a silent
-        // default, and the page's save then writes nothing.
         for text in [
             r#"{"theme":"light","start_hidden":true}"#,
             r#"{"theme":"Dark"}"#,
@@ -264,9 +218,6 @@ mod tests {
         }
     }
 
-    /// Writers on several threads never lose each other's change: each
-    /// update counts one up in the stored terminal word, and the page's
-    /// saves in between never put an older count or switch back.
     #[test]
     fn updates_on_several_threads_lose_no_change() {
         let root = TempDir::new("settings-update");

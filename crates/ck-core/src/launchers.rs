@@ -1,76 +1,6 @@
-//! Terminal commands by their own names (Linux, D47): `php`, `composer`,
-//! the MySQL clients, `valkey-cli`, `redis-cli`, and `node`, `npm`, `npx`
-//! and `corepack` in every terminal.
-//!
-//! - **Two layers.** Generated POSIX `sh` scripts in `<data>/launchers/bin`
-//!   ([`refresh`]) exec the runtime's own binary with their data embedded;
-//!   they never call a program of ours. A fixed stub per tool in
-//!   `<home>/.local/bin` ([`reconcile`]) runs that script when it is
-//!   executable, otherwise the next real tool on PATH after ours,
-//!   otherwise exits 127. So `~/.local/bin` changes only when a runtime comes or goes, and
-//!   a purged data folder falls through to the system tool.
-//! - **`php` and `composer`** pick the PHP line as D11 orders it: the
-//!   nearest `.php-version` walking up from `pwd -P` (a regular file, not
-//!   a link, owned by the user or root), else the deepest site whose
-//!   canonical folder holds the folder, else the newest installed line. A
-//!   line that is not installed, or whose ini was never written, is an
-//!   error naming the fix, never another PHP. Both set `PHPRC` to the
-//!   line's ini, so a PHP started from `PHP_BINARY` (Composer's `@php`
-//!   scripts) keeps it. `composer self-update` is refused (D38): it would
-//!   overwrite the verified `composer.phar`.
-//! - **`node`, `npm`, `npx` and `corepack`** pick the Node major in this
-//!   order: the nearest `.nvmrc` or `.node-version` walking up from
-//!   `pwd -P` (`.nvmrc` first in one folder; the same owner rule as
-//!   `.php-version`), read as `22`, `v22.24.0`, `lts/jod` or `lts/*`,
-//!   `node`, `stable` and `latest` (the newest installed major); else the
-//!   deepest site that holds the folder, when it has a Node choice; else
-//!   the first program of the same name on PATH after the first entry of
-//!   ours (the machine's own Node, run untouched; one before ours called
-//!   us, so handing back would loop), else the newest installed major
-//!   that has the command (for `corepack`, the newest that ships it).
-//!   A major asked for that is not installed is an error naming the fix,
-//!   never another Node. Our Node runs with its `bin` and the major's npm
-//!   global folder `<data>/node/<major>/bin` first on PATH, and with
-//!   `NPM_CONFIG_GLOBALCONFIG` naming `<data>/node/<major>/etc/npmrc`
-//!   (whose `prefix` is that folder) unless the user set a prefix or a
-//!   global config file; a `prefix` in `~/.npmrc` still wins, as npm reads
-//!   it after the global file. `corepack` is written only while an
-//!   installed major ships it (Node 26 does not).
-//! - **Our defaults apply only when the user targets nothing.** The MySQL
-//!   clients read `<data>/launchers/mysql-client.cnf` first
-//!   (`--defaults-extra-file`: our socket, and `root` for each tool), so
-//!   `~/.my.cnf` and the user's own options still win. Nothing is added
-//!   when an argument names the option files or a login path, or a host,
-//!   port, socket, protocol or DNS SRV name (read as MySQL reads options:
-//!   whole long names, bundled short ones), or when `MYSQL_HOST`,
-//!   `MYSQL_TCP_PORT` or `MYSQL_UNIX_PORT` is set. `valkey-cli` and
-//!   `redis-cli` add `-p 16379` only when no `-h`, `-p`, `-s` or `-u` comes
-//!   before the command. The PostgreSQL clients get our socket folder (or
-//!   `127.0.0.1`) and port as leading `--host=` and `--port=`, unless an
-//!   argument or variable targets a server, and a leading
-//!   `--username=postgres` unless one also names a user.
-//! - **The generated `sh`** runs its helper programs (`tr`, `ls`, `awk`,
-//!   `id`, `dd`, `sed`) with `PATH=/usr/bin:/bin`, and names its own
-//!   variables `_l_*`, so neither the caller's PATH nor an exported
-//!   variable of the same name changes what it decides or passes on.
-//! - **Ours only:** a stub starts with `#!/bin/sh` and the marker line;
-//!   only a regular file whose first two lines are exactly these (or the
-//!   older versions' shim lines) is rewritten or removed. Anything else at
-//!   the path is left byte for byte and reported as
-//!   [`ToolState::Foreign`]. Just before a rewrite or removal the file must
-//!   still be the one inspected (same device and inode); new files are
-//!   hard-linked into place. A linked `~/.local` or `~/.local/bin` is
-//!   refused, and a debug build in the standard profile never writes
-//!   there.
-//! - **The switch** is `Settings::terminal_commands` (on by default).
-//!   Profiles and PATH are never edited.
-//! - **Open terminal** runs `/bin/sh <data>/launchers/enter <folder>`
-//!   ([`enter_script`]): the user's shell (`/bin/sh` when `$SHELL` is not
-//!   an absolute executable) in the folder with the launcher folder first
-//!   on PATH; refused, naming the folder, when its path holds a `:`, which
-//!   PATH cannot carry.
-//! - **macOS and Windows:** not supported yet (D26); [`refresh`] does
-//!   nothing there, so the callers that run on every OS never fail on it.
+//! Terminal commands by their own names (Linux only, D47, D26). Generated `sh` scripts in
+//! `<data>/launchers/bin` run the runtimes; fixed stubs in `~/.local/bin` call them. Only files
+//! carrying our marker are ever rewritten or removed; profiles and PATH are never edited.
 
 use std::path::{Path, PathBuf};
 
@@ -110,8 +40,7 @@ pub const TOOLS: [(&str, &str); 26] = [
     ("pg_isready", "postgresql"),
 ];
 
-/// Another Node version manager whose folder is in the home folder: its
-/// `node` comes first in a terminal where its own setup put it on PATH.
+/// Another Node version manager found in the home folder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NodeManager {
@@ -121,10 +50,7 @@ pub enum NodeManager {
     Asdf,
 }
 
-/// The other Node version managers found in the user's home folder, by
-/// their folders' existence alone: `~/.nvm`, `~/.local/share/fnm` or
-/// `~/.fnm`, `~/.volta` and `~/.asdf`. Nothing in them is read, run or
-/// changed.
+/// Found by folder existence alone; nothing in them is read, run or changed.
 pub fn node_managers(paths: &Paths) -> Vec<NodeManager> {
     let home = &paths.home;
     let found = |dirs: &[&[&str]]| {
@@ -157,8 +83,7 @@ pub enum ToolState {
     /// Its runtime is installed and nothing is there yet.
     Missing,
     Ours,
-    /// A file, link or folder that is not ours, while its runtime is
-    /// installed.
+    /// Something not ours is there, while its runtime is installed.
     Foreign,
     /// Its runtime is not installed, so no stub is wanted.
     NotInstalled,
@@ -175,7 +100,7 @@ pub struct Tool {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FirstOnPath {
     pub tool: &'static str,
-    /// The PATH entry joined with the tool, as found, not resolved.
+    /// The PATH entry joined with the tool, not resolved.
     pub path: PathBuf,
 }
 
@@ -183,8 +108,7 @@ pub struct FirstOnPath {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Problem {
-    /// `~/.local` or `~/.local/bin` is a symbolic link, which nothing is
-    /// ever written through.
+    /// A linked `~/.local` or `~/.local/bin`; nothing is written through it.
     BinDirLinked,
 }
 
@@ -195,9 +119,7 @@ pub struct Status {
     pub enabled: bool,
     /// Whether this process's PATH lists `<home>/.local/bin`.
     pub dir_on_path: bool,
-    /// For each tool whose stub is ours, the first executable of that name
-    /// on PATH when it is another program. Empty while the switch is off or
-    /// the folder is not on PATH.
+    /// For each stub of ours, another program of that name that comes first on PATH.
     pub first_on_path: Vec<FirstOnPath>,
     /// One entry per [`TOOLS`] item, in that order.
     pub tools: Vec<Tool>,
@@ -205,29 +127,23 @@ pub struct Status {
     pub problem: Option<Problem>,
 }
 
-/// The terminal commands' state. Odd entries read as
-/// [`ToolState::Foreign`], never as an error.
+/// The terminal commands' state. Odd entries read as [`ToolState::Foreign`], not errors.
 pub fn status(paths: &Paths) -> Result<Status> {
     imp::status(paths)
 }
 
-/// Stores the switch, then [`reconcile`]s. Refused, before anything is
-/// stored, in a debug build's standard profile.
+/// Stores the switch, then [`reconcile`]s. Refused in a debug build's standard profile.
 pub fn set_enabled(paths: &Paths, enabled: bool) -> Result<Status> {
     imp::set_enabled(paths, enabled)
 }
 
-/// [`refresh`], removes the older `<data>/shims` folder, then brings
-/// `~/.local/bin` in line with the switch: on, a stub for each installed
-/// runtime's tools and ours removed for the rest; off, ours removed. A
-/// debug build's standard profile skips the `~/.local/bin` step.
+/// [`refresh`], then brings `~/.local/bin` in line with the switch. A debug build's standard
+/// profile skips `~/.local/bin`.
 pub fn reconcile(paths: &Paths) -> Result<Status> {
     imp::reconcile(paths)
 }
 
-/// `<data>/launchers/bin`, the generated scripts by the commands' own
-/// names: what a terminal and a site's start-up command put first on PATH.
-/// On every OS; only Linux writes it.
+/// `<data>/launchers/bin`: what terminals and start-up commands put first on PATH.
 pub fn commands_dir(paths: &Paths) -> PathBuf {
     paths.launchers_dir().join("bin")
 }
@@ -244,27 +160,19 @@ pub fn enter_script(paths: &Paths) -> Result<PathBuf> {
     imp::enter_script(paths)
 }
 
-/// After a Node major's patch update from the version folder `old` to
-/// `new`: each link in the major's npm global `bin` that points into `old`
-/// (corepack's `yarn` and `pnpm`) is pointed at the same file in `new`, or
-/// removed when `new` has no such file. Every other entry stays. Call it
-/// while `old` is still on disk.
+/// After a Node patch update, repoints global links from `old` to `new`, or removes them.
+/// Call it while `old` is still on disk.
 pub(crate) fn repoint_node_links(paths: &Paths, major: &str, old: &Path, new: &Path) -> Result<()> {
     imp::repoint_node_links(paths, major, old, new)
 }
 
-/// "Remove CK Dev from this computer": removes our stubs from
-/// `<home>/.local/bin` (not in a debug build's standard profile), and
-/// always `<data>/launchers` and the older `<data>/shims`. Returns
-/// whether anything was removed.
+/// Removes our stubs and script folders. A debug build's standard profile keeps
+/// `~/.local/bin`. Returns whether anything was removed.
 pub fn remove_all(paths: &Paths) -> Result<bool> {
     imp::remove_all(paths)
 }
 
-/// The `tool` launcher of the PostgreSQL client at `program` for the
-/// server of `paths` on `port`, as [`refresh`] writes it for the fixed
-/// port: the contract test runs the real client this way against a server
-/// on a free port.
+/// The PostgreSQL launcher on a chosen port, for the contract test.
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) fn postgresql_script(
     paths: &Paths,
@@ -298,14 +206,11 @@ mod imp {
     use crate::site;
     use crate::supervisor::registry;
 
-    /// A stub larger than this is not one we wrote.
     const MAX_STUB_BYTES: u64 = 16 * 1024;
 
-    /// Every launcher is executable by everyone, like any program in a bin
-    /// folder; it holds no secret.
+    /// Launchers hold no secret, so everyone may execute them.
     const EXEC_MODE: u32 = 0o755;
 
-    /// The MySQL option file is data, read by the user's own clients.
     const DATA_MODE: u32 = 0o600;
 
     /// The PATH the generated scripts run their helper programs with.
@@ -314,7 +219,6 @@ mod imp {
     /// The mode of a `~/.local` this module creates.
     const LOCAL_MODE: u32 = 0o700;
 
-    /// `<data>/launchers/bin`, the generated scripts.
     const ENTER: &str = "enter";
     const MYSQL_CNF: &str = "mysql-client.cnf";
 
@@ -329,8 +233,7 @@ mod imp {
         }
     }
 
-    /// The LTS codenames a version file may name as `lts/<codename>`, with
-    /// their majors (the `lts` field of nodejs.org's release index).
+    /// `lts/<codename>` names and their majors, from nodejs.org's release index.
     const NODE_CODENAMES: [(&str, &str); 6] = [
         ("gallium", "16"),
         ("hydrogen", "18"),
@@ -345,30 +248,18 @@ mod imp {
 
     const SHEBANG: &str = "#!/bin/sh";
 
-    /// The second line of every launcher, and how one is told from any
-    /// other file (here and in the stubs' own PATH walk). An opaque id with
-    /// no product name, so a rename keeps recognising the stubs it wrote.
+    /// The second line of every launcher, which marks it ours. Opaque, so a rename keeps it.
     pub(super) const MARKER: &str =
         "# launcher 5e0c7a91d2b4 (generated: rewritten or removed automatically)";
 
-    /// Older versions' shims' second line. Frozen as a literal, never built
-    /// from the branding, so those shims stay ours after a rename.
+    /// Older shims' second line, frozen so they stay ours after a rename.
     pub(super) const LEGACY_MARKER: &str = "# CK Dev shim (ck shims off removes it)";
 
-    /// The variable a stub or Node script sets to `<tool>:<pid>:<hops>` just
-    /// before it hands over to another program on PATH. Seen again with the
-    /// same tool and pid, another manager's shim has `exec`ed back to ours,
-    /// so the walk is skipped instead of looping. A child process has
-    /// another pid, and another tool in the same process (the machine's
-    /// `npm` running `env node`) another name, so both hand over as usual;
-    /// `<hops>` counts the hand-overs of one tool in a row, and after eight
-    /// (the `[0-7]` in both scripts) the walk is skipped too, which ends a
-    /// shim after ours that starts its target as a child. Opaque, like
-    /// [`MARKER`].
+    /// Set to `<tool>:<pid>:<hops>` before handing over to another program, to stop loops: the
+    /// same tool and pid, or eight hops, skips the PATH walk.
     const HANDOVER_GUARD: &str = "_l_5e0c7a91d2b4";
 
-    /// The words Composer would read as `self-update`: unambiguous
-    /// prefixes of three letters or more, in any case.
+    /// The words Composer reads as `self-update`.
     const REFUSED_COMMANDS: [&str; 2] = ["self-update", "selfupdate"];
 
     pub(super) fn bin_dir(home: &Path) -> PathBuf {
@@ -384,8 +275,7 @@ mod imp {
         status_with(paths, enabled, std::env::var_os("PATH").as_deref())
     }
 
-    /// [`status`] for a given switch and PATH. A tool counts as installed
-    /// while its generated script exists.
+    /// A tool counts as installed while its generated script exists.
     pub(super) fn status_with(
         paths: &Paths,
         enabled: bool,
@@ -433,9 +323,8 @@ mod imp {
         reconcile_in(BuildKind::current(), paths)
     }
 
-    /// [`reconcile`] for the given build. Off removes our stubs before
-    /// anything else, so a later failure never leaves them live; every step
-    /// is tried and the first error is returned after them all.
+    /// Off removes our stubs first, so a later failure never leaves them live. Every step is
+    /// tried; the first error is returned.
     pub(super) fn reconcile_in(build: BuildKind, paths: &Paths) -> Result<Status> {
         let enabled = settings::load(paths)?.terminal_commands;
         let stubs_allowed = may_change(build, paths.profile).is_ok();
@@ -447,7 +336,6 @@ mod imp {
         let written = write_scripts(paths);
         let legacy = remove_tree(&paths.data.join(LEGACY_SESSION_DIR)).map(drop);
         let stubs = if enabled && stubs_allowed {
-            // After a failed write, the scripts that are there.
             let wanted = match &written {
                 Ok(written) => written.clone(),
                 Err(_) => existing_scripts(paths),
@@ -479,8 +367,7 @@ mod imp {
         write_scripts(paths).map(drop)
     }
 
-    /// The script refuses a launcher folder with a `:` too; refused here
-    /// first, so the window shows why rather than a terminal that closes.
+    /// A `:` in the launcher folder is refused here too, so the window can show why.
     pub(super) fn enter_script(paths: &Paths) -> Result<PathBuf> {
         layout::ensure(paths)?;
         write_scripts(paths)?;
@@ -510,8 +397,7 @@ mod imp {
         Ok(stubs || scripts || legacy)
     }
 
-    /// A debug build in the standard profile never touches the real
-    /// `~/.local/bin`; a test profile and a release build may.
+    /// A debug build in the standard profile never touches the real `~/.local/bin`.
     pub(super) fn may_change(build: BuildKind, profile: Profile) -> Result<()> {
         if build == BuildKind::Debug && profile == Profile::Standard {
             return Err(Error::Internal(
@@ -523,12 +409,7 @@ mod imp {
         Ok(())
     }
 
-    // ---- The generated scripts -------------------------------------------
-
-    /// Writes every launcher the installed runtimes call for into
-    /// `<data>/launchers/bin`, removes the ones whose runtime is gone, and
-    /// writes the MySQL option file and the enter script. Returns the tools
-    /// written. Nothing when the data folder does not exist.
+    /// Writes the scripts the installed runtimes need and removes the rest. Returns the tools.
     pub(super) fn write_scripts(paths: &Paths) -> Result<BTreeSet<&'static str>> {
         if !fs::symlink_metadata(&paths.data).is_ok_and(|meta| meta.is_dir()) {
             return Ok(BTreeSet::new());
@@ -583,10 +464,8 @@ mod imp {
             own_dir: &scripts,
         };
 
-        // The option file first, so no script names one that is not there;
-        // the npm global folders too. A global folder that cannot be made
-        // leaves its major on npm's own default, so the scripts are written
-        // all the same and the error is returned after them.
+        // Write the option file and npm folders first. A failed npm folder does not stop the
+        // scripts; its error is returned after.
         if mysql.is_some() {
             write_private(&cnf, &mysql_cnf(paths)?, DATA_MODE)?;
         }
@@ -639,7 +518,7 @@ mod imp {
                 None => remove_file(&file)?,
             }
         }
-        // Gone only after the scripts that named it.
+        // Removed only after the scripts that named it.
         if mysql.is_none() {
             remove_file(&cnf)?;
         }
@@ -650,13 +529,8 @@ mod imp {
         }
     }
 
-    /// Makes one major's npm global folder, `<data>/node/<major>` with
-    /// `bin`, `lib` and `etc`, and writes `etc/npmrc` naming it as npm's
-    /// `prefix`, keeping the user's own settings in it (`npm config set -g`
-    /// writes there). What is there is kept: npm installs into it. A path
-    /// npm would read differently (a `$`, which npm expands) gets no
-    /// `prefix`, so that major keeps npm's own default. A file that is not
-    /// UTF-8, or a link, is not ours to rewrite, and is left.
+    /// Makes one major's npm global folder and `etc/npmrc`, keeping the user's lines. A file
+    /// that is not UTF-8, or a link, is left alone.
     fn node_prefix(paths: &Paths, target: &NodeTarget) -> Result<()> {
         layout::ensure_private_dir(&paths.node_dir())?;
         layout::ensure_private_dir(&target.prefix)?;
@@ -693,13 +567,8 @@ mod imp {
     const NPMRC_TAIL: &str =
         "; its updates. A prefix in your ~/.npmrc or npm_config_prefix still wins.";
 
-    /// The global npmrc of one major: our header and `prefix` as a JSON
-    /// string, which npm's `ini` reads back exactly, so a space, `;` or `#`
-    /// in the path stays; then every line of `existing` (the file as it is)
-    /// but our header and its top-level `prefix`, as they are. No `prefix`
-    /// for a path that is not plain UTF-8 or holds a `$` (npm expands
-    /// `${NAME}` in every value): only the user's lines then, and `None`,
-    /// no file, when there are none.
+    /// The global npmrc: our `prefix` plus the user's other lines. No `prefix` for a path holding
+    /// `$`, which npm expands; `None` when there is nothing to write.
     pub(super) fn npmrc_text(prefix: &Path, major: &str, existing: &str) -> Option<String> {
         let head = format!("; Generated by {DISPLAY_NAME}: npm's global folder for Node ");
         let mut section = false;
@@ -730,9 +599,7 @@ mod imp {
         }
     }
 
-    /// Whether npm's `ini` reads `line` as the key `prefix`: the text before
-    /// the first `=`, trimmed, unquoted, or else cut at a `;` or `#`, with
-    /// an array's `[]` taken off. Comments are no key.
+    /// Whether npm's `ini` reads `line` as the key `prefix`.
     fn is_npm_prefix(line: &str) -> bool {
         let trimmed = line.trim_start();
         if trimmed.starts_with([';', '#']) {
@@ -767,8 +634,7 @@ mod imp {
         if !fs::symlink_metadata(&bin).is_ok_and(|meta| meta.is_dir()) {
             return Ok(());
         }
-        // corepack writes each link relative to the real path of the folder,
-        // so the data folder may be reached through a link of the user's.
+        // corepack links are relative to the real folder, which may be reached through a link.
         let bases: Vec<PathBuf> = [Some(bin.clone()), fs::canonicalize(&bin).ok()]
             .into_iter()
             .flatten()
@@ -799,10 +665,8 @@ mod imp {
         Ok(())
     }
 
-    /// `target` (a link in `base`) with the folder it reaches that is one of
-    /// `roots` renamed to `new_name`, in the same form, relative or
-    /// absolute; `None` when it does not end inside one of `roots`. Read
-    /// lexically: `base` is the link's folder, so `..` leaves it.
+    /// `target` with its version folder renamed, or `None` if it ends outside `roots`. Resolved
+    /// lexically from `base`.
     fn swap_version(
         base: &Path,
         target: &Path,
@@ -866,9 +730,7 @@ mod imp {
         pub(super) ini: PathBuf,
     }
 
-    /// One site of the table: its canonical folder without a trailing `/`
-    /// (`""` for `/`), its line, its slug and its Node major (`""` when it
-    /// has no Node choice).
+    /// One site: canonical folder without trailing `/`, line, slug and Node major (may be empty).
     pub(super) struct SiteRow {
         pub(super) root: String,
         pub(super) line: String,
@@ -876,9 +738,7 @@ mod imp {
         pub(super) node: String,
     }
 
-    /// The sites whose folder resolves to a path a script can quote. One
-    /// that cannot be resolved or quoted is left out: it has no folder for
-    /// `pwd -P` to be inside.
+    /// A folder that cannot be resolved or quoted is left out.
     fn site_table(sites: &[site::Site]) -> Vec<SiteRow> {
         sites
             .iter()
@@ -921,8 +781,6 @@ mod imp {
             Ok(text)
         }
 
-        /// The shebang, marker, names, the helper runner and the two
-        /// tables.
         fn header(&self, tool: &str, what: &str) -> Result<String> {
             let mut text = format!(
                 "{SHEBANG}\n{MARKER}\n\
@@ -963,9 +821,8 @@ mod imp {
         }
     }
 
-    /// `_l_run <program> <args>`: a helper program from [`HELPER_PATH`] in
-    /// the C locale, in a subshell, so neither the caller's PATH nor a
-    /// shell function of the same name decides which program runs.
+    /// Runs a helper from [`HELPER_PATH`] in the C locale, so the caller's PATH or functions
+    /// cannot replace it.
     const HELPER: &str = r#"_l_run() (
 	PATH=$_l_helpers
 	LC_ALL=C
@@ -974,9 +831,8 @@ mod imp {
 )
 "#;
 
-    /// The line resolution both PHP scripts share. Sets `_l_line`, `_l_php`
-    /// and `_l_ini` and exports `PHPRC` as the ini, or stops with an error
-    /// naming the fix. `$@` is never touched.
+    /// Line resolution for both PHP scripts: sets `_l_line`, `_l_php`, `_l_ini` and `PHPRC`, or
+    /// stops with an error. `$@` is untouched.
     const RESOLVE: &str = r#"_l_clean() {
 	printf '%s' "$1" | _l_run tr -c '[:print:]' '?'
 }
@@ -1077,15 +933,8 @@ fi
 exec "$_l_php" -c "$_l_ini" "$_l_phar" "$@"
 "#;
 
-    /// `_l_refused "$@"`: whether Composer would read the arguments as
-    /// `self-update`, setting `_l_word` to the word it would run. Composer's
-    /// console takes the first argument that is not an option or an
-    /// option's value as the command (`-d` and `--working-dir` take the
-    /// next argument unless written with `=` or last, and a short set such
-    /// as `-vd` ends in one), runs any unambiguous case-insensitive prefix
-    /// of a name, and reads the rest after `global` (or a prefix of it) as
-    /// a command of its own. A guard against the obvious spellings, not a
-    /// boundary: anyone can run the phar with PHP directly.
+    /// `_l_refused "$@"`: whether Composer would run `self-update` (D38). A guard against the
+    /// obvious spellings, not a security boundary.
     pub(super) fn refused_function() -> String {
         let global = prefix_patterns(&["global"], 1);
         let refused = prefix_patterns(&REFUSED_COMMANDS, 3);
@@ -1125,8 +974,7 @@ exec "$_l_php" -c "$_l_ini" "$_l_phar" "$@"
         )
     }
 
-    /// Every prefix of each word at least `min` long, each letter matched
-    /// in either case, joined for a `case` arm: `[gG]|[gG][lL]|…`.
+    /// Every prefix of each word at least `min` long, case-insensitive, for a `case` arm.
     pub(super) fn prefix_patterns(words: &[&str], min: usize) -> String {
         let mut seen = BTreeSet::new();
         let mut patterns = Vec::new();
@@ -1182,9 +1030,7 @@ exec "$_l_php" -c "$_l_ini" "$_l_phar" "$@"
             self.fallback(tool).is_some()
         }
 
-        /// The newest major that has `tool`, which runs it when no version
-        /// file, site or other program names one: the newest major, or for
-        /// `corepack` the newest that ships it.
+        /// The newest major that has `tool`.
         fn fallback(&self, tool: &str) -> Option<&str> {
             self.majors
                 .iter()
@@ -1196,9 +1042,6 @@ exec "$_l_php" -c "$_l_ini" "$_l_phar" "$@"
                 .map(|target| target.major.as_str())
         }
 
-        /// The script for `tool`: the major resolved as the module notes
-        /// say, then that version's `node`, with the command's script for
-        /// `npm`, `npx` and `corepack`.
         pub(super) fn script(&self, tool: &str) -> Result<String> {
             let mut text = format!(
                 "{SHEBANG}\n{MARKER}\n\
@@ -1232,8 +1075,7 @@ exec "$_l_php" -c "$_l_ini" "$_l_phar" "$@"
             );
             text.push_str("_l_node_major() {\n\tcase $1 in\n");
             for target in self.majors {
-                // Both folders go on the PATH the major runs with, where a
-                // ':' would split them.
+                // A `:` in either folder would split PATH.
                 if let Some(folder) = [&target.root, &target.prefix]
                     .into_iter()
                     .find(|folder| folder.to_string_lossy().contains(':'))
@@ -1283,11 +1125,9 @@ exec "$_l_php" -c "$_l_ini" "$_l_phar" "$@"
         }
     }
 
-    /// The major resolution every Node script shares. `$@` is untouched
-    /// here. The hand-over goes only to a program on PATH after the first
-    /// entry of ours (the launcher folder or a stub), since one before it
-    /// called us; only [`HANDOVER_GUARD`] is exported, before any other
-    /// variable of ours.
+    /// Major resolution for the Node scripts. Hands over only to a program after ours on PATH,
+    /// since one before it called us. Order: version file, site, that program, newest major.
+    /// Reads only a candidate's first bytes: dash reads a line byte by byte.
     const NODE_RESOLVE: &str = r#"_l_clean() {
 	printf '%s' "$1" | _l_run tr -c '[:print:]' '?'
 }
@@ -1381,8 +1221,7 @@ if [ -z "$_l_from" ]; then
 		fi
 		_l_candidate=$_l_dir/$_l_tool
 		{ [ -f "$_l_candidate" ] && [ -x "$_l_candidate" ]; } || continue
-		_l_line2=
-		{ IFS= read -r _l_line1 && IFS= read -r _l_line2; } 2>/dev/null <"$_l_candidate"
+		_l_line2=$(_l_run head -c 256 "$_l_candidate" 2>/dev/null | { IFS= read -r _l_line1; IFS= read -r _l_line2; printf %s "$_l_line2"; })
 		case $_l_line2 in
 		"$_l_marker" | "$_l_legacy")
 			_l_seen=1
@@ -1410,17 +1249,12 @@ if [ -z "${NPM_CONFIG_PREFIX+x}${npm_config_prefix+x}${NPM_CONFIG_GLOBALCONFIG+x
 fi
 "#;
 
-    /// The run every Node script ends with.
     const NODE_EXEC: &str = r#"[ -z "$_l_main" ] || exec "$_l_root/bin/node" "$_l_main" "$@"
 exec "$_l_root/bin/node" "$@"
 "#;
 
-    /// Before the Node tail of `corepack`: `enable` and `disable` without
-    /// an `--install-directory` (as corepack's option parser reads it,
-    /// whole, with its value after `=` or as the next argument) get the
-    /// major's npm global `bin`, so corepack's yarn and pnpm links never
-    /// land in the verified runtime folder, where its default (the folder
-    /// of the `corepack` it finds first on PATH) would put them.
+    /// Gives `corepack enable`/`disable` the npm global `bin`, so links never land in the
+    /// verified runtime folder.
     const COREPACK_INSTALL_DIRECTORY: &str = r#"case ${1-} in
 enable | disable)
 	_l_given=0
@@ -1442,19 +1276,8 @@ enable | disable)
 esac
 "#;
 
-    /// A MySQL client launcher: the option file first, only when the user
-    /// targets nothing. Then the tool runs with its own defaults when an
-    /// argument before `--` names the option files or a login path
-    /// (`--login-path=X`), or names a host, port, socket, protocol or DNS
-    /// SRV name, or when the environment names a host, port or socket.
-    /// `mysql_config_editor` always runs plain.
-    ///
-    /// Read as MySQL 8.4's `my_getopt` reads them: a long option only by
-    /// its whole name (no abbreviations; `-` and `_` alike), also behind
-    /// `skip-`, `disable-`, `enable-`, `maximum-` or `loose-`, with its
-    /// value after `=` or as the next argument; short options bundled in
-    /// one word, where the first one that takes a value takes the rest of
-    /// the word (`-Ah db` names a host, `-pshh` and `-uhenry` do not).
+    /// A MySQL client launcher: adds our option file only when the user targets no server or
+    /// option file. Options are read as MySQL 8.4's `my_getopt` does.
     pub(super) fn mysql_script(tool: &str, program: &Path, cnf: &Path) -> Result<String> {
         let mut text = format!(
             "{SHEBANG}\n{MARKER}\n\
@@ -1478,10 +1301,8 @@ esac
         Ok(text)
     }
 
-    /// Each client's short options that take a value, other than `-h`,
-    /// `-P` and `-S` (from its `my_long_options` in MySQL 8.4): those whose
-    /// value is the rest of the word or else the next argument, and those
-    /// whose value can only be the rest of the word.
+    /// Each client's value-taking short options besides `-h`, `-P`, `-S`: (value may be the next
+    /// argument, value only attached). From MySQL 8.4's `my_long_options`.
     pub(super) fn mysql_short_values(tool: &str) -> Option<(&'static str, &'static str)> {
         Some(match tool {
             "mysql" => ("Deu", "#p"),
@@ -1542,11 +1363,8 @@ done
 exec "$_l_bin" --defaults-extra-file="$_l_cnf" "$@"
 "#;
 
-    /// `valkey-cli` or `redis-cli`: the Valkey CLI on our port, only when no
-    /// `-h`, `-p`, `-s` or `-u` comes before the command. valkey-cli's
-    /// `parseOptions` matches each option whole, exits on an unknown one and
-    /// takes the first other argument as the command; any option is taken to
-    /// have one value here, so a value is never read as the command.
+    /// Adds our port only when no `-h`, `-p`, `-s` or `-u` comes before the command. Every option
+    /// is taken to have a value, so a value is never read as the command.
     pub(super) fn valkey_script(tool: &str, program: &Path) -> Result<String> {
         Ok(format!(
             "{SHEBANG}\n{MARKER}\n\
@@ -1572,25 +1390,9 @@ done
 exec "$_l_bin" -p "$_l_port" "$@"
 "#;
 
-    /// A PostgreSQL client launcher: our server (`host`, the port, and the
-    /// user `postgres`), and only when the user targets nothing. All three go
-    /// first as `--host=`, `--port=` and `--username=`, so they never reach
-    /// the environment of what the client starts (`\!` in `psql`). The tool
-    /// runs untouched when `PGHOST`, `PGHOSTADDR`, `PGPORT` or `PGSERVICE` is
-    /// set (even empty), or when an argument names a host or port, or gives
-    /// a connection string (a value with `=`, or one starting
-    /// `postgresql://` or `postgres://`) where the tool reads a database to
-    /// connect to. A plain database name keeps our server. A user named by
-    /// `-U`, `PGUSER` (even empty) or `psql`'s user operand (the operand
-    /// after the database, which `-d` may give) keeps our server with that
-    /// user: `--username=` is added only when none is.
-    ///
-    /// Read as glibc's `getopt_long` reads them for these tools: options
-    /// anywhere before `--`, after operands too; a long option by its whole
-    /// name or any unambiguous prefix, its value after `=` or as the next
-    /// argument; short options bundled, the first that takes a value taking
-    /// the rest of the word or else the next argument. Only `psql` and
-    /// `pg_dump` take a database as an operand, before or after `--`.
+    /// A PostgreSQL client launcher. Adds `--host`, `--port`, `--username` only when no argument or
+    /// `PG*` variable targets one; as arguments, so `psql`'s `\!` children never inherit them.
+    /// Options are read as glibc's `getopt_long` does.
     pub(super) fn postgresql_script(
         tool: &str,
         program: &Path,
@@ -1630,10 +1432,7 @@ exec "$_l_bin" -p "$_l_port" "$@"
         Ok(text)
     }
 
-    /// The host the PostgreSQL launchers name: the server's private socket
-    /// folder whenever it has one, as the MySQL clients use the socket,
-    /// else `127.0.0.1`. libpq reads a `,` in a host as a list with no
-    /// escape, so a socket folder holding one gets TCP too.
+    /// The socket folder, else `127.0.0.1`. A `,` would make libpq read a host list.
     pub(super) fn postgresql_host(paths: &Paths, port: u16) -> Result<String> {
         Ok(match config::postgresql_socket_dir(paths, port)? {
             Some(run) if !plain_text(&run)?.contains(',') => plain_text(&run)?.to_owned(),
@@ -1641,17 +1440,15 @@ exec "$_l_bin" -p "$_l_port" "$@"
         })
     }
 
-    /// One PostgreSQL client's options, from its `getopt_long` call and its
-    /// long option table in PostgreSQL 18. `-h` (host), `-p` (port) and `-U`
-    /// (user) are the same in every tool and not listed.
+    /// One client's options, from PostgreSQL 18's `getopt_long` tables. `-h`, `-p`, `-U` are
+    /// the same everywhere and not listed.
     pub(super) struct PostgresqlOptions {
         /// Short options whose value may be a connection string.
         pub(super) short_dbs: &'static str,
         /// The other short options that take a value.
         pub(super) short_values: &'static str,
-        /// Every long option as `name:kind`, space-separated: `h` host,
-        /// `p` port, `U` user, `d` a database that may be a connection
-        /// string, `v` another value, `f` no value.
+        /// Long options as `name:kind`: `h` host, `p` port, `U` user, `d` database or connection
+        /// string, `v` value, `f` no value.
         pub(super) longs: &'static str,
         /// Whether an operand may be the database (`psql`, `pg_dump`).
         pub(super) operand_db: bool,
@@ -1696,8 +1493,7 @@ exec "$_l_bin" -p "$_l_port" "$@"
                  sync-method:v filter:v exclude-extension:v sequence-data:f restrict-key:v",
                 true,
             ),
-            // `-l` names the database to connect to first, which pg_dumpall
-            // reads as a connection string too.
+            // `-l` is read as a connection string too.
             "pg_dumpall" => (
                 "dl",
                 "EfS",
@@ -1716,7 +1512,6 @@ exec "$_l_bin" -p "$_l_port" "$@"
                  statistics:f statistics-only:f filter:v sequence-data:f restrict-key:v",
                 false,
             ),
-            // The operand is the archive file.
             "pg_restore" => (
                 "d",
                 "fFIjLnNPStT",
@@ -1733,8 +1528,6 @@ exec "$_l_bin" -p "$_l_port" "$@"
                  statistics-only:f filter:v restrict-key:v",
                 false,
             ),
-            // The operands are the database or role to create or drop; the
-            // server is reached through --maintenance-db.
             "createdb" => (
                 "",
                 "DElOST",
@@ -1786,12 +1579,8 @@ exec "$_l_bin" -p "$_l_port" "$@"
         })
     }
 
-    /// The scan every PostgreSQL launcher shares. `_l_long` resolves a long
-    /// name as glibc does: an exact name wins, else the one name it is a
-    /// prefix of (several of one kind count as that kind; mixed ones are
-    /// glibc's "ambiguous" error and add nothing to decide). Help and
-    /// version run with nothing added: every tool but `psql` reads them
-    /// only as the first argument.
+    /// The scan all PostgreSQL launchers share; `_l_long` matches long names as glibc does.
+    /// Help and version run with nothing added.
     const POSTGRESQL_BODY: &str = r#"case ${1-} in
 --help | --version | -V | '-?') exec "$_l_bin" "$@" ;;
 esac
@@ -1898,11 +1687,8 @@ fi
 exec "$_l_bin" --host="$_l_host" --port="$_l_port" "$@"
 "#;
 
-    /// `<data>/launchers/mysql-client.cnf`: the socket for every client and
-    /// `root` for each launched tool in its own group. No port and no host:
-    /// a client with no host uses `localhost`, which is the socket, and a
-    /// host from `~/.my.cnf` keeps its own port. MySQL reads this file
-    /// before `~/.my.cnf`, and a later value wins.
+    /// The MySQL client option file: our socket, and `root` per tool. No port or host, so a host
+    /// from `~/.my.cnf` keeps its own port.
     pub(super) fn mysql_cnf(paths: &Paths) -> Result<String> {
         let socket = cnf_value(&paths.run_dir().join("mysql.sock"))?;
         let mut text = format!(
@@ -1919,8 +1705,6 @@ exec "$_l_bin" --host="$_l_host" --port="$_l_port" "$@"
         Ok(text)
     }
 
-    /// A path double-quoted for a MySQL option file, as the server's own
-    /// config writes it: `\` and `"` escaped; no control character.
     fn cnf_value(path: &Path) -> Result<String> {
         let text = plain_text(path)?;
         Ok(format!(
@@ -1929,10 +1713,8 @@ exec "$_l_bin" --host="$_l_host" --port="$_l_port" "$@"
         ))
     }
 
-    /// `<data>/launchers/enter <folder>`: the user's shell in `folder` with
-    /// the launcher folder first on PATH; `/bin/sh` when `$SHELL` is not an
-    /// absolute path to an executable file. A launcher folder whose path
-    /// holds a `:` would split PATH, so that script only says so and fails.
+    /// The script that opens the user's shell in a folder with the launchers first on PATH. A
+    /// launcher folder holding `:` cannot go on PATH.
     pub(super) fn enter_text(scripts: &Path) -> Result<String> {
         if let Some(message) = path_split_message(scripts)? {
             return Ok(format!(
@@ -1950,8 +1732,6 @@ exec "$_l_bin" --host="$_l_host" --port="$_l_port" "$@"
         ))
     }
 
-    /// Why `folder` cannot go on PATH, when its path holds a `:`, PATH's
-    /// separator, which has no escape.
     fn path_split_message(folder: &Path) -> Result<Option<String>> {
         let text = plain_text(folder)?;
         Ok(text.contains(':').then(|| {
@@ -1977,13 +1757,8 @@ esac
 exec /bin/sh
 "#;
 
-    // ---- The stubs in ~/.local/bin ---------------------------------------
-
-    /// The stub for `tool` in `own_dir`, running `target`. Fixed per tool and
-    /// profile and free of any product name. Without the target, the PATH
-    /// walk skips relative entries, its own folder and any file carrying
-    /// either marker, so stubs and old shims on PATH cannot call each other,
-    /// and everything before the first of those, which called it.
+    /// The stub for `tool`. Without its target, the PATH walk skips relative entries, our folder
+    /// and marked files, so stubs and old shims cannot loop.
     pub(super) fn stub(tool: &str, target: &Path, own_dir: &Path) -> Result<String> {
         Ok(fill(
             STUB,
@@ -1999,8 +1774,7 @@ exec /bin/sh
         ))
     }
 
-    /// `template` with each `@KEY@` replaced in one pass, so a value that
-    /// happens to hold another key is never expanded again.
+    /// One pass, so a value that holds another key is never expanded.
     fn fill(template: &str, values: &[(&str, &str)]) -> String {
         let mut out = String::with_capacity(template.len());
         let mut rest = template;
@@ -2021,10 +1795,8 @@ exec /bin/sh
         out
     }
 
-    /// The PATH is split by hand, never through `IFS`, so the program run
-    /// gets the caller's `IFS` and every variable of the caller untouched
-    /// (ours are named `_l_*`). As in the Node scripts, only a program
-    /// after the first entry of ours is run, under [`HANDOVER_GUARD`].
+    /// PATH is split by hand, not through `IFS`, so the caller's variables stay untouched.
+    /// Only a candidate's first bytes are read: dash reads a line byte by byte.
     const STUB: &str = r#"#!/bin/sh
 @MARKER@
 # Runs @TOOL@ from the launcher folder; without it, the next @TOOL@ on PATH.
@@ -2051,8 +1823,7 @@ while [ -n "$_l_rest" ]; do
 	fi
 	_l_candidate=$_l_dir/@TOOL@
 	{ [ -f "$_l_candidate" ] && [ -x "$_l_candidate" ]; } || continue
-	_l_line2=
-	{ IFS= read -r _l_line1 && IFS= read -r _l_line2; } 2>/dev/null <"$_l_candidate"
+	_l_line2=$(PATH=/usr/bin:/bin head -c 256 "$_l_candidate" 2>/dev/null | { IFS= read -r _l_line1; IFS= read -r _l_line2; printf %s "$_l_line2"; })
 	case $_l_line2 in
 	@MARKER_Q@ | @LEGACY_Q@)
 		_l_seen=1
@@ -2068,9 +1839,7 @@ printf '%s\n' '@TOOL@: command not found' >&2
 exit 127
 "#;
 
-    /// Writes the missing stubs for `wanted` and refreshes ours, and removes
-    /// ours for every other tool; a foreign entry is left as it is.
-    /// `~/.local/bin` is created only when a stub is wanted.
+    /// Writes stubs for `wanted`, removes ours for other tools, leaves foreign entries.
     pub(super) fn write_stubs(
         home: &Path,
         scripts: &Path,
@@ -2095,10 +1864,8 @@ exit 127
                 Found::Foreign => {}
                 Found::Missing => write_new(&file, &text)?,
                 Found::Ours(id) => {
-                    if fs::read(&file).ok().as_deref() != Some(text.as_bytes())
-                        && still_same(&file, id)
-                    {
-                        replace(&file, &text, EXEC_MODE)?;
+                    if fs::read(&file).ok().as_deref() != Some(text.as_bytes()) {
+                        replace_ours(&file, &text, id)?;
                     }
                 }
             }
@@ -2106,8 +1873,6 @@ exit 127
         Ok(())
     }
 
-    /// Removes our stubs under `home`; returns how many. A missing folder
-    /// holds none.
     pub(super) fn remove_stubs(home: &Path) -> Result<usize> {
         let Some(dir) = existing_bin_dir(home)? else {
             return Ok(0);
@@ -2121,9 +1886,7 @@ exit 127
         Ok(removed)
     }
 
-    /// [`remove_stubs`], where a linked `~/.local` or `~/.local/bin` holds
-    /// none: nothing is ever written through a linked folder, so nothing
-    /// behind one is ours, and nothing removed is not a failure.
+    /// A linked folder holds nothing of ours: we never write through one.
     fn remove_stubs_unless_linked(home: &Path) -> Result<usize> {
         match remove_stubs(home) {
             Err(_) if linked_bin_dir(home) => Ok(0),
@@ -2144,15 +1907,12 @@ exit 127
         Ok(false)
     }
 
-    /// Whether `~/.local` or `~/.local/bin` is a symbolic link.
     fn linked_bin_dir(home: &Path) -> bool {
         [home.join(".local"), bin_dir(home)]
             .iter()
             .any(|dir| fs::symlink_metadata(dir).is_ok_and(|meta| meta.file_type().is_symlink()))
     }
 
-    /// Whether `PATH` lists `dir`: the same path (a trailing slash does not
-    /// count) or the same folder through a link.
     pub(super) fn dir_on_path(path: Option<&OsStr>, dir: &Path) -> bool {
         let Some(path) = path else {
             return false;
@@ -2168,9 +1928,7 @@ exit 127
             })
     }
 
-    /// The first executable `tool` on `PATH`, as the PATH entry joined with
-    /// `tool`. Relative and empty entries are skipped, as the stubs skip
-    /// them.
+    /// Skips relative and empty entries, as the stubs do.
     pub(super) fn first_on_path(path: Option<&OsStr>, tool: &str) -> Option<PathBuf> {
         std::env::split_paths(path?)
             .filter(|entry| entry.is_absolute())
@@ -2188,22 +1946,16 @@ exit 127
         Foreign,
     }
 
-    /// Whether `file` is still the regular file `id` names, read just
-    /// before it is replaced or removed. This narrows the window after
-    /// [`find`]; without an exchanging rename it cannot close it.
+    /// Rechecked just before replacing or removing. This narrows the race but cannot close it.
     pub(super) fn still_same(file: &Path, id: FileId) -> bool {
-        fs::symlink_metadata(file)
-            .is_ok_and(|meta| meta.is_file() && (meta.dev(), meta.ino()) == id)
+        matches!(find(file), Ok(Found::Ours(now)) if now == id)
     }
 
-    /// What is at `file`, without following a link there. A file is ours
-    /// when its first two lines are the shebang and [`MARKER`] or
-    /// [`LEGACY_MARKER`].
+    /// Never follows a link. Ours means the shebang then [`MARKER`] or [`LEGACY_MARKER`].
     pub(super) fn find(file: &Path) -> Result<Found> {
         let opened = match ck_sys::unix::open_no_follow(file) {
             Ok(opened) => opened,
-            // A link (`O_NOFOLLOW` fails on it) or a file we cannot read is
-            // never one we wrote.
+            // A link (`O_NOFOLLOW`) or an unreadable file is never ours.
             Err(e) => {
                 return match fs::symlink_metadata(file) {
                     Ok(_) => Ok(Found::Foreign),
@@ -2243,10 +1995,6 @@ exit 127
         })
     }
 
-    // ---- Quoting and files -------------------------------------------------
-
-    /// `text` in single quotes for `sh`; one holding a control character
-    /// is refused.
     pub(super) fn sh_str(text: &str) -> Result<String> {
         if text.chars().any(char::is_control) {
             return Err(Error::Internal(format!(
@@ -2257,7 +2005,6 @@ exit 127
         Ok(format!("'{}'", text.replace('\'', r"'\''")))
     }
 
-    /// An absolute UTF-8 `path` in single quotes for `sh`.
     pub(super) fn sh_path(path: &Path) -> Result<String> {
         sh_str(plain_text(path)?)
     }
@@ -2272,10 +2019,7 @@ exit 127
         }
     }
 
-    /// Writes `text` to `file` in a private folder of ours with `mode`, by
-    /// a temporary file and a rename (`sh` reads a running script as it
-    /// goes, so a script is never rewritten in place); a regular file with
-    /// the same bytes and mode is left.
+    /// Temporary file then rename: `sh` reads a running script as it goes.
     fn write_private(file: &Path, text: &str, mode: u32) -> Result<()> {
         let same_mode = fs::symlink_metadata(file)
             .is_ok_and(|meta| meta.is_file() && meta.mode() & 0o7777 == mode);
@@ -2285,7 +2029,6 @@ exit 127
         replace(file, text, mode)
     }
 
-    /// Removes a file of our private folder; nothing there is fine.
     fn remove_file(file: &Path) -> Result<()> {
         match fs::remove_file(file) {
             Ok(()) => Ok(()),
@@ -2294,8 +2037,7 @@ exit 127
         }
     }
 
-    /// Removes a folder of ours when it is a real folder; a link is removed
-    /// as a link, never followed. Returns whether anything was there.
+    /// A link is removed as a link, never followed.
     fn remove_tree(dir: &Path) -> Result<bool> {
         match fs::symlink_metadata(dir) {
             Ok(meta) if meta.is_dir() => fs::remove_dir_all(dir)
@@ -2309,9 +2051,7 @@ exit 127
         }
     }
 
-    /// `<home>/.local/bin`, creating `.local` (0700) and `bin` (0755) when
-    /// missing; an existing folder keeps its mode. A link or a file in
-    /// either place is refused.
+    /// A link or file in either place is refused.
     fn ensure_bin_dir(home: &Path) -> Result<PathBuf> {
         if !fs::metadata(home).is_ok_and(|meta| meta.is_dir()) {
             return Err(Error::Internal(format!(
@@ -2340,8 +2080,6 @@ exit 127
         Ok(bin)
     }
 
-    /// `<home>/.local/bin` when it exists; a link or a file in either
-    /// place is refused.
     fn existing_bin_dir(home: &Path) -> Result<Option<PathBuf>> {
         let bin = bin_dir(home);
         for dir in [&home.join(".local"), &bin] {
@@ -2352,8 +2090,6 @@ exit 127
         Ok(Some(bin))
     }
 
-    /// `Ok(true)` for a real folder, `Ok(false)` when nothing is there, and
-    /// an error for a link or anything else.
     fn real_dir(dir: &Path) -> Result<bool> {
         match fs::symlink_metadata(dir) {
             Ok(meta) if meta.is_dir() => Ok(true),
@@ -2373,17 +2109,14 @@ exit 127
         }
     }
 
-    /// Creates `file` only if nothing is there: a full temporary file is
-    /// hard-linked into place, which fails rather than replace something
-    /// that appeared in the meantime.
+    /// Hard-links a full temporary file into place, which never replaces anything.
     fn write_new(file: &Path, text: &str) -> Result<()> {
         let temp = write_temp(file, text, EXEC_MODE)?;
         let result = match fs::hard_link(&temp, file) {
             Ok(()) => Ok(()),
-            // Something appeared since the inspection: it is left alone.
+            // Something appeared since the inspection: leave it.
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
-            // A folder without hard links: write in place, which also never
-            // replaces anything.
+            // No hard links here: write in place, which also never replaces.
             Err(_) => match create_new_file(file, text, EXEC_MODE) {
                 Ok(()) => Ok(()),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
@@ -2394,18 +2127,29 @@ exit 127
         result
     }
 
-    /// Replaces `file` atomically with a file of `mode`; a link at the
-    /// path is replaced as a link, never followed.
+    /// A link at the path is replaced, never followed.
     fn replace(file: &Path, text: &str, mode: u32) -> Result<()> {
-        let temp = write_temp(file, text, mode)?;
-        let result = fs::rename(&temp, file).map_err(|e| Error::io("replace", file, e));
-        if result.is_err() {
+        rename_over(&write_temp(file, text, mode)?, file)
+    }
+
+    /// [`replace`], rechecking the stub is still ours right before the rename.
+    pub(super) fn replace_ours(file: &Path, text: &str, id: FileId) -> Result<()> {
+        let temp = write_temp(file, text, EXEC_MODE)?;
+        if !still_same(file, id) {
             let _ = fs::remove_file(&temp);
+            return Ok(());
+        }
+        rename_over(&temp, file)
+    }
+
+    fn rename_over(temp: &Path, file: &Path) -> Result<()> {
+        let result = fs::rename(temp, file).map_err(|e| Error::io("replace", file, e));
+        if result.is_err() {
+            let _ = fs::remove_file(temp);
         }
         result
     }
 
-    /// A new file of `mode` beside `file` holding `text`, flushed.
     fn write_temp(file: &Path, text: &str, mode: u32) -> Result<PathBuf> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let name = file
@@ -2423,9 +2167,7 @@ exit 127
         Ok(temp)
     }
 
-    /// Creates `file` (never replacing anything) with `mode`, holding
-    /// `text`, flushed. A file this call created and could not finish is
-    /// removed; one that was already there is untouched.
+    /// A file this call could not finish is removed; an existing one is untouched.
     fn create_new_file(file: &Path, text: &str, mode: u32) -> io::Result<()> {
         let mut opened = OpenOptions::new()
             .write(true)
@@ -2467,8 +2209,7 @@ mod imp {
         Err(not_supported())
     }
 
-    /// Nothing to write here, and never a failure for the callers that run
-    /// on every OS (site saves, runtime changes, the engine start).
+    /// A no-op here, so callers on every OS never fail.
     pub(super) fn refresh(paths: &Paths) -> Result<()> {
         let _ = paths;
         Ok(())
@@ -2512,7 +2253,7 @@ mod tests {
     use super::imp::{
         Found, LEGACY_MARKER, MARKER, NodeResolver, NodeTarget, PhpTarget, Resolver, bin_dir, find,
         may_change, mysql_short_values, npmrc_text, postgresql_host, postgresql_options,
-        reconcile_in, remove_all_in, status_with, still_same, stub, write_scripts,
+        reconcile_in, remove_all_in, replace_ours, status_with, still_same, stub, write_scripts,
     };
     use super::*;
     use crate::catalog::schema::{RuntimeName, RuntimeVersion};
@@ -2523,7 +2264,6 @@ mod tests {
     use crate::site::{self, Site};
     use crate::test_support::{TempDir, spawn_guard};
 
-    /// The tools the scripts call, and nothing of the user's.
     const SYSTEM_PATH: &str = "/usr/bin:/bin";
 
     fn profile(tag: &str) -> (TempDir, Paths) {
@@ -2545,7 +2285,6 @@ mod tests {
         fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    /// A program that says which one ran, its `PHPRC`, and each argument.
     fn fake(tag: &str) -> String {
         format!(
             "#!/bin/sh\nprintf 'ran {tag}\\n'\nprintf 'PHPRC=%s\\n' \"${{PHPRC-unset}}\"\n\
@@ -2553,8 +2292,6 @@ mod tests {
         )
     }
 
-    /// Plants `<runtimes>/<name>/<version>` with a fake program for each
-    /// of `programs` in its `bin`.
     fn plant(paths: &Paths, name: &str, version: &str, programs: &[&str]) -> PathBuf {
         let dir = paths.runtime_dir(
             &RuntimeName::new(name).unwrap(),
@@ -2592,8 +2329,6 @@ mod tests {
             .unwrap()
     }
 
-    /// [`run_in`] for a run that might never end: after 10 s its whole
-    /// process group is killed and the test fails.
     fn run_bounded(program: &Path, cwd: &Path, path: &str, args: &[&str]) -> Output {
         use std::os::unix::process::CommandExt;
         use std::time::{Duration, Instant};
@@ -2645,13 +2380,8 @@ mod tests {
         }
     }
 
-    /// D11's order in `sh`: the nearest `.php-version` of the user (an
-    /// exact version names its line; another owner's or a link is passed
-    /// over, and the caller's PATH cannot change who owns it; one that
-    /// names no version is an error naming it), then the deepest site, then
-    /// the newest line; a line not installed or without its ini is an
-    /// error naming the fix. Arguments arrive intact after `-c`, and
-    /// `PHPRC` names the same ini.
+    /// D11's order: `.php-version` (owned by the user or root, not a link), then the deepest
+    /// site, then the newest line.
     #[test]
     fn php_runs_the_line_of_the_folder() {
         let (root, paths) = profile("launchers-php");
@@ -2675,7 +2405,6 @@ mod tests {
         let php = script(&paths, "php");
         let run = |cwd: &Path, path: &str| run_in(&php, cwd, path, &["a b", "--", "it's"]);
 
-        // The newest line, with the arguments intact and PHPRC set.
         let out = run(&outside, SYSTEM_PATH);
         assert!(out.status.success(), "{out:?}");
         assert_eq!(
@@ -2685,13 +2414,11 @@ mod tests {
                 ini85.display()
             )
         );
-        // The deepest site, from a folder below it.
         let out = run(&nested, SYSTEM_PATH);
         assert!(
             stdout(&out).contains(&format!("PHPRC={}", ini84.display())),
             "{out:?}"
         );
-        // The site around it is on a line that is not installed.
         let out = run(&projects, SYSTEM_PATH);
         assert_eq!(out.status.code(), Some(1), "{out:?}");
         assert!(
@@ -2699,7 +2426,6 @@ mod tests {
             "{out:?}"
         );
 
-        // A version file wins over the newest line; 8.4.12 is the 8.4 line.
         let file = outside.join(".php-version");
         fs::write(&file, "  8.4.12  \n# a comment\n").unwrap();
         let out = run(&outside, SYSTEM_PATH);
@@ -2707,7 +2433,6 @@ mod tests {
             stdout(&out).contains(&format!("PHPRC={}", ini84.display())),
             "{out:?}"
         );
-        // A fake `id` first on the caller's PATH is never run.
         let other = root.path().join("other-user");
         executable(&other.join("id"), "#!/bin/sh\necho 4242\n");
         let out = run(&outside, &format!("{}:{SYSTEM_PATH}", other.display()));
@@ -2715,8 +2440,6 @@ mod tests {
             stdout(&out).contains(&format!("PHPRC={}", ini84.display())),
             "{out:?}"
         );
-        // Owned by someone else (as the helpers' `id -u` says), it is
-        // passed over.
         let helpers = root.path().join("helpers");
         fs::create_dir(&helpers).unwrap();
         for tool in ["tr", "ls", "awk", "dd", "sed"] {
@@ -2752,7 +2475,6 @@ mod tests {
             stdout(&out).contains(&format!("PHPRC={}", ini85.display())),
             "{out:?}"
         );
-        // A link named .php-version is passed over, whatever it points at.
         fs::remove_file(&file).unwrap();
         let target = root.path().join("version-target");
         fs::write(&target, "8.4\n").unwrap();
@@ -2763,7 +2485,6 @@ mod tests {
             "{out:?}"
         );
         fs::remove_file(&file).unwrap();
-        // A file that names no version is an error naming it.
         fs::write(&file, "latest\n").unwrap();
         let out = run(&outside, SYSTEM_PATH);
         assert_eq!(out.status.code(), Some(1), "{out:?}");
@@ -2783,15 +2504,12 @@ mod tests {
         );
         fs::remove_file(&file).unwrap();
 
-        // A missing ini asks for a start first.
         fs::remove_file(&ini85).unwrap();
         let out = run(&outside, SYSTEM_PATH);
         assert_eq!(out.status.code(), Some(1), "{out:?}");
         assert!(stderr(&out).contains("do not exist yet"), "{out:?}");
     }
 
-    /// The accept and refuse tables of D38's guard, run through the script;
-    /// what runs gets `PHPRC`, so a PHP Composer starts keeps the ini.
     #[test]
     fn composer_refuses_self_update_however_composer_would_read_it() {
         let (root, paths) = profile("launchers-composer");
@@ -2855,14 +2573,6 @@ mod tests {
         }
     }
 
-    /// The MySQL clients read our option file first only when the user
-    /// targets nothing: not when an argument names the option files or a
-    /// login path, or a host, port, socket, protocol or DNS SRV name as
-    /// MySQL reads options, or the environment names one (the option file
-    /// is written before the scripts); `mysql_config_editor` runs plain; a client
-    /// the runtime lacks gets no launcher. Both Valkey names run
-    /// `valkey-cli` on our port unless a `-h`, `-p`, `-s` or `-u` comes
-    /// before the command.
     #[test]
     fn mysql_and_valkey_clients_reach_our_servers() {
         let (root, paths) = profile("launchers-clients");
@@ -2910,13 +2620,10 @@ mod tests {
             run("mysqldump", &["db"]),
             format!("ran mysql mysqldump\nPHPRC=unset\n{extra}<db>\n")
         );
-        // A password (`-p`) and an argument after `--` target nothing.
         assert_eq!(
             run("mysql", &["-psecret", "--", "-hx"]),
             format!("ran mysql mysql\nPHPRC=unset\n{extra}<-psecret>\n<-->\n<-hx>\n")
         );
-        // A value-taking short option takes the rest of its word, or the
-        // next argument; long names count only whole.
         let ours = |program: &str, args: &[&str]| {
             let mut text = format!("ran {program}\nPHPRC=unset\n{extra}");
             for arg in args {
@@ -2988,7 +2695,6 @@ mod tests {
         );
         assert!(!script(&paths, "mysqlslap").exists());
 
-        // The socket alone: no port to pair with a host from ~/.my.cnf.
         let text = fs::read_to_string(&cnf).unwrap();
         let socket = paths.run_dir().join("mysql.sock");
         assert!(
@@ -3000,7 +2706,6 @@ mod tests {
         assert!(!text.contains("[mysql_config_editor]"), "{text}");
         let mode = fs::metadata(&cnf).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
-        // The option file is written before the scripts that name it.
         fs::remove_file(&cnf).unwrap();
         fs::remove_file(script(&paths, "mysql")).unwrap();
         fs::create_dir(script(&paths, "mysql")).unwrap();
@@ -3021,8 +2726,6 @@ mod tests {
                 "{tool}"
             );
         }
-        // Options and their values come first; the command and its
-        // arguments, even one spelled `-h`, never count.
         for args in [
             &["-n", "2", "get", "k"][..],
             &["set", "k", "-h"],
@@ -3052,13 +2755,6 @@ mod tests {
         }
     }
 
-    /// The PostgreSQL clients get our server (the private socket folder as
-    /// `--host=`, the port as `--port=` and `--username=postgres`, before
-    /// the user's arguments, never in the environment) only when nothing is
-    /// targeted: a plain database keeps it; a host, port, service or
-    /// connection string (as a database value or `psql`'s operand) adds
-    /// nothing; `-U`, `PGUSER` or `psql`'s user operand keeps our server with
-    /// that user. Option values are never read as targets.
     #[test]
     fn postgresql_clients_reach_our_server_unless_targeted() {
         let (root, paths) = profile("launchers-postgresql");
@@ -3174,8 +2870,6 @@ mod tests {
                 "{tool} {args:?}"
             );
         }
-        // Help and version as the first argument, the only place every tool
-        // but psql reads them, run with nothing added.
         for tool in &tools {
             for flag in ["--help", "--version", "-V", "-?"] {
                 assert_eq!(
@@ -3185,7 +2879,6 @@ mod tests {
                 );
             }
         }
-        // Set at all, even empty, is the user's target.
         for (name, expected) in [
             ("PGHOST", "ran psql  unset unset\n"),
             ("PGHOSTADDR", "ran psql unset unset unset\n"),
@@ -3200,7 +2893,6 @@ mod tests {
             &["--username=bob"],
             &["--user", "bob"],
             &["-XUbob", "shop"],
-            // psql reads the operand after the database as the user.
             &["shop", "bob"],
             &["-d", "shop", "bob"],
             &["bob", "--dbname=shop"],
@@ -3215,7 +2907,6 @@ mod tests {
                 "{env_user:?}"
             );
         }
-        // `-d` takes no value in createuser, and `-l` none in psql.
         assert_eq!(
             run_env("createuser", &["-d", "host=db"], &[]),
             ours("createuser", &["-d", "host=db"])
@@ -3225,8 +2916,6 @@ mod tests {
             plain("psql", &["-l", "host=db"])
         );
 
-        // TCP when the socket folder's path is too long for a socket, or
-        // holds a ',' (libpq's host list separator).
         assert_eq!(postgresql_host(&paths, 15432).unwrap(), socket);
         for odd in ["a,b".to_owned(), "x".repeat(120)] {
             let odd = Paths {
@@ -3237,8 +2926,6 @@ mod tests {
         }
     }
 
-    /// The fallback of an older version's shim, as it runs once `/usr/bin/ck`
-    /// is gone.
     fn legacy_shim(tool: &str, own_dir: &Path) -> String {
         format!(
             "#!/bin/sh\n{LEGACY_MARKER}\nck='/nowhere/ck'\n\
@@ -3257,11 +2944,6 @@ mod tests {
         )
     }
 
-    /// With its script the stub hands every argument over. Without it, the
-    /// walk skips its own folder (also with a trailing slash), relative
-    /// entries and an old shim's folder, and runs the next real tool, or
-    /// exits 127. An old shim and a stub on the same PATH never call each
-    /// other in a loop.
     #[test]
     fn the_stub_runs_the_script_or_falls_through_to_the_next_real_tool() {
         let root = TempDir::new("launchers-stub");
@@ -3289,7 +2971,6 @@ mod tests {
         let out = run_in(&stub_file, root.path(), &ours_only, &args);
         assert_eq!(out.status.code(), Some(127), "{out:?}");
         assert!(stdout(&out).is_empty());
-        // The old shim, run first, hands over to the stub, which skips it.
         let out = run_in(&old.join("php"), root.path(), &ours_only, &args);
         assert_eq!(out.status.code(), Some(127), "{out:?}");
 
@@ -3310,12 +2991,6 @@ mod tests {
             .collect()
     }
 
-    /// Stubs only for installed runtimes; a foreign file is left byte for
-    /// byte; an old shim is replaced; a runtime that goes takes its stub
-    /// along; a stored off removes ours and stays off, also when the
-    /// scripts then fail to write; the older session folder goes; a linked
-    /// folder is refused while on, reported, and holds nothing of ours
-    /// while off.
     #[test]
     fn reconcile_writes_stubs_for_installed_runtimes_only() {
         let (root, paths) = profile("launchers-reconcile");
@@ -3342,7 +3017,6 @@ mod tests {
         assert_eq!(mode(&paths.home.join(".local")), 0o700);
         assert_eq!(mode(&dir.join("php")), 0o755);
 
-        // A file of the user's stays; an old shim becomes our stub.
         plant(&paths, "composer", "2.11.4-ck1", &[]);
         let foreign = "#!/bin/sh\nexec /usr/bin/composer \"$@\"\n";
         fs::write(dir.join("composer"), foreign).unwrap();
@@ -3367,12 +3041,10 @@ mod tests {
                 .contains(MARKER)
         );
 
-        // PHP goes: so does its stub.
         fs::remove_dir_all(&php).unwrap();
         assert_eq!(states(&reconcile())[0], ("php", ToolState::NotInstalled));
         assert!(!dir.join("php").exists());
 
-        // Off is stored, removes ours, and a later reconcile keeps it off.
         plant(&paths, "php", "8.5.13-ck3", &["php"]);
         reconcile();
         assert!(dir.join("php").exists());
@@ -3386,8 +3058,7 @@ mod tests {
         assert!(set_enabled(&paths, true).unwrap().enabled);
         assert!(dir.join("php").exists());
 
-        // Off removes ours even when writing the scripts then fails (the
-        // enter script cannot replace a folder).
+        // The enter script cannot replace a folder, so writing fails.
         let enter = paths.launchers_dir().join("enter");
         fs::remove_file(&enter).unwrap();
         fs::create_dir(&enter).unwrap();
@@ -3398,8 +3069,6 @@ mod tests {
         assert!(set_enabled(&paths, true).unwrap().enabled);
         assert!(dir.join("php").exists());
 
-        // A linked `~/.local/bin` is refused, and nothing is written
-        // through it.
         let elsewhere = root.path().join("elsewhere");
         fs::create_dir(&elsewhere).unwrap();
         fs::rename(&dir, root.path().join("moved-bin")).unwrap();
@@ -3408,7 +3077,6 @@ mod tests {
         assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
         let status = status_with(&paths, true, None).unwrap();
         assert_eq!(status.problem, Some(Problem::BinDirLinked));
-        // Off finds nothing of ours behind the link, and is no failure.
         settings::update(&paths, |stored| stored.terminal_commands = false).unwrap();
         let status = reconcile_in(BuildKind::Debug, &paths).unwrap();
         assert!(!status.enabled);
@@ -3418,8 +3086,6 @@ mod tests {
         assert_eq!(status_with(&paths, false, None).unwrap().problem, None);
     }
 
-    /// A debug build in the standard profile never writes `~/.local/bin`,
-    /// but still writes and removes its own data-folder scripts.
     #[test]
     fn a_debug_build_in_the_standard_profile_leaves_the_bin_folder_alone() {
         assert!(may_change(BuildKind::Debug, Profile::Standard).is_err());
@@ -3439,8 +3105,6 @@ mod tests {
         assert!(!paths.launchers_dir().exists());
     }
 
-    /// A stub swapped for another file after the inspection is no longer
-    /// the file judged ours, even with the same bytes.
     #[test]
     fn a_stub_replaced_after_inspection_is_not_the_one_judged_ours() {
         let root = TempDir::new("launchers-identity");
@@ -3457,13 +3121,14 @@ mod tests {
         fs::copy(&file, &copy).unwrap();
         fs::rename(&copy, &file).unwrap();
         assert!(!still_same(&file, id));
-        // Our marker under another first line is not ours.
+        let before = fs::read(&file).unwrap();
+        replace_ours(&file, "newer", id).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), before);
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
         fs::write(&file, format!("#!/bin/bash\n{MARKER}\n")).unwrap();
         assert!(matches!(find(&file).unwrap(), Found::Foreign));
     }
 
-    /// Another program before our stub on PATH is named; one after it, or
-    /// with the folder not on PATH, is not.
     #[test]
     fn another_tool_first_on_path_is_named() {
         let (root, paths) = profile("launchers-first");
@@ -3505,8 +3170,6 @@ mod tests {
         );
     }
 
-    /// A fake `node` that says which one ran, the global npmrc it was
-    /// handed, its PATH and each argument.
     fn fake_node(tag: &str) -> String {
         format!(
             "#!/bin/sh\nprintf 'ran {tag}\\n'\n\
@@ -3516,8 +3179,6 @@ mod tests {
         )
     }
 
-    /// Plants a Node version folder: a fake `bin/node`, npm's two
-    /// scripts, and corepack's when `corepack`.
     fn plant_node(paths: &Paths, version: &str, corepack: bool) -> PathBuf {
         let major = version.split('.').next().unwrap();
         let dir = plant(paths, "node", version, &[]);
@@ -3537,15 +3198,7 @@ mod tests {
         dir
     }
 
-    /// The order of the module notes in `sh`, run with the caller's PATH
-    /// holding no `node` (this machine may have one in `/usr/bin`): the
-    /// nearest version file in its forms (`.nvmrc` first in one folder, the
-    /// nearest folder first; another owner's or a link passed over; one
-    /// that names no version, or a major not installed, an error naming
-    /// it), then the deepest site, then the newest major. `npm` runs
-    /// npm's script on the chosen major with its `bin` and global folder
-    /// first on PATH and the global npmrc exported only while the user set
-    /// none; a major without corepack says so.
+    /// Run with no `node` on the caller's PATH, as this machine may have one in `/usr/bin`.
     #[test]
     fn node_runs_the_major_of_the_folder() {
         let (root, paths) = profile("launchers-node");
@@ -3583,14 +3236,11 @@ mod tests {
         let run = |cwd: &Path| run_env("node", cwd, &["-v"], &[]);
         let ran = |out: &Output| stdout(out).lines().next().unwrap_or("").to_owned();
 
-        // No version file and no site: the newest major, the arguments
-        // intact.
         let out = run(&outside);
         assert!(out.status.success(), "{out:?}");
         assert_eq!(ran(&out), "ran node 26");
         assert!(stdout(&out).ends_with("<-v>\n"), "{out:?}");
 
-        // The version file's forms.
         let nvmrc = outside.join(".nvmrc");
         for (text, major) in [
             ("16\n", "16"),
@@ -3606,8 +3256,6 @@ mod tests {
             fs::write(&nvmrc, text).unwrap();
             assert_eq!(ran(&run(&nested)), format!("ran node {major}"), "{text:?}");
         }
-        // `.nvmrc` before `.node-version` in one folder; a nearer folder
-        // first.
         fs::write(&nvmrc, "16\n").unwrap();
         fs::write(outside.join(".node-version"), "22\n").unwrap();
         assert_eq!(ran(&run(&nested)), "ran node 16");
@@ -3615,8 +3263,6 @@ mod tests {
         assert_eq!(ran(&run(&nested)), "ran node 22");
         fs::remove_file(nested.join(".node-version")).unwrap();
         fs::remove_file(outside.join(".node-version")).unwrap();
-        // A major not installed, or a file that names none, is an error
-        // naming the file and the fix, never another Node.
         fs::write(&nvmrc, "18\n").unwrap();
         let out = run(&nested);
         assert_eq!(out.status.code(), Some(1), "{out:?}");
@@ -3640,15 +3286,12 @@ mod tests {
                 "{text:?} {out:?}"
             );
         }
-        // A link named .nvmrc is passed over.
         fs::remove_file(&nvmrc).unwrap();
         let target = root.path().join("nvmrc-target");
         fs::write(&target, "16\n").unwrap();
         symlink(&target, &nvmrc).unwrap();
         assert_eq!(ran(&run(&nested)), "ran node 26");
         fs::remove_file(&nvmrc).unwrap();
-        // Owned by someone else (as the helpers' `id -u` says): passed
-        // over, as `.php-version` is.
         fs::write(&nvmrc, "16\n").unwrap();
         let helpers = root.path().join("helpers");
         fs::create_dir(&helpers).unwrap();
@@ -3678,8 +3321,6 @@ mod tests {
         let out = run_in(&other_owner, &nested, &caller, &[]);
         assert_eq!(ran(&out), "ran node 26", "{out:?}");
         fs::remove_file(&nvmrc).unwrap();
-        // A ':' in a major's folders would split the PATH it is run with:
-        // an error naming it, never a broken PATH.
         let odd = root.path().join("odd:data");
         let majors = [
             target("16", &node16),
@@ -3706,8 +3347,6 @@ mod tests {
             )
         );
 
-        // The deepest site decides: its major, or none when it has no Node
-        // choice.
         assert_eq!(ran(&run(&site16)), "ran node 16");
         assert_eq!(ran(&run(&plain)), "ran node 26");
         let out = run_env("npm", &site16, &[], &[]);
@@ -3719,8 +3358,6 @@ mod tests {
             "{out:?}"
         );
 
-        // npm: npm's script on the major, its bin and global folder first
-        // on PATH, the global npmrc while the user set none.
         fs::write(&nvmrc, "22\n").unwrap();
         let prefix = paths.node_prefix_dir("22");
         let npmrc = prefix.join("etc").join("npmrc");
@@ -3757,9 +3394,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&npmrc).unwrap(), ours);
         assert!(ours.ends_with(&format!("\nprefix=\"{}\"\n", prefix.display())));
         assert_eq!(npmrc_text(Path::new("/a/${HOME}/b"), "22", ""), None);
-        // `npm config set -g` rewrites the file without our header: a
-        // refresh keeps the user's lines and owns only the top-level prefix,
-        // and a second refresh changes nothing.
+        // `npm config set -g` rewrites the file without our header.
         fs::write(
             &npmrc,
             format!(
@@ -3778,7 +3413,6 @@ mod tests {
             npmrc_text(Path::new("/a/${HOME}/b"), "22", &format!("{ours}{kept}")).as_deref(),
             Some(kept)
         );
-        // A link in its place is not ours: neither it nor its target changes.
         let elsewhere = root.path().join("elsewhere-npmrc");
         fs::write(&elsewhere, "fund=false\n").unwrap();
         fs::remove_file(&npmrc).unwrap();
@@ -3791,8 +3425,7 @@ mod tests {
         write_scripts(&paths).unwrap();
         assert_eq!(fs::read_to_string(&npmrc).unwrap(), ours);
 
-        // Node 26 ships no corepack: asked for, an error naming it, never
-        // another major; with nothing asked for, the newest that ships it.
+        // Node 26 ships no corepack.
         fs::write(&nvmrc, "26\n").unwrap();
         let out = run_env("corepack", &nested, &["enable"], &[]);
         assert_eq!(out.status.code(), Some(1), "{out:?}");
@@ -3804,9 +3437,6 @@ mod tests {
             "{out:?}"
         );
 
-        // `corepack enable` and `disable` put their links in the major's
-        // global bin unless an install directory is given; nothing else
-        // changes.
         let corepack_args = |args: &[&str]| {
             let out = run_env("corepack", &nested, args, &[]);
             assert!(out.status.success(), "{out:?}");
@@ -3835,12 +3465,6 @@ mod tests {
         }
     }
 
-    /// With no version file and no site, each Node command hands over to
-    /// the first program of its name on PATH after our stubs or the
-    /// launcher folder, through the stub as a terminal
-    /// runs it, with the caller's PATH and no npmrc of ours; with none, the
-    /// newest installed major. Without a major that ships corepack there
-    /// is no `corepack` command, and Node going takes the commands along.
     #[test]
     fn node_outside_a_project_is_the_machines_own() {
         let (root, paths) = profile("launchers-node-system");
@@ -3869,11 +3493,9 @@ mod tests {
             stdout(&out),
             format!("ran system node\nGLOBALCONFIG=unset\nPATH={caller}\n<a b>\n")
         );
-        // No npm on PATH but ours: the newest major's.
         let out = run_in(&stubs.join("npm"), &folder, &caller, &[]);
         assert!(stdout(&out).starts_with("ran node 26\n"), "{out:?}");
-        // A real program (an ELF, whose first lines the walk reads) is
-        // handed over to as well.
+        // An ELF, whose first lines the walk reads.
         let real = root.path().join("real");
         fs::create_dir(&real).unwrap();
         symlink("/usr/bin/dash", real.join("npm")).unwrap();
@@ -3897,14 +3519,12 @@ mod tests {
         );
         assert!(stdout(&out).starts_with("ran node 26\n"), "{out:?}");
 
-        // Node goes: so do its commands and stubs.
         fs::remove_dir_all(paths.runtime_versions_dir(&RuntimeName::new("node").unwrap())).unwrap();
         reconcile_in(BuildKind::Debug, &paths).unwrap();
         for tool in ["node", "npm", "npx"] {
             assert!(!stubs.join(tool).exists(), "{tool}");
             assert!(!ours.join(tool).exists(), "{tool}");
         }
-        // The npm global folder stays.
         assert!(
             paths
                 .node_prefix_dir("26")
@@ -3913,7 +3533,6 @@ mod tests {
                 .is_file()
         );
 
-        // Another manager's folder is reported by its existence alone.
         assert!(node_managers(&paths).is_empty());
         fs::create_dir_all(paths.home.join(".local/share/fnm")).unwrap();
         fs::create_dir(paths.home.join(".volta")).unwrap();
@@ -3923,13 +3542,7 @@ mod tests {
         );
     }
 
-    /// Another manager's `node` shim that hands over to the next `node` on
-    /// PATH past its own folder (as nodenv, asdf or mise do), by `exec`
-    /// with PATH unchanged, never loops with ours: placed first, the walk
-    /// passes it over and runs the program after ours; placed after ours,
-    /// the chain comes back in the same process and our newest major
-    /// runs. A `node` the machine's program starts as a child is handed
-    /// over again. A stub without its script exits rather than loop.
+    /// Models shims like nodenv, asdf or mise, which `exec` the next `node` on PATH.
     #[test]
     fn a_shim_that_hands_back_to_ours_never_loops() {
         let (root, paths) = profile("launchers-node-shim");
@@ -3979,15 +3592,12 @@ mod tests {
             "ran system node\nran system node\nback\n",
             "{out:?}"
         );
-        // The machine's npm runs its node in the same process (as
-        // `#!/usr/bin/env node` does): that is another tool, not a loop.
+        // As `#!/usr/bin/env node` does: another tool in the same process, not a loop.
         executable(&system.join("npm"), "#!/bin/sh\nexec node \"$@\"\n");
         let plain = format!("{}:{}", stubs.display(), system.display());
         let out = run_bounded(&stubs.join("npm"), &folder, &plain, &[]);
         assert_eq!(stdout(&out), "ran system node\n", "{out:?}");
-        // A shim that starts the next `node` as its child (a new pid each
-        // time), after ours, is handed over to eight times, then our newest
-        // major runs.
+        // This shim starts a child, so each hop has a new pid; the hop limit ends it.
         let child_shims = root.path().join("child-shims");
         executable(
             &child_shims.join("node"),
@@ -4027,9 +3637,6 @@ mod tests {
         );
     }
 
-    /// The enter script opens `$SHELL` (else `/bin/sh`) in the folder with
-    /// the launcher folder first on PATH, and refuses a relative folder and
-    /// a launcher folder whose path holds a `:`.
     #[test]
     fn the_enter_script_puts_the_launchers_first_on_path() {
         let (root, paths) = profile("launchers-enter");
@@ -4062,8 +3669,6 @@ mod tests {
         );
         assert_eq!(run("relative").status.code(), Some(2));
 
-        // A `$SHELL` that is not an absolute executable: `/bin/sh`, which
-        // runs what it reads.
         for shell in ["shell", "/nowhere/shell"] {
             let _guard = spawn_guard();
             let mut child = Command::new("/bin/sh")
@@ -4084,8 +3689,6 @@ mod tests {
             assert_eq!(stdout(&out), format!("{}\n", folder.display()), "{shell}");
         }
 
-        // A ':' in the launcher folder's path would split PATH: refused,
-        // naming the folder, by the window's call and by the script itself.
         let odd = Paths {
             data: root.path().join("odd:data"),
             ..paths.clone()

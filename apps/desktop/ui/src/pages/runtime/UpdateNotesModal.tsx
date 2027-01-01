@@ -1,6 +1,5 @@
 import { Button, Modal } from '../../components';
 import { CircleArrowUp } from '../../components/icons';
-import { restartsServices } from '../../state/runtimeGroups';
 import type { PendingUpdate } from '../../state/useRuntimeActions';
 import {
   NO_CHANGE_NOTES,
@@ -25,10 +24,12 @@ export function UpdateNotesModal({ pending, onCancel, onConfirm }: UpdateNotesMo
       title={pending ? `${updateLabel(pending.update)}?` : ''}
       subtitle={
         pending
-          ? `${pending.slot.product} ${versionText(pending.update.installed)} is replaced. ${
-              restartsServices(pending.slot.name)
-                ? 'Your services stop briefly and come back.'
-                : 'Your services keep running.'
+          ? `${pending.slot.product} ${versionText(pending.update.installed)} is replaced${
+              pending.update.kind === 'rebuild' ? ' by a new build of it' : ''
+            }. ${
+              pending.slot.newest.tool
+                ? 'Your services keep running.'
+                : 'Your services stop briefly and come back.'
             }`
           : undefined
       }

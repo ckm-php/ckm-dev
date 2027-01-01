@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
-# Validate exactly one PostgreSQL release for its one supported platform
-# (Linux x86_64), which this checkout's catalog/platforms.json must list as
-# active (D37).
+# Validates one PostgreSQL release (Linux x86_64, active per D37).
 
 pg_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 # shellcheck source=../php/lib/common.sh

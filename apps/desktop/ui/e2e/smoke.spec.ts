@@ -1,6 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
 
-/** A row of the Runtimes page's Installed or Available list. */
 function runtimeRow(page: Page, list: 'Installed' | 'Available', title: string) {
   return page
     .getByRole('region', { name: `${list} runtimes`, exact: true })
@@ -8,11 +7,10 @@ function runtimeRow(page: Page, list: 'Installed' | 'Available', title: string) 
     .filter({ hasText: title });
 }
 
-/** Runs Add site on the folder the picker returns and waits for its Open button. */
 async function addMyapp(page: Page) {
   await page.goto('/#/sites?add');
   const form = page.getByRole('region', { name: 'Add a site' });
-  // The add request opens the picker by itself; the mock picks this folder.
+  // The mock picks this folder.
   await expect(form.getByRole('textbox', { name: /^Site directory/ })).toHaveValue(
     '/mock-home/code/myapp',
   );
@@ -57,7 +55,7 @@ test('the shell shows the brand, the nav, the mock label, and old links land on 
   await expect(page.getByRole('heading', { level: 1, name: 'About' })).toBeVisible();
   await expect(page.getByText('CK Dev 0.0.0-mock', { exact: true })).toBeVisible();
 
-  // Folded pages and the old runtime dialogs land where their controls are now.
+  // Old links land where the controls are now.
   await page.goto('/#/logs?source=engine');
   await expect(page).toHaveURL(/#\/settings$/);
   await expect(page.getByRole('heading', { level: 1, name: 'Settings' })).toBeVisible();
@@ -80,7 +78,6 @@ test('the engine switch starts services, and the Nginx dialog stops, starts and 
   await runtimeRow(page, 'Installed', 'Nginx').getByRole('link', { name: 'Nginx' }).click();
   await expect(page).toHaveURL(/#\/runtimes\/nginx$/);
   const dialog = page.getByRole('dialog', { name: 'Nginx' });
-  // Nginx has a settings form, so its dialog opens there.
   await expect(dialog.getByRole('tab', { name: 'Settings' })).toHaveAttribute(
     'aria-selected',
     'true',
@@ -113,7 +110,7 @@ test('a runtime installs from its row and uninstalls from its dialog', async ({ 
   await runtimeRow(page, 'Available', 'Composer').getByRole('button', { name: 'Install' }).click();
   const row = runtimeRow(page, 'Installed', 'Composer');
   await expect(row.getByRole('link', { name: 'Composer' })).toBeVisible();
-  // The window hides our build tag.
+  // Build tag hidden.
   await expect(row).toContainText('2.11.4');
   await expect(row).not.toContainText('-ck1');
 
@@ -131,7 +128,7 @@ test('a runtime installs from its row and uninstalls from its dialog', async ({ 
 test('an update shows its notes first, then updates and clears its badge', async ({ page }) => {
   await page.goto('/#/php');
   const nav = page.getByRole('navigation', { name: 'Main' });
-  // Each page counts its own runtimes' updates: PHP 8.5 on PHP, the Nginx rebuild on Runtimes.
+  // Each page counts its own updates.
   await expect(nav.getByRole('link', { name: /^PHP\W*1 update available$/ })).toBeVisible();
   await expect(nav.getByRole('link', { name: /^Runtimes\W*1 update available$/ })).toBeVisible();
 
@@ -148,9 +145,9 @@ test('an update shows its notes first, then updates and clears its badge', async
 
   await page.goto('/#/runtimes');
   await runtimeRow(page, 'Installed', 'Nginx')
-    .getByRole('button', { name: 'Update (build 2)' })
+    .getByRole('button', { name: 'Update', exact: true })
     .click();
-  const nginx = page.getByRole('dialog', { name: 'Update (build 2)?' });
+  const nginx = page.getByRole('dialog', { name: 'Update?' });
   await expect(nginx).toContainText('No change notes for this update.');
   await nginx.getByRole('button', { name: 'Update', exact: true }).click();
 
@@ -258,7 +255,7 @@ test('Add site opens the picker first and takes the folder to a running site', a
     '/mock-home/code/myapp',
   );
   await expect(form.getByLabel('Name')).toHaveValue('myapp');
-  // The folder looks like Laravel, so the front controller preset is already chosen.
+  // Looks like Laravel.
   await expect(form.getByLabel('URL rewrite')).toHaveValue('front_controller');
   await form.getByRole('button', { name: 'Add site', exact: true }).click();
 
@@ -269,7 +266,6 @@ test('Add site opens the picker first and takes the folder to a running site', a
   await expect(progress.getByRole('button', { name: 'Open myapp.test' })).toBeVisible();
   await expect(page.getByRole('switch', { name: /CK Dev engine/ })).toBeChecked();
 
-  // The whole row leads to the site's page, and so does its Settings button.
   const sites = page.getByRole('region', { name: 'Your sites' });
   await sites.getByRole('link', { name: 'myapp.test', exact: true }).click();
   await expect(page.getByRole('heading', { level: 1, name: 'myapp.test' })).toBeVisible();
@@ -298,7 +294,7 @@ test('a site shows its requests and errors on its Logs tab', async ({ page }) =>
 test('Settings saves a switch, sets the theme and asks before removing the CA', async ({
   page,
 }) => {
-  // Adding a site trusts the local CA, so Settings has one to remove.
+  // Adding a site trusts the CA, so Remove CA exists.
   await addMyapp(page);
 
   await page

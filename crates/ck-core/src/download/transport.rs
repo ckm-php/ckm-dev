@@ -1,10 +1,5 @@
-//! The one HTTP call the downloader makes, as a trait. `ck-net` implements it
-//! over HTTPS; unit tests script it with [`FakeTransport`].
-//!
-//! The transport sends a request and returns what came back. Every decision
-//! (which URLs, which redirects, how many bytes, which statuses) is made in
-//! `ck-core`, by [`fetch`](super::fetch) under the
-//! [`TransportPolicy`](super::policy::TransportPolicy).
+//! The downloader's one HTTP call as a trait. Every decision about URLs, redirects, sizes and
+//! statuses is made in `ck-core`.
 
 use std::io::Read;
 use std::time::Duration;
@@ -13,8 +8,7 @@ use url::Url;
 
 use crate::error::Result;
 
-/// Resolving a host name. Generous, because a slow home router's first
-/// lookup took longer than 10 s.
+/// Generous: a slow router's first lookup took over 10 s.
 pub const RESOLVE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Connecting, TLS handshake included.
@@ -29,18 +23,21 @@ pub const READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// The whole catalog fetch, every redirect hop included.
 pub const CATALOG_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// One GET. No `Debug`: the URL may carry a signed token, so it is printed
-/// only through `policy::redact`.
+/// 10 minutes plus the time `size` takes at 50 KB/s, since a trickling body never trips
+/// [`READ_TIMEOUT`].
+pub fn artifact_timeout(size: u64) -> Duration {
+    Duration::from_secs((10 * 60u64).saturating_add(size / 50_000))
+}
+
+/// No `Debug`: the URL may carry a signed token.
 #[derive(Clone, Copy)]
 pub struct Request<'a> {
     pub url: &'a Url,
-    /// A limit on the whole request, body included. `None` for artifacts,
-    /// whose pinned size bounds them; the phase timeouts above always apply.
+    /// What is left of the fetch's limit.
     pub total_timeout: Option<Duration>,
 }
 
-/// The response as received: the body is not decoded and redirects are not
-/// followed.
+/// The body is not decoded and redirects are not followed.
 pub struct Response {
     pub status: u16,
     /// The raw `Location` header, which may be relative.
@@ -51,13 +48,7 @@ pub struct Response {
     pub body: Box<dyn Read>,
 }
 
-/// Sends GET requests.
-///
-/// An implementation follows no redirect, never decodes the body (it sends
-/// `Accept-Encoding: identity`), sends no cookie or credentials, uses no
-/// proxy, and applies the timeouts above. Its errors are
-/// [`Error::DownloadFailed`](crate::Error::DownloadFailed) with the URL
-/// written by [`policy::redact`](super::policy::redact).
+/// Sends GET requests: no redirects, decoding, cookies or proxy. Errors carry redacted URLs.
 pub trait Transport: Send + Sync {
     fn get(&self, request: &Request<'_>) -> Result<Response>;
 }
@@ -76,8 +67,7 @@ mod fake {
     use crate::download::policy::redact;
     use crate::error::{Error, Result};
 
-    /// Replies scripted by URL. A URL with no reply gets a 404. Every request
-    /// is recorded, so a test can tell what was never requested.
+    /// Scripted replies by URL (404 otherwise), with every request recorded.
     #[derive(Debug, Default)]
     pub(crate) struct FakeTransport {
         replies: Mutex<HashMap<String, FakeReply>>,
@@ -85,7 +75,6 @@ mod fake {
         failures: Mutex<HashMap<String, usize>>,
     }
 
-    /// What [`FakeTransport`] answers for one URL.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub(crate) struct FakeReply {
         pub(crate) status: u16,
@@ -97,7 +86,6 @@ mod fake {
     }
 
     impl FakeReply {
-        /// 200 with `body` and its exact `Content-Length`.
         pub(crate) fn ok(body: Vec<u8>) -> Self {
             Self {
                 status: 200,
@@ -108,7 +96,6 @@ mod fake {
             }
         }
 
-        /// A redirect `status` to `location`, with no body.
         pub(crate) fn redirect(status: u16, location: &str) -> Self {
             Self {
                 status,
@@ -118,7 +105,6 @@ mod fake {
         }
     }
 
-    /// One request as the fake received it.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub(crate) struct FakeRequest {
         pub(crate) url: String,
@@ -130,7 +116,6 @@ mod fake {
             Self::default()
         }
 
-        /// Answers `url` with `reply` from now on.
         pub(crate) fn reply(&self, url: &str, reply: FakeReply) {
             self.replies
                 .lock()
@@ -146,7 +131,6 @@ mod fake {
                 .insert(url.to_owned(), times);
         }
 
-        /// The requests so far, oldest first.
         pub(crate) fn requests(&self) -> Vec<FakeRequest> {
             self.requests
                 .lock()

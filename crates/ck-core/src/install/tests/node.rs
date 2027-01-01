@@ -4,20 +4,9 @@ use std::process::{Command, Output};
 use super::*;
 use crate::version::{PatchVersion, line_of};
 
-/// Runs one real Node candidate through the install path and the
-/// generated launchers, in an isolated profile whose data folder has a
-/// space in it, with HOME and npm's cache inside the profile and no
-/// network: `node --version` is the candidate's upstream version, `npm`,
-/// `npx` (and `corepack` where the major ships it) run, `corepack enable`
-/// links yarn and pnpm into the major's global `bin`, never into the
-/// runtime folder, `npm config get
-/// prefix` is the major's global folder from the generated global npmrc,
-/// and a `prefix` in the user's `~/.npmrc` wins over it. The folder's
-/// `.nvmrc` picks the major, so the machine's own `node` never runs.
-///
-/// `#[ignore]` unless `CK_NODE_ARCHIVE` names a candidate the Node repack
-/// packed (its descriptor beside it, or `CK_NODE_DESCRIPTOR`); run once
-/// per major.
+/// The real Node candidate through install and launchers, with HOME and npm cache in the profile
+/// and no network; globals go to the major's folder and `~/.npmrc` wins. `#[ignore]` unless
+/// `CK_NODE_ARCHIVE` is set.
 #[test]
 #[ignore = "requires a locally built or CI-built Node candidate"]
 fn node_candidate_runs_through_the_launchers() {
@@ -105,7 +94,7 @@ fn node_candidate_runs_through_the_launchers() {
         own.to_str().unwrap()
     );
 
-    // Uninstalling the major keeps its global folder.
+    // The global folder survives.
     crate::runtime::uninstall(paths, "node", &version).unwrap();
     assert!(!dir.exists());
     assert!(prefix.join("etc").join("npmrc").is_file());

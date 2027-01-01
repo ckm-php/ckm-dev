@@ -24,7 +24,6 @@ describe('routeFromHash', () => {
     });
     expect(routeFromHash('#/runtimes/nginx')).toMatchObject({ runtime: 'nginx', runtimeTab: null });
     expect(routeFromHash('#/runtimes')).toMatchObject({ runtime: null, runtimeTab: null });
-    // A tab the dialog does not have opens its default tab.
     expect(routeFromHash('#/runtimes/nginx?tab=ssl').runtimeTab).toBeNull();
     expect(routeFromHash('#/runtimes/nginx?tab=fpm').runtimeTab).toBeNull();
   });
@@ -32,7 +31,6 @@ describe('routeFromHash', () => {
   test('the dialog tabs fit each remaining slot, and it opens on Settings when it has one', () => {
     expect(runtimeTabs('nginx')).toEqual(['service', 'settings', 'config', 'logs', 'about']);
     expect(runtimeTabs('composer')).toEqual(['about']);
-    // A runtime added later gets the plain service tabs.
     expect(runtimeTabs('later')).toEqual(['service', 'logs', 'about']);
     expect(defaultRuntimeTab('nginx')).toBe('settings');
     expect(defaultRuntimeTab('composer')).toBe('about');
@@ -53,7 +51,7 @@ describe('routeFromHash', () => {
       phpTab: 'extensions',
     });
     expect(routeFromHash('#/php/latest').phpLine).toBeNull();
-    // The PHP page has no Service tab: Start and Stop are in the line's header.
+    // Start and Stop are in the line's header.
     expect(routeFromHash('#/php/8.5?tab=service').phpTab).toBeNull();
   });
 

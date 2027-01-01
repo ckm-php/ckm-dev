@@ -84,18 +84,16 @@ describe('php.ini checks', () => {
       `x = 'a"b'`,
       'x = 1\u0000',
       'x = 1\ry = 2',
-      // A whole-line comment, and a trailing one the quote rule refuses.
       '; a comment',
       '; a = b',
       "x = 1 ; it's",
-      // After `$`, PHP reads a quote as a plain character.
+      // After `$`, a quote is plain.
       "x = $' '",
       'x = $" "',
       "x = $\\' '",
       'x = ${a',
       'x = 1 ; $5',
       "x = 'a$'",
-      // Inside double quotes, only `${NAME}`.
       'x = "${a"',
       'x = "${ab:-\\}"',
       'x = "${ab:-$}"',
@@ -112,7 +110,7 @@ describe('php.ini checks', () => {
     const full = line.repeat(Math.floor(MAX_DIRECTIVES_BYTES / line.length));
     expect(directivesProblem(full)).toBeNull();
     expect(directivesProblem(`${full}x = 1\n`)).toMatch(/over the 8192-byte limit/);
-    // Bytes, not characters: 'é' is two.
+    // Bytes, not characters.
     expect(directivesProblem(`k = ${'é'.repeat(4095)}`)).toMatch(/over the 8192-byte limit/);
   });
 });

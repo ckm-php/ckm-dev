@@ -16,23 +16,9 @@ use crate::service::spec::ServiceSpec;
 use crate::service::{Manager, ServiceId, ServiceState};
 use crate::supervisor::registry;
 
-/// Runs the real Adminer candidate on the real PHP, PostgreSQL, Valkey and
-/// Nginx through the generated configs, in an isolated profile whose data
-/// folder has a space in it, on free loopback ports:
-///
-/// - trust mode: the Open page shows Adminer's form with no password, one
-///   Login lands logged in and lists PostgreSQL's databases, and Redis
-///   lists a Valkey key;
-/// - another server (the private socket, another port) or another driver
-///   (MySQL's `server`, SQLite) is a 403, and the static files are served;
-/// - password mode: the form asks for the password, an empty or wrong one
-///   is refused, the right one logs in, and the socket is still a 403;
-/// - the session and the failed-login counter land in the pool's private
-///   folders, never in `/tmp`.
-///
-/// `#[ignore]` unless `CK_ADMINER_ARCHIVE`, `CK_PHP_ARCHIVE` (8.0 or newer,
-/// with `pgsql`), `CK_POSTGRESQL_ARCHIVE`, `CK_VALKEY_ARCHIVE` and
-/// `CK_NGINX_ARCHIVE` name candidates, each with its descriptor beside it.
+/// The real Adminer candidate on real PHP, PostgreSQL, Valkey and Nginx: trust and password logins,
+/// refused servers and drivers, sessions kept out of `/tmp`. `#[ignore]` unless the `CK_*_ARCHIVE`
+/// variables name candidates.
 #[test]
 #[ignore = "requires Adminer, PHP, PostgreSQL, Valkey and Nginx candidates"]
 fn adminer_candidate_logs_in_to_postgresql_and_valkey() {
@@ -60,8 +46,7 @@ fn adminer_candidate_logs_in_to_postgresql_and_valkey() {
         service.install(name, version, || at(NOW)).unwrap();
     }
 
-    // The registry writes every config and builds the database once; the
-    // test runs the same files on free ports.
+    // Same configs, on free ports.
     let specs = registry::load(&standard).unwrap();
     let line = specs
         .iter()
@@ -111,7 +96,9 @@ fn adminer_candidate_logs_in_to_postgresql_and_valkey() {
     .unwrap();
     let write_nginx = || {
         let installed = crate::install::installed(&standard).unwrap();
-        let text = config::render_nginx_conf(&standard, &installed, &[]).unwrap();
+        let text = config::render_nginx_marked(&standard, &installed, &[])
+            .unwrap()
+            .text;
         let moved = [
             (
                 format!("127.0.0.1:{}", ports::WEB),
@@ -158,7 +145,6 @@ fn adminer_candidate_logs_in_to_postgresql_and_valkey() {
     ];
     let ids: Vec<String> = specs.iter().map(|spec| spec.id.to_string()).collect();
 
-    // Data to find through Adminer.
     let psql = |sql: &str| {
         let output = Command::new(dir("postgresql").join("bin").join("psql"))
             .env_clear()
@@ -216,7 +202,6 @@ fn adminer_candidate_logs_in_to_postgresql_and_valkey() {
         psql("CREATE DATABASE ck_adminer_probe");
         valkey(&["SET", "ck:adminer:probe", "found-it"]);
 
-        // Trust mode: no password field, one Login, the databases.
         let mut browser = Browser::new(web);
         let form = browser.get(&pg_open).await;
         assert_eq!(form.status, 403, "{}", form.body);
@@ -228,7 +213,6 @@ fn adminer_candidate_logs_in_to_postgresql_and_valkey() {
         assert_eq!(page.status, 200, "{}", page.body);
         assert!(page.body.contains("ck_adminer_probe"), "{}", page.body);
 
-        // Redis: one Login, then the key in database 0.
         let form = browser.get(&redis_open).await;
         assert_eq!(form.status, 403, "{}", form.body);
         let page = browser.login(&redis_open, &form, "redis", "", "").await;
@@ -237,7 +221,6 @@ fn adminer_candidate_logs_in_to_postgresql_and_valkey() {
         assert!(keys.body.contains("ck:adminer:probe"), "{}", keys.body);
         assert!(keys.body.contains("found-it"), "{}", keys.body);
 
-        // Only our servers and drivers; the static files are served.
         let socket = standard.run_dir();
         for (uri, why) in [
             (
@@ -267,8 +250,6 @@ fn adminer_candidate_logs_in_to_postgresql_and_valkey() {
         let css = browser.get("/static/default.css").await;
         assert_eq!(css.status, 200, "{}", css.body);
 
-        // Password mode: the change reaches Adminer's block; Nginx
-        // restarts on it.
         let password = "pencil-Pencil-42";
         let server = Psql::on(&standard, &dir("postgresql"), pg).unwrap();
         let set = Change::Set(Password::new(password.to_owned()).unwrap());
@@ -310,8 +291,6 @@ fn adminer_candidate_logs_in_to_postgresql_and_valkey() {
         }
     });
 
-    // The pool's own folders hold the sessions and the failed-login
-    // counter.
     let web_dir = standard.web_dir().join("adminer");
     let names = |folder: &str| -> Vec<String> {
         fs::read_dir(web_dir.join(folder))
@@ -338,14 +317,12 @@ fn adminer_candidate_logs_in_to_postgresql_and_valkey() {
     }
 }
 
-/// One HTTP/1.0 response: no chunked body to undo.
 struct Response {
     status: u16,
     location: Option<String>,
     body: String,
 }
 
-/// A small cookie-keeping client for Adminer's host on `port`.
 struct Browser {
     port: u16,
     cookies: Vec<(String, String)>,
@@ -363,8 +340,6 @@ impl Browser {
         self.send("GET", uri, None).await
     }
 
-    /// Posts Adminer's login form from `form` (its CSRF token) and follows
-    /// the redirect.
     async fn login(
         &mut self,
         uri: &str,
@@ -465,8 +440,6 @@ impl Browser {
     }
 }
 
-/// `application/x-www-form-urlencoded`, every byte but the unreserved ones
-/// escaped.
 fn encode(text: &str) -> String {
     text.bytes()
         .map(|byte| match byte {

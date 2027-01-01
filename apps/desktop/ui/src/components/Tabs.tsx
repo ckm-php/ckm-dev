@@ -10,11 +10,10 @@ export interface TabsProps<T extends string> {
   options: TabOption<T>[];
   value: T;
   onChange: (value: T) => void;
-  /** Accessible name for the group, for example "Show runtimes". */
   label: string;
 }
 
-/** A segmented filter: a radio group drawn as joined buttons. Arrow keys move the choice. */
+/** A radio group drawn as joined buttons. */
 export function Tabs<T extends string>({ options, value, onChange, label }: TabsProps<T>) {
   const move = (delta: number) => {
     const i = options.findIndex((o) => o.value === value);

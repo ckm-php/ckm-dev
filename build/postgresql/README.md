@@ -91,7 +91,7 @@ The archive's catalog licence is the SPDX expression `build.sh` passes to `ck-re
 
 It covers PostgreSQL itself and the bundled libedit, libbsd and libmd, as their packages' copyright files state, which are in `licenses/`.
 
-PostgreSQL's source also carries code under other permissive notices: Henry Spencer's regex package (with Tcl's notice; `licenses/postgresql/regex-COPYRIGHT`), the Ryu float printing code, and BSD-licensed files in `src/port` and `src/common`. The time zone data is in the public domain.
+PostgreSQL's source also carries code under other permissive notices: Henry Spencer's regex package (with Tcl's notice; `licenses/postgresql/regex-COPYRIGHT`), the Ryu float printing code, and BSD-licensed files in `src/port` and `src/common`; `build.sh` collects those files' header notices into `licenses/postgresql/port-common-NOTICES`. The time zone data is in the public domain.
 
 **The owner confirms this expression against the built tree before the first `./release.sh postgresql`.** The catalog licence is signed, and a release cannot be changed afterwards. The field allows at most 128 bytes.
 

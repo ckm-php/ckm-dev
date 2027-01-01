@@ -1,9 +1,5 @@
-//! A release `ck` ignores the test-profile variables (D21): `ck paths` reports
-//! the user's normal folders and creates nothing.
-//!
-//! Release builds only: `cargo test -p ck-cli --release --locked --test
-//! release_build`. It runs `ck paths` alone, which never starts a supervisor
-//! or a service.
+//! A release `ck` ignores the test-profile variables (D21). Release builds only; runs only
+//! `ck paths`.
 #![cfg(not(debug_assertions))]
 
 #[path = "support/temp.rs"]
@@ -21,7 +17,7 @@ use temp::{TempRoot, is_inside};
 #[test]
 fn a_release_build_ignores_the_test_profile() {
     let root = TempRoot::create();
-    // The real data folder is only looked at, never created or removed.
+    // Only read, never created or removed.
     let real_data = Paths::current().expect("resolve the real folders").data;
     let existed = real_data.exists();
     let output = Command::new(env!("CARGO_BIN_EXE_ck"))

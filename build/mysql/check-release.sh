@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
-# Validate exactly one MySQL release for its one supported platform
-# (D26: Linux only), which this checkout's catalog/platforms.json must list
-# as active (D37).
+# Validates one MySQL release (Linux only, D26; active per D37).
 
 mysql_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 # shellcheck source=../php/lib/common.sh

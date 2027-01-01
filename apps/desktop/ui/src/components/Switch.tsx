@@ -4,11 +4,10 @@ import { cx } from './cx';
 export interface SwitchProps {
   checked: boolean;
   onChange: (checked: boolean) => void;
-  /** Visible label text; also the switch's accessible name. */
   label: string;
   description?: string;
   disabled?: boolean;
-  /** Keeps the label as the accessible name only, where the context already says it. */
+  /** Keeps the label as the accessible name only. */
   hideLabel?: boolean;
 }
 

@@ -86,6 +86,7 @@ export const tauriBridge: Bridge = {
   trustStatus: () => invoke<TrustInfo>('trust_status'),
   trustRemove: () => invoke<SyncInfo>('trust_remove'),
   systemSetup: () => invoke<SetupResult>('system_setup'),
+  repairHttps: () => invoke<SetupResult>('repair_https'),
   logTail: (id, maxBytes) => invoke<LogChunk>('logs_tail', { id, maxBytes }),
   logRead: (id, offset) => invoke<LogChunk>('logs_read', { id, offset }),
   phpSettings: (line) => invoke<PhpSettingsInfo>('php_settings_get', { line }),
@@ -120,7 +121,7 @@ export const tauriBridge: Bridge = {
   appUpdate: () => invoke<AppUpdate | null>('app_update_notice'),
   installAppUpdate: () => invoke<void>('app_update_install'),
   onAppUpdate: (listener) => {
-    // The event the app core sends at each change (`update::EVENT`).
+    // `update::EVENT`.
     const stop = listen<AppUpdate | null>('app-update', (event) => listener(event.payload)).catch(
       () => null,
     );

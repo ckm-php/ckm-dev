@@ -1,20 +1,7 @@
-//! The tracked build inputs.
+//! The tracked build inputs: `catalog/sources.lock.json` (pins, written only by `lock set`
+//! and `lock remove`) and `catalog/php-lines.json` (the PHP lines we build).
 //!
-//! - **`catalog/sources.lock.json`**, the [`Lock`]: one pinned upstream file
-//!   per entry. Only `ck-release lock set` and `lock remove` write it, in its canonical form
-//!   ([`Lock::to_canonical_bytes`]); [`Lock::load`] refuses any other bytes.
-//! - **`catalog/php-lines.json`**, the [`Manifest`]: the PHP lines we build,
-//!   the library stack of each, when php.net's security support ends, where
-//!   an end-of-life line's security backports come from, and which extensions
-//!   are built in, shared and on, or shared and off. It holds no pins: a
-//!   line's exact PHP version is its `php` entry in the lock, its backport
-//!   commit is its `php-patches` entry, each single fix no upstream branch
-//!   carries is a `php-backport` entry, and a stack names a version *series*
-//!   for a library whose two stacks need different versions.
-//!
-//! [`Inputs`] holds both and checks the rules that span them. A lock that
-//! does not yet pin everything passes: the rule that a pin exists lives in
-//! [`Inputs::php_entry`] and [`Inputs::stack_entries`], which the build calls.
+//! [`Inputs`] checks the rules that span both.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
@@ -37,12 +24,8 @@ pub const LOCK_SCHEMA: u32 = 1;
 /// The manifest schema this tool reads.
 pub const MANIFEST_SCHEMA: u32 = 1;
 
-/// The only hosts a pinned URL may name. Hosts compare exactly, never by
-/// suffix. GitHub's redirect to its asset host is the fetcher's concern; the
-/// lock records only the first URL. The five sources added 2026-11-28,
-/// phpMyAdmin's download host (2026-12-25), and Node's and PostgreSQL's
-/// (2026-12-30) are approved for CI and pin refresh only: the app continues
-/// to download runtime assets solely from verified GitHub Releases.
+/// The only hosts a pinned URL may name, compared exactly. CI and pin refresh only;
+/// the app downloads from GitHub.
 pub const APPROVED_HOSTS: &[&str] = &[
     "www.php.net",
     "github.com",
@@ -67,38 +50,21 @@ pub const APPROVED_HOSTS: &[&str] = &[
 /// The lock entry name of the PHP source itself.
 pub const PHP: &str = "php";
 
-/// The lock entry name of an end-of-life line's security backports: the
-/// commit archive of [`PHP_PATCHES_REPO`] that `refresh-pins.sh php-patches`
-/// derived `build/php/patches/<line>/` from. Its version is
-/// `<php version>+<commit>`, such as `8.1.34+<40 hex>`, and it is only ever
-/// for the php version its line pins. The build applies the tracked patch,
-/// never this archive, so no stack lists it; the pin's `patch_sha256` binds
-/// the tracked patch's bytes, which the build checks before applying it.
+/// The end-of-life line's security backports, version `<php>+<commit>`. The build applies the
+/// tracked patch bound by `patch_sha256`, never this archive.
 pub const PHP_PATCHES: &str = "php-patches";
 
-/// The one repository a `php-patches` pin may come from: Remi Collet's
-/// security backports of php-src (D49).
+/// The one repository a `php-patches` pin may come from (D49).
 pub const PHP_PATCHES_REPO: &str = "https://github.com/remicollet/php-src-security";
 
-/// The lock entry name of one security fix that no upstream branch of the
-/// line carries: AlmaLinux's patch for one CVE or GHSA id, which
-/// `refresh-pins.sh php-backport` tracks as
-/// `build/php/patches/<line>/0001-<id>.patch`. Its version is
-/// `<php version>+<id in lower case>`, such as `8.4.29+cve-2026-129474`, and
-/// it is only ever for the php version its line pins. Its SHA256 and size are
-/// the patch file's own, which the build checks before applying it; no stack
-/// lists it.
+/// A fix no upstream branch carries, version `<php>+<id>`, tracked as
+/// `build/php/patches/<line>/0001-<id>.patch`.
 pub const PHP_BACKPORT: &str = "php-backport";
 
-/// Every `php-backport` URL starts with this, then `<40 lower-case hex
-/// commit>/SOURCES/<file>.patch`: one file of AlmaLinux's PHP package at one
-/// commit, never a branch.
+/// Followed by `<commit>/SOURCES/<file>.patch`; never a branch.
 pub const PHP_BACKPORT_URL_PREFIX: &str = "https://git.almalinux.org/rpms/php/raw/commit/";
 
-/// The lock entry name of Node's official Linux x86_64 binary tarball. Each
-/// major we ship ("16", "22") has at most one pin, the version `X.Y.Z` that
-/// its URL names ([`node_url`]); a refresh replaces the major's pin. No
-/// stack lists it: each major's repack reads its own.
+/// Node's Linux x86_64 tarball, one pin per major.
 pub const NODE: &str = "node";
 
 /// File names inside `catalog/`.
@@ -111,8 +77,7 @@ const MAX_FILE_NAME_BYTES: usize = 128;
 const MAX_NUMBER_DIGITS: usize = 4;
 const MAX_EXTENSION_BYTES: usize = 32;
 
-/// `catalog/sources.lock.json` in the repository this tool was built from.
-/// The tool never ships, so a compile-time path is safe; `--lock` overrides it.
+/// A compile-time path is safe: this tool never ships.
 pub fn default_lock_path() -> PathBuf {
     catalog_dir().join(LOCK_FILE)
 }
@@ -163,7 +128,7 @@ pub struct Lock {
     pub entries: Vec<LockEntry>,
 }
 
-/// One pinned upstream file. Fields serialize in this order.
+/// One pinned upstream file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LockEntry {
@@ -172,26 +137,21 @@ pub struct LockEntry {
     pub url: String,
     pub sha256: Sha256Digest,
     pub size: u64,
-    /// SPDX licence expression of the component.
+    /// SPDX expression.
     pub license: String,
     pub signature: SignatureKind,
-    /// The SHA256 of `build/php/patches/<line>/0000-security.patch`, which
-    /// `refresh-pins.sh php-patches` derived from this archive and the build
-    /// checks before applying it. Present exactly on a [`PHP_PATCHES`] pin.
+    /// SHA256 of `0000-security.patch`; only on a [`PHP_PATCHES`] pin.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub patch_sha256: Option<Sha256Digest>,
 }
 
 impl LockEntry {
-    /// The URL's last path segment: the name the fetcher saves the file as.
-    /// A safe file name once [`LockEntry::validate`] has passed, which every
-    /// entry of a parsed [`Lock`] has.
+    /// The URL's last segment; safe once validated.
     pub fn file_name(&self) -> &str {
         last_segment(&self.url)
     }
 
-    /// The URL, size and licence rules of one entry, and a `patch_sha256`
-    /// on a [`PHP_PATCHES`] pin and on no other.
+    /// URL, size, licence and `patch_sha256` rules.
     pub fn validate(&self) -> Result<()> {
         let what = self.label();
         let wrap = |reason: String| Error::Invalid(format!("{what}: {reason}"));
@@ -211,10 +171,7 @@ impl LockEntry {
         }
     }
 
-    /// One line of `lock export`: eight fields separated by one tab, ending
-    /// in a newline. No field is empty or holds a tab or newline.
-    ///
-    /// `name  version  url  sha256  size  license  signature  file`
+    /// Eight tab-separated fields: `name version url sha256 size license signature file`.
     pub fn export_line(&self) -> String {
         format!(
             "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
@@ -251,8 +208,7 @@ impl Lock {
         }
     }
 
-    /// Parses and checks a lock: the schema, each entry, and no two entries
-    /// for one name and version (versions compare ignoring case).
+    /// Rejects duplicate name and version (case-insensitive).
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         let lock: Self = serde_json::from_slice(bytes)
             .map_err(|error| Error::Invalid(format!("the lock: {error}")))?;
@@ -283,9 +239,7 @@ impl Lock {
         Ok(())
     }
 
-    /// Reads a lock file. Its bytes must be exactly
-    /// [`Lock::to_canonical_bytes`], so every change goes through `lock set` or
-    /// `lock remove`.
+    /// The bytes must be canonical, so every change goes through `lock set` or `remove`.
     pub fn load(path: &Path) -> Result<Self> {
         let bytes = fs::read(path).map_err(|e| Error::io("read", path, e))?;
         let lock = Self::parse(&bytes)
@@ -300,8 +254,7 @@ impl Lock {
         Ok(lock)
     }
 
-    /// Entries sorted by name, then version; two-space JSON; a trailing
-    /// newline.
+    /// Entries sorted by name, then version; two-space JSON; a trailing newline.
     pub fn to_canonical_bytes(&self) -> Result<Vec<u8>> {
         let mut sorted = self.clone();
         sorted.sort();
@@ -315,8 +268,7 @@ impl Lock {
         self.sort();
     }
 
-    /// Checks the lock, then replaces `path` atomically with its canonical
-    /// bytes.
+    /// Atomic replace.
     pub fn save(&self, path: &Path) -> Result<()> {
         self.validate()?;
         write_atomic(path, &self.to_canonical_bytes()?)
@@ -335,8 +287,7 @@ impl Default for Lock {
     }
 }
 
-/// A library stack: every library a group of PHP lines links, built once
-/// per OS. Everything that links libssl must use the same libssl.
+/// Libraries built once per OS; everything linking libssl uses the same one.
 #[derive(
     Debug,
     Clone,
@@ -352,9 +303,9 @@ impl Default for Lock {
 )]
 #[serde(rename_all = "lowercase")]
 pub enum Stack {
-    /// OpenSSL 1.1.1, for PHP 7.4 and 8.0.
+    /// OpenSSL 1.1.1 (PHP 7.4, 8.0).
     Legacy,
-    /// OpenSSL 3, for PHP 8.1 and later.
+    /// OpenSSL 3 (PHP 8.1+).
     Current,
 }
 
@@ -367,14 +318,12 @@ impl Stack {
     }
 }
 
-/// `catalog/php-lines.json`. Hand-edited; formatted by prettier.
+/// Hand-edited.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
     pub schema: u32,
-    /// For each stack, the version series of each library that differs
-    /// between stacks. A library not named here has one pin, shared by every
-    /// stack.
+    /// Version series only for libraries that differ between stacks.
     pub stacks: BTreeMap<Stack, BTreeMap<RuntimeName, String>>,
     pub lines: Vec<Line>,
 }
@@ -383,25 +332,18 @@ pub struct Manifest {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Line {
-    /// The minor line, such as `8.5`.
     pub line: String,
     pub stack: Stack,
-    /// Platform IDs with build coverage for this line.
     pub platforms: Vec<String>,
-    /// When true, the build planner allows smoke runs but not clean candidates.
+    /// Smoke runs only, no clean candidates.
     pub ci_only: bool,
-    /// The build part of the release version (D24, D43): `ck<N>` or a dated
-    /// `YYYYMMDD-NN`, as in `8.5.12-ck3` or `8.5.12-20261227-01`. A rebuild
-    /// of the same PHP patch gets a newer one.
+    /// `ck<N>` or `YYYYMMDD-NN` (D24, D43).
     pub build: String,
-    /// The catalog licence: PHP's own. Library licences ship in the archive.
+    /// PHP's own licence; library licences ship in the archive.
     pub license: String,
-    /// The last day of php.net's security support, `YYYY-MM-DD`. A line
-    /// that is not CI-only needs `patches` before a release once this day
-    /// has passed ([`Line::validate_on`]).
+    /// A released line past this day needs `patches` ([`Line::validate_on`]).
     pub security_until: String,
-    /// Where the line's security backports come from once php.net stops
-    /// (D49). The commit is never here: it is the line's `php-patches` pin.
+    /// D49; the commit is the line's `php-patches` pin.
     #[serde(default)]
     pub patches: Option<Patches>,
     pub extensions: Extensions,
@@ -412,10 +354,7 @@ pub struct Line {
 #[serde(deny_unknown_fields)]
 pub struct Patches {
     pub source: PatchSource,
-    /// The branch of [`PHP_PATCHES_REPO`] the line's `php-patches` pin is
-    /// taken from, `PHP-<line>-security-backports` (the name
-    /// `refresh-pins.sh php-patches` reads). `null` while the repository has
-    /// no branch for the line: the line then has no pin and no patch.
+    /// `PHP-<line>-security-backports`; `null` while there is no branch.
     pub branch: Option<String>,
 }
 
@@ -423,7 +362,6 @@ pub struct Patches {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PatchSource {
-    /// Remi Collet's `php-src-security`, [`PHP_PATCHES_REPO`].
     RemiPhpSrcSecurity,
 }
 
@@ -441,11 +379,8 @@ impl Line {
         self.patches.as_ref()?.branch.as_deref()
     }
 
-    /// The release rule of D49: a line that is not CI-only and whose
-    /// php.net security support ended before `today` names its security
-    /// patches. Only a release asks it, with its own day; parsing a manifest
-    /// never reads the clock, so `lock check` and the build give the same
-    /// answer on any day.
+    /// D49: a released line past its security end date needs patches. Only a release asks, so
+    /// parsing never reads the clock.
     pub fn validate_on(&self, today: Date) -> Result<()> {
         let until = parse_day(&self.security_until).ok_or_else(|| {
             Error::Invalid(format!(
@@ -464,16 +399,14 @@ impl Line {
     }
 }
 
-/// The extension classes of one line, by the lower-case names configure
-/// and the `.so` files use.
+/// The extension classes of one line, by the lower-case names configure and the `.so` files use.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Extensions {
-    /// Compiled into the binary.
     pub builtin: Vec<String>,
-    /// Shared, and on in the generated ini.
+    /// Shared, on by default.
     pub default: Vec<String>,
-    /// Shared, and off until the user turns it on.
+    /// Shared, off by default.
     pub optional: Vec<String>,
 }
 
@@ -491,10 +424,7 @@ impl Manifest {
         Self::parse(&bytes).map_err(|error| Error::Invalid(format!("{}: {error}", path.display())))
     }
 
-    /// The schema; each series; and for each line its syntax, its stack, a
-    /// build part the app can read, its licence, its security end date, its
-    /// patch source, and extension names that are valid and in one class
-    /// only. It reads no clock: the date rule is [`Line::validate_on`].
+    /// Schema, series and per-line rules; never reads the clock.
     pub fn validate(&self) -> Result<()> {
         if self.schema != MANIFEST_SCHEMA {
             return Err(Error::Invalid(format!(
@@ -586,8 +516,7 @@ impl Manifest {
         self.lines.iter().find(|candidate| candidate.line == line)
     }
 
-    /// The release rule for the php release `version` (`X.Y.Z-<build>`): its
-    /// line is in the manifest and passes [`Line::validate_on`] on `today`.
+    /// [`Line::validate_on`] for the release's line.
     pub fn check_release_on(&self, version: &str, today: Date) -> Result<()> {
         let upstream = version
             .split_once('-')
@@ -602,9 +531,7 @@ impl Manifest {
         line.validate_on(today)
     }
 
-    /// The release rule for a publish of `lines` (minor lines, such as
-    /// 8.5): each is in the manifest and passes [`Line::validate_on`] on
-    /// `today`. `lock check --release` asks it.
+    /// [`Line::validate_on`] for each line, for `lock check --release`.
     pub fn check_lines_on<S: AsRef<str>>(&self, lines: &[S], today: Date) -> Result<()> {
         for name in lines {
             let name = name.as_ref();
@@ -617,8 +544,7 @@ impl Manifest {
         Ok(())
     }
 
-    /// What `lock check` warns about on `today`: each line that
-    /// [`Line::validate_on`] would refuse to release.
+    /// Lines `lock check` warns about on `today`.
     pub fn security_warnings(&self, today: Date) -> Vec<String> {
         self.lines
             .iter()
@@ -636,22 +562,8 @@ pub struct Inputs {
 }
 
 impl Inputs {
-    /// Checks the rules that span both files:
-    ///
-    /// - each `php` entry is a version `X.Y.Z` whose line `X.Y` is in the
-    ///   manifest, and each line has at most one;
-    /// - each `php-patches` entry is `<X.Y.Z>+<commit>` for exactly the php
-    ///   version its line pins, from [`PHP_PATCHES_REPO`]'s archive of that
-    ///   commit, for a line whose manifest names a security branch, and each
-    ///   line has at most one;
-    /// - each `php-backport` entry is `<X.Y.Z>+<id>` for exactly the php
-    ///   version its line pins, from one file of AlmaLinux's package at one
-    ///   commit ([`PHP_BACKPORT_URL_PREFIX`]), and each line has at most one
-    ///   per id;
-    /// - each `node` entry is a version `X.Y.Z` from exactly [`node_url`],
-    ///   and each major has at most one;
-    /// - for each stack, each library has at most one entry it could use:
-    ///   in the stack's series when the stack names one, otherwise any.
+    /// Cross-file rules: one pin per line (php, patches, backport id, node major),
+    /// patches and backports only for the pinned php version, and each stack resolves.
     pub fn new(lock: Lock, manifest: Manifest) -> Result<Self> {
         let inputs = Self { lock, manifest };
         inputs.check()?;
@@ -663,15 +575,8 @@ impl Inputs {
         Self::new(Lock::load(lock)?, Manifest::load(manifest)?)
     }
 
-    /// Sets a pin and checks the cross-file rules. PHP has one source pin
-    /// and at most one `php-patches` pin per minor line, and Node one pin
-    /// per major; a refresh replaces that line's previous pin of the same
-    /// name. Other pins still use [`Lock::set`]'s exact-version rule.
-    ///
-    /// A line's php pin cannot move to another patch while its
-    /// `php-patches` or a `php-backport` pin is for the old one: those
-    /// patches were derived from, or checked against, the old tarball. A
-    /// `php-backport` pin replaces only the pin of its own line and id.
+    /// Replaces the line's previous pin. A php pin cannot move while a patch or backport
+    /// pin is for the old one.
     pub fn set(&mut self, entry: LockEntry) -> Result<()> {
         entry.validate()?;
         let mut lock = self.lock.clone();
@@ -694,9 +599,7 @@ impl Inputs {
         Ok(())
     }
 
-    /// Removes the pin of `name` and `version` (versions compare ignoring
-    /// case), then checks the cross-file rules again. An error, changing
-    /// nothing, when no such pin exists or the rest no longer passes.
+    /// Errors without changing anything if absent or the rest fails.
     pub fn remove(&mut self, name: &RuntimeName, version: &RuntimeVersion) -> Result<()> {
         let mut lock = self.lock.clone();
         let count = lock.entries.len();
@@ -870,8 +773,7 @@ impl Inputs {
         Ok(())
     }
 
-    /// The `php` entry of `line`; an error when the line is unknown or not
-    /// pinned yet.
+    /// The `php` entry of `line`; an error when the line is unknown or not pinned yet.
     pub fn php_entry(&self, line: &str) -> Result<&LockEntry> {
         if self.manifest.line(line).is_none() {
             return Err(Error::Invalid(format!(
@@ -883,24 +785,17 @@ impl Inputs {
             .ok_or_else(|| Error::Invalid(format!("line {line} has no php pin in {LOCK_FILE}")))
     }
 
-    /// Every library entry `stack` builds, one per name, sorted by name.
-    /// An error when a library the stack names a series for has no pin in
-    /// that series.
+    /// One entry per library; errors if a named series has no pin.
     pub fn stack_entries(&self, stack: Stack) -> Result<Vec<&LockEntry>> {
         self.resolve_stack(stack, true)
     }
 
-    /// What the build needs to know about `line`. A line whose manifest
-    /// names a security branch needs its `php-patches` pin: without it the
-    /// line would build from the bare php.net source.
+    /// A line with a security branch needs its `php-patches` pin.
     pub fn line_info(&self, line: &str) -> Result<LineInfo<'_>> {
         self.line_info_with(line, true)
     }
 
-    /// [`Inputs::line_info`], except that a line whose manifest names a
-    /// security branch may lack its `php-patches` pin: its commit and patch
-    /// SHA256 then read `none`. For `refresh-pins.sh php-backport`, which
-    /// the owner may run before that pin exists; never for a build.
+    /// For `refresh-pins.sh php-backport`, which may run before that pin; never for a build.
     pub fn line_info_without_patches_pin(&self, line: &str) -> Result<LineInfo<'_>> {
         self.line_info_with(line, false)
     }
@@ -958,8 +853,7 @@ impl Inputs {
             .filter(move |entry| entry.name.as_str() == name)
     }
 
-    /// With `require_all` false, a library with no entry in its series is
-    /// skipped, so a lock can be pinned one entry at a time.
+    /// Without `require_all`, unpinned libraries are skipped.
     fn resolve_stack(&self, stack: Stack, require_all: bool) -> Result<Vec<&LockEntry>> {
         let empty = BTreeMap::new();
         let series = self.manifest.stacks.get(&stack).unwrap_or(&empty);
@@ -1011,47 +905,21 @@ impl Inputs {
     }
 }
 
-/// One PHP line resolved against the lock: the output of `lock line`.
+/// The output of `lock line`.
 #[derive(Debug, Clone)]
 pub struct LineInfo<'a> {
     pub line: &'a Line,
     pub php: &'a LockEntry,
-    /// The release version, `<php version>-<build>`.
     pub version: RuntimeVersion,
-    /// The commit of the line's `php-patches` pin, when it has one.
     pub backports: Option<&'a str>,
-    /// That pin's `patch_sha256`: the security patch the build may apply.
     pub security_patch_sha256: Option<&'a Sha256Digest>,
-    /// The line's `php-backport` pins, sorted by id.
+    /// Sorted by id.
     pub backport_pins: Vec<&'a LockEntry>,
 }
 
 impl LineInfo<'_> {
-    /// `key<TAB>value` lines in a fixed order; lists are separated by one
-    /// space and may be empty, and a missing patch source, branch or commit
-    /// reads `none`:
-    ///
-    /// ```text
-    /// line              8.1
-    /// php               8.1.34
-    /// version           8.1.34-20261228-01
-    /// build             20261228-01
-    /// stack             current
-    /// license           PHP-3.01
-    /// builtin           ctype date ...
-    /// default           curl fileinfo ...
-    /// optional          ftp shmop ...
-    /// security_until    2025-12-31
-    /// patch_source      remi-php-src-security
-    /// backports_repo    https://github.com/remicollet/php-src-security
-    /// backports_branch  PHP-8.1-security-backports
-    /// backports_commit  <40 hex>
-    /// security_patch_sha256  <64 hex>
-    /// backport          cve-2026-129474 <64 hex>
-    /// ```
-    ///
-    /// The last key repeats, once per `php-backport` pin (`<id> <the
-    /// patch's SHA256>`), and is absent when the line has none.
+    /// `key<TAB>value` lines in fixed order; a missing patch value reads `none`.
+    /// `backport <id> <sha256>` repeats per pin.
     pub fn export(&self) -> String {
         const NONE: &str = "none";
         let extensions = &self.line.extensions;
@@ -1098,7 +966,7 @@ impl LineInfo<'_> {
     }
 }
 
-/// 1 to 128 bytes with no control characters: `ck-core`'s catalog rule.
+/// `ck-core`'s catalog rule.
 pub(crate) fn check_license(license: &str) -> Result<(), String> {
     if license.is_empty()
         || license.len() > MAX_LICENSE_BYTES
@@ -1121,8 +989,7 @@ pub(crate) fn check_size(size: u64) -> Result<(), String> {
     Ok(())
 }
 
-/// HTTPS to an approved host with no userinfo, port, query or fragment,
-/// written exactly as the URL parser writes it, ending in a safe file name.
+/// HTTPS, approved host, no userinfo, port, query or fragment.
 fn check_url(text: &str) -> Result<(), String> {
     if text.len() > MAX_URL_BYTES {
         return Err(format!("the URL is over {MAX_URL_BYTES} bytes"));
@@ -1155,13 +1022,11 @@ fn check_url(text: &str) -> Result<(), String> {
     check_file_name(last_segment(text))
 }
 
-/// The text after the URL's last `/`.
 fn last_segment(url: &str) -> &str {
     url.rsplit('/').next().unwrap_or_default()
 }
 
-/// `[A-Za-z0-9][A-Za-z0-9._+-]*`, at most 128 bytes, with no `..` and no
-/// Windows device name: safe as a file name on every OS and in a shell.
+/// Safe as a file name on every OS and in a shell.
 pub(crate) fn check_file_name(name: &str) -> Result<(), String> {
     let Some((first, rest)) = name.as_bytes().split_first() else {
         return Err("the file name is empty".to_owned());
@@ -1183,9 +1048,7 @@ pub(crate) fn check_file_name(name: &str) -> Result<(), String> {
     }
 }
 
-/// `version` is `series`, or starts with it followed by anything but a
-/// digit: `3.5.9` and `3.5` fit `3.5`, `1.1.1w` fits `1.1.1`, `3.50.1` does
-/// not fit `3.5`.
+/// `1.1.1w` fits `1.1.1`; `3.50.1` does not fit `3.5`.
 fn in_series(version: &str, series: &str) -> bool {
     match version.strip_prefix(series) {
         Some(rest) => !rest.as_bytes().first().is_some_and(u8::is_ascii_digit),
@@ -1193,20 +1056,17 @@ fn in_series(version: &str, series: &str) -> bool {
     }
 }
 
-/// A number with 1 to 4 digits and no leading zero.
 fn is_number(text: &str) -> bool {
     (1..=MAX_NUMBER_DIGITS).contains(&text.len())
         && text.bytes().all(|byte| byte.is_ascii_digit())
         && (text == "0" || !text.starts_with('0'))
 }
 
-/// `X.Y`, such as `8.5`.
 fn is_php_line(text: &str) -> bool {
     text.split_once('.')
         .is_some_and(|(major, minor)| is_number(major) && is_number(minor))
 }
 
-/// A day written `YYYY-MM-DD`, with exactly those digits, that exists.
 fn parse_day(text: &str) -> Option<Date> {
     fn digits(text: &str) -> Option<u16> {
         if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -1224,24 +1084,21 @@ fn parse_day(text: &str) -> Option<Date> {
     Date::from_calendar_date(i32::from(digits(year)?), month, day).ok()
 }
 
-/// The line `X.Y` of a PHP version `X.Y.Z`.
 fn php_line_of(version: &str) -> Option<&str> {
     let (line, patch) = version.rsplit_once('.')?;
     (is_php_line(line) && is_number(patch)).then_some(line)
 }
 
-/// Pins chosen by PHP line or Node major, never by a stack.
+/// Chosen by line or major, never by a stack.
 fn is_stackless(name: &str) -> bool {
     name == PHP || name == PHP_PATCHES || name == PHP_BACKPORT || name == NODE
 }
 
-/// Pins a line has at most one of, which a refresh replaces whatever their
-/// version: [`PHP`] and [`PHP_PATCHES`] per PHP line, [`NODE`] per major.
+/// A refresh replaces these whatever their version.
 fn is_one_per_line(name: &str) -> bool {
     name == PHP || name == PHP_PATCHES || name == NODE
 }
 
-/// The line of a [`PHP`], [`PHP_PATCHES`] or [`NODE`] pin's version.
 fn line_pin_line<'a>(name: &str, version: &'a str) -> Option<&'a str> {
     match name {
         PHP_PATCHES => split_patches_version(version).and_then(|(php, _)| php_line_of(php)),
@@ -1250,7 +1107,6 @@ fn line_pin_line<'a>(name: &str, version: &'a str) -> Option<&'a str> {
     }
 }
 
-/// The major `X` of a Node version `X.Y.Z`.
 fn node_major(version: &str) -> Option<&str> {
     let mut parts = version.split('.');
     let major = parts.next()?;
@@ -1259,16 +1115,12 @@ fn node_major(version: &str) -> Option<&str> {
         .then_some(major)
 }
 
-/// The one URL a `node` pin of `version` may have: nodejs.org's Linux
-/// x86_64 tarball of exactly that release.
+/// The one URL a `node` pin of `version` may have.
 pub fn node_url(version: &str) -> String {
     format!("https://nodejs.org/dist/v{version}/node-v{version}-linux-x64.tar.gz")
 }
 
-/// `<X.Y.Z>+<id>` split into the php version and the id, where the id is
-/// `cve-YYYY-NNNN` (four or more digits) or `ghsa-xxxx-xxxx-xxxx` in GHSA's
-/// alphabet, in lower case: the rules of `refresh-pins.sh`'s
-/// `ck_id_canonical`.
+/// `id` is a lower-case CVE or GHSA id, as `refresh-pins.sh` writes it.
 fn split_backport_version(version: &str) -> Option<(&str, &str)> {
     let (php, id) = version.split_once('+')?;
     (php_line_of(php).is_some() && is_backport_id(id)).then_some((php, id))
@@ -1297,8 +1149,6 @@ fn is_backport_id(id: &str) -> bool {
     false
 }
 
-/// A `php-backport` URL: [`PHP_BACKPORT_URL_PREFIX`], a 40 lower-case hex
-/// commit, `/SOURCES/`, then a safe file name ending in `.patch`.
 fn is_backport_url(url: &str) -> bool {
     let Some(rest) = url.strip_prefix(PHP_BACKPORT_URL_PREFIX) else {
         return false;
@@ -1315,7 +1165,6 @@ fn is_backport_url(url: &str) -> bool {
         && check_file_name(file).is_ok()
 }
 
-/// 40 lower-case hex digits.
 fn is_commit(text: &str) -> bool {
     text.len() == 40
         && text
@@ -1323,7 +1172,6 @@ fn is_commit(text: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-/// `<X.Y.Z>+<40 lower-case hex>` split into the php version and the commit.
 fn split_patches_version(version: &str) -> Option<(&str, &str)> {
     let (php, commit) = version.split_once('+')?;
     (php_line_of(php).is_some() && is_commit(commit)).then_some((php, commit))
@@ -1340,8 +1188,7 @@ fn is_extension_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'_')
 }
 
-/// Replaces `path`: writes `.<name>.<pid>.tmp` in the same folder, syncs
-/// it, then renames it over `path`.
+/// Atomic: temp file, sync, rename.
 pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
     let name = path
         .file_name()
@@ -1363,7 +1210,7 @@ pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
         fs::rename(&temp, path).map_err(|e| Error::io("replace", path, e))
     })();
     if result.is_err() {
-        // Best effort: the first error is the one worth reporting.
+        // The first error matters more.
         let _ = fs::remove_file(&temp);
     }
     result
@@ -1390,7 +1237,6 @@ mod tests {
         })
     }
 
-    /// A `php-patches` pin as `refresh-pins.sh` writes it, for php 8.1.34.
     fn php_patches_entry() -> Value {
         let commit = "1".repeat(40);
         let mut value = entry(
@@ -1598,8 +1444,6 @@ mod tests {
         }
     }
 
-    /// Stacks pick their own series, an ambiguous library is refused, a
-    /// line finds its php pin, and the export formats stay as frozen.
     #[test]
     fn stacks_lines_and_export() {
         let manifest = Manifest::parse(
@@ -1684,8 +1528,6 @@ mod tests {
         );
     }
 
-    /// A line's `build` is `ck<N>` or `YYYYMMDD-NN`, exactly what the app's
-    /// parser reads, and the release version joins it to the php pin.
     #[test]
     fn line_build_values() {
         let lock = Lock::parse(
@@ -1773,9 +1615,6 @@ mod tests {
         assert_eq!(inputs.lock.entries.len(), count);
     }
 
-    /// Node is pinned once per major from nodejs.org, beside the stacks but
-    /// in none of them; PostgreSQL's one pin on its own host stays in every
-    /// stack, where the PHP build's libpq reads it.
     #[test]
     fn node_pins_are_one_per_major_outside_the_stacks() {
         const MAJORS: [&str; 6] = [
@@ -1843,7 +1682,7 @@ mod tests {
         refused(vec![node("28.1")], "a node pin is a version X.Y.Z");
         refused(vec![node("28.01.0")], "a node pin is a version X.Y.Z");
 
-        // A refresh moves one major's pin and keeps the other majors.
+        // Refresh moves only that major's pin.
         let count = inputs.lock.entries.len();
         inputs
             .set(serde_json::from_value(node("22.25.0")).unwrap())
@@ -1872,14 +1711,10 @@ mod tests {
         assert!(named.is_err(), "a stack cannot name a node series");
     }
 
-    /// A `php-patches` pin is one per line, for exactly the line's php pin,
-    /// from Remi's repository at the commit its version names, and no stack
-    /// lists it.
     #[test]
     fn php_patches_pins() {
         const C1: &str = "1111111111111111111111111111111111111111";
         const C2: &str = "2222222222222222222222222222222222222222";
-        // 8.0 and 8.1 take backports from their branch; 8.5 is supported.
         let line = |line: &str| {
             let mut value = json!({
                 "line": line, "stack": "current", "build": "20261228-01", "license": "PHP-3.01",
@@ -1952,7 +1787,6 @@ mod tests {
         ] {
             assert!(export.contains(&field), "{field:?} in {export}");
         }
-        // A line that names its branch never builds without its pin.
         let message = inputs(vec![patches("8.1.34", C2)])
             .unwrap()
             .line_info("8.0")
@@ -2025,7 +1859,6 @@ mod tests {
             "{message}"
         );
 
-        // A refresh replaces the line's previous pin; the other line's stays.
         let mut inputs = two;
         let count = inputs.lock.entries.len();
         let new: LockEntry = serde_json::from_value(patches("8.1.34", C1)).unwrap();
@@ -2034,7 +1867,6 @@ mod tests {
         assert!(inputs.lock.entries.contains(&new));
         let line_8_0: LockEntry = serde_json::from_value(patches("8.0.30", C1)).unwrap();
         assert!(inputs.lock.entries.contains(&line_8_0));
-        // The patched line's php pin cannot move under its patches.
         let moved: LockEntry = serde_json::from_value(php("8.1.35")).unwrap();
         let before = inputs.lock.clone();
         assert!(inputs.set(moved).is_err());
@@ -2048,9 +1880,6 @@ mod tests {
         assert!(Manifest::parse(stack_names_it.to_string().as_bytes()).is_err());
     }
 
-    /// A `php-backport` pin is one per line and id, for exactly the line's
-    /// php pin, from one AlmaLinux file at one commit; no stack lists it,
-    /// `lock line` lists it, and `remove` takes a pin out.
     #[test]
     fn php_backport_pins() {
         const COMMIT: &str = "ba744c7d3989a5b15589d4ec421d113d507d8ee8";
@@ -2059,7 +1888,6 @@ mod tests {
         let file_url = |commit: &str| {
             format!("{PHP_BACKPORT_URL_PREFIX}{commit}/SOURCES/php-cve-2026-129474.patch")
         };
-        // 8.1 takes Remi's branch; 8.4 is supported by php.net.
         let line = |line: &str| {
             let mut value = json!({
                 "line": line, "stack": "current", "build": "20261228-01", "license": "PHP-3.01",
@@ -2218,7 +2046,6 @@ mod tests {
             "{message}"
         );
 
-        // A refresh of one id keeps the line's other backports.
         let mut pinned = two;
         let count = pinned.lock.entries.len();
         let mut again: LockEntry = serde_json::from_value(good(CVE)).unwrap();
@@ -2226,7 +2053,6 @@ mod tests {
         pinned.set(again.clone()).unwrap();
         assert_eq!(pinned.lock.entries.len(), count);
         assert!(pinned.lock.entries.contains(&again));
-        // The line's php pin cannot move under its backports.
         let before = pinned.lock.clone();
         let moved: LockEntry = serde_json::from_value(php("8.4.30")).unwrap();
         let message = pinned.set(moved).expect_err("moved").to_string();
@@ -2236,7 +2062,6 @@ mod tests {
         );
         assert_eq!(pinned.lock, before, "a refused set changes nothing");
 
-        // Remove takes one pin out, and refuses one that is not there.
         let name = RuntimeName::new(PHP_BACKPORT).unwrap();
         let ghsa = RuntimeVersion::new(format!("8.4.29+{GHSA}")).unwrap();
         pinned.remove(&name, &ghsa).unwrap();
@@ -2246,14 +2071,12 @@ mod tests {
             message.contains("has no pin php-backport 8.4.29+ghsa-"),
             "{message}"
         );
-        // Removing the php pin under a backport leaves a lock that fails.
         let php_name = RuntimeName::new(PHP).unwrap();
         let php_version = RuntimeVersion::new("8.4.29").unwrap();
         let before = pinned.lock.clone();
         assert!(pinned.remove(&php_name, &php_version).is_err());
         assert_eq!(pinned.lock, before, "a refused remove changes nothing");
 
-        // Before its php-patches pin exists, a branch line still reads.
         let unpinned = inputs(vec![]).unwrap();
         assert!(unpinned.line_info("8.1").is_err());
         let export = unpinned
@@ -2269,9 +2092,6 @@ mod tests {
         );
     }
 
-    /// `security_until` is a real day and the branch follows the refresh's
-    /// name, on any day; past that day, a release of a line that is not
-    /// CI-only needs its patch source, which `lock check` only warns about.
     #[test]
     fn line_security_fields() {
         type Mutate = fn(&mut Value);
@@ -2386,8 +2206,6 @@ mod tests {
             assert_eq!(result.is_ok(), *ok, "{label}: {result:?}");
         }
 
-        // Parsing never reads the clock: an unpatched line past its day
-        // still loads, and `lock check` names it as a warning.
         let unpatched = Manifest::parse(manifest(|_| {}).to_string().as_bytes()).unwrap();
         assert!(
             unpatched
@@ -2400,7 +2218,6 @@ mod tests {
             warnings[0].contains("security support ended on 2026-12-31"),
             "{warnings:?}"
         );
-        // A release asks the rule for its own line only.
         let release = |version: &str, today: &str| {
             unpatched.check_release_on(version, parse_day(today).unwrap())
         };
@@ -2415,7 +2232,6 @@ mod tests {
                 .to_string();
             assert!(message.contains("is not a release of a line"), "{message}");
         }
-        // A publish names its lines: each must be known and pass the rule.
         let publish = |lines: &[&str], today: &str| {
             unpatched.check_lines_on(lines, parse_day(today).unwrap())
         };
@@ -2440,7 +2256,6 @@ mod tests {
             .map(|line| line.line.as_str())
             .collect();
         assert_eq!(lines, ["7.4", "8.0", "8.1", "8.2", "8.3", "8.4", "8.5"]);
-        // The end-of-life lines take Remi's branches; 8.2 has none yet.
         let branches: Vec<Option<&str>> = ["8.0", "8.1", "8.2"]
             .iter()
             .map(|line| inputs.manifest.line(line).unwrap().backports_branch())
@@ -2453,15 +2268,11 @@ mod tests {
                 None
             ]
         );
-        // Every line that is not CI-only may be released after 8.2's
-        // support ends too: the end-of-life lines all name their patches.
         let after_8_2 = parse_day("2027-01-01").unwrap();
         assert_eq!(
             inputs.manifest.security_warnings(after_8_2),
             Vec::<String>::new()
         );
-        // build/php/pecl.sh reads the phpredis source from the stack's pins,
-        // and libpq the postgresql source; no stack lists a node pin.
         for stack in inputs.manifest.stacks.keys() {
             let entries = inputs.stack_entries(*stack).unwrap();
             let count = |name: &str| {
@@ -2474,7 +2285,6 @@ mod tests {
             assert_eq!(count("postgresql"), 1, "stack {}", stack.as_str());
             assert_eq!(count(NODE), 0, "stack {}", stack.as_str());
         }
-        // One Node pin for each major we ship, beside the stacks.
         let mut majors: Vec<&str> = inputs
             .lock
             .entries

@@ -44,6 +44,7 @@
     "allow-trust-status",
     "allow-trust-remove",
     "allow-system-setup",
+    "allow-repair-https",
     "allow-app-quit",
     "allow-logs-tail",
     "allow-logs-read",

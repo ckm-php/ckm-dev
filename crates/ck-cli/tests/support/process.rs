@@ -1,6 +1,4 @@
-//! Processes the tests learn of from `ck`, so that assertions can check them
-//! and cleanup can end them by pid, but only after checking that the pid is
-//! still the same process.
+//! Processes learned from `ck`, ended by pid only after checking it is the same process.
 
 #[cfg(unix)]
 pub use self::unix::Proc;
@@ -15,8 +13,7 @@ mod unix {
 
     use crate::support::Program;
 
-    /// A process known by its pid and start time (and boot id on Linux).
-    /// The same-user check also applies before signalling it.
+    /// Pid, start time (and boot id), and same user before signalling.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct Proc {
         pid: Pid,
@@ -24,17 +21,13 @@ mod unix {
     }
 
     impl Proc {
-        /// The live process `pid`. The program is not compared: on macOS a
-        /// hard-linked executable, which cargo makes, can report another of
-        /// its names.
+        /// The program is not compared: macOS may report another hard-link name.
         pub fn observe(pid: u32, _program: Program) -> Option<Self> {
             let pid = Pid::new(pid).ok()?;
             let identity = identity::read(pid).ok()??;
             Some(Self { pid, identity })
         }
 
-        /// The service process a record describes, by the identity recorded
-        /// at spawn.
         pub fn from_record(record: &ServiceRecord) -> Option<Self> {
             Some(Self {
                 pid: Pid::new(record.pid).ok()?,
@@ -50,7 +43,7 @@ mod unix {
             identity::verify(self.pid, &self.identity).is_ok()
         }
 
-        /// `SIGKILL`, only while the pid still shows the same identity.
+        /// Only while identity matches.
         pub fn kill(&self) {
             if self.is_alive() {
                 let _ = signal_process(self.pid, Signal::Kill);
@@ -66,10 +59,7 @@ mod windows {
 
     use crate::support::Program;
 
-    /// A process known only by its pid and image name: without FFI, which the
-    /// tests may not use, Windows offers no start time. Windows reuses pids
-    /// quickly, so [`Proc::kill`] is only for a pid a supervisor reported a
-    /// moment ago.
+    /// Windows has no start time here and reuses pids, so kill only a fresh pid.
     #[derive(Debug, Clone)]
     pub struct Proc {
         pid: u32,
@@ -77,7 +67,6 @@ mod windows {
     }
 
     impl Proc {
-        /// The live process `pid`, when it runs `program`.
         pub fn observe(pid: u32, program: Program) -> Option<Self> {
             let image = program.path().file_name()?.to_str()?.to_owned();
             let process = Self { pid, image };
@@ -92,7 +81,6 @@ mod windows {
             image_of(self.pid).is_some_and(|image| image.eq_ignore_ascii_case(&self.image))
         }
 
-        /// `taskkill /F`, only while the pid still runs the same image.
         pub fn kill(&self) {
             if self.is_alive() {
                 let _ = Command::new(system_tool("taskkill.exe"))
@@ -104,16 +92,13 @@ mod windows {
         }
     }
 
-    /// The image name of process `pid` from `tasklist`; `None` when no such
-    /// process runs.
     fn image_of(pid: u32) -> Option<String> {
         let output = Command::new(system_tool("tasklist.exe"))
             .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
             .stderr(Stdio::null())
             .output()
             .ok()?;
-        // A match is one CSV row, `"image","pid",…`. No match is a notice in
-        // the system's language, which never starts with a quote.
+        // A match is a CSV row; the "none" notice never starts with a quote.
         let text = String::from_utf8_lossy(&output.stdout);
         let row = text.lines().find(|line| line.starts_with('"'))?;
         let mut fields = row.split(',').map(|field| field.trim_matches('"'));
@@ -122,7 +107,7 @@ mod windows {
         (row_pid == pid).then(|| image.to_owned())
     }
 
-    /// `%SystemRoot%\System32\<tool>`, never a `PATH` lookup.
+    /// Never a `PATH` lookup.
     fn system_tool(tool: &str) -> PathBuf {
         let root = std::env::var_os("SystemRoot")
             .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);

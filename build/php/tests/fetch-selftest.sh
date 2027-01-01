@@ -1,13 +1,9 @@
 #!/usr/bin/env bash
 # Case snippets are single-quoted on purpose: the child bash expands them.
 # shellcheck disable=SC2016
-# T5: the pinned fetch and unpack rules of lib/fetch.sh, and the pure checks
-# of refresh-pins.sh and of php.sh's patch steps, with no network. A stub
-# `curl` serves local files, a stub ck-release prints canned pins and logs
-# `lock set` and `lock remove`, and a stub git answers `ls-remote` for the
-# branch check and `get-tar-commit-id` for an archive's commit. Every
-# case runs in a child bash, so `set -e` behaves as it does in the build
-# scripts.
+# T5: lib/fetch.sh's pinned fetch and unpack rules and the pure checks of refresh-pins.sh
+# and php.sh, with no network: stubbed curl, ck-release and git, each case in a child bash
+# so `set -e` acts as in the build.
 #
 # Usage: build/php/tests/fetch-selftest.sh
 
@@ -32,8 +28,7 @@ T_PASSED=0
 T_PINS=
 export T_PINS
 
-# A curl stand-in: checks the flags ck_download must pass, then copies
-# $T_SERVE/<last URL segment> to the -o file, or fails like `curl -f`.
+# Checks ck_download's flags, then serves a local file.
 cat >"$T_BIN/curl" <<'EOF'
 #!/usr/bin/env bash
 set -eu
@@ -66,9 +61,7 @@ t_ok() {
   printf 'ok - %s\n' "$*"
 }
 
-# t_sh <library> <snippet> [args...]: runs the snippet in a child bash that
-# sourced common.sh and <library> (fetch.sh or refresh-pins.sh), with the stub
-# curl first on PATH. Sets T_STATUS, T_OUT and T_ERR.
+# Runs the snippet in a child bash with the stub curl; sets T_STATUS, T_OUT, T_ERR.
 t_sh() {
   local lib=$1 snippet=$2
   shift 2
@@ -83,7 +76,6 @@ t_expect_ok() {
   [ "$T_STATUS" -eq 0 ] || t_fail "$1: exit $T_STATUS, expected 0"
 }
 
-# t_expect_fail <case> <text the error must hold>
 t_expect_fail() {
   [ "$T_STATUS" -ne 0 ] || t_fail "$1: succeeded, expected a failure"
   case "$T_ERR" in
@@ -99,7 +91,6 @@ t_curl_calls() {
 FETCH="$PHP_DIR/lib/fetch.sh"
 REFRESH="$PHP_DIR/refresh-pins.sh"
 
-# Fixtures.
 printf 'pinned bytes\n' >"$T_SERVE/demo-1.0.txt"
 GOOD_SHA=$(ck_sha256 "$T_SERVE/demo-1.0.txt")
 GOOD_SIZE=$(ck_size "$T_SERVE/demo-1.0.txt")
@@ -112,7 +103,7 @@ place_cached() {
   cp "$T_SERVE/demo-1.0.txt" "$CACHED"
 }
 
-# --- ck_fetch -------------------------------------------------------------
+# ck_fetch.
 
 place_cached
 t_sh "$FETCH" 'ck_fetch "$@"' demo 1.0 "$URL" "$GOOD_SHA" "$GOOD_SIZE" demo-1.0.txt
@@ -162,7 +153,7 @@ t_expect_fail "file name not in URL" "does not end in /other.txt"
 [ "$(t_curl_calls)" = "$calls" ] || t_fail "bad pin fields: curl was called"
 t_ok "plain HTTP, unsafe file names and mismatched URLs are refused before any download"
 
-# --- ck_pins_load and ck_pin ----------------------------------------------
+# ck_pins_load and ck_pin.
 
 TAB=$'\t'
 pin_line() { # <name> <version> <file> <sha> <size>
@@ -223,7 +214,7 @@ t_expect_fail "empty field" "empty field"
 T_PINS=
 t_ok "ck_pins_load and ck_pin take one well-formed line and refuse the rest"
 
-# --- ck_unpack ------------------------------------------------------------
+# ck_unpack.
 
 SRC="$T_ROOT/src"
 OUT="$T_ROOT/out"
@@ -247,7 +238,6 @@ t_sh "$FETCH" 'ck_unpack "$@"' "$T_ROOT/good.tar.gz" "$OUT/good"
 t_expect_fail "existing destination" "already exists"
 t_ok "an existing destination is refused"
 
-# expect_refused <case> <archive> <error text>
 expect_refused() {
   t_sh "$FETCH" 'ck_unpack "$@"' "$2" "$OUT/refused"
   t_expect_fail "$1" "$3"
@@ -295,7 +285,7 @@ tar -czf "$T_ROOT/link-dangling.tar.gz" -C "$T_ROOT/evil3" top
 expect_refused "dangling link" "$T_ROOT/link-dangling.tar.gz" "dangling or points outside"
 t_ok "links that are absolute, dangling or point outside the tree are refused"
 
-# --- ck_fetch_unpack --------------------------------------------------------
+# ck_fetch_unpack.
 
 cp "$T_ROOT/good.tar.gz" "$T_SERVE/pkg-3.0.tar.gz"
 PKG_SHA=$(ck_sha256 "$T_SERVE/pkg-3.0.tar.gz")
@@ -315,14 +305,14 @@ fi
 T_PINS=
 t_ok "ck_fetch_unpack fetches, unpacks as <name>-<version> and reuses the folder"
 
-# --- refresh-pins.sh checks -----------------------------------------------
+# refresh-pins.sh checks.
 
 UPPER=$(printf '%s' "$GOOD_SHA" | tr 'a-f' 'A-F')
 printf '%s\n' "$GOOD_SHA" >"$T_ROOT/sum-bare"
 printf '%s  other.tar.xz\n%s  demo-1.0.txt\n' "$WRONG_SHA" "$UPPER" >"$T_ROOT/sum-multi"
 printf '%s *demo-1.0.txt\r\n' "$GOOD_SHA" >"$T_ROOT/sum-star"
 printf 'SHA256 (demo-1.0.txt) = %s\n' "$GOOD_SHA" >"$T_ROOT/sum-bsd"
-# OpenSSL 1.1.1's .sha256 assets: one bare hash after a space.
+# OpenSSL 1.1.1's .sha256: a bare hash after a space.
 printf ' %s\n' "$GOOD_SHA" >"$T_ROOT/sum-lead"
 for sum in sum-bare sum-multi sum-star sum-bsd sum-lead; do
   t_sh "$REFRESH" 'ck_sumfile_hash "$@"' "$T_ROOT/$sum" demo-1.0.txt
@@ -387,8 +377,7 @@ t_sh "$REFRESH" 'ck_unsigned_reason "$@"' "$T_ROOT/c.unsigned" "$T_ROOT/c.gpg"
 t_expect_fail "unsigned note next to a keyring" "remove one"
 t_ok "an unsigned note needs a reason and no keyring beside it"
 
-# The refresh's host list repeats ck-release's: every host the lock accepts
-# must pass here too, or a pin could be refused only at `lock set`.
+# Every host the lock accepts must pass here too.
 T_HOSTS=$(sed -n '/^pub const APPROVED_HOSTS/,/^];/s/^ *"\([^"]*\)",$/\1/p' \
   "$PHP_DIR/../../crates/ck-release/src/lock.rs")
 [ "$(printf '%s\n' "$T_HOSTS" | grep -c .)" -ge 16 ] || t_fail "could not read APPROVED_HOSTS from lock.rs"
@@ -418,9 +407,7 @@ T_ERR=$(CI=true bash "$REFRESH" php 8.5.12 2>&1 >/dev/null) || T_STATUS=$?
 t_expect_fail "refresh in CI" "does not run in CI"
 t_ok "refresh-pins.sh refuses to run in CI"
 
-# One whole refresh with the stubs: a matching .sha256 asset reaches
-# `lock set` as sha256-file; a mismatch never calls it. CI is unset for the
-# child only, since every tool it calls here is a stub.
+# One whole stubbed refresh; a mismatch never calls `lock set`.
 ONIG=onig-6.9.10.tar.gz
 ONIG_URL=https://github.com/kkos/oniguruma/releases/download/v6.9.10/$ONIG
 cp "$T_ROOT/good.tar.gz" "$T_SERVE/$ONIG"
@@ -449,10 +436,7 @@ t_expect_fail "refresh with a wrong .sha256" ".sha256 gives $WRONG_SHA"
 [ -z "$(find "$T_ROOT" -maxdepth 1 -name 'ck-refresh.*')" ] || t_fail "refresh: temporary folder left"
 t_ok "a refresh records a pin only after its second channel matches"
 
-# --- php-patches checks ---------------------------------------------------
-# Small trees stand in for the php-src tag, the php.net tarball (the tag
-# plus a generated file) and Remi's branch (a change, a new file in a new
-# folder, a deletion, a new test and a binary test fixture).
+# php-patches checks: small trees stand in for tag, tarball and Remi's branch.
 PT="$T_ROOT/pt"
 mkdir -p "$PT/tag/main" "$PT/tag/ext/x/tests"
 printf 'int a;\nint b;\n' >"$PT/tag/main/a.c"
@@ -544,9 +528,7 @@ t_sh "$REFRESH" 'ck_ids_source_count "$1" "$2"' "$PT/ids-none" https://github.co
 t_expect_fail "a source with no id" "--ids https://github.com/x/ids mentions no CVE or GHSA id"
 t_ok "each --ids source must name an id, and its count is reported"
 
-# A stub git answers ls-remote with T_GIT_OUT as it is, else T_GIT_HEAD as
-# the branch's head, with nothing when both are unset, and fails with
-# T_GIT_FAIL. It refuses a call that reads the user's git config.
+# Stub git for ls-remote; refuses to read user git config.
 T_GITBIN="$T_ROOT/gitbin"
 mkdir "$T_GITBIN"
 cat >"$T_GITBIN/git" <<'GIT'
@@ -592,7 +574,7 @@ t_expect_fail "--commit that is not the head" "is $HEAD_HEX, not $OTHER_HEX"
 [ "$(t_curl_calls)" = "$calls" ] || t_fail "the branch check: a download ran first"
 t_ok "--none needs the branch to be absent, --commit its head, before any download"
 
-# php-patches-head: the read release.sh makes, and nothing else.
+# The read release.sh makes.
 T_GIT_HEAD=$HEAD_HEX with_git 'ck_refresh_main "$@"' php-patches-head 8.2
 t_expect_ok "php-patches-head"
 [ "$T_OUT" = "$HEAD_HEX" ] || t_fail "php-patches-head: printed '$T_OUT'"
@@ -605,8 +587,7 @@ T_GIT_FAIL=1 with_git 'ck_refresh_main "$@"' php-patches-head 8.2
 t_expect_fail "php-patches-head when git fails" "cannot read the branch heads"
 t_ok "php-patches-head prints the branch head or nothing, and fails when git does"
 
-# The tag the php-src archive is checked against: the peeled commit of an
-# annotated tag, else a plain tag's own.
+# Annotated tags are peeled.
 TAG_OBJ=1111111111111111111111111111111111111111
 T_GIT_OUT=$(printf '%s\trefs/tags/php-8.1.34\n%s\trefs/tags/php-8.1.34^{}' "$TAG_OBJ" "$HEAD_HEX") \
   with_git 'ck_php_tag_commit "$1"' 8.1.34
@@ -626,8 +607,7 @@ if ! grep -q 'tag_commit=$(ck_php_tag_commit "$version")' "$REFRESH" ||
 fi
 t_ok "the tag archive's commit is compared with the commit the tag names"
 
-# The patch is in place before its pin is set, and a failed pin puts the
-# previous patch (or none) back.
+# Patch first, then pin; a failed pin restores the old patch.
 PI="$T_ROOT/install"
 mkdir -p "$PI/line"
 printf 'new patch\n' >"$PI/new.patch"
@@ -656,11 +636,7 @@ t_expect_fail "a first pin that fails" "lock set failed"
 [ -z "$(ls -A "$PI/line")" ] || t_fail "a failed first pin left files: $(ls -A "$PI/line")"
 t_ok "the security patch goes in before its pin, with its SHA256, and a failed pin restores the previous patch"
 
-# --- php-backport, and php-patches with a backport -------------------------
-# A copy of refresh-pins.sh and its libraries, so its patches folder is a
-# temporary one. Line 8.1 (php 8.1.34) names Remi's branch and has no
-# php-patches pin yet; the trees stand in for the php-src tag, the php.net
-# tarball and the branch, which changes main/a.c and NEWS.
+# php-backport, on a copy of refresh-pins.sh so its patches folder is temporary.
 BP="$T_ROOT/bp"
 mkdir -p "$BP/php/lib" "$BP/php/patches/8.1" "$BP/tag/php-src-php-8.1.34/main"
 cp "$PHP_DIR/refresh-pins.sh" "$BP/php/"
@@ -703,7 +679,6 @@ printf 'Patch501: php-cve-2026-12947.patch\n- fix CVE-2026-129474\n' >"$BP/other
 backport() { # <args...>
   TMPDIR="$T_ROOT" t_sh "$BP_REFRESH" 'ck_backport_main "$@"' 8.1 "$@"
 }
-# expect_untouched <case>: nothing written and no pin set.
 expect_untouched() {
   [ -z "$(ls -A "$BP_DIR")" ] || t_fail "$1: files were written: $(ls -A "$BP_DIR")"
   [ ! -s "$T_RELEASE_LOG" ] || t_fail "$1: the lock was called: $(cat "$T_RELEASE_LOG")"
@@ -760,8 +735,7 @@ done
 t_ok "a good backport is written as 0001-<id>.patch and pinned with its own SHA256, and the report names its files and the missing php-patches pin"
 line_info cve-2026-129474 "$GOOD_BP_SHA" >"$T_LINE_INFO"
 
-# php-patches 8.1 with that backport pinned: its id counts as present, and
-# it applies again on top of the new security patch.
+# The backport's id counts and it applies on the new security patch.
 printf 'CVE-2026-151113 CVE-2026-129474 GHSA-8mjj-2r7p-4hg2\n' >"$BP/ids"
 patches_81() {
   : >"$T_RELEASE_LOG"
@@ -828,9 +802,7 @@ printf '%s\n' "$BP_PIN" >"$BP/export"
 unset T_EXPORT T_LINE_INFO
 t_ok "a php refresh is refused while the line has backports for the old php release"
 
-# --- php.sh: the patches the build applies ---------------------------------
-# php_sh <snippet> [args...]: the snippet with the platform file and php.sh
-# loaded too.
+# php.sh patch steps.
 php_sh() {
   local snippet=$1
   shift
@@ -840,7 +812,7 @@ php_sh() {
 PP="$T_ROOT/php-patches"
 T_COMMIT_HEX=0123456789abcdef0123456789abcdef01234567
 mkdir -p "$PP"
-# A removed line that starts with `-- ` reads `--- ` in the hunk.
+# A removed line starting `-- ` reads `--- ` in a hunk.
 cat >"$PP/lexer-parser.patch" <<'EOF'
 --- a/Zend/zend_language_scanner.l
 +++ b/Zend/zend_language_scanner.l
@@ -987,7 +959,7 @@ php_sh 'CK_PHP_VERSION=$2; ck_php_version_check "$1"' "$PP/ver" 8.1.33
 t_expect_fail "the patched source names another version" "names PHP_VERSION '8.1.34', not 8.1.33"
 t_ok "the patches never change PHP_VERSION"
 
-# --- node, postgresql, adminer and Ubuntu package refreshes ---------------
+# node, postgresql, adminer and Ubuntu package refreshes.
 
 names_case() { # <name> <version> <url> <licence>
   t_sh "$REFRESH" 'ck_refresh_url "$1" "$2"' "$1" "$2"
@@ -1014,8 +986,7 @@ t_sh "$REFRESH" 'ck_unsigned_reason "$@"' "$PHP_DIR/keys/adminer.unsigned" "$PHP
 t_expect_ok "adminer's unsigned note"
 t_ok "node, postgresql, adminer and the Ubuntu packages have their upstream URL and licence"
 
-# refresh_run <args...>: the whole refresh-pins.sh with the stubs, the stub
-# git and the stub gpgv first on PATH; CI is unset for the child only.
+# The whole script with stub git and gpgv.
 T_GPGBIN="$T_ROOT/gpgbin"
 mkdir "$T_GPGBIN"
 cat >"$T_GPGBIN/gpgv" <<'GPGV'
@@ -1057,7 +1028,7 @@ t_expect_fail "a postgresql version with three numbers" "a postgresql version is
 [ ! -s "$T_RELEASE_LOG" ] || t_fail "a malformed node or postgresql version: lock set was called"
 t_ok "node takes only X.Y.Z and its own URL, postgresql only X.Y, before any download"
 
-# The signers of the six pinned releases are all on the allow-list.
+# All six releases' signers are allow-listed.
 t_sh "$REFRESH" 'ck_allowlist_load "$1"' "$PHP_DIR/keys/node.fingerprints"
 t_expect_ok "node allow-list"
 for fpr in 890C08DB8579162FEE0DF9DB8BEAB4DFCF555EF4 C82FA3AE1CBEDC6BE46B9360C43CEC45C17AB93C \
@@ -1093,9 +1064,7 @@ t_expect_fail "node with another hash in SHASUMS256.txt" "the signed SHASUMS256.
 [ ! -s "$T_RELEASE_LOG" ] || t_fail "node with another hash: lock set was called"
 t_ok "a node pin needs SHASUMS256.txt signed by an allowed release key, and its hash there"
 
-# PostgreSQL: the release tarball and GitHub's archive of the tag, made from
-# the commit the tag names, with the same tree. The stub git gives every
-# archive the commit T_GIT_HEAD.
+# PostgreSQL: tarball and tag archive from one commit with one tree.
 PG="$T_ROOT/pg"
 mkdir -p "$PG/release/postgresql-18.7/src" "$PG/tag/postgres-REL_18_7/src"
 for tree in "$PG/release/postgresql-18.7" "$PG/tag/postgres-REL_18_7"; do

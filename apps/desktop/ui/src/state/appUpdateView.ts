@@ -3,21 +3,19 @@ import type { AppUpdate } from '../bridge';
 /** What About's update card shows for the app's own update, read from its phase alone. */
 export interface AppUpdateView {
   title: string;
-  /** One plain line under the title. */
   detail: string | null;
-  /** The signed release notes, shown before Update. */
+  /** Shown before Update. */
   notes: string | null;
-  /** Why it stopped, shown in full. */
   error: string | null;
-  /** A step is running: a progress bar and no buttons. */
+  /** Progress bar, no buttons. */
   working: boolean;
-  /** The install button's label; null when the window cannot install it now. */
+  /** Null when the window cannot install now. */
   install: string | null;
-  /** Offer the release page, the way out whenever the window cannot install. */
+  /** The way out when the window cannot install. */
   releasePage: boolean;
 }
 
-/** The engine restarts once after the update, so the user is told before Update. */
+/** The engine restarts once after the update. */
 export const SERVICES_PAUSE = 'Your services pause for a few seconds while the engine restarts.';
 
 /** A package size for one line: `11.5 MB`, `840 kB`. */
@@ -28,11 +26,9 @@ export function sizeText(bytes: number): string {
 
 /** The catalog checks of this window run, for the card while there is no offer. */
 export interface AppCheck {
-  /** The running version; null until the app info arrives. */
   version: string | null;
-  /** When the last check succeeded (ms since the epoch); null before one did. */
+  /** Milliseconds since the epoch. */
   checkedAt: number | null;
-  /** Why the last check failed; null when it did not. */
   error: string | null;
 }
 
@@ -70,7 +66,7 @@ function noOfferView({ version, checkedAt, error }: AppCheck): AppUpdateView {
   };
 }
 
-/** The card for `update`; null is no offer, described by `check` when the caller has it. */
+/** `check` describes the no-offer case. */
 export function appUpdateView(update: AppUpdate | null, check?: AppCheck): AppUpdateView {
   if (update === null) return check ? noOfferView(check) : UP_TO_DATE;
   const name = `CK Dev ${update.version}`;
@@ -127,6 +123,12 @@ export function appUpdateView(update: AppUpdate | null, check?: AppCheck): AppUp
             detail: 'Open CK Dev again from the menu to start the new version.',
             error: update.error,
           };
+    case 'unconfirmed':
+      return {
+        ...UP_TO_DATE,
+        title: `${name} is not confirmed yet`,
+        detail: update.error,
+      };
     case 'failed':
       return {
         ...UP_TO_DATE,

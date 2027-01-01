@@ -1,16 +1,12 @@
-//! The supervisor's log: one plain UTC line per event on stderr, such as
-//! `2026-11-19T01:02:03Z info started`.
-//!
-//! `client::ensure` points the supervisor's stderr at `logs/supervisor.log`
-//! (rotated when it is opened), so this module only writes lines.
+//! The supervisor's log: one UTC line per event on stderr, which `client::ensure` redirects to
+//! `logs/supervisor.log`.
 
 use std::fmt::Display;
 use std::io::{self, Write};
 
 use time::OffsetDateTime;
 
-/// Longest message kept, in characters. Messages can carry names a client
-/// sent, so one request cannot fill the log.
+/// Messages may carry client names, so one cannot fill the log.
 const MAX_MESSAGE_CHARS: usize = 2000;
 
 pub(super) fn info(message: impl Display) {
@@ -25,16 +21,13 @@ pub(super) fn error(message: impl Display) {
     write("error", &message);
 }
 
-/// Best effort: a log that cannot be written must not stop the supervisor,
-/// so errors are ignored (`eprintln!` would panic).
+/// Best effort; `eprintln!` would panic on failure.
 fn write(level: &str, message: &dyn Display) {
     let line = line(OffsetDateTime::now_utc(), level, &message.to_string());
     let _ = io::stderr().lock().write_all(line.as_bytes());
 }
 
-/// `<UTC time> <level> <message>\n`. Control characters, line and paragraph
-/// separators and bidi controls in the message become spaces, so every entry
-/// stays on one line and reads as written.
+/// Unsafe characters become spaces, so each entry stays on one line.
 fn line(at: OffsetDateTime, level: &str, message: &str) -> String {
     let mut line = format!(
         "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z {level} ",
@@ -55,7 +48,6 @@ fn line(at: OffsetDateTime, level: &str, message: &str) -> String {
     line
 }
 
-/// Characters that could break a line or reorder how a terminal shows it.
 fn is_unsafe(c: char) -> bool {
     c.is_control()
         || matches!(

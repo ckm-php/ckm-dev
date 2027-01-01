@@ -1,5 +1,4 @@
-// Pure toast queue. The provider owns the timer; this module only decides what is shown and when
-// each toast expires, so the timing can be tested without React.
+// Pure toast queue; the provider owns the timer.
 
 export type ToastKind = 'info' | 'success' | 'warning' | 'danger';
 
@@ -7,14 +6,14 @@ export interface Toast {
   id: number;
   kind: ToastKind;
   text: string;
-  /** Epoch ms after which the toast is removed; `null` keeps it until dismissed. */
+  /** Epoch ms; `null` stays until dismissed. */
   expiresAt: number | null;
 }
 
 export interface ToastInput {
   kind?: ToastKind;
   text: string;
-  /** Lifetime in ms. Omit for the kind's default; `0` keeps the toast until dismissed. */
+  /** `0` stays until dismissed; omit for the default. */
   durationMs?: number;
 }
 
@@ -52,13 +51,12 @@ export function dismissToast(state: ToastState, id: number): ToastState {
   return toasts.length === state.toasts.length ? state : { ...state, toasts };
 }
 
-/** Removes every toast whose time is up at `now`. Returns the same object when nothing changed. */
+/** Same object when nothing changed. */
 export function expireToasts(state: ToastState, now: number): ToastState {
   const toasts = state.toasts.filter((t) => t.expiresAt === null || t.expiresAt > now);
   return toasts.length === state.toasts.length ? state : { ...state, toasts };
 }
 
-/** Milliseconds from `now` until the next toast expires, or `null` when none will. */
 function msUntilNextExpiry(state: ToastState, now: number): number | null {
   let next: number | null = null;
   for (const t of state.toasts) {
@@ -67,10 +65,7 @@ function msUntilNextExpiry(state: ToastState, now: number): number | null {
   return next === null ? null : Math.max(0, next - now);
 }
 
-/**
- * Arms one timer for the next expiry and calls `onExpire` when it fires. Returns a cancel
- * function. The provider re-arms after every state change.
- */
+/** Returns a cancel function. */
 export function scheduleExpiry(state: ToastState, now: number, onExpire: () => void): () => void {
   const ms = msUntilNextExpiry(state, now);
   if (ms === null) return () => {};

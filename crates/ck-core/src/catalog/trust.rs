@@ -1,20 +1,12 @@
-//! The trust built into the app (D6, D25): the keys that sign the catalog,
-//! the lowest sequence it accepts, and where it fetches the catalog.
-//!
-//! [`RELEASE_KEYS`] holds the owner's two public keys (`catalog/README.md`):
-//! key A signs, key B is the offline backup. No environment variable, file
-//! or debug hook adds a key. Tests sign with keys
-//! they generate and pass them in through [`Trust::new`]; app code uses only
-//! [`Trust::release`].
+//! The built-in trust (D6, D25): signing keys, sequence floor and catalog URL. Nothing adds a key
+//! at run time; tests pass their own through [`Trust::new`].
 
 use ed25519_dalek::VerifyingKey;
 use sha2::{Digest, Sha256};
 
 use crate::error::{Error, Result};
 
-/// The Ed25519 public keys that sign release catalogs, one [`hex32`] line
-/// each. A new key is added before the first catalog it signs, and the old
-/// one removed later.
+/// Keys that sign release catalogs. Add a new key before it signs; remove the old one later.
 pub const RELEASE_KEYS: &[[u8; 32]] = &[
     // Key A: signs the catalog.
     hex32("5390dc947c1d3fef3520193a26b8c2d257a16e67749bac5e705759566dfda6d8"),
@@ -22,32 +14,24 @@ pub const RELEASE_KEYS: &[[u8; 32]] = &[
     hex32("2bfd23f1407d07d78d9b513ce0b04dcecd63575f9cacabe12b79abca00cca56e"),
 ];
 
-/// The lowest catalog sequence this app accepts, even on first use. Raised at
-/// each app release, so a new install cannot be handed an older catalog.
+/// The lowest sequence accepted, even on first use. Raised at each app release.
 pub const MIN_SEQUENCE: u64 = 35;
 
-/// Where the app fetches `catalog-v1.json`: an asset of the fixed release
-/// `catalog-v1` (D25), never a `latest` URL.
+/// A fixed release asset, never a `latest` URL (D25).
 pub const CATALOG_URL: Option<&str> =
     Some("https://github.com/ckm-php/ckm-dev/releases/download/catalog-v1/catalog-v1.json");
 
-/// What every release download URL of this repository starts with.
 const RELEASE_DOWNLOAD: &str = "/releases/download/";
 
-/// The release download folder of the repository [`CATALOG_URL`] names,
-/// through `/releases/download/`:
-/// `https://github.com/ckm-php/ckm-dev/releases/download/`. Each runtime
-/// release's assets sit under it, as `<prefix><tag>/<file>`. `None` when
-/// there is no catalog URL, or it is not a release download URL.
+/// The repository's release download prefix, or `None` without a release download catalog URL.
 pub fn release_download_prefix() -> Option<&'static str> {
     let url = CATALOG_URL?;
     let end = url.find(RELEASE_DOWNLOAD)? + RELEASE_DOWNLOAD.len();
     url.get(..end)
 }
 
-/// Reads 64 lower-case hex characters as 32 bytes: one key line in
-/// [`RELEASE_KEYS`]. It panics on any other length or character, which in a
-/// `const` fails the build, so a typo in a key cannot ship.
+/// Reads 64 lower-case hex characters as a key. Panics otherwise, which in a `const` fails the
+/// build.
 ///
 /// ```
 /// use ck_core::catalog::trust::hex32;
@@ -86,17 +70,13 @@ const fn hex_digit(digit: u8) -> u8 {
     }
 }
 
-/// Signed in front of the payload bytes, so a catalog signature never
-/// verifies as any other message. Fixed for envelope format 1: it is part of
-/// the signature, not branding.
+/// Prefixed to the payload so a catalog signature never verifies as another message.
 pub const SIGNING_CONTEXT: &[u8] = b"ck-dev catalog v1\n";
 
 /// Bytes of the key hash that make a key id.
 const KEY_ID_BYTES: usize = 8;
 
-/// The id of `key`: the first 8 bytes of the SHA-256 of its 32 bytes, as 16
-/// lower-case hex characters. It only picks which trusted key to try; it is
-/// never trusted on its own.
+/// The first 8 bytes of the key's SHA-256, as hex. It only picks which key to try.
 pub fn key_id(key: &VerifyingKey) -> String {
     let digest = Sha256::digest(key.as_bytes());
     digest[..KEY_ID_BYTES]
@@ -114,8 +94,7 @@ pub struct Trust {
 }
 
 impl Trust {
-    /// [`RELEASE_KEYS`] and [`MIN_SEQUENCE`]: the only trust app code uses.
-    /// With no keys, every catalog is refused.
+    /// The only trust app code uses. With no keys, every catalog is refused.
     pub fn release() -> Result<Self> {
         let keys = RELEASE_KEYS
             .iter()
@@ -131,9 +110,8 @@ impl Trust {
         Self::new(keys, MIN_SEQUENCE)
     }
 
-    /// Any keys and floor. Tests use it with keys they generate; app code
-    /// uses [`Trust::release`]. A weak (small-order) key is refused, because
-    /// it would verify almost any signature.
+    /// Any keys and floor, for tests. A weak (small-order) key is refused: it would verify almost
+    /// anything.
     pub fn new(keys: Vec<VerifyingKey>, min_sequence: u64) -> Result<Self> {
         if let Some(weak) = keys.iter().find(|key| key.is_weak()) {
             return Err(Error::CatalogUntrusted {
@@ -182,7 +160,7 @@ mod tests {
 
     #[test]
     fn a_weak_key_is_refused() {
-        // The identity point: small order, so it is weak.
+        // The identity point has small order.
         let mut identity = [0; 32];
         identity[0] = 1;
         let weak = VerifyingKey::from_bytes(&identity).unwrap();
@@ -216,8 +194,6 @@ mod tests {
         );
     }
 
-    // Written to bite once the owner's keys are in the slot: while it is
-    // empty, the loop and the distinctness checks pass trivially.
     #[test]
     fn every_built_in_key_is_a_strong_ed25519_key_with_its_own_id() {
         let mut ids = HashSet::new();
@@ -237,13 +213,11 @@ mod tests {
         assert_eq!(trust.min_sequence(), MIN_SEQUENCE);
     }
 
-    // The URL every app fetches first passes the checks the downloader
-    // makes before its first request, under the rules of a release build.
+    // The URL must pass the release build's download rules.
     #[test]
     fn the_catalog_url_passes_the_strict_parser_and_the_release_policy() {
         let text = CATALOG_URL.expect("a catalog URL is built in");
         let url = parse_strict_url(text).expect("the catalog URL parses strictly");
-        // Nothing was normalised, and there is no query or userinfo to hide.
         assert_eq!(url.as_str(), text);
         assert_eq!(redact(&url), text);
         for policy in [

@@ -1,9 +1,5 @@
-//! Services: their definitions, states, processes and identity records.
-//!
-//! The manager runs inside the supervisor and owns every service process. It
-//! returns errors and outcomes for the supervisor to log; the one thing it
-//! reports on its own, restart on crash, goes through the log sink the
-//! supervisor installs (`Manager::set_log`).
+//! Service definitions, states, processes and records. The manager owns every process; restart on
+//! crash reports through `Manager::set_log`.
 
 pub mod adapters;
 pub mod desired;

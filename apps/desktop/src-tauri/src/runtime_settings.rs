@@ -1,21 +1,8 @@
-//! The runtime dialog's settings commands: each PHP line's form, the Nginx
-//! and MySQL basics, PostgreSQL's password, and the read-only config viewer.
-//! The window sends a line, a service name or a config id, never a path.
+//! Runtime dialog commands; the window sends ids, never paths.
 //!
-//! A save goes through `restart::apply_settings` under the engine's gate:
-//! the store is written, the engine restarts, and the settings are kept
-//! only when their check passes; otherwise the previous ones come back and
-//! the error says why.
-//!
-//! PostgreSQL's and MySQL's passwords apply without a restart instead
-//! (`postgresql_auth::apply_running`, `mysql_auth::apply_running`), also
-//! under the gate, and are never stored or logged: the window gets one
-//! once from Generate, or sends the one the user typed.
-//!
-//! PHP-FPM is Linux only so far (D26), so on another OS the PHP commands
-//! and the PHP configs answer "not supported on this OS yet"; both
-//! passwords answer the same on Windows, which has no private database
-//! socket.
+//! Saves go through `restart::apply_settings`: a failed check restores the old settings.
+//! Database passwords apply without a restart and are never stored or logged.
+//! PHP is Linux only so far (D26); passwords are unsupported on Windows (no private socket).
 
 use ck_core::config_view::{self, ConfigId, ConfigText};
 use ck_core::password::{Change, Password, PasswordStatus};
@@ -40,8 +27,7 @@ pub async fn php_settings_get(line: String) -> Result<PhpSettingsInfo, ErrorBody
     run_blocking(move || php_settings::info(&paths, &line)).await
 }
 
-/// Saves one PHP line's settings and applies them ([`apply`]); answers the
-/// line's form as it is now kept.
+/// Saves one PHP line's settings and applies them ([`apply`]).
 #[cfg(target_os = "linux")]
 #[tauri::command]
 pub async fn php_settings_save(
@@ -69,7 +55,7 @@ fn linux_only(what: &str) -> ErrorBody {
     )))
 }
 
-/// PHP-FPM is Linux only so far (D26).
+/// Linux only so far (D26).
 #[cfg(not(target_os = "linux"))]
 #[tauri::command]
 pub fn php_settings_get(line: String) -> Result<PhpSettingsInfo, ErrorBody> {
@@ -77,7 +63,7 @@ pub fn php_settings_get(line: String) -> Result<PhpSettingsInfo, ErrorBody> {
     Err(linux_only("editing PHP's settings"))
 }
 
-/// PHP-FPM is Linux only so far (D26).
+/// Linux only so far (D26).
 #[cfg(not(target_os = "linux"))]
 #[tauri::command]
 pub fn php_settings_save(
@@ -96,8 +82,7 @@ pub async fn service_settings_get(name: String) -> Result<ServiceSettingsInfo, E
     run_blocking(move || service_settings::load(&paths, service).map(ServiceSettings::info)).await
 }
 
-/// Saves the Nginx or MySQL basics (`{"name":"nginx","settings":{...}}`)
-/// and applies them ([`apply`]); answers them as they are now kept.
+/// Saves the Nginx or MySQL basics and applies them ([`apply`]).
 #[tauri::command]
 pub async fn service_settings_save(
     engine: tauri::State<'_, Engine>,
@@ -113,8 +98,7 @@ pub async fn service_settings_save(
     .await
 }
 
-/// `restart::apply_settings` on the real engine. A change that was kept
-/// while another service did not come back is an error that says so.
+/// A change kept while a service did not come back is still an error.
 async fn apply(paths: &Paths, change: &SettingsChange) -> Result<(), Error> {
     let report =
         restart::apply_settings(&mut live(paths), paths, change, PhpCheckTarget::run).await?;
@@ -126,16 +110,14 @@ async fn apply(paths: &Paths, change: &SettingsChange) -> Result<(), Error> {
     }
 }
 
-/// Whether 127.0.0.1 asks for PostgreSQL's password, and why it cannot be
-/// changed here when it cannot.
+/// Whether PostgreSQL asks for a password on 127.0.0.1, and why it cannot be changed.
 #[tauri::command]
 pub async fn postgresql_password_status() -> Result<PasswordStatus, ErrorBody> {
     let paths = current_paths()?;
     run_blocking(move || postgresql_auth::status(&paths)).await
 }
 
-/// Sets PostgreSQL's password on 127.0.0.1 while PostgreSQL runs; the
-/// previous login comes back when the check fails.
+/// A failed check restores the previous login.
 #[tauri::command]
 pub async fn postgresql_password_set(
     engine: tauri::State<'_, Engine>,
@@ -153,8 +135,7 @@ pub async fn postgresql_password_clear(
     change_postgresql_password(engine, Change::Clear).await
 }
 
-/// A new random password for the form to show once; nothing is changed or
-/// kept.
+/// Shown once, not kept.
 #[tauri::command]
 pub fn postgresql_password_generate() -> Result<String, ErrorBody> {
     Password::generate()
@@ -175,17 +156,14 @@ async fn change_postgresql_password(
     .await
 }
 
-/// Whether 127.0.0.1 asks for MySQL root's password, and why it cannot be
-/// changed here when it cannot.
+/// Whether MySQL root has a password on 127.0.0.1, and why it cannot be changed.
 #[tauri::command]
 pub async fn mysql_password_status() -> Result<PasswordStatus, ErrorBody> {
     let paths = current_paths()?;
     run_blocking(move || mysql_auth::status(&paths)).await
 }
 
-/// Sets MySQL root's password on 127.0.0.1 while MySQL runs; the previous
-/// login comes back when the check fails. Generate is
-/// [`postgresql_password_generate`]: the rule is the same.
+/// Generate is [`postgresql_password_generate`].
 #[tauri::command]
 pub async fn mysql_password_set(
     engine: tauri::State<'_, Engine>,

@@ -1,19 +1,5 @@
-//! One window per user and data folder (Unix). The first window holds
-//! [`Paths::app_lock_file`] and listens on `app.sock`, a socket with the
-//! supervisor socket's rules (0600 inside the 0700 `run/` folder, the
-//! `/tmp` fallback for long paths, the peer's uid checked on both ends;
-//! `ipc::endpoint` and `ipc::transport`). A second launch sends one `show`
-//! frame ([`send_show`]) and exits; a second launch with `--background`
-//! sends nothing.
-//!
-//! [`claim`] and [`send_show`] are async because the socket is tokio's
-//! (`ipc::transport`); the window runs them on Tauri's runtime before it
-//! builds the app, so the listener belongs to the runtime that later
-//! serves it. [`Guard`] is `Send`: it moves into the task that serves it.
-//! Dropping it removes the socket first, then releases the lock.
-//!
-//! Windows has no guard so far (D26): [`claim`] always answers
-//! [`Claim::First`].
+//! One window per user and data folder (Unix): the first holds the app lock and listens on
+//! `app.sock`; a second sends `show` ([`send_show`]) and exits. Windows has no guard yet (D26).
 
 use crate::error::Result;
 use crate::paths::Paths;
@@ -21,7 +7,7 @@ use crate::paths::Paths;
 #[cfg(unix)]
 pub(crate) use self::unix::AppLock;
 
-/// The window's hold on the lock and the socket, released on drop.
+/// The lock and socket, released on drop.
 #[derive(Debug)]
 pub struct Guard {
     #[cfg(unix)]
@@ -31,15 +17,11 @@ pub struct Guard {
 /// What [`claim`] found.
 #[derive(Debug)]
 pub enum Claim {
-    /// This launch is the window; keep the guard for the app's life.
     First(Guard),
-    /// Another window of this user and data folder is open.
     Running,
 }
 
-/// Takes the lock and listens, or reports the window that holds it.
-/// Creates the data folder's layout first, because the lock lives in
-/// `run/`.
+/// Takes the lock and listens, or reports that another window holds it.
 pub async fn claim(paths: &Paths) -> Result<Claim> {
     #[cfg(unix)]
     {
@@ -52,8 +34,7 @@ pub async fn claim(paths: &Paths) -> Result<Claim> {
     }
 }
 
-/// Asks the running window to show and focus itself. A window that holds
-/// the lock but is not listening yet is retried for a moment.
+/// Asks the running window to show itself, retrying while it is not yet listening.
 pub async fn send_show(paths: &Paths) -> Result<()> {
     #[cfg(unix)]
     {
@@ -67,9 +48,8 @@ pub async fn send_show(paths: &Paths) -> Result<()> {
 }
 
 impl Guard {
-    /// Waits for the next valid `show` frame from a second launch of this
-    /// user. Connections from another uid, malformed or silent ones are
-    /// dropped and the wait goes on; an error means the listener is gone.
+    /// Waits for the next valid `show`; other uids and bad frames are dropped. An error means the
+    /// listener is gone.
     pub async fn next_show(&mut self) -> Result<()> {
         #[cfg(unix)]
         {
@@ -99,41 +79,32 @@ mod unix {
     use crate::layout;
     use crate::paths::Paths;
 
-    /// Largest frame either end accepts; `{"op":"show"}` is 13 bytes.
+    /// `{"op":"show"}` is 13 bytes.
     const MAX_FRAME_BYTES: u32 = 256;
 
-    /// How long the serving loop pauses after a failed accept, so a lasting
-    /// failure cannot keep a worker busy.
+    /// Pause after a failed accept, so a lasting failure cannot spin.
     const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 
-    /// How long a second launch keeps trying a window that holds the lock
-    /// but has not bound its socket yet.
+    /// How long a second launch waits for the holder to bind its socket.
     const CONNECT_WAIT: Duration = Duration::from_secs(2);
     const CONNECT_RETRY: Duration = Duration::from_millis(50);
 
-    /// The one message: `{"op":"show"}`. An empty struct variant, because
-    /// serde ignores extra fields on a unit variant of an internally tagged
-    /// enum even with `deny_unknown_fields`.
+    /// An empty struct variant, so `deny_unknown_fields` applies.
     #[derive(Debug, Serialize, Deserialize)]
     #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
     enum Request {
         Show {},
     }
 
-    /// Proof that this process holds `run/app.lock`, so it is the one window
-    /// of this data folder and may remove a stale `app.sock`. The file stays
-    /// empty; dropping it releases the lock.
+    /// Holding `run/app.lock` makes this the one window, allowed to remove a stale socket.
     #[derive(Debug)]
     pub(crate) struct AppLock {
         _file: File,
     }
 
     impl AppLock {
-        /// Opens (creating 0600) and tries to lock `run/app.lock`;
-        /// `Ok(None)` when another process holds it. The lock belongs to this
-        /// open file (`flock`), so a second open in the same process is
-        /// refused too; std opens it close-on-exec, so the supervisor the
-        /// window spawns never holds it.
+        /// `Ok(None)` when locked elsewhere. `flock` is per open file and close-on-exec, so the
+        /// spawned supervisor never holds it.
         fn try_acquire(paths: &Paths) -> Result<Option<Self>> {
             let path = paths.app_lock_file();
             let file = layout::private_file_options()
@@ -154,18 +125,16 @@ mod unix {
     /// The listener and the lock that entitles it.
     #[derive(Debug)]
     pub(super) struct Held {
-        /// `None` only once [`Drop`] has closed it.
+        /// `None` only once dropped.
         listener: Option<Listener>,
         _lock: AppLock,
     }
 
     impl Drop for Held {
-        /// The socket goes first, while the lock is still held (only the
-        /// holder may remove it); the lock field is dropped after this.
+        /// The socket goes while the lock is still held.
         fn drop(&mut self) {
             if let Some(listener) = self.listener.take() {
-                // Best effort: a socket left behind is removed by the next
-                // holder before it binds.
+                // A socket left behind is removed by the next holder.
                 let _ = listener.close();
             }
         }
@@ -204,9 +173,8 @@ mod unix {
             }
         };
         connection.send(&Request::Show {}, MAX_FRAME_BYTES).await?;
-        // Stay connected until the window has read the frame and closed its
-        // end: macOS cannot read the peer's credentials of a connection
-        // whose client has already gone, so an early close loses the frame.
+        // Stay connected until the window closes: macOS cannot read the peer of a client that
+        // already left.
         let _ = timeout(CONNECT_WAIT, connection.recv::<Request>(MAX_FRAME_BYTES)).await;
         Ok(())
     }
@@ -220,16 +188,13 @@ mod unix {
         loop {
             let mut connection = match listener.accept().await {
                 Ok(connection) => connection,
-                // Another uid: its connection is already closed.
                 Err(Error::PeerRejected) => continue,
                 Err(_) => {
                     sleep(ACCEPT_RETRY).await;
                     continue;
                 }
             };
-            // One frame per connection, answered inline: only this user can
-            // connect, and a silent one is dropped after the first-frame
-            // limit. Malformed, oversized or empty connections are dropped.
+            // One frame per connection; silent, malformed or oversized ones are dropped.
             let received = timeout(
                 FIRST_FRAME_TIMEOUT,
                 connection.recv::<Request>(MAX_FRAME_BYTES),
@@ -241,8 +206,6 @@ mod unix {
         }
     }
 
-    /// The window's socket for this data folder, which `claim` has laid
-    /// out (`send_show` finds the folder there too, since the lock is in it).
     fn window_endpoint(paths: &Paths) -> Result<Endpoint> {
         Endpoint::locate_socket(&paths.data, Socket::App)?.ok_or_else(|| {
             Error::Internal(format!(
@@ -263,13 +226,9 @@ mod tests {
     use crate::paths::Profile;
     use crate::test_support::{self, TempDir};
 
-    /// The second claim of one data folder is refused while the first
-    /// holds it, and the second launch's `show` reaches the first. Dropping
-    /// the guard removes the socket and frees the lock for the next window.
     #[test]
     fn a_second_window_is_refused_and_its_show_reaches_the_first() {
-        // No other test may fork while the lock is held: a child would keep
-        // it held after the drop below.
+        // A forked child would keep the lock held after the drop below.
         let _spawns = test_support::spawn_guard();
         let root = TempDir::new("app");
         let paths = Paths {

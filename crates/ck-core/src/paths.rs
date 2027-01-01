@@ -1,8 +1,5 @@
-//! Where ckm-dev keeps its data, and the debug-only test profile (D21).
-//!
-//! This is the only module that reads `CK_DEV_HOME` and `CK_DEV_DATA` or calls
-//! `dirs`, and [`BuildKind::current`] is how runtime code asks for the build
-//! kind. Resolving creates nothing.
+//! Where ckm-dev keeps its data and the debug-only test profile (D21). The only module that reads
+//! `CK_DEV_*` or calls `dirs`.
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Component, PathBuf};
@@ -12,11 +9,10 @@ use serde::{Deserialize, Serialize};
 use crate::branding::{APP_ID, DATA_DIR_NAME, DEBUG_DATA_DIR_NAME};
 use crate::error::{Error, Result};
 
-/// Test-profile home. Debug builds only; must be absolute, with no `..`.
+/// Debug builds only; absolute, with no `..`.
 pub const HOME_VAR: &str = "CK_DEV_HOME";
 
-/// Test-profile data folder. Debug builds only; needs [`HOME_VAR`]; must be
-/// absolute, with no `..`.
+/// Debug builds only; needs [`HOME_VAR`].
 pub const DATA_VAR: &str = "CK_DEV_DATA";
 
 /// Whether the running binary is a debug or a release build.
@@ -28,8 +24,7 @@ pub enum BuildKind {
 }
 
 impl BuildKind {
-    /// The kind of this binary. Code outside tests asks here rather than
-    /// reading `cfg!(debug_assertions)` itself.
+    /// Ask here rather than `cfg!(debug_assertions)`.
     pub const fn current() -> Self {
         if cfg!(debug_assertions) {
             Self::Debug
@@ -43,25 +38,21 @@ impl BuildKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Profile {
-    /// The user's normal folders: `ck-dev`, or `ck-dev-debug` in a debug build.
     Standard,
-    /// A test profile under `CK_DEV_HOME` (debug builds only).
     Isolated,
 }
 
 /// The resolved folders for this run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Paths {
-    /// The home folder: `CK_DEV_HOME` in a test profile, otherwise the user's home.
+    /// `CK_DEV_HOME` in a test profile, else the user's home.
     pub home: PathBuf,
-    /// The data folder (see the layout module for what is inside).
     pub data: PathBuf,
     pub profile: Profile,
 }
 
 impl Paths {
-    /// Resolves the folders for this process from its environment, build kind
-    /// and OS folders. Creates nothing.
+    /// Resolves from the environment and OS folders; creates nothing.
     pub fn current() -> Result<Self> {
         resolve(
             &Overrides::from_env(),
@@ -72,12 +63,8 @@ impl Paths {
 }
 
 impl Paths {
-    /// The XDG autostart entry that starts the app at login
-    /// (`<config>/autostart/dev.ck.desktop.desktop`, written only by the
-    /// `autostart` module). `<config>` is `dirs::config_dir()`
-    /// (`$XDG_CONFIG_HOME` or `~/.config`) in the standard profile, and
-    /// `<home>/.config` in a test profile, so a test never writes the
-    /// user's own folder. Reads the environment; creates nothing.
+    /// The XDG autostart entry; under `<home>/.config` in a test profile, so tests never touch the
+    /// real one.
     pub fn autostart_file(&self) -> Result<PathBuf> {
         let config = match self.profile {
             Profile::Isolated => self.home.join(".config"),
@@ -86,9 +73,7 @@ impl Paths {
         Ok(config.join("autostart").join(format!("{APP_ID}.desktop")))
     }
 
-    /// `<data>/launchers`: the terminal commands' generated scripts
-    /// (`bin/`), the MySQL clients' option file and the enter script,
-    /// written only by the `launchers` module.
+    /// The terminal commands' scripts, written only by `launchers`.
     pub fn launchers_dir(&self) -> PathBuf {
         self.data.join("launchers")
     }
@@ -114,10 +99,7 @@ impl Overrides {
 /// The OS folders that the normal layout builds on.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OsDirs {
-    /// `dirs::home_dir()`.
     pub home: Option<PathBuf>,
-    /// `dirs::data_local_dir()`: `~/.local/share` (or `$XDG_DATA_HOME`),
-    /// `~/Library/Application Support`, or `%LOCALAPPDATA%`.
     pub data_local: Option<PathBuf>,
 }
 
@@ -131,18 +113,9 @@ impl OsDirs {
     }
 }
 
-/// Resolves the folders. Pure: reads nothing from the process or the disk.
-///
-/// - **Release:** `env` is ignored. The data folder is
-///   `<data_local>/ck-dev` and the profile is [`Profile::Standard`].
-/// - **Debug, no `CK_DEV_*` set:** the same, with `ck-dev-debug`.
-/// - **Debug, `CK_DEV_HOME` set:** [`Profile::Isolated`]. `home` is its value,
-///   and the data folder is `CK_DEV_DATA`, or `<CK_DEV_HOME>/ck-dev` when that
-///   is unset.
-///
-/// It fails closed, never falling back to the real folders: an empty or
-/// relative value, a value with a `..` component, or `CK_DEV_DATA` without `CK_DEV_HOME`, gives
-/// [`Error::BadOverride`](crate::Error::BadOverride).
+/// Pure. Release ignores `env`. Debug with `CK_DEV_HOME` gives an isolated profile. Fails closed
+/// with [`Error::BadOverride`](crate::Error::BadOverride) on a relative or `..` value, never
+/// falling back to real folders.
 pub fn resolve(env: &Overrides, build: BuildKind, os: &OsDirs) -> Result<Paths> {
     match build {
         BuildKind::Release => standard(os, DATA_DIR_NAME),
@@ -153,7 +126,6 @@ pub fn resolve(env: &Overrides, build: BuildKind, os: &OsDirs) -> Result<Paths> 
     }
 }
 
-/// The user's own folders, with `dir_name` as the data folder.
 fn standard(os: &OsDirs, dir_name: &str) -> Result<Paths> {
     let home = os.home.clone().ok_or(Error::NoUserFolder("home"))?;
     let data_local = os
@@ -167,8 +139,6 @@ fn standard(os: &OsDirs, dir_name: &str) -> Result<Paths> {
     })
 }
 
-/// The test profile that `env` asks for, or `None` when neither variable is
-/// set. It never looks at the OS folders.
 fn test_profile(env: &Overrides) -> Result<Option<Paths>> {
     let Some(home) = &env.home else {
         return match env.data {
@@ -191,8 +161,7 @@ fn test_profile(env: &Overrides) -> Result<Option<Paths>> {
     }))
 }
 
-/// `value` as a path, when it is a non-empty absolute path with no `..`, which
-/// could lead a test profile out of its folder.
+/// No `..`, which could escape the profile.
 fn absolute(var: &'static str, value: &OsStr) -> Result<PathBuf> {
     if value.is_empty() {
         return Err(Error::BadOverride {
@@ -225,7 +194,6 @@ mod tests {
 
     use super::*;
 
-    /// An absolute path on every OS (`/x` is not absolute on Windows).
     fn absolute_path(name: &str) -> PathBuf {
         std::env::temp_dir().join(name)
     }
@@ -280,7 +248,7 @@ mod tests {
             }
         );
 
-        // An isolated profile never needs the OS folders.
+        // An isolated profile needs no OS folders.
         let no_os = OsDirs::default();
         let home = absolute_path("profile");
         let home_only = resolve(

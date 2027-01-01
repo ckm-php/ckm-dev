@@ -3,10 +3,9 @@ import { cx } from './cx';
 
 export interface CardProps extends Omit<HTMLAttributes<HTMLElement>, 'title'> {
   title?: ReactNode;
-  /** One muted line under the title: what the card is for. */
   description?: ReactNode;
   actions?: ReactNode;
-  /** Drops the body padding, for lists of `ListRow`s. */
+  /** No body padding, for `ListRow` lists. */
   flush?: boolean;
 }
 

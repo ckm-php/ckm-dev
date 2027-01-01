@@ -1,21 +1,6 @@
-//! PostgreSQL's optional password for `postgres` on 127.0.0.1 (Unix; the
-//! window's PostgreSQL settings and `ck postgresql password`).
-//!
-//! - **Only TCP asks for it.** The private socket stays `trust`, so the
-//!   app, the terminal commands and the stop need no password
-//!   ([`config::render_postgresql_hba`]).
-//! - **The password is never stored.** `state/postgresql-settings.json`
-//!   holds only the flag and the major whose cluster it was set on;
-//!   PostgreSQL holds only the `SCRAM-SHA-256`
-//!   verifier, which is computed here ([`scram_verifier`]) and sent as SQL
-//!   on stdin to the runtime's own `psql` over the private socket, with a
-//!   cleared environment and a time bound. The password itself reaches no
-//!   argument, log, error or server: it is used only by the login check,
-//!   as `PGPASSWORD` in that one child's environment.
-//! - **A change applies by a reload, with a check and rollback**
-//!   ([`apply`]). The flag counts only for its own major's built cluster
-//!   (`config::postgresql_password`), and a fresh cluster of that major
-//!   clears it (`config::ensure_postgresql_initialized`).
+//! PostgreSQL's optional password for `postgres` on 127.0.0.1 only; the private socket stays
+//! `trust`. The password is never stored: only the SCRAM verifier reaches the server. Changes are
+//! checked and rolled back ([`apply`]).
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -39,20 +24,16 @@ use crate::service::{ServiceId, ServiceState};
 use crate::service_settings::{self, PostgresqlSettings};
 use crate::supervisor::registry;
 
-/// PostgreSQL's own default (`scram_iterations`).
+/// PostgreSQL's own default.
 const ITERATIONS: u32 = 4096;
-/// PostgreSQL's own salt length (`SCRAM_DEFAULT_SALT_LEN`).
+/// PostgreSQL's own default.
 const SALT_LEN: usize = 16;
-/// How long one `psql` run may take.
 const PSQL_TIMEOUT: Duration = Duration::from_secs(15);
-/// How long a reload may take to reach new logins: `pg_reload_conf()` only
-/// signals the server.
+/// `pg_reload_conf()` only signals, so logins lag.
 const RELOAD_WAIT: Duration = Duration::from_secs(10);
-/// How often the check tries a login while it waits for the reload.
 const RELOAD_POLL: Duration = Duration::from_millis(100);
 
-/// The stored choice as it applies to the selected PostgreSQL's cluster,
-/// and whether a change can be made here.
+/// The stored choice for the selected cluster, and whether it can be changed here.
 pub fn status(paths: &Paths) -> Result<PasswordStatus> {
     let password = config::postgresql_password(
         paths,
@@ -74,9 +55,7 @@ fn not_supported() -> String {
     "PostgreSQL is not supported on this OS yet".to_owned()
 }
 
-/// The private socket's folder, which `psql` takes as its host, or why
-/// there is none: the change needs it, because only the socket reaches the
-/// server without the password.
+/// The private socket's folder (psql's host), which alone needs no password.
 fn socket_host(paths: &Paths, port: u16) -> Result<std::result::Result<PathBuf, String>> {
     let Some(run) = config::postgresql_socket_dir(paths, port)? else {
         return Ok(Err(
@@ -85,7 +64,7 @@ fn socket_host(paths: &Paths, port: u16) -> Result<std::result::Result<PathBuf, 
                 .to_owned(),
         ));
     };
-    // libpq reads a comma in a host as a list of hosts.
+    // libpq reads a comma as a host list.
     if run.to_string_lossy().contains(',') {
         return Ok(Err(
             "the data folder's path holds a comma, so PostgreSQL's clients cannot \
@@ -96,11 +75,7 @@ fn socket_host(paths: &Paths, port: u16) -> Result<std::result::Result<PathBuf, 
     Ok(Ok(run))
 }
 
-/// The `SCRAM-SHA-256$<iterations>:<salt>$<StoredKey>:<ServerKey>` verifier
-/// PostgreSQL stores for `password` (RFC 5802 and 7677):
-/// `SaltedPassword = PBKDF2-HMAC-SHA-256(password, salt, iterations)`,
-/// `StoredKey = SHA-256(HMAC(SaltedPassword, "Client Key"))` and
-/// `ServerKey = HMAC(SaltedPassword, "Server Key")`, each in base64.
+/// PostgreSQL's `SCRAM-SHA-256` verifier (RFC 5802/7677).
 pub fn scram_verifier(password: &str, salt: &[u8], iterations: u32) -> String {
     let mut salted = [0_u8; 32];
     pbkdf2::pbkdf2_hmac::<Sha256>(password.as_bytes(), salt, iterations, &mut salted);
@@ -120,7 +95,6 @@ pub fn scram_verifier(password: &str, salt: &[u8], iterations: u32) -> String {
     )
 }
 
-/// [`scram_verifier`] with a fresh random salt.
 fn new_verifier(password: &Password) -> Result<String> {
     let mut salt = [0; SALT_LEN];
     getrandom::fill(&mut salt)
@@ -128,8 +102,7 @@ fn new_verifier(password: &Password) -> Result<String> {
     Ok(scram_verifier(password.as_str(), &salt, ITERATIONS))
 }
 
-/// A stored verifier this module may put back in SQL: SCRAM or MD5 text
-/// only, so it can never end the quoted literal it goes in.
+/// Only SCRAM or MD5 text, which cannot end the quoted SQL literal.
 fn restorable(verifier: &str) -> bool {
     !verifier.is_empty()
         && verifier.len() <= 1024
@@ -138,18 +111,12 @@ fn restorable(verifier: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"+/=$:-".contains(&byte))
 }
 
-/// The server operations a change needs. [`Psql`] is the real one; tests
-/// use a fake.
+/// Server operations, faked in tests.
 pub trait Server {
-    /// The `postgres` role's stored verifier; `None` for no password.
     fn verifier(&self) -> Result<Option<String>>;
-    /// Stores `verifier` for `postgres`, or no password for `None`.
     fn set_verifier(&self, verifier: Option<&str>) -> Result<()>;
-    /// Asks the server to read its config files again.
     fn reload(&self) -> Result<()>;
-    /// The errors `pg_hba_file_rules` reports for the file on disk.
     fn hba_errors(&self) -> Result<Vec<String>>;
-    /// Logs in as `postgres` on 127.0.0.1, with `password` or none.
     fn tcp_login(&self, password: Option<&Password>) -> Result<Login>;
 }
 
@@ -158,8 +125,7 @@ pub struct Psql {
     program: PathBuf,
     socket: PathBuf,
     port: u16,
-    /// A file that does not exist, so libpq never reads the user's
-    /// `~/.pgpass`.
+    /// A missing file, so libpq never reads `~/.pgpass`.
     no_passfile: PathBuf,
 }
 
@@ -180,7 +146,6 @@ impl Psql {
         )
     }
 
-    /// The PostgreSQL runtime at `root` serving `paths` on `port`.
     pub(crate) fn on(paths: &Paths, root: &Path, port: u16) -> Result<Self> {
         let socket = socket_host(paths, port)?.map_err(|why| {
             Error::Internal(format!("A PostgreSQL password cannot be set here: {why}"))
@@ -193,8 +158,6 @@ impl Psql {
         })
     }
 
-    /// `psql` quiet, unaligned and without headers, never prompting,
-    /// reading no `.psqlrc`, stopping at the first error.
     fn command(&self, host: &Path) -> Command {
         let mut command = Command::new(&self.program);
         command
@@ -215,7 +178,6 @@ impl Psql {
         command
     }
 
-    /// One query over the private socket; its output, trimmed.
     fn query(&self, sql: &str) -> Result<String> {
         let mut command = self.command(&self.socket);
         command.arg("-c").arg(sql);
@@ -256,9 +218,7 @@ impl Server for Psql {
             }
             None => "NULL".to_owned(),
         };
-        // This session logs no statement text, failed ones included, so the
-        // verifier stays out of the server log even when the user's own
-        // settings log statements.
+        // No statement text is logged, so the verifier stays out of the server log.
         let sql = format!(
             "SET log_statement = 'none';\n\
              SET log_min_error_statement = 'panic';\n\
@@ -330,8 +290,7 @@ impl Server for Psql {
     }
 }
 
-/// The line of a failed `psql` run that says why, escaped. A line that
-/// names any of `secrets`, or any verifier, is not shown.
+/// A line naming a secret or verifier is not shown.
 fn failure_line(stderr: &[u8], secrets: &[&str]) -> String {
     let text = String::from_utf8_lossy(stderr);
     let line = text
@@ -352,11 +311,8 @@ fn failure_line(stderr: &[u8], secrets: &[&str]) -> String {
     }
 }
 
-/// [`apply`] on the profile's selected PostgreSQL, refused unless it is
-/// `Running` under the engine: the change needs the server. The window
-/// calls it under the engine gate; the CLI has no cross-process gate, as
-/// `ck apply`. A kept change then reaches Adminer's server block
-/// ([`restart::refresh_adminer`]).
+/// [`apply`] on the running PostgreSQL; a kept change then updates Adminer's block
+/// ([`restart::refresh_adminer`]). The CLI has no cross-process gate.
 pub async fn apply_running<S: Session + ?Sized>(
     session: &mut S,
     paths: &Paths,
@@ -379,8 +335,7 @@ pub async fn apply_running<S: Session + ?Sized>(
         ));
     }
     apply(paths, &server, &major, change, RELOAD_WAIT)?;
-    // Adminer's server block carries the login mode, so it asks for the
-    // password exactly while PostgreSQL does.
+    // Adminer's block carries the login mode.
     restart::refresh_adminer(session, paths, restart::NginxCheck::run)
         .await
         .map_err(|error| {
@@ -391,7 +346,6 @@ pub async fn apply_running<S: Session + ?Sized>(
         })
 }
 
-/// The selected PostgreSQL's major: the cluster a password change is on.
 fn selected_major(paths: &Paths) -> Result<String> {
     let installed = install::installed(paths)?;
     let postgresql = registry::selected(paths, &installed, "postgresql")?
@@ -399,24 +353,9 @@ fn selected_major(paths: &Paths) -> Result<String> {
     config::postgresql_major(postgresql)
 }
 
-/// Changes the password on `major`'s cluster and keeps the change only
-/// when its check passes.
-///
-/// 1. Snapshots the store's exact bytes and keeps the role's verifier.
-/// 2. Set: stores the new verifier, so it is in place before 127.0.0.1
-///    asks for it.
-/// 3. Writes the store and `pg_hba.conf`, then reloads.
-/// 4. The check: `pg_hba_file_rules` reports no error; a login on
-///    127.0.0.1 without a password is refused (set) or accepted (clear)
-///    within `wait`, since the reload is asynchronous; and with a set, the
-///    new password logs in.
-/// 5. Clear: removes the role's password, once 127.0.0.1 no longer asks
-///    for it.
-///
-/// On any failure from step 2 on, the previous state comes back: the
-/// store's exact bytes (unless another change wrote it meanwhile),
-/// `pg_hba.conf` from them, a reload and the old verifier. The error says
-/// why, then quotes the service's last log lines.
+/// Changes the password, keeping it only if the reload check passes. A set stores the verifier
+/// before asking for it; a clear removes it after. On failure the store, `pg_hba.conf` and old
+/// verifier come back.
 pub(crate) fn apply(
     paths: &Paths,
     server: &impl Server,
@@ -469,8 +408,6 @@ pub(crate) fn apply(
     Err(Error::Internal(message))
 }
 
-/// [`apply`]'s steps 2 to 5; `written` gets the store's bytes once this
-/// change wrote it.
 fn change_and_check(
     paths: &Paths,
     server: &impl Server,
@@ -485,8 +422,7 @@ fn change_and_check(
         server.set_verifier(verifier)?;
     }
     let store = service_settings::postgresql_store_path(paths);
-    // Recorded before the write, so a write that failed halfway is still
-    // put back.
+    // Recorded first, so a half write is still undone.
     *written = Some(None);
     let settings = PostgresqlSettings {
         password,
@@ -528,10 +464,8 @@ fn change_and_check(
     }
 }
 
-/// Puts back the previous login: the store's bytes (only while it holds
-/// what this change wrote; another change's store is left), `pg_hba.conf`
-/// from the store as it then is, a reload, and the old verifier. Each step
-/// is tried whatever the one before did; what failed is returned.
+/// Restores the store (unless another change wrote it), `pg_hba.conf`, reload and verifier, trying
+/// every step.
 fn roll_back(
     paths: &Paths,
     server: &impl Server,
@@ -569,15 +503,8 @@ mod tests {
     use crate::paths::Profile;
     use crate::test_support::TempDir;
 
-    /// RFC 7677's example: user `user`, password `pencil`, salt
-    /// `W22ZaJ0SNY7soEsUEjb6gQ==`, 4096 iterations. The expected verifier
-    /// was computed independently with Python's standard library
-    /// (`hashlib.pbkdf2_hmac("sha256", b"pencil", salt, 4096, 32)`, then
-    /// `hmac.new(salted, b"Client Key", sha256)` hashed with SHA-256 for
-    /// the StoredKey and `hmac.new(salted, b"Server Key", sha256)` for the
-    /// ServerKey). The RFC's own exchange then checks both keys as a server
-    /// does: the client proof recovers the StoredKey, and the ServerKey
-    /// signs the RFC's server signature.
+    /// RFC 7677's example; the expected verifier was computed independently with Python's
+    /// `hashlib`.
     #[test]
     fn the_verifier_matches_rfc_7677() {
         let salt = BASE64.decode("W22ZaJ0SNY7soEsUEjb6gQ==").unwrap();
@@ -616,7 +543,6 @@ mod tests {
             "6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4="
         );
 
-        // Each password gets its own salt.
         let password = Password::new("pencil-pencil".to_owned()).unwrap();
         let first = new_verifier(&password).unwrap();
         assert!(restorable(&first), "{first}");
@@ -649,8 +575,7 @@ mod tests {
             "{\"password\":true,\"major\":\"18\"}\n"
         );
         assert_eq!(service_settings::load_postgresql(&paths).unwrap(), set);
-        // The flag counts for its own major only; one stored before the
-        // major was recorded counts for any.
+        // The flag counts for its own major; one with none counts for any.
         assert!(set.password_for("18") && !set.password_for("19"));
         fs::write(&path, "{\"password\":true}\n").unwrap();
         let legacy = service_settings::load_postgresql(&paths).unwrap();
@@ -670,9 +595,7 @@ mod tests {
         }
     }
 
-    /// A server in memory: the role's verifier, the calls it received, and
-    /// an hba check that fails on request. 127.0.0.1 asks for a password
-    /// while the `pg_hba.conf` on disk says so.
+    /// A server in memory that asks for a password while `pg_hba.conf` says so.
     struct Fake {
         verifier: RefCell<Option<String>>,
         calls: RefCell<Vec<&'static str>>,
@@ -720,7 +643,7 @@ mod tests {
         let old = "SCRAM-SHA-256$4096:c2FsdA==$c3RvcmVk:c2VydmVy";
         let set = || Change::Set(Password::new("pencil-pencil".to_owned()).unwrap());
 
-        // (the store's bytes before, the role's verifier, the change)
+        // (store bytes before, verifier, change)
         let cases = [
             (None, None, set()),
             (Some(&b"{ \"password\" : true }\n"[..]), Some(old), set()),
@@ -768,8 +691,6 @@ mod tests {
             );
         }
 
-        // The same change passes when the server takes it: the flag is
-        // stored, the logins follow it, and a clear removes the password.
         let fake = Fake {
             verifier: RefCell::new(None),
             calls: RefCell::new(Vec::new()),

@@ -4,31 +4,13 @@
 #        refresh-pins.sh php-patches-head <line>
 #        refresh-pins.sh php-backport <line> (--url <commit URL> --id <CVE or GHSA> | --remove <id>)
 #
-# Records one pin in catalog/sources.lock.json, and only when a person asks
-# for it: the build never refreshes pins, and this script refuses to run in
-# CI. It downloads the file into a new empty temporary folder, measures its
-# size and SHA256, checks every upstream channel the component has (a second
-# published hash, a GPG or minisign signature, PostgreSQL's GitHub mirror),
-# prints what it checked, and writes the pin with `ck-release lock set`. A check that exists for the
-# component and fails, or cannot be fetched, stops the script.
+# Records one pin in catalog/sources.lock.json on request, never in CI. It checks every
+# upstream hash or signature and stops if one fails. GPG uses only the keys in
+# build/php/keys/; a component without an approved-host key has a .unsigned note.
+# php-patches and php-backport are described in build/php/patches/README.md.
 #
-# GPG signatures are checked with gpgv in a temporary home against the
-# keyring and fingerprint allow-list in build/php/keys/, so the user's own
-# keyring is never read or changed. A GPG component whose key is not
-# published on an approved host has a tracked keys/<component>.unsigned note
-# with the reason instead of a keyring: its signature is skipped with a
-# warning, and the pin records only what was checked.
-#
-# `php-patches` derives the security patch of an end-of-life PHP line from
-# Remi Collet's php-src-security (D49), and `php-backport` pins one fix no
-# upstream branch carries from AlmaLinux's PHP package; see
-# build/php/patches/README.md.
-#
-# Needs: CK_RELEASE_BIN (the absolute path of ck-release), curl, gpgv, gpg
-# (only to de-armour a keyring), jq (only for php), minisign (optional, for
-# libsodium); for postgresql and php-patches also git (read-only: ls-remote
-# and get-tar-commit-id); for php-patches diff and patch; for php-backport
-# curl and patch.
+# Needs: CK_RELEASE_BIN (absolute path), curl, gpgv, gpg, jq (php), minisign (optional),
+# git (postgresql, php-patches), diff and patch.
 
 CK_REFRESH_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 # shellcheck source=lib/common.sh
@@ -39,20 +21,17 @@ CK_REFRESH_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 . "$CK_REFRESH_DIR/lib/patches.sh"
 
 readonly CK_KEYS_DIR="$CK_REFRESH_DIR/keys"
-# The lock's own cap, 2 GiB.
+# The lock's 2 GiB cap.
 readonly CK_REFRESH_MAX_BYTES=2147483648
 
-# The one source of the end-of-life lines' security backports, and the
-# official tree its branches start from (both on github.com).
+# The only source of end-of-life security backports, and php-src.
 readonly CK_SECURITY_REPO=https://github.com/remicollet/php-src-security
 readonly CK_PHP_SRC_REPO=https://github.com/php/php-src
 readonly CK_PATCHES_DIR="$CK_REFRESH_DIR/patches"
 # A php-backport pin's URL: one file of AlmaLinux's PHP package at one commit.
 readonly CK_BACKPORT_URL_PREFIX=https://git.almalinux.org/rpms/php/raw/commit/
-# The cap on a downloaded patch, spec or id list.
+# Cap on a downloaded patch, spec or id list.
 readonly CK_REFRESH_TEXT_MAX_BYTES=16777216
-# Node's release folders, and the GitHub mirror PostgreSQL's tarballs are
-# compared with.
 readonly CK_NODE_DIST=https://nodejs.org/dist
 readonly CK_POSTGRESQL_REPO=https://github.com/postgres/postgres
 readonly CK_UBUNTU_POOL=https://archive.ubuntu.com/ubuntu/pool/main
@@ -102,9 +81,7 @@ EOF
   exit 2
 }
 
-# ck_refresh_url <name> <version>: prints the known upstream URL. These are
-# templates read from the upstream release pages; a wrong one fails on the
-# download, and --url replaces it.
+# Prints the known upstream URL; --url replaces a wrong one.
 ck_refresh_url() {
   local name=$1 v=$2 gh=https://github.com
   case "$name" in
@@ -132,17 +109,16 @@ ck_refresh_url() {
     patchelf) echo "$gh/NixOS/patchelf/releases/download/$v/patchelf-$v.tar.gz" ;;
     nginx) echo "https://nginx.org/download/nginx-$v.tar.gz" ;;
     mysql)
-      # The minimal generic build: the dev tool ships the server, the
-      # client and mysqladmin, not the test and debug trees.
+      # The minimal build: server, client and mysqladmin only.
       echo "https://cdn.mysql.com/Downloads/MySQL-${v%.*.*}/mysql-$v-linux-glibc2.28-x86_64-minimal.tar.xz"
       ;;
     libaio) echo "https://deb.debian.org/debian/pool/main/liba/libaio/libaio1_$v-4_amd64.deb" ;;
-    # GitHub's tag archive; build/valkey/build.sh checks its embedded commit.
+    # build/valkey/build.sh checks its embedded commit.
     valkey) echo "$gh/valkey-io/valkey/archive/refs/tags/$v.tar.gz" ;;
     mailpit) echo "$gh/axllent/mailpit/releases/download/v$v/mailpit-linux-amd64.tar.gz" ;;
     phpmyadmin) echo "https://files.phpmyadmin.net/phpMyAdmin/$v/phpMyAdmin-$v-all-languages.tar.xz" ;;
     composer) echo "$gh/composer/composer/releases/download/$v/composer.phar" ;;
-    # The source release: the compiled adminer-<v>.php cannot load its Redis driver.
+    # The compiled adminer.php cannot load its Redis driver.
     adminer) echo "$gh/vrana/adminer/releases/download/v$v/adminer-$v.zip" ;;
     # GitHub's tag archive, like valkey.
     phpredis) echo "$gh/phpredis/phpredis/archive/refs/tags/$v.tar.gz" ;;
@@ -157,7 +133,7 @@ ck_refresh_url() {
   esac
 }
 
-# ck_refresh_license <name> <version>: prints the component's SPDX licence.
+# Prints the component's SPDX licence.
 ck_refresh_license() {
   case "$1" in
     php) echo PHP-3.01 ;;
@@ -197,8 +173,7 @@ ck_refresh_license() {
   esac
 }
 
-# ck_refresh_check_host <url>: dies unless the URL is HTTPS on an approved
-# host (the list ck-release enforces for pins), with no user or port.
+# HTTPS on an approved host, no user or port.
 ck_refresh_check_host() {
   local url=$1 rest host
   case "$url" in
@@ -217,10 +192,7 @@ ck_refresh_check_host() {
   [ "$rest" != "$host" ] || ck_die "the URL has no path: $url"
 }
 
-# ck_sumfile_hash <sum file> <file name>: prints the one SHA256 the checksum
-# file gives for <file name>, in lower case. Reads `<hex>` alone,
-# `<hex>  <name>`, `<hex> *<name>` and `SHA256 (<name>) = <hex>` lines,
-# after any leading blanks. Dies unless exactly one hash matches.
+# Prints the one SHA256 for <file> from a checksum file; dies unless exactly one.
 ck_sumfile_hash() {
   local sumfile=$1 want=$2 line hash name found='' count=0 bare=0 ws=$' \t'
   local hex_re='^[0-9A-Fa-f]{64}$'
@@ -263,9 +235,7 @@ ck_sumfile_hash() {
   printf '%s\n' "$found" | tr 'A-F' 'a-f'
 }
 
-# ck_allowlist_load <file>: prints the allow-list's fingerprints, one per
-# line in upper case. A line is a 40-hex-digit fingerprint, spaces allowed
-# inside it; `#` starts a comment. Dies on any other line or an empty list.
+# Prints fingerprints, upper case; dies on a bad line or empty list.
 ck_allowlist_load() {
   local file=$1 line fpr out='' re='^[0-9A-F]{40}$'
   [ -f "$file" ] || ck_die "missing fingerprint allow-list: $file"
@@ -280,7 +250,7 @@ ck_allowlist_load() {
   printf '%s' "$out"
 }
 
-# ck_in_list <word> <newline-separated list>: true when the word is a line.
+# True when the word is a line of the list.
 ck_in_list() {
   local nl=$'\n'
   case "$nl$2$nl" in
@@ -289,14 +259,8 @@ ck_in_list() {
   return 1
 }
 
-# ck_gpg_check_status <status file> <allow-list file>: reads gpgv's
-# --status-fd output and prints the allowed fingerprint that made a valid
-# signature. Per GnuPG's DETAILS, VALIDSIG's first argument is the signing
-# (sub)key's fingerprint and its tenth, when present, the primary key's;
-# either may be on the allow-list. Dies on BADSIG, ERRSIG, EXPSIG or
-# REVKEYSIG, or when no valid signature comes from an allowed key. Also dies
-# on PLAINTEXT: a detached signature has no embedded data, so that line means
-# the .asc held its own signed message and the download was never covered.
+# Prints the allowed signer from gpgv status output. Dies on bad or expired signatures,
+# and on PLAINTEXT (embedded data means the download was not covered).
 ck_gpg_check_status() {
   local status=$1 allow signer primary line matched=
   allow=$(ck_allowlist_load "$2") || exit 1
@@ -327,10 +291,7 @@ ck_gpg_check_status() {
   printf '%s\n' "$matched"
 }
 
-# ck_gpg_verify <component> <signature> <file> <work dir>: checks a detached
-# signature with gpgv in a fresh home under <work dir>, against
-# keys/<component>.gpg and keys/<component>.fingerprints. Prints the allowed
-# fingerprint that signed.
+# Checks a detached signature against the component's keys in a fresh home.
 ck_gpg_verify() {
   local component=$1 sig=$2 file=$3 work=$4 keyring home status
   keyring="$CK_KEYS_DIR/$component.gpg"
@@ -354,9 +315,7 @@ ck_gpg_verify() {
   ck_gpg_check_status "$status" "$CK_KEYS_DIR/$component.fingerprints"
 }
 
-# ck_unsigned_reason <note> <keyring>: prints the reason a .unsigned note
-# gives, its lines without comments joined by spaces. Dies when the note
-# gives no reason, or when the component also has a keyring.
+# Prints the .unsigned note's reason; dies if empty or a keyring exists too.
 ck_unsigned_reason() {
   local note=$1 keyring=$2 line reason=
   [ ! -e "$keyring" ] || ck_die "both $keyring and $note exist; remove one"
@@ -383,14 +342,9 @@ ck_php_json_hash() {
   printf '%s\n' "$hash"
 }
 
-# --- php-patches ----------------------------------------------------------
-# The trees below are compared as manifests: one `<path><TAB><hash>` line per
-# file, sorted by path in byte order, where a link's hash is `L:<target>`.
+# php-patches: trees are compared as `<path><TAB><hash>` manifests (links `L:<target>`).
 
-# ck_tree_manifest <dir> <out>: writes the manifest of <dir> to <out>, an
-# absolute path outside <dir>. Dies on a device, pipe or socket, and on a
-# path or link target with a tab, newline or backslash, which a manifest
-# line cannot carry.
+# <out> must be outside <dir>. Dies on odd file types or names a manifest cannot carry.
 ck_tree_manifest() {
   local dir=$1 out=$2 tab=$'\t' nl=$'\n' os odd link target
   if [ -L "$dir" ] || [ ! -d "$dir" ]; then
@@ -426,20 +380,14 @@ ck_tree_manifest() {
   rm -f -- "$out.files" "$out.sums" "$out.links" "$out.linkrows"
 }
 
-# ck_join_manifests <a> <b>: prints `<path><TAB><hash in a><TAB><hash in b>`
-# for every path of either, with `-` where a manifest lacks the path.
+# Prints path, hash in a, hash in b (`-` if absent).
 ck_join_manifests() {
   LC_ALL=C join -t $'\t' -a 1 -a 2 -e - -o 0,1.2,2.2 "$1" "$2" ||
     ck_die "cannot compare $1 and $2"
 }
 
-# ck_patch_changes <tag> <tarball> <branch> <out dir>: from three manifests,
-# writes <out dir>/generated, the tarball's paths that are not in the tag
-# (makedist's configure, parsers, lexers and PEAR phar), and
-# <out dir>/changes, `M`, `A` or `D`, a tab, then each path the branch
-# modifies, adds or deletes against the tag. Dies unless the tarball holds
-# every file of the tag, byte for byte, and when the branch adds a path the
-# tarball generates.
+# Writes the tarball-only generated files and the branch's M/A/D changes.
+# Dies unless the tarball holds every tag file byte for byte.
 ck_patch_changes() {
   local tag=$1 tarball=$2 branch=$3 out=$4 tab=$'\t' nl=$'\n' bad
   ck_join_manifests "$tag" "$tarball" >"$out/tag-tarball"
@@ -461,8 +409,7 @@ ck_patch_changes() {
   [ -z "$bad" ] || ck_die "the branch adds files the php.net tarball generates:$nl$bad"
 }
 
-# ck_has_nul <file>: true when the file holds a NUL byte, which a text
-# patch cannot carry.
+# A text patch cannot carry NUL.
 ck_has_nul() {
   local size kept
   size=$(ck_size "$1") || exit 1
@@ -471,13 +418,7 @@ ck_has_nul() {
   [ "$kept" != "$size" ]
 }
 
-# ck_patch_write <tarball dir> <branch dir> <changes> <patch> <excluded>:
-# writes one unified diff per change, in the changes' path order, with
-# fixed labels and no time stamps, so the same trees give the same bytes.
-# A file the diff cannot carry (a NUL byte, or an empty file added or
-# deleted) is listed in <excluded> when it sits under a tests folder, which
-# the build never compiles or installs, and dies otherwise. So does a change
-# to a link.
+# Deterministic unified diffs. NUL or empty files under tests are excluded; else it dies.
 ck_patch_write() {
   local from=$1 to=$2 changes=$3 patch=$4 excluded=$5 tab=$'\t' kind path a b rc carried
   local old new
@@ -516,16 +457,13 @@ ck_patch_write() {
   done <"$changes"
 }
 
-# ck_patch_apply <dir> <patch>: applies the patch to <dir> exactly as the
-# build's ck_php_apply_patches does.
+# Applies as the build's ck_php_apply_patches does.
 ck_patch_apply() {
   (cd "$1" && patch -p1 -N -t -F 0 -i "$2") >&2 ||
     ck_die "the patch does not apply to the php.net tarball with no fuzz"
 }
 
-# ck_patch_tree_check <applied> <branch> <generated> <excluded>: dies unless
-# the patched tarball's manifest equals the branch's, apart from the
-# generated paths (only in the tarball) and the excluded ones.
+# The patched tarball must equal the branch except generated and excluded paths.
 ck_patch_tree_check() {
   local tab=$'\t' nl=$'\n' bad
   bad=$(ck_join_manifests "$1" "$2" | awk -F "$tab" '
@@ -538,10 +476,7 @@ ck_patch_tree_check() {
   [ -z "$bad" ] || ck_die "the php.net tarball plus the patch is not the branch tree:$nl$(printf '%s\n' "$bad" | sed -n 1,20p)"
 }
 
-# ck_patch_derive <tag> <tarball> <branch> <work>: the three trees in, and
-# in the empty folder <work>: patch, changes, generated, excluded, and
-# applied, a copy of the tarball with the patch applied and checked against
-# the branch.
+# Writes patch, manifests and a checked applied tree into <work>.
 ck_patch_derive() {
   local tag=$1 tarball=$2 branch=$3 work=$4
   ck_tree_manifest "$tag" "$work/m-tag"
@@ -557,8 +492,7 @@ ck_patch_derive() {
   ck_patch_tree_check "$work/m-applied" "$work/m-branch" "$work/generated" "$work/excluded"
 }
 
-# ck_id_canonical <word>: prints the word as a canonical CVE (upper case) or
-# GHSA (`GHSA-` and lower case) id; prints nothing when it is not exactly one.
+# Prints the canonical CVE or GHSA id, or nothing.
 ck_id_canonical() {
   local word=$1
   local cve_re='^[Cc][Vv][Ee]-[0-9]{4}-[0-9]{4,}$'
@@ -570,8 +504,7 @@ ck_id_canonical() {
   fi
 }
 
-# ck_ids_extract <file...>: prints every CVE and GHSA id the files mention,
-# canonical, sorted and unique.
+# Prints every id in the files, sorted and unique.
 ck_ids_extract() {
   local file
   for file in "$@"; do
@@ -582,9 +515,7 @@ ck_ids_extract() {
     LC_ALL=C sort -u
 }
 
-# ck_waivers_load <waived.txt>: prints the ids the file waives, canonical
-# and sorted. A line is `<id> <reason>`; `#` starts a comment. Dies on a
-# word that is not an id, or an id without a reason. No file waives nothing.
+# `<id> <reason>` per line; dies without a reason.
 ck_waivers_load() {
   local file=$1 line id reason canonical out=''
   [ -e "$file" ] || [ -L "$file" ] || return 0
@@ -605,10 +536,7 @@ ck_waivers_load() {
   [ -z "$out" ] || printf '%s' "$out" | LC_ALL=C sort -u
 }
 
-# ck_ids_check <news ids> <source ids> <waived ids> <waived.txt>
-# [<backported ids>]: prints the comparison, and dies when a source lists an
-# id that is not in NEWS, not declared by one of the line's php-backport
-# pins, and not waived. Each file is canonical ids, sorted.
+# Dies on a source id missing from NEWS, backports and waivers.
 ck_ids_check() {
   local news=$1 sources=$2 waived=$3 file=$4 backported=${5:-/dev/null} nl=$'\n'
   local missing used ported stale redundant
@@ -637,8 +565,7 @@ ck_ids_check() {
   [ -z "$missing" ] || ck_die "a cross-check lists ids that NEWS lacks; review them, then fix the commit, pin each with refresh-pins.sh php-backport, or waive each in $file with a reason:$nl$missing"
 }
 
-# ck_tar_commit <archive.tar.gz or .tar.bz2>: prints the commit a
-# `git archive` tarball (GitHub's, or PostgreSQL's release) was made from.
+# The commit of a `git archive` tarball.
 ck_tar_commit() {
   local commit unzip
   case "$1" in
@@ -651,9 +578,7 @@ ck_tar_commit() {
   printf '%s\n' "$commit"
 }
 
-# ck_ids_source_count <file> <source>: prints how many CVE and GHSA ids the
-# copy of --ids <source> names. Dies when it names none: an empty
-# cross-check proves nothing.
+# Dies if the --ids source names none.
 ck_ids_source_count() {
   local ids n
   ids=$(ck_ids_extract "$1") || exit 1
@@ -662,10 +587,7 @@ ck_ids_source_count() {
   printf '%s\n' "$n"
 }
 
-# ck_security_branch_head <line>: prints the head commit of the line's
-# PHP-<line>-security-backports branch, or an empty line when the
-# repository has no such branch. Dies when git cannot read the heads, which
-# is never taken for "no branch".
+# Prints the security branch head, or empty if none; a read failure dies.
 ck_security_branch_head() {
   local head
   head=$(GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 \
@@ -674,9 +596,7 @@ ck_security_branch_head() {
   printf '%s\n' "${head%%[[:space:]]*}"
 }
 
-# ck_git_tag_commit <repository> <tag>: prints the commit the tag names (an
-# annotated tag peeled to its commit), from git ls-remote. Dies when git
-# cannot read the tags or the tag is not there.
+# The tag's commit, annotated tags peeled.
 ck_git_tag_commit() {
   local repo=$1 tag=$2 out hash ref plain='' peeled='' commit_re='^[0-9a-f]{40}$' tab=$'\t'
   out=$(GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 \
@@ -698,17 +618,13 @@ ck_php_tag_commit() {
   ck_git_tag_commit "$CK_PHP_SRC_REPO" "php-$1"
 }
 
-# ck_patch_install <patch> <dir> <name> <lock set args...>: puts <patch> in
-# place as <dir>/<name>, then runs `ck-release lock set` with the args. The
-# patch is renamed in first, since a pin cannot be taken back: when
-# `lock set` fails, the previous file (or none) is put back, so the patch and
-# the pin never disagree.
+# Installs the patch, then pins; restores the old file if pinning fails.
 ck_patch_install() {
   local patch=$1 dir=$2 name=$3 target temp backup=''
   shift 3
   target="$dir/$name"
   mkdir -p -- "$dir" || ck_die "cannot create $dir"
-  # Dot names: the build applies only *.patch, and a glob skips them.
+  # Dot names are skipped by the build's *.patch glob.
   temp=$(mktemp "$dir/.$name.new.XXXXXX") || ck_die "cannot create a temporary file in $dir"
   if ! cp -- "$patch" "$temp" || ! chmod 644 "$temp"; then
     rm -f -- "$temp"
@@ -743,9 +659,7 @@ ck_patch_install() {
   fi
 }
 
-# ck_security_patch_install <patch> <dir> <version> <commit> <url> <sha256> <size>:
-# puts <patch> in place as <dir>/0000-security.patch, then pins php-patches
-# <version>+<commit> with the patch's SHA256 (ck_patch_install).
+# Installs 0000-security.patch and pins php-patches.
 ck_security_patch_install() {
   local patch=$1 dir=$2 version=$3 commit=$4 url=$5 sha=$6 size=$7 patch_sha
   patch_sha=$(ck_sha256 "$patch") || exit 1
@@ -754,9 +668,7 @@ ck_security_patch_install() {
     --patch-sha256 "$patch_sha"
 }
 
-# ck_patch_remove <dir> <name> <lock remove args...>: takes <dir>/<name> out
-# (when it is there), then runs `ck-release lock remove` with the args. When
-# that fails, the file is put back, so the patch and the pin never disagree.
+# Removes the file, then the pin; restores the file if that fails.
 ck_patch_remove() {
   local dir=$1 name=$2 target backup=''
   shift 2
@@ -789,8 +701,7 @@ ck_line_value() {
   printf '%s\n' "$value"
 }
 
-# ck_line_backports <lock line output>: prints the line's php-backport pins,
-# `<id> <sha256>` each, as lib/patches.sh reads them.
+# Prints `<id> <sha256>` per backport pin.
 ck_line_backports() {
   awk -F '\t' '$1 == "backport" { print $2 }' <<<"$1"
 }
@@ -804,10 +715,7 @@ ck_backport_id() {
   printf '%s\n' "$canonical" | LC_ALL=C tr '[:upper:]' '[:lower:]'
 }
 
-# ck_stack_stage <dir> <out> <skip>: copies every *.patch of the line's
-# patches folder <dir> into the empty folder <out>, except the names in
-# <skip> (newline-separated), for ck_stack_apply. Run the lib/patches.sh
-# checks on <dir> first; a build fix must be a regular file too.
+# Copies the line's patches, except <skip>, for ck_stack_apply.
 ck_stack_stage() {
   local dir=$1 out=$2 skip=$3 file name
   mkdir "$out" || ck_die "cannot create $out"
@@ -823,11 +731,7 @@ ck_stack_stage() {
   done
 }
 
-# ck_stack_apply <tree> <stack> <line> <base>: applies every *.patch in the
-# folder <stack> to <tree>, in byte order of their names (the build's C
-# locale), exactly as the build does. <base> says what <tree> already is,
-# for the messages. Prints the names applied, one per line. Dies naming the
-# patch that does not apply.
+# Applies patches in byte order, as the build does; dies naming a failure.
 ck_stack_apply() {
   local tree=$1 stack=$2 line=$3 base=$4 file name id names='' on
   for file in "$stack"/*.patch; do
@@ -893,7 +797,7 @@ ck_patches_main() {
   done
   ck_release lock check >/dev/null || ck_die "the lock or manifest does not pass ck-release lock check"
 
-  # The branch decides the mode: --none only while Remi has no branch.
+  # --none only while Remi has no branch.
   local branch="PHP-$line-security-backports" head
   head=$(ck_security_branch_head "$line") || exit 1
   if [ "$none" -eq 1 ]; then
@@ -924,8 +828,7 @@ ck_patches_main() {
   ck_unpack "$archive" "$work/tarball"
   checked+=("php $version: the tarball the lock pins ($url, sha256 $sha)")
 
-  # The line's php-backport pins: checked as the build checks them, their
-  # ids (and the ids their patches name) counted as present, and their files applied again on the new tree.
+  # The line's backport pins, checked and re-applied on the new tree.
   local dir="$CK_PATCHES_DIR/$line" info pins bid
   info=$(ck_release lock line "$line" --without-patches-pin) || ck_die "ck-release lock line $line failed"
   [ "$(ck_line_value "$info" php)" = "$version" ] || ck_die "ck-release lock line $line names another php version than $version"
@@ -935,13 +838,12 @@ ck_patches_main() {
   while read -r bid _; do
     [ -n "$bid" ] || continue
     ck_id_canonical "$bid" >>"$work/backport-ids.all"
-    # An advisory has a CVE and a GHSA id, and a patch often names only one
-    # of them. The ids the pinned patch itself names count as backported too.
+    # A patch often names only one of CVE or GHSA, so its own ids count too.
     ck_ids_extract "$dir/$CK_PHP_BACKPORT_PREFIX$bid.patch" >>"$work/backport-ids.all"
   done <<<"$pins"
   LC_ALL=C sort -u "$work/backport-ids.all" >"$work/backport-ids" || ck_die "cannot sort the backport ids"
 
-  # The ids to find in NEWS.
+  # Ids to find in NEWS.
   local src i=0 n
   mkdir "$work/ids" || ck_die "cannot create $work/ids"
   for src in "${sources[@]}"; do
@@ -1008,10 +910,7 @@ ck_patches_main() {
   ck_ids_check "$work/news-ids" "$work/source-ids" "$work/waived-ids" "$waivers" \
     "$work/backport-ids" >"$work/ids-report"
 
-  # The rest of the line's patches, on the result as the build applies them.
-  # The tree check above compared the tarball plus the new security patch
-  # with the branch before any of them, so a backport never counts as a
-  # difference from the branch.
+  # The other patches apply after the tree check, as in the build.
   local tree base applied
   if [ "$none" -eq 1 ]; then
     tree="$work/tarball" base="the php.net tarball"
@@ -1055,10 +954,7 @@ ck_patches_main() {
   done
 }
 
-# ck_php_backports_stale <php version>: dies when the line of the new php
-# pin has php-backport pins for another php version. Each was checked
-# against its own tarball only, and the new release may carry the fix, so
-# the owner takes them out first; ck-release refuses the pin anyway.
+# Old backports must be removed first: the new release may carry the fix.
 ck_php_backports_stale() {
   local version=$1 exported stale
   exported=$(ck_release lock export) || ck_die "ck-release lock export failed"
@@ -1114,7 +1010,7 @@ ck_backport_main() {
   local dir="$CK_PATCHES_DIR/$line" name="$CK_PHP_BACKPORT_PREFIX$lid.patch"
   ck_release lock check >/dev/null || ck_die "the lock or manifest does not pass ck-release lock check"
 
-  # What the lock says about the line, also before its php-patches pin exists.
+  # Works before the php-patches pin exists.
   local info version branch commit security pins
   info=$(ck_release lock line "$line" --without-patches-pin) || ck_die "ck-release lock line $line failed"
   version=$(ck_line_value "$info" php) || exit 1
@@ -1145,7 +1041,7 @@ ck_backport_main() {
     ck_require_cmd "$cmd"
   done
 
-  # The current files must be what the build would accept.
+  # Must pass what the build checks.
   ck_php_security_patch_check "$dir" "$commit" "$security"
   ck_php_backports_check "$dir" "$pins"
 
@@ -1168,7 +1064,7 @@ ck_backport_main() {
   canonical=$(ck_id_canonical "$lid")
   spec_ids=$(ck_ids_extract "$spec") || exit 1
   ck_in_list "$canonical" "$spec_ids" || ck_die "$spec_url does not name $canonical"
-  # The spec names many ids; only the file itself ties this one to the fix.
+  # Only the file itself ties an id to this fix.
   if ! printf '%s\n' "$pfile" | grep -qiF -- "$canonical" && ! grep -qiF -- "$canonical" "$patch"; then
     ck_die "$pfile does not name $canonical in its name or text: check that --id and --url belong together"
   fi
@@ -1179,8 +1075,7 @@ ck_backport_main() {
   sha=$(ck_sha256 "$patch") || exit 1
   checked+=("$pfile is a unified diff the build reads")
 
-  # The line's pinned tarball, checked against that pin, and the whole
-  # stack on it as the build applies it, with this file in its place.
+  # Check the whole stack on the pinned tarball with this file.
   local pin pversion purl psha psize pfilename archive applied
   ck_pins_load --line "$line"
   pin=$(ck_pin php) || exit 1
@@ -1220,13 +1115,9 @@ ck_backport_main() {
   done
 }
 
-# --- node and postgresql --------------------------------------------------
+# node and postgresql.
 
-# ck_postgresql_mirror_check <version> <tarball> <work>: prints the commit
-# the release tarball was made from. PostgreSQL signs nothing, so this is
-# its second channel: the commit must be the one GitHub's mirror tag
-# REL_<X>_<Y> names, GitHub's archive of that tag must be made from it too,
-# and both must hold the same tree, file for file and byte for byte.
+# PostgreSQL signs nothing: the tarball's commit must match GitHub's mirror tag, file for file.
 ck_postgresql_mirror_check() {
   local version=$1 tarball=$2 work=$3 tag commit got t_url t_file diff tab=$'\t' nl=$'\n'
   tag="REL_${version//./_}"
@@ -1257,7 +1148,7 @@ ck_postgresql_mirror_check() {
 }
 
 ck_refresh_main() {
-  # A read of the branch, never a pin: release.sh asks it before a release.
+  # Read only; release.sh asks before a release.
   if [ "${1:-}" = php-patches-head ]; then
     [ "$#" -eq 2 ] || ck_refresh_usage
     local line_re='^[0-9]{1,4}\.[0-9]{1,4}$'
@@ -1297,7 +1188,7 @@ ck_refresh_main() {
   [[ $name =~ $name_re ]] || ck_die "not a component name: $name"
   [[ $version =~ $version_re ]] || ck_die "not a version: $version"
   case "$version" in *..*) ck_die "not a version: $version" ;; esac
-  # The forms ck-release accepts for these pins, checked before a download.
+  # Forms ck-release accepts, checked before download.
   local number='(0|[1-9][0-9]{0,3})'
   local node_re="^$number\\.$number\\.$number\$" postgresql_re="^[1-9][0-9]{0,3}\\.$number\$"
   case "$name" in
@@ -1360,8 +1251,7 @@ ck_refresh_main() {
       kind=sha256-file
       ;;
     node)
-      # The detached .sig covers SHASUMS256.txt byte for byte; the .asc is
-      # clearsigned, and gpg's check refuses embedded signed data.
+      # The .sig covers SHASUMS256.txt byte for byte; .asc is clearsigned.
       local sums_url="${url%/*}/SHASUMS256.txt"
       ck_require_cmd gpgv
       ck_refresh_check_host "$sums_url"

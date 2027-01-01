@@ -51,7 +51,6 @@ fn nginx_stages_switches_and_removes_versions_independently() {
     };
 
     service.install("nginx", old, || at(NOW)).unwrap();
-    // One Nginx (round 25): a second version is updated to, not installed.
     let refused = service.install("nginx", new, || at(NOW)).unwrap_err();
     assert!(
         refused
@@ -101,9 +100,7 @@ async fn nginx_candidate_runs_through_the_service_manager() {
         .install("nginx", version, || at(NOW))
         .unwrap();
     let paths = &setup.paths;
-    // An installed phpMyAdmin moves the localhost server's root to its
-    // folder; a planted folder is enough, since a FastCGI peer stands in
-    // for PHP.
+    // A planted folder is enough, since a FastCGI peer stands in for PHP.
     let web = paths.runtime_dir(&RuntimeName::new("phpmyadmin").unwrap(), &ver("5.2.3-ck1"));
     fs::create_dir_all(&web).unwrap();
     let conf = config::nginx_conf_path(paths);
@@ -116,8 +113,7 @@ async fn nginx_candidate_runs_through_the_service_manager() {
     }
     run_candidate(paths, &root, &conf, None, "404").await;
 
-    // A small FastCGI peer proves the generated location routes PHP over
-    // FastCGI on both platforms without building another runtime in this job.
+    // A FastCGI peer proves PHP routing without building another runtime.
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let backend_port = listener.local_addr().unwrap().port();
     let backend = tokio::spawn(fastcgi_reply(listener));
@@ -130,8 +126,7 @@ async fn nginx_candidate_runs_through_the_service_manager() {
         .unwrap()
         .unwrap()
         .unwrap();
-    // A FastCGI name-value pair is the two lengths, then the name and the
-    // value back to back.
+    // FastCGI name-value pair: two lengths, name, value.
     let config_path = paths.config_dir().join("phpmyadmin").join("config.inc.php");
     let mut pair = b"CK_PMA_CONFIG".to_vec();
     pair.extend_from_slice(config_path.to_str().unwrap().as_bytes());
@@ -141,7 +136,7 @@ async fn nginx_candidate_runs_through_the_service_manager() {
         String::from_utf8_lossy(&params)
     );
 
-    // The PHP location must fail closed when its configured peer is gone.
+    // Must fail closed when the peer is gone.
     run_candidate(paths, &root, &conf, Some(backend_port), "502").await;
 }
 
@@ -162,7 +157,6 @@ async fn run_candidate(
     let contents = fs::read_to_string(conf).unwrap();
     let original = format!("listen 127.0.0.1:{};", ports::WEB);
     assert!(contents.contains(&original));
-    // The prefix covers the default server's line too.
     let mut rendered = contents.replace(
         &format!("listen 127.0.0.1:{}", ports::WEB),
         &format!("listen 127.0.0.1:{port}"),
@@ -234,8 +228,6 @@ async fn request(port: u16, path: &str) -> io::Result<String> {
     Ok(response)
 }
 
-/// Answers one FastCGI request and returns the bytes of its
-/// `FCGI_PARAMS` records.
 async fn fastcgi_reply(listener: TcpListener) -> io::Result<Vec<u8>> {
     let (mut stream, _) = listener.accept().await?;
     let mut params = Vec::new();

@@ -1,15 +1,5 @@
-//! Which URLs a download may request (D3, D6).
-//!
-//! - **Release, and debug in the standard profile:** HTTPS only, with no
-//!   userinfo and no explicit port. The first request goes to
-//!   [`FIRST_HOP_HOSTS`]; each redirect goes to [`REDIRECT_HOSTS`]. At most
-//!   [`MAX_REDIRECTS`] redirects.
-//! - **Debug with an isolated profile:** also `http://127.0.0.1:<port>` and
-//!   `http://[::1]:<port>`, for the loopback test server. Literal addresses
-//!   only, never `localhost`.
-//!
-//! Hosts compare exactly, never by suffix: `github.com.evil.com` is refused.
-//! A redirect from HTTPS to HTTP is always refused.
+//! Which URLs a download may request (D3, D6): HTTPS to GitHub hosts only, compared exactly. Debug
+//! builds with an isolated profile also allow loopback HTTP.
 
 use std::fmt::Write as _;
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -39,33 +29,29 @@ pub struct TransportPolicy {
 }
 
 impl TransportPolicy {
-    /// The rules for this binary and `profile`: the single gate.
+    /// The single gate for the URL rules.
     pub fn current(profile: Profile) -> Self {
         Self::for_build(BuildKind::current(), profile)
     }
 
-    /// [`TransportPolicy::current`] with the build kind as an input, so unit
-    /// tests can check the release rules from a debug build.
+    /// [`TransportPolicy::current`] with the build kind as input, for tests.
     pub(crate) fn for_build(build: BuildKind, profile: Profile) -> Self {
         Self {
             loopback_http: build == BuildKind::Debug && profile == Profile::Isolated,
         }
     }
 
-    /// Whether plain HTTP to the loopback addresses is allowed: debug builds
-    /// in an isolated profile only. ck-net sets `https_only` from it.
+    /// Debug builds with an isolated profile only; ck-net sets `https_only` from it.
     pub fn allows_loopback_http(&self) -> bool {
         self.loopback_http
     }
 
     /// Checks the first URL of a download, before it is requested.
-    /// [`Error::UrlRefused`] when it breaks a rule.
     pub fn check_first(&self, url: &Url) -> Result<()> {
         self.check(url, FIRST_HOP_HOSTS)
     }
 
     /// Checks a redirect from `from` to `to`, before `to` is requested.
-    /// [`Error::UrlRefused`] when it breaks a rule, including HTTPS to HTTP.
     pub fn check_redirect(&self, from: &Url, to: &Url) -> Result<()> {
         if from.scheme() == "https" && to.scheme() != "https" {
             return Err(refused(
@@ -76,7 +62,7 @@ impl TransportPolicy {
         self.check(to, REDIRECT_HOSTS)
     }
 
-    /// The rules every hop shares; `hosts` is the HTTPS allow-list for this hop.
+    /// `hosts` is the allow-list for this hop.
     fn check(&self, url: &Url, hosts: &[&str]) -> Result<()> {
         if !url.username().is_empty() || url.password().is_some() {
             return Err(refused(
@@ -118,9 +104,8 @@ impl TransportPolicy {
     }
 }
 
-/// `url` as `scheme://host[:port]/path`, without userinfo, query or fragment,
-/// which can carry signed tokens. Every error and log line names a URL this
-/// way.
+/// `url` without userinfo, query or fragment, which may carry tokens. Used by every error and log
+/// line.
 pub fn redact(url: &Url) -> String {
     let mut redacted = format!("{}:", url.scheme());
     if url.has_authority() {
@@ -130,15 +115,14 @@ pub fn redact(url: &Url) -> String {
             let _ = write!(redacted, ":{port}");
         }
     }
-    // The opaque path of a URL such as `data:` is its content, not a path.
+    // A `data:` URL's path is its content.
     if !url.cannot_be_a_base() {
         redacted.push_str(url.path());
     }
     redacted
 }
 
-/// The literal loopback addresses only: never a name such as `localhost`, and
-/// never another 127.x address.
+/// Literal addresses only, never `localhost`.
 fn is_loopback_literal(url: &Url) -> bool {
     match url.host() {
         Some(Host::Ipv4(address)) => address == Ipv4Addr::LOCALHOST,
@@ -182,7 +166,7 @@ mod tests {
             "https://github.com/o/r/releases/download/v1/php.tar.gz",
             "https://GitHub.COM/o/r/releases/download/v1/php.tar.gz",
             "https://github.com/o/r/releases/download/v1/php.tar.gz?x=1#y",
-            // `Url` drops the default port: this is the same URL as above.
+            // `Url` drops the default port.
             "https://github.com:443/o/r/releases/download/v1/php.tar.gz",
         ];
         let refused = [
@@ -199,10 +183,8 @@ mod tests {
             "http://github.com/o/r",
             "ftp://github.com/o/r",
             "file:///etc/passwd",
-            // A redirect host is not a first hop.
             "https://release-assets.githubusercontent.com/o/r",
             "https://objects.githubusercontent.com/o/r",
-            // Loopback is plain HTTP to a literal address with a port, or nothing.
             "http://localhost:8080/c",
             "http://LOCALHOST:8080/c",
             "http://127.0.0.2:8080/c",
@@ -264,7 +246,6 @@ mod tests {
             "https://user@objects.githubusercontent.com/a/1",
             "https://objects.githubusercontent.com:8443/a/1",
             "http://objects.githubusercontent.com/a/1",
-            // From HTTPS, even to loopback in the debug test profile.
             "http://127.0.0.1:8080/a/1",
             "http://[::1]:8080/a/1",
         ];
@@ -284,8 +265,7 @@ mod tests {
             }
         }
 
-        // The loopback test server may redirect to itself, in the debug test
-        // profile only.
+        // The loopback server may redirect to itself, in the test profile only.
         let local = url("http://127.0.0.1:8080/catalog");
         for (build, profile) in EVERY_RUN {
             let policy = TransportPolicy::for_build(build, profile);

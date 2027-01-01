@@ -83,7 +83,6 @@ interface FormProps<S> {
   bridge: Bridge;
   settings: S;
   defaults: S;
-  /** The form was read again after a save. */
   saved: boolean;
   run: StatusState['run'];
   busy: boolean;
@@ -220,7 +219,7 @@ function MysqlForm({
   );
 }
 
-/** MySQL's fixed port, from the port check (it answers whether or not the engine runs). */
+/** Answers whether or not the engine runs. */
 function useMysqlPort(bridge: Bridge): number | null {
   const [port, setPort] = useState<number | null>(null);
   useEffect(() => {

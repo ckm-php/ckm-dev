@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
-# Audits the Mailpit binary statically (readelf only, nothing is run): an
-# x86-64 ELF64 executable with no program interpreter and no dynamic
-# section, so it needs nothing from the host.
+# Static audit: a static x86-64 executable needing nothing from the host.
 set -euo pipefail
 
 [[ $# == 1 ]] || { echo 'usage: audit.sh <mailpit executable>' >&2; exit 2; }

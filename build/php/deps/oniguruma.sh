@@ -1,8 +1,6 @@
 # shellcheck shell=bash
-# Oniguruma: shared libonig, linked by PHP (mbstring). Sourced by
-# deps/all.sh.
+# Shared Oniguruma for PHP's mbstring.
 
-# ck_dep_oniguruma: a plain autoconf build; it has no optional dependencies.
 ck_dep_oniguruma() {
   local version src jobs
   version=$(ck_dep_version oniguruma)

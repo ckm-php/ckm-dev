@@ -1,10 +1,6 @@
 #!/usr/bin/env bash
-# Builds the MySQL runtime archive from the verified upstream pin: fetch the
-# minimal generic tarball, verify its detached GPG signature against the
-# pinned MySQL Release Engineering key and its MD5 against the value Oracle
-# publishes, unpack it, add the pinned libaio the binary needs on Ubuntu
-# 24.04 (the t64 rename), audit the dynamic dependencies, and pack the tree
-# with ck-release.
+# Builds the MySQL archive: fetch the minimal tarball, verify GPG signature and MD5, add the
+# pinned libaio, audit and pack.
 
 mysql_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 # shellcheck source=../php/lib/common.sh
@@ -35,15 +31,13 @@ ck_require_cmd gpg gpgv tar dpkg-deb
 
 # shellcheck disable=SC2119 # Export all pins, then select the two exact inputs.
 ck_pins_load
-# Restrict the build to the named input versions even when other pins coexist.
+# Only the named input versions.
 CK_PINS=$(awk -F '\t' -v mysql="$upstream" -v libaio='0.3.113' '
   ($1 == "mysql" && $2 == mysql) || ($1 == "libaio" && $2 == libaio)
 ' <<<"$CK_PINS")
 [ "$(printf '%s\n' "$CK_PINS" | grep -c .)" -eq 2 ] || ck_die "the mysql and libaio pins did not load"
 
-# The upstream archive, checked three ways: the pin's SHA256 and size, the
-# detached signature of the pinned release key, and the MD5 Oracle
-# publishes on the download page (2026-11-30 refresh of 8.4.13.1).
+# Checked three ways: the pin, the signature and Oracle's MD5.
 mysql_file="mysql-$upstream-linux-glibc2.28-x86_64-minimal.tar.xz"
 line=$(ck_pin mysql) || exit 1
 IFS=$'\t' read -r _ _ url sha size _ _ file <<<"$line"
@@ -66,8 +60,7 @@ grep -q "VALIDSIG $MYSQL_FINGERPRINT" "$work/gpgv.log" ||
 actual=$(md5sum <"$archive" | cut -d' ' -f1)
 [ "$actual" = "$MYSQL_MD5" ] || ck_die "the MySQL archive MD5 does not match the published value"
 
-# libaio: the generic binary needs the pre-t64 soname that Ubuntu 24.04 no
-# longer ships. The deb is pinned; the soname inside is verified.
+# libaio: the binary needs the pre-t64 soname Ubuntu 24.04 dropped.
 line=$(ck_pin libaio) || exit 1
 IFS=$'\t' read -r _ _ libaio_url libaio_sha libaio_size _ _ libaio_file <<<"$line"
 deb=$(ck_fetch libaio 0.3.113 "$libaio_url" "$libaio_sha" "$libaio_size" "$libaio_file")

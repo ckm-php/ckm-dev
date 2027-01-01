@@ -11,9 +11,9 @@ import type { RuntimePageProps } from './runtime/props';
 import '../styles/php.css';
 
 interface PhpPageProps extends RuntimePageProps {
-  /** The route's line; null or not installed shows the list of lines. */
+  /** Null or not installed shows the list. */
   line: string | null;
-  /** The route's tab; null shows Settings. */
+  /** Null shows Settings. */
   tab: PhpTab | null;
 }
 
@@ -22,7 +22,6 @@ function sitesText(count: number): string {
   return `${count} ${count === 1 ? 'site' : 'sites'}`;
 }
 
-/** The installed version and, when they are known, its sites; else the version Install brings. */
 function lineSubtitle(row: PhpLineRow, sitesKnown: boolean): string {
   const { current, newest } = row.slot;
   if (current === null) return versionText(newest.version);
@@ -30,18 +29,14 @@ function lineSubtitle(row: PhpLineRow, sitesKnown: boolean): string {
   return sitesKnown ? `${version} · ${sitesText(row.sites)}` : version;
 }
 
-// Outside the components, where the hooks lint does not read it as mutating a global.
+// Outside components, so the hooks lint allows it.
 function go(hash: string): void {
   window.location.hash = hash;
 }
 
-/**
- * The PHP page: every line the catalog offers, newest first, with Install or Update and, for an
- * installed line, Settings. `#/php/<line>` of an installed line shows that line's Update, Start,
- * Stop and Restart and its tabs (Settings first).
- */
+/** The PHP page: every catalog line with Install, Update or Settings. */
 export function PhpPage({ bridge, catalog, statusState, actions, line, tab }: PhpPageProps) {
-  // Null until read: a failed read hides the counts rather than claiming "No sites".
+  // Null hides the counts rather than claiming "No sites".
   const [sites, setSites] = useState<SiteInfo[] | null>(null);
   useEffect(() => {
     let active = true;

@@ -1,24 +1,8 @@
-//! The local certificate authority and the sites' certificates (round 23,
-//! D30).
-//!
-//! One CA per profile, generated once into `<data>/ca/` and never
-//! overwritten; one certificate per site in `<data>/ca/sites/`, issued
-//! when missing and reissued when within thirty days of expiry. The CA's
-//! profile is the safety rule: path length 0, `serverAuth`-only leaves,
-//! and name constraints that permit `.test` alone and exclude every IP
-//! range — so even a fully trusted CA can never speak for a real domain or
-//! an address, which is what makes installing it into the system store an
-//! acceptable thing for a dev tool to do.
-//!
-//! [`RcgenProvider`] implements ck-core's `CertProvider` and runs once per
-//! supervisor start. The issuance code never touches the network, never
-//! reads a password, and writes only inside the data folder.
-//!
-//! The same reader serves the trust helper: [`validate_ca_profile`]
-//! accepts exactly this CA's shape, so a local user cannot make root trust
-//! anything wider than `.test`.
+//! The local CA and site certificates (D30): one CA per profile, never overwritten. It permits
+//! only `.test`, which makes system trust acceptable; [`validate_ca_profile`] checks that.
 
 use std::fs;
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 
@@ -36,28 +20,23 @@ use ck_core::paths::Paths;
 use ck_core::site::Site;
 use x509_parser::extensions::GeneralName;
 
-/// The common name the local CA carries, named in the trust helper's
-/// messages and pinned by its profile check.
+/// The CA's common name, shown by the trust helper and pinned by its profile check.
 pub const CA_COMMON_NAME: &str = "CK Dev Local CA";
 
-/// The CA outlives a v1 machine: ten years, leap days included.
+/// Ten years, leap days included.
 const CA_DAYS: i64 = 3653;
-/// A site's certificate lives two years, and is reissued while a month
-/// remains, so no browser ever meets an expired local certificate.
+/// Two years; reissued while a month remains.
 const SITE_DAYS: i64 = 731;
 const REISSUE_WITHIN_DAYS: i64 = 30;
-/// Validity starts a day before now, so a machine whose clock is slightly
-/// ahead never rejects its own fresh certificate.
+/// Backdated a day so a slightly fast clock accepts a fresh certificate.
 const BACKDAYS: i64 = 1;
 
-/// The profile's own CA, issued and written once. A later start finds both
-/// files and issues nothing.
+/// Issues the profile's CA and site certificates; existing files are kept.
 pub struct RcgenProvider;
 
 impl CertProvider for RcgenProvider {
     fn ensure_certs(&self, paths: &Paths, sites: &[Site]) -> Result<()> {
-        // The CA is kept whatever the sites say: turning a site's HTTPS
-        // off never takes the trust anchor away (D35).
+        // The CA stays even with HTTPS off everywhere (D35).
         ensure_ca(paths)?;
         for site in sites.iter().filter(|site| site.https) {
             ensure_site_cert(paths, site)?;
@@ -66,7 +45,7 @@ impl CertProvider for RcgenProvider {
     }
 }
 
-/// The CA's parameters, the one shape [`validate_ca_profile`] accepts.
+/// The one CA shape [`validate_ca_profile`] accepts.
 fn ca_params() -> Result<CertificateParams> {
     let mut params =
         CertificateParams::new(Vec::<String>::new()).map_err(|e| cert_error("build", &e))?;
@@ -80,11 +59,8 @@ fn ca_params() -> Result<CertificateParams> {
         KeyUsagePurpose::KeyCertSign,
         KeyUsagePurpose::CrlSign,
     ];
-    // The CA may validate `.test` names only, and never an address: the
-    // constraint string is RFC 5280's host form ("test" matches `test`
-    // and every `something.test`), and the excluded subnets remove the
-    // whole IPv4 and IPv6 space, because a permitted-DNS-only list would
-    // not restrict SANs of other forms.
+    // `.test` names only, and no IP address: a permitted-DNS list alone would not restrict other
+    // SAN forms.
     params.name_constraints = Some(NameConstraints {
         permitted_subtrees: vec![GeneralSubtree::DnsName("test".to_owned())],
         excluded_subtrees: vec![
@@ -104,47 +80,73 @@ fn ca_params() -> Result<CertificateParams> {
     Ok(params)
 }
 
-/// Ensures the CA exists. A certificate without its key is refused, never
-/// regenerated: the certificate may already sit in the system trust store,
-/// and a trust anchor is not silently rotated. A key without its
-/// certificate signs nothing any anchor knows, so that pair is built
-/// whole.
+/// Ensures the CA exists. A certificate without its key is refused, never regenerated: it may
+/// already be trusted ([`repair_ca`]). A key alone is rebuilt.
 fn ensure_ca(paths: &Paths) -> Result<()> {
     let cert_path = paths.ca_cert_file();
     let key_path = paths.ca_key_file();
     if cert_path.exists() && key_path.exists() {
-        // The trust anchor is never rotated silently: a CA that cannot be
-        // parsed refuses the start, and the fix is the owner's.
+        // A trusted CA is never rotated silently.
         validate_ca_profile(&cert_path)?;
         return Ok(());
     }
-    if cert_path.exists() {
+    if ca_key_missing(paths) {
         return Err(Error::Internal(format!(
-            "{} exists without its key {}; a CA that may already be trusted \
-             is never silently regenerated. Restore the key, or remove both \
-             files to build a new CA (and trust it again).",
+            "The local CA's key is missing; use Repair HTTPS in Settings ({} exists \
+             without {}; a CA that may already be trusted is never silently regenerated)",
             cert_path.display(),
             key_path.display(),
         )));
     }
     layout::ensure_private_dir(&paths.ca_dir())?;
+    // Certificates from an earlier CA would still read as current.
+    let sites = paths.ca_dir().join("sites");
+    match fs::remove_dir_all(&sites) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+            return Err(Error::io("remove", &sites, e));
+        }
+        _ => {}
+    }
     let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)
         .map_err(|e| cert_error("generate the CA key", &e))?;
     let params = ca_params()?;
     let certificate = params
         .self_signed(&key)
         .map_err(|e| cert_error("sign the CA", &e))?;
-    layout::write_atomic(&cert_path, certificate.pem().as_bytes())?;
-    layout::write_atomic(&key_path, key.serialize_pem().as_bytes())?;
-    Ok(())
+    write_ca(
+        &key_path,
+        &key.serialize_pem(),
+        &cert_path,
+        &certificate.pem(),
+    )
 }
 
-/// Ensures one site's certificate is current: the pair exists, the
-/// certificate is outside its reissue window, and the key belongs to the
-/// certificate — a crash between the pair's two renames can leave a fresh
-/// certificate over an old key, which no later start would heal on its
-/// own. Anything else is healed by reissuing it, because the CA signs
-/// only what the site store spells; a missing CA still refuses the start.
+/// Key first: a crash leaves a lone key, never a certificate without its key.
+fn write_ca(key_path: &Path, key: &str, cert_path: &Path, cert: &str) -> Result<()> {
+    layout::write_atomic(key_path, key.as_bytes())?;
+    layout::write_atomic(cert_path, cert.as_bytes())
+}
+
+/// A CA certificate without its key: no start passes until [`repair_ca`].
+pub fn ca_key_missing(paths: &Paths) -> bool {
+    paths.ca_cert_file().exists() && !paths.ca_key_file().exists()
+}
+
+/// The user's Repair HTTPS: replaces a key-less CA, which must then be trusted again. Never called
+/// at start. `true` when it made a CA.
+pub fn repair_ca(paths: &Paths) -> Result<bool> {
+    if !ca_key_missing(paths) {
+        return Ok(false);
+    }
+    // Removed before the new key exists, so a crash never pairs the two.
+    let cert_path = paths.ca_cert_file();
+    fs::remove_file(&cert_path).map_err(|e| Error::io("remove", &cert_path, e))?;
+    ensure_ca(paths)?;
+    Ok(true)
+}
+
+/// Reissues a site's certificate unless the pair exists, matches and is not near expiry. A missing
+/// CA still refuses the start.
 fn ensure_site_cert(paths: &Paths, site: &Site) -> Result<()> {
     if site_cert_current(paths, site) {
         return Ok(());
@@ -167,9 +169,7 @@ fn ensure_site_cert(paths: &Paths, site: &Site) -> Result<()> {
     let mut name = DistinguishedName::new();
     name.push(DnType::CommonName, site.domain());
     params.distinguished_name = name;
-    // A leaf only, explicitly: server authentication, never a CA, never
-    // anything else. `ExplicitNoCa` writes the `CA: false` basic
-    // constraints a v3 leaf should carry.
+    // A leaf only; `ExplicitNoCa` writes `CA: false`.
     params.is_ca = IsCa::ExplicitNoCa;
     params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
     let now = OffsetDateTime::now_utc();
@@ -183,9 +183,7 @@ fn ensure_site_cert(paths: &Paths, site: &Site) -> Result<()> {
     Ok(())
 }
 
-/// Whether the site's pair is current, cross-checked: both files parse,
-/// the certificate is outside its reissue window, and the key's public
-/// key is the certificate's. A pair that fails any of that is reissued.
+/// Both files parse, the certificate is not near expiry, and the key matches it.
 fn site_cert_current(paths: &Paths, site: &Site) -> bool {
     let Ok(cert_pem) = fs::read_to_string(paths.site_cert_file(&site.slug)) else {
         return false;
@@ -207,14 +205,11 @@ fn site_cert_current(paths: &Paths, site: &Site) -> bool {
     let Ok(key) = KeyPair::from_pem(&key_pem) else {
         return false;
     };
-    // The certificate's public key is its SubjectPublicKeyInfo; rcgen's
-    // raw key bytes are the point inside it, the SPKI's very tail.
+    // rcgen's raw key bytes are the tail of the certificate's SubjectPublicKeyInfo.
     certificate.public_key().raw.ends_with(key.public_key_raw())
 }
 
-/// The site certificate's expiry as Unix seconds, read from the profile's
-/// own file. `None` when the certificate is missing or unreadable: a row
-/// without a date is honest, and the next supervisor start issues one.
+/// The site certificate's expiry in Unix seconds, or `None` if missing or unreadable.
 pub fn site_certificate_expiry(paths: &Paths, slug: &str) -> Option<u64> {
     let pem = fs::read_to_string(paths.site_cert_file(slug)).ok()?;
     let (_, parsed) = x509_parser::pem::parse_x509_pem(pem.as_bytes()).ok()?;
@@ -222,30 +217,16 @@ pub fn site_certificate_expiry(paths: &Paths, slug: &str) -> Option<u64> {
     Some(certificate.validity().not_after.timestamp() as u64)
 }
 
-/// The profile the trust helper accepts: exactly the CA this crate issues.
-/// Reads the file once and validates those bytes; the trust install then
-/// writes the same bytes, so nothing can change under the path between
-/// the check and the write.
+/// Checks that `path` holds exactly the CA this crate issues. The bytes read are the bytes
+/// installed, so the file cannot be swapped in between.
 pub fn validate_ca_profile(path: &Path) -> Result<()> {
     let bytes = fs::read(path).map_err(|e| Error::io("read", path, e))?;
     validate_ca_bytes(&bytes, path)
 }
 
-/// The profile check over bytes already read. `name` is only for
-/// messages: this never touches the file system, which is what makes the
-/// read-once trust install race-free — a local user who flips a symlink
-/// under the `--ca` path after this check still gets exactly the
-/// validated bytes installed, nothing else.
-///
-/// A planted file must carry path length 0, this crate's common name, and
-/// name constraints that permit `.test` alone while excluding the whole
-/// IPv4 and IPv6 space — a shape that, even trusted, can only ever
-/// validate `.test` names, which is why installing it is acceptable.
-///
-/// The bytes must be exactly one PEM certificate ([`single_pem_block`]):
-/// root installs the whole file, and the system bundle takes every block
-/// in it, so a second block after a valid first one would be trusted
-/// unchecked.
+/// The profile check over bytes already read; `name` is only for messages. It never touches the
+/// file system, so a swapped symlink cannot change what root installs. Accepts only path length 0,
+/// our common name and `.test`-only constraints, in exactly one PEM block ([`single_pem_block`]).
 pub fn validate_ca_bytes(bytes: &[u8], name: &Path) -> Result<()> {
     let der = single_pem_block(bytes, name)?;
     let (rest, certificate) = x509_parser::parse_x509_certificate(&der)
@@ -288,8 +269,17 @@ pub fn validate_ca_bytes(bytes: &[u8], name: &Path) -> Result<()> {
         .name_constraints()
         .ok()
         .flatten()
-        .ok_or_else(|| Error::Internal(format!("{} carries no name constraints", name.display())))?
-        .value;
+        .ok_or_else(|| {
+            Error::Internal(format!("{} carries no name constraints", name.display()))
+        })?;
+    // A verifier may skip an extension that is marked non-critical.
+    if !constraints.critical {
+        return Err(Error::Internal(format!(
+            "{} does not mark its name constraints critical",
+            name.display()
+        )));
+    }
+    let constraints = constraints.value;
     let permitted = constraints.permitted_subtrees.as_deref().unwrap_or(&[]);
     if permitted.len() != 1
         || !matches!(&permitted[0].base, GeneralName::DNSName(dns) if *dns == "test")
@@ -299,9 +289,7 @@ pub fn validate_ca_bytes(bytes: &[u8], name: &Path) -> Result<()> {
             name.display()
         )));
     }
-    // The exclusions are pinned byte-for-byte to what this crate writes:
-    // addr-plus-mask form, all zeros, eight bytes for IPv4 and thirty-two
-    // for IPv6 — the whole of both address spaces, and nothing narrower.
+    // The exclusions must be byte-for-byte all-zero address+mask, IPv4 and IPv6.
     let excluded = constraints.excluded_subtrees.as_deref().unwrap_or(&[]);
     let whole_v4 = excluded
         .iter()
@@ -321,21 +309,8 @@ pub fn validate_ca_bytes(bytes: &[u8], name: &Path) -> Result<()> {
 const PEM_BEGIN: &[u8] = b"-----BEGIN CERTIFICATE-----";
 const PEM_END: &[u8] = b"-----END CERTIFICATE-----";
 
-/// The DER inside `bytes`, which must be exactly one PEM certificate:
-/// the BEGIN CERTIFICATE line first, then the body, then the END
-/// CERTIFICATE line, then nothing but ASCII whitespace. The raw bytes are
-/// checked here rather than trusted to the PEM reader, which skips text
-/// before a block, ends a block at any END line and decodes only the first
-/// block; other readers of the system bundle find blocks their own way.
-/// Because the body holds no dash, the file holds exactly one BEGIN and
-/// one END marker.
-///
-/// The body is the strict form every encoder writes ([`strict_base64`]),
-/// so no reader can find a different certificate in it: lines of 64
-/// base64 characters, a last line of 1 to 64, padding only at the very
-/// end, no blank line, each line ending in `\n` or `\r\n` (rcgen writes
-/// CRLF on Windows). The DER the PEM reader decodes must be exactly the one
-/// decoded here.
+/// The DER of `bytes`, which must be exactly one PEM certificate and trailing whitespace. Checked
+/// here, not left to the PEM reader, which skips text and stops at the first block.
 fn single_pem_block(bytes: &[u8], name: &Path) -> Result<Vec<u8>> {
     let refuse = |why: &str| {
         Error::Internal(format!(
@@ -371,15 +346,10 @@ fn single_pem_block(bytes: &[u8], name: &Path) -> Result<Vec<u8>> {
     Ok(pem.contents)
 }
 
-/// The characters on one full body line, as every PEM encoder wraps them.
+/// Characters on one full PEM body line.
 const PEM_LINE: usize = 64;
 
-/// Decodes a PEM body (every line with its terminator) in its one canonical
-/// form, or `None`: every line but the last exactly [`PEM_LINE`] base64
-/// characters, the last 1 to [`PEM_LINE`], no blank line, a total length
-/// that is a multiple of four (so the padding completes the last group),
-/// at most two `=` and only at the very end, and the unused bits of the
-/// last group zero.
+/// Decodes a PEM body in its one canonical form, or `None`.
 fn strict_base64(body: &[u8]) -> Option<Vec<u8>> {
     let mut lines: Vec<&[u8]> = body.split(|byte| *byte == b'\n').collect();
     // The body ends with a line terminator, so the last piece is empty.
@@ -421,8 +391,7 @@ fn strict_base64(body: &[u8]) -> Option<Vec<u8>> {
         let bytes = bits.to_be_bytes();
         match group.len() {
             4 => der.extend_from_slice(&bytes[1..4]),
-            // The bits past the last whole byte must be zero, so no other
-            // text decodes to the same bytes.
+            // Unused bits must be zero, so one DER has one encoding.
             3 if bytes[3] == 0 => der.extend_from_slice(&bytes[1..3]),
             2 if bytes[2] == 0 && bytes[3] == 0 => der.push(bytes[1]),
             _ => return None,
@@ -431,8 +400,7 @@ fn strict_base64(body: &[u8]) -> Option<Vec<u8>> {
     Some(der)
 }
 
-/// The value of one standard base64 character; `None` for any other byte,
-/// `=` included.
+/// The value of one base64 character; `None` otherwise, `=` included.
 fn base64_value(byte: u8) -> Option<u8> {
     match byte {
         b'A'..=b'Z' => Some(byte - b'A'),
@@ -444,8 +412,7 @@ fn base64_value(byte: u8) -> Option<u8> {
     }
 }
 
-/// One line for a certificate failure: the operation, then the underlying
-/// error, so a start refused here says what could not happen.
+/// One error line: the operation and the cause.
 fn cert_error(operation: &str, error: &rcgen::Error) -> Error {
     Error::Internal(format!("cannot {operation}: {error}"))
 }
@@ -457,9 +424,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    /// A private folder that removes itself on drop, for the one crate
-    /// whose tests cannot use ck-core's test helper (that module is
-    /// `#[cfg(test)]` and never leaves ck-core).
+    /// A self-removing temp folder; ck-core's test helper is not visible here.
     struct TempDir(PathBuf);
 
     impl TempDir {
@@ -487,10 +452,7 @@ mod tests {
         }
     }
 
-    /// A profile in a fresh private folder: the provider writes only
-    /// inside it, so no test ever touches a real data folder. The data
-    /// folder is created the way the supervisor's start creates it, so
-    /// the provider finds its parent as it does in production.
+    /// A profile in a private temp folder, so no test touches real data.
     fn profile() -> (TempDir, Paths) {
         let dir = TempDir::new("certs");
         let paths = Paths {
@@ -522,7 +484,6 @@ mod tests {
         let cert_path = paths.ca_cert_file();
         let key_path = paths.ca_key_file();
         assert!(cert_path.exists() && key_path.exists());
-        // The trust helper accepts exactly what the provider wrote.
         validate_ca_profile(&cert_path).unwrap();
     }
 
@@ -548,7 +509,6 @@ mod tests {
         let (_, parsed) = x509_parser::pem::parse_x509_pem(pem.as_bytes()).unwrap();
         let cert = parsed.parse_x509().unwrap();
 
-        // The SAN is the site's domain, exactly and only.
         let sans: Vec<_> = cert
             .subject_alternative_name()
             .ok()
@@ -561,7 +521,6 @@ mod tests {
             .collect();
         assert_eq!(sans, ["DNSName(myapp.test)"]);
 
-        // serverAuth only, and never a CA.
         let eku = cert
             .extended_key_usage()
             .ok()
@@ -577,7 +536,7 @@ mod tests {
             .expect("basic constraints");
         assert!(!basic.value.ca);
 
-        // Signed by our CA, with a lifetime near the two-year default.
+        // Signed by our CA, with a two-year lifetime.
         let issuer = cert
             .issuer()
             .iter_common_name()
@@ -592,8 +551,6 @@ mod tests {
         assert!(not_after - now < 3 * year, "but under three");
     }
 
-    /// A site with HTTPS off gets no certificate, and the CA is still
-    /// issued.
     #[test]
     fn a_site_with_https_off_gets_no_certificate() {
         let (_dir, paths) = profile();
@@ -620,7 +577,6 @@ mod tests {
         RcgenProvider
             .ensure_certs(&paths, std::slice::from_ref(&site))
             .unwrap();
-        // The healed file parses and matches its domain again.
         let pem = fs::read_to_string(paths.site_cert_file(&site.slug)).unwrap();
         let (_, parsed) = x509_parser::pem::parse_x509_pem(pem.as_bytes()).unwrap();
         let cert = parsed.parse_x509().unwrap();
@@ -646,7 +602,6 @@ mod tests {
             matches!(err, Error::Internal(ref message) if message.contains("not exactly one PEM certificate")),
             "{err:?}"
         );
-        // The key is left exactly as it was: no silent rotation happened.
         assert!(paths.ca_key_file().exists());
     }
 
@@ -654,15 +609,46 @@ mod tests {
     fn a_ca_without_its_key_refuses_instead_of_rotating() {
         let (_dir, paths) = profile();
         RcgenProvider.ensure_certs(&paths, &[]).unwrap();
+        assert!(!ca_key_missing(&paths));
         let cert = fs::read(paths.ca_cert_file()).unwrap();
         std::fs::remove_file(paths.ca_key_file()).unwrap();
         let err = RcgenProvider.ensure_certs(&paths, &[]).unwrap_err();
         assert!(
-            matches!(err, Error::Internal(ref message) if message.contains("never silently regenerated")),
+            matches!(err, Error::Internal(ref message)
+                if message.contains("use Repair HTTPS")
+                    && message.contains("never silently regenerated")),
             "{err:?}"
         );
-        // The possibly-trusted certificate is left exactly as it was.
         assert_eq!(fs::read(paths.ca_cert_file()).unwrap(), cert);
+        assert!(ca_key_missing(&paths));
+    }
+
+    #[test]
+    fn repair_makes_a_new_ca_only_when_the_key_is_gone() {
+        let (_dir, paths) = profile();
+        let site = one_site(&paths);
+        RcgenProvider
+            .ensure_certs(&paths, std::slice::from_ref(&site))
+            .unwrap();
+        let cert = fs::read(paths.ca_cert_file()).unwrap();
+        assert!(!repair_ca(&paths).unwrap());
+        assert_eq!(fs::read(paths.ca_cert_file()).unwrap(), cert);
+
+        std::fs::remove_file(paths.ca_key_file()).unwrap();
+        assert!(repair_ca(&paths).unwrap());
+        assert_ne!(fs::read(paths.ca_cert_file()).unwrap(), cert);
+        assert!(paths.ca_key_file().exists());
+        validate_ca_profile(&paths.ca_cert_file()).unwrap();
+        assert!(!paths.site_cert_file(&site.slug).exists());
+    }
+
+    #[test]
+    fn the_ca_key_is_written_before_its_certificate() {
+        let (dir, _paths) = profile();
+        let key = dir.path().join("ca.key");
+        let cert = dir.path().join("missing").join("ca.crt");
+        assert!(write_ca(&key, "key", &cert, "cert").is_err());
+        assert!(key.exists());
     }
 
     #[test]
@@ -672,8 +658,7 @@ mod tests {
         RcgenProvider
             .ensure_certs(&paths, std::slice::from_ref(&site))
             .unwrap();
-        // The crash window's residue: a fresh certificate over a foreign
-        // key (both files exist, both parse, the cert is young).
+        // The crash window: a fresh certificate over a foreign key.
         let foreign = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
         layout::write_atomic(
             &paths.site_key_file(&site.slug),
@@ -683,7 +668,6 @@ mod tests {
         RcgenProvider
             .ensure_certs(&paths, std::slice::from_ref(&site))
             .unwrap();
-        // The pair is whole again: the key on disk is the certificate's.
         let cert_pem = fs::read_to_string(paths.site_cert_file(&site.slug)).unwrap();
         let key_pem = fs::read_to_string(paths.site_key_file(&site.slug)).unwrap();
         let (_, parsed) = x509_parser::pem::parse_x509_pem(cert_pem.as_bytes()).unwrap();
@@ -697,8 +681,7 @@ mod tests {
         let (dir, paths) = profile();
         RcgenProvider.ensure_certs(&paths, &[]).unwrap();
 
-        // A self-signed CA without name constraints: the shape an attacker
-        // would want trusted, refused.
+        // A self-signed CA without name constraints is refused.
         let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
         let mut name = DistinguishedName::new();
         name.push(DnType::CommonName, "CK Dev Local CA");
@@ -714,7 +697,6 @@ mod tests {
             "{err:?}"
         );
 
-        // And the CA's own leaf: a valid certificate, but not the profile.
         let site = one_site(&paths);
         RcgenProvider
             .ensure_certs(&paths, std::slice::from_ref(&site))
@@ -726,15 +708,12 @@ mod tests {
         );
     }
 
-    /// Root installs the whole file, and the system bundle takes every
-    /// block in it, so the check must cover every byte: exactly one
-    /// CERTIFICATE block, nothing before it and only whitespace after it.
+    /// Root installs the whole file, so every byte is checked.
     #[test]
     fn the_profile_check_accepts_exactly_one_pem_block() {
         let (dir, paths) = profile();
         RcgenProvider.ensure_certs(&paths, &[]).unwrap();
         let own = fs::read(paths.ca_cert_file()).unwrap();
-        // The app's own CA, byte for byte as it is written.
         validate_ca_bytes(&own, &paths.ca_cert_file()).unwrap();
 
         // A second, unconstrained CA to smuggle in.
@@ -789,19 +768,16 @@ mod tests {
             );
         }
 
-        // Trailing whitespace alone is still one block.
         let padded = [own.clone(), b"\n \r\n".to_vec()].concat();
         validate_ca_bytes(&padded, Path::new("padded.crt")).unwrap();
 
-        // The same CA with either line ending passes: rcgen writes CRLF on
-        // Windows and LF elsewhere.
+        // rcgen writes CRLF on Windows.
         let lf = own_text.replace("\r\n", "\n");
         let crlf = lf.replace('\n', "\r\n");
         validate_ca_bytes(lf.as_bytes(), Path::new("lf.crt")).unwrap();
         validate_ca_bytes(crlf.as_bytes(), Path::new("crlf.crt")).unwrap();
 
-        // Bodies a lenient reader would still decode are refused by the
-        // body rule itself: a blank line, a line of another width.
+        // Refused by the body rule even though a lenient reader would decode them.
         let mut lines: Vec<&str> = own_text.lines().collect();
         let body: String = lines[1..lines.len() - 1].concat();
         let rewrapped = format!(
@@ -823,8 +799,6 @@ mod tests {
         }
     }
 
-    /// The one canonical base64 form: padding only at the very end, zero
-    /// unused bits, no blank line, full lines before the last.
     #[test]
     fn a_pem_body_decodes_only_in_its_canonical_form() {
         let full = "QUJD".repeat(16);

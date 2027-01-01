@@ -50,25 +50,22 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::core::PWSTR;
 
-/// Process creation flags for `Command::creation_flags`, so that `ck-core`
-/// needs no `windows-sys` of its own.
+/// So `ck-core` needs no `windows-sys` of its own.
 pub use windows_sys::Win32::System::Threading::{
     CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_SUSPENDED,
 };
 
-/// Every instance of a pipe is in use; a client retries. A `u32`, while
-/// `io::Error::raw_os_error` gives an `i32`.
+/// Every pipe instance is in use; the client retries.
 pub use windows_sys::Win32::Foundation::ERROR_PIPE_BUSY;
 
-// These ACE types live behind a windows-sys feature this crate doesn't use.
+// These ACE types are behind a feature we do not use.
 const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
 const ACCESS_DENIED_ACE_TYPE: u8 = 1;
 const ACCESS_DENIED_OBJECT_ACE_TYPE: u8 = 6;
 const ACCESS_DENIED_CALLBACK_ACE_TYPE: u8 = 10;
 const ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE: u8 = 12;
 
-// Include DELETE_CHILD: a writable parent can let someone replace a child
-// even when the child's own DACL grants no access.
+// A writable parent lets someone replace a child, whatever its DACL.
 const DIRECTORY_MUTATION: u32 = GENERIC_ALL
     | GENERIC_WRITE
     | DELETE
@@ -80,56 +77,29 @@ const DIRECTORY_MUTATION: u32 = GENERIC_ALL
     | FILE_WRITE_ATTRIBUTES
     | FILE_DELETE_CHILD;
 
-// On a directory FILE_APPEND_DATA means FILE_ADD_SUBDIRECTORY and
-// FILE_WRITE_DATA means FILE_ADD_FILE. A default local volume root may grant
-// both to Authenticated Users; creating a new sibling cannot replace or
-// retarget an existing ancestor.
+// On a directory these mean add-file and add-subdirectory, which default volume roots grant; a new
+// sibling cannot replace an ancestor.
 const CREATE_RIGHTS: u32 = FILE_APPEND_DATA | FILE_WRITE_DATA;
 
-// Modern system-drive roots also grant Authenticated Users Modify. Its other
-// mutation bits act on the root object itself: a mounted volume root cannot
-// be deleted or renamed, and none of them grants deletion, ownership or
-// access-rule changes to an existing child.
+// System-drive roots grant Modify to all users; its other bits act on the root object only.
 const ROOT_ONLY_MUTATION: u32 = DELETE | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES;
 const ROOT_SAFE_MUTATION: u32 = CREATE_RIGHTS | ROOT_ONLY_MUTATION;
 const MUTATION_BEYOND_ROOT_SAFE: u32 = DIRECTORY_MUTATION & !ROOT_SAFE_MUTATION;
 
-/// LocalSystem, BUILTIN\Administrators and TrustedInstaller, the accounts
-/// besides the current user that a trusted ancestor admits.
+/// SYSTEM, Administrators and TrustedInstaller: trusted ancestors besides the user.
 const SYSTEM_SID: &str = "S-1-5-18";
 const ADMINISTRATORS_SID: &str = "S-1-5-32-544";
 const TRUSTED_INSTALLER_SID: &str =
     "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
 
-/// The current user's SID in string form (`S-1-5-21-…`), from the process token.
-///
-/// Safety contract: opens this process's token with `TOKEN_QUERY`, sizes and
-/// reads `TokenUser` into a buffer owned by this function, converts the SID
-/// with `ConvertSidToStringSidW`, and frees that string with `LocalFree`. The
-/// token handle is owned and closed on every path.
+/// The current user's SID as a string.
 pub fn current_user_sid() -> io::Result<String> {
     ProcessUser::current()?.sid_string()
 }
 
-/// Creates an instance of the pipe `name` (`\\.\pipe\…`) that only the current
-/// user can open.
-///
-/// - The descriptor is `O:<current SID>D:P(A;;GA;;;<current SID>)`: the
-///   current user owns it, and its protected DACL has one allow entry. The
-///   explicit owner is what a client checks; without it an elevated process
-///   would give the pipe to Administrators.
-/// - Remote clients are rejected, and the handle is not inheritable.
-/// - `first_instance` makes creation fail when the name already exists, so
-///   another process cannot have squatted on it.
-///
-/// It must run inside a tokio runtime with I/O enabled. Outside one, tokio
-/// 1.54 panics: its docs say it returns an error, but registering the pipe
-/// calls `Handle::current()`, which panics.
-///
-/// Safety contract: builds the security descriptor with
-/// `ConvertStringSecurityDescriptorToSecurityDescriptorW`, keeps it alive for
-/// tokio's `create_with_security_attributes_raw` call (which requires a valid
-/// `SECURITY_ATTRIBUTES` pointer), then frees it with `LocalFree`.
+/// A pipe only the current user can open: explicit owner, protected DACL, no remote clients, not
+/// inheritable. `first_instance` stops squatting.
+/// Must run inside a tokio runtime with I/O, or tokio panics.
 #[allow(
     unsafe_code,
     reason = "tokio takes a pipe's SECURITY_ATTRIBUTES only through an unsafe fn"
@@ -147,28 +117,20 @@ pub fn private_pipe_server(name: &str, first_instance: bool) -> io::Result<Named
         .reject_remote_clients(true)
         .first_pipe_instance(first_instance);
     let attributes_ptr = (&raw mut attributes).cast::<c_void>();
-    // SAFETY: `attributes_ptr` points at a valid SECURITY_ATTRIBUTES whose
-    // descriptor is owned by `descriptor`, which is dropped only after the call.
+    // SAFETY: `attributes_ptr` is valid and `descriptor` outlives the call.
     let server = unsafe { options.create_with_security_attributes_raw(name, attributes_ptr) };
     drop(descriptor);
     server
 }
 
-/// Whether the client connected to `pipe` runs as the current user (token SID).
-///
-/// Safety contract: reads the client's process id with
-/// `GetNamedPipeClientProcessId`, opens that process with
-/// `PROCESS_QUERY_LIMITED_INFORMATION` and its token with `TOKEN_QUERY`,
-/// compares the `TokenUser` SID with `EqualSid`, and closes both owned handles
-/// on every path. The pipe handle is only borrowed.
+/// Whether the pipe's client runs as the current user.
 #[allow(
     unsafe_code,
     reason = "GetNamedPipeClientProcessId has no safe wrapper"
 )]
 pub fn pipe_client_is_current_user(pipe: &NamedPipeServer) -> io::Result<bool> {
     let mut pid = 0_u32;
-    // SAFETY: the pipe handle is borrowed from `pipe`, which outlives the call,
-    // and `pid` is a local out-parameter.
+    // SAFETY: `pipe` outlives the call and `pid` is a local out-parameter.
     let found = unsafe { GetNamedPipeClientProcessId(pipe.as_raw_handle(), &raw mut pid) };
     if found == FALSE {
         return Err(io::Error::last_os_error());
@@ -176,23 +138,14 @@ pub fn pipe_client_is_current_user(pipe: &NamedPipeServer) -> io::Result<bool> {
     runs_as_current_user(pid)
 }
 
-/// Whether the server end of `pipe` runs as the current user (token SID), and
-/// the pipe itself is owned by the current user.
-///
-/// The owner check does not depend on the server's process id, so a server
-/// that exits and has its id reused between the two reads still fails it.
-///
-/// Safety contract: as [`pipe_client_is_current_user`], starting from
-/// `GetNamedPipeServerProcessId`; the owner is read from the borrowed pipe
-/// handle with `GetSecurityInfo`.
+/// Checks the server's user and the pipe's owner, so a reused server pid still fails.
 #[allow(
     unsafe_code,
     reason = "GetNamedPipeServerProcessId has no safe wrapper"
 )]
 pub fn pipe_server_is_current_user(pipe: &NamedPipeClient) -> io::Result<bool> {
     let mut pid = 0_u32;
-    // SAFETY: the pipe handle is borrowed from `pipe`, which outlives the call,
-    // and `pid` is a local out-parameter.
+    // SAFETY: `pipe` outlives the call and `pid` is a local out-parameter.
     let found = unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &raw mut pid) };
     if found == FALSE {
         return Err(io::Error::last_os_error());
@@ -204,25 +157,14 @@ pub fn pipe_server_is_current_user(pipe: &NamedPipeClient) -> io::Result<bool> {
     Ok(pipe_security.owner_is(&ProcessUser::current()?))
 }
 
-/// Compares the token user of process `pid` with this process's.
-///
-/// Opening the peer process works the same from both ends (a client cannot
-/// impersonate its server) and never changes the calling thread's token, which
-/// on a tokio thread would leak into other tasks. A peer that cannot be opened
-/// is an error, which callers treat as a refusal.
+/// Opening the peer never changes a thread token; failure to open is a refusal.
 fn runs_as_current_user(pid: u32) -> io::Result<bool> {
     let peer = ProcessUser::of_pid(pid)?;
     Ok(ProcessUser::current()?.same_user(&peer))
 }
 
-/// Creates one private folder. The parent must exist; an existing folder
-/// is never changed. Callers must have a trusted path to the parent.
-///
-/// The creation call sets the current user as owner and a protected DACL (no entries
-/// inherited from the parent) that gives full control to the current user,
-/// SYSTEM and Administrators only, and is inherited by every file and folder
-/// inside. The explicit owner matters on an elevated token, whose new objects
-/// may otherwise be owned by Administrators and fail [`is_private_dir`].
+/// Creates a private folder: protected DACL for the user, SYSTEM and Administrators, with the user
+/// as owner. The parent must exist and be trusted.
 #[allow(
     unsafe_code,
     reason = "std cannot pass a security descriptor when creating a folder"
@@ -235,8 +177,7 @@ pub fn create_private_dir(path: &Path) -> io::Result<()> {
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    // Canonicalizing the parent gives Win32 a verbatim path, including for
-    // directories beyond MAX_PATH. The last component must not exist yet.
+    // Canonicalizing gives a verbatim path for long names.
     let wide_path = wide_nul(std::fs::canonicalize(parent)?.join(name).as_os_str())?;
     let sid = current_user_sid()?;
     let descriptor = security_descriptor(&format!(
@@ -248,8 +189,7 @@ pub fn create_private_dir(path: &Path) -> io::Result<()> {
         lpSecurityDescriptor: descriptor.0,
         bInheritHandle: FALSE,
     };
-    // SAFETY: the NUL-terminated path, SECURITY_ATTRIBUTES and its descriptor
-    // all remain alive for the call.
+    // SAFETY: the path, attributes and descriptor outlive the call.
     let created = unsafe { CreateDirectoryW(wide_path.as_ptr(), &raw const attributes) };
     if created == FALSE {
         return Err(io::Error::last_os_error());
@@ -262,13 +202,8 @@ pub fn is_reparse_point(meta: &std::fs::Metadata) -> bool {
     meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 
-/// Checks one ancestor without following a reparse point at its final
-/// component. Call from the volume root down so its parents are already
-/// trusted. The owner and any ACE granting mutation must be trusted, even in
-/// an inherited DACL. A local volume root may grant others only the
-/// create-subdirectory and create-file rights, plus the root-object rights
-/// that a default system-drive ACL carries with Modify. Unsupported ACEs fail
-/// closed.
+/// An ancestor whose owner and mutating ACEs are all trusted; call from the volume root down.
+/// Unsupported ACEs fail closed.
 pub fn is_trusted_ancestor(path: &Path) -> io::Result<bool> {
     let dir = open_for_security(path)?;
     if !is_real_dir(&dir.metadata()?) {
@@ -286,7 +221,7 @@ pub fn is_trusted_ancestor(path: &Path) -> io::Result<bool> {
     Ok(security.aces()?.is_some_and(|aces| {
         aces.iter().all(|ace| {
             if ace.flags & INHERIT_ONLY_ACE != 0 {
-                // This ACE cannot grant access here. Check it where inherited.
+                // It grants nothing here; checked where inherited.
                 return true;
             }
             match ace.kind {
@@ -304,34 +239,26 @@ pub fn is_trusted_ancestor(path: &Path) -> io::Result<bool> {
     }))
 }
 
-/// Whether an allow ACE gives an untrusted SID a mutation right this ancestor
-/// must not grant. Only a verified local volume root may grant the create
-/// rights and root-object Modify bits; every other mutation is refused
-/// everywhere.
+/// Only a real local volume root may grant create rights and Modify bits.
 fn unsafe_ancestor_mutation(mask: u32, local_root: bool) -> bool {
     mask & DIRECTORY_MUTATION != 0 && !(local_root && (mask & MUTATION_BEYOND_ROOT_SAFE) == 0)
 }
 
-/// Whether the opened directory really is a local volume root. A drive letter
-/// alone is not enough: a mapped drive or `SUBST` alias can look like `X:\`.
-/// The handle's final GUID path must be exactly a volume root with no
-/// components under it.
+/// A drive letter alone is not enough (`SUBST`, mapped drives): the final GUID path must be a
+/// volume root.
 fn is_local_volume_root(dir: &File, path: &Path) -> io::Result<bool> {
     if !has_local_volume_root_shape(path) {
         return Ok(false);
     }
     match final_guid_path(dir.as_raw_handle()) {
         Ok(final_path) => Ok(is_volume_guid_root(&final_path)),
-        // A mapped drive has no volume GUID. It simply does not qualify for
-        // the root exception; its ACL still has to pass the normal check.
+        // A mapped drive has no volume GUID and gets no root exception.
         Err(error) if error.raw_os_error() == Some(ERROR_PATH_NOT_FOUND as i32) => Ok(false),
         Err(error) => Err(error),
     }
 }
 
-/// Whether `path` has the shape of a disk or verbatim-disk volume root, not a
-/// UNC share or any nested directory. The handle check above still decides
-/// whether that letter is a real local volume.
+/// A disk or verbatim-disk root shape only.
 fn has_local_volume_root_shape(path: &Path) -> bool {
     let mut components = path.components();
     let Some(Component::Prefix(prefix)) = components.next() else {
@@ -342,17 +269,12 @@ fn has_local_volume_root_shape(path: &Path) -> bool {
         && components.next().is_none()
 }
 
-/// The final path of `handle` as a volume GUID path.
-///
-/// Safety contract: calls `GetFinalPathNameByHandleW` with an owned buffer and
-/// passes its exact capacity; a reported need for more room is retried.
 #[allow(unsafe_code, reason = "Windows has no safe final-path wrapper in std")]
 fn final_guid_path(handle: HANDLE) -> io::Result<OsString> {
     let mut capacity = 256_u32;
     loop {
         let mut buffer = vec![0_u16; usize::try_from(capacity).map_err(io::Error::other)?];
-        // SAFETY: `buffer` points at writable, correctly aligned storage of
-        // `capacity` u16s, and `handle` is owned by the caller.
+        // SAFETY: `buffer` holds `capacity` u16s and the caller owns `handle`.
         let written = unsafe {
             GetFinalPathNameByHandleW(handle, buffer.as_mut_ptr(), capacity, VOLUME_NAME_GUID)
         };
@@ -369,7 +291,7 @@ fn final_guid_path(handle: HANDLE) -> io::Result<OsString> {
     }
 }
 
-/// Whether a final path is exactly `\\?\Volume{GUID}\`, with nothing below it.
+/// Exactly `\\?\Volume{GUID}\`.
 fn is_volume_guid_root(path: &OsStr) -> bool {
     let Some(text) = path.to_str() else {
         return false;
@@ -394,13 +316,7 @@ fn is_real_dir(meta: &std::fs::Metadata) -> bool {
     meta.is_dir() && !is_reparse_point(meta)
 }
 
-/// Whether the folder `path` is private as [`create_private_dir`] leaves it: the
-/// current user owns it, its DACL is protected, and every entry is an explicit
-/// allow entry for the current user, SYSTEM or Administrators, with one for
-/// the current user.
-///
-/// Safety contract: reads the owner and DACL through [`SecurityInfo`], which
-/// owns the descriptor they point into.
+/// Whether the folder is as [`create_private_dir`] leaves it.
 pub fn is_private_dir(path: &Path) -> io::Result<bool> {
     let dir = open_for_security(path)?;
     if !is_real_dir(&dir.metadata()?) {
@@ -430,33 +346,21 @@ pub fn is_private_dir(path: &Path) -> io::Result<bool> {
 }
 
 /// Whether the current user owns the file or folder `path`.
-///
-/// Safety contract: as [`is_private_dir`].
 pub fn is_owned_by_current_user(path: &Path) -> io::Result<bool> {
     let file = open_for_security(path)?;
     let security = SecurityInfo::read(file.as_raw_handle(), SE_FILE_OBJECT)?;
     Ok(security.owner_is(&ProcessUser::current()?))
 }
 
-/// A Job Object that confines a service process.
-///
-/// [`Job::kill_on_close`] makes every process in it die when its last handle
-/// closes, so an unprotected service dies with the supervisor. [`Job::protected`]
-/// sets no such limit, so a protected service survives the supervisor's crash
-/// or logoff. A service never runs outside a Job.
+/// A service's Job Object: kill-on-close for unprotected services; protected ones survive the
+/// supervisor. Services always run inside one.
 #[derive(Debug)]
 pub struct Job {
     handle: OwnedHandle,
 }
 
 impl Job {
-    /// Creates an anonymous Job with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
-    ///
-    /// Dropping the `Job` closes its handle and ends every process in it. Use
-    /// this for an unprotected service.
-    ///
-    /// Safety contract: creates the anonymous Job, then sets the kill-on-close
-    /// limit with a struct this function owns.
+    /// Every process ends when the last handle closes.
     #[allow(unsafe_code, reason = "Job Objects have no safe wrapper in std")]
     pub fn kill_on_close() -> io::Result<Self> {
         let job = Self::create_anonymous()?;
@@ -464,42 +368,24 @@ impl Job {
         Ok(job)
     }
 
-    /// Creates an anonymous Job with no limits, for a protected service.
-    ///
-    /// The Job has no `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, so its processes
-    /// survive the Job handle closing: a supervisor crash or logoff leaves them
-    /// running. [`Job::terminate`] still ends them, but a protected service is
-    /// never force-killed.
-    ///
-    /// Safety contract: creates the anonymous Job only; no limit struct is
-    /// passed.
+    /// For protected services: no kill-on-close.
     #[allow(unsafe_code, reason = "Job Objects have no safe wrapper in std")]
     pub fn protected() -> io::Result<Self> {
         Self::create_anonymous()
     }
 
-    /// Creates an anonymous Job with no limits yet.
-    ///
-    /// Safety contract: `CreateJobObjectW` with null attributes and name; the
-    /// returned handle is checked and moved into an `OwnedHandle` at once.
     #[allow(unsafe_code, reason = "Job Objects have no safe wrapper in std")]
     fn create_anonymous() -> io::Result<Self> {
-        // SAFETY: null attributes and a null name are allowed; a null result is
-        // checked below.
+        // SAFETY: null attributes and name are allowed; a null result is checked below.
         let raw = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
         if raw.is_null() {
             return Err(io::Error::last_os_error());
         }
-        // SAFETY: `raw` is a new Job handle that nothing else owns.
+        // SAFETY: `raw` is a new handle nothing else owns.
         let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
         Ok(Self { handle })
     }
 
-    /// Sets `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` so the Job ends its processes
-    /// when its last handle closes.
-    ///
-    /// Safety contract: the limit struct passed to `SetInformationJobObject` is
-    /// owned by this function and passed with its exact size.
     #[allow(unsafe_code, reason = "Job Objects have no safe wrapper in std")]
     fn set_kill_on_close(&self) -> io::Result<()> {
         let limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
@@ -511,8 +397,7 @@ impl Job {
         };
         let length = size_u32::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>()?;
         let limits_ptr = (&raw const limits).cast::<c_void>();
-        // SAFETY: the Job handle is owned by `self`; `limits_ptr` points at
-        // `limits`, which this function owns and which is `length` bytes long.
+        // SAFETY: `self` owns the Job; `limits_ptr` points at `length` bytes owned here.
         let set = unsafe {
             SetInformationJobObject(
                 self.handle.as_raw_handle(),
@@ -527,14 +412,7 @@ impl Job {
         Ok(())
     }
 
-    /// Puts the `child` into this Job. A service must still be suspended.
-    ///
-    /// On failure the caller must terminate the child: a service never runs
-    /// outside a Job. Fails when the child has already exited.
-    ///
-    /// Safety contract: borrows the child's process handle from tokio for the
-    /// duration of `AssignProcessToJobObject` only; both handles stay owned by
-    /// their owners.
+    /// The child must still be suspended. On failure the caller terminates it.
     #[allow(unsafe_code, reason = "Job Objects have no safe wrapper in std")]
     pub fn assign(&self, child: &Child) -> io::Result<()> {
         let Some(process) = child.raw_handle() else {
@@ -543,8 +421,7 @@ impl Job {
                 "the child has already exited",
             ));
         };
-        // SAFETY: the Job handle is owned by `self` and the process handle by
-        // `child`; both are open for the duration of the call.
+        // SAFETY: both handles are owned and open for the call.
         let assigned = unsafe { AssignProcessToJobObject(self.handle.as_raw_handle(), process) };
         if assigned == FALSE {
             return Err(io::Error::last_os_error());
@@ -553,12 +430,9 @@ impl Job {
     }
 
     /// Ends every process in the Job with `exit_code`.
-    ///
-    /// Safety contract: `TerminateJobObject` on the owned handle; no memory is
-    /// passed.
     #[allow(unsafe_code, reason = "Job Objects have no safe wrapper in std")]
     pub fn terminate(&self, exit_code: u32) -> io::Result<()> {
-        // SAFETY: the Job handle is owned by `self` and open; no memory is passed.
+        // SAFETY: the Job handle is open; no memory is passed.
         let terminated = unsafe { TerminateJobObject(self.handle.as_raw_handle(), exit_code) };
         if terminated == FALSE {
             return Err(io::Error::last_os_error());
@@ -567,29 +441,19 @@ impl Job {
     }
 }
 
-/// Resumes the sole initial thread of a child created with `CREATE_SUSPENDED`.
-///
-/// Call only for a newly created, still-suspended child whose process handle
-/// the caller keeps open to prevent PID reuse. No other code should manipulate
-/// its threads during startup. Assign a service child to its Job first, and
-/// terminate it on error rather than retrying the resume.
-///
-/// Safety contract: reads the thread ID from a Toolhelp snapshot and opens
-/// only a non-inheritable handle with `THREAD_SUSPEND_RESUME`. The child is
-/// newly created and still suspended, so its sole initial thread cannot have
-/// exited and had its thread id recycled. The snapshot and thread handles are
-/// owned and closed on every path.
+/// Only for a newly created, still-suspended child whose handle stays open (so no pid reuse);
+/// assign it to its Job first.
 #[allow(unsafe_code, reason = "Win32 thread resume has no safe wrapper")]
 pub fn resume_initial_thread(pid: u32) -> io::Result<()> {
     let tid = initial_thread_id(pid)?;
-    // SAFETY: OpenThread takes no pointers; a null result is checked below.
+    // SAFETY: no pointers; a null result is checked below.
     let raw = unsafe { OpenThread(THREAD_SUSPEND_RESUME, FALSE, tid) };
     if raw.is_null() {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: `raw` is a new thread handle that nothing else owns.
+    // SAFETY: `raw` is a new handle nothing else owns.
     let thread = unsafe { OwnedHandle::from_raw_handle(raw) };
-    // SAFETY: `thread` owns the open handle with THREAD_SUSPEND_RESUME access.
+    // SAFETY: `thread` owns a handle with suspend-resume access.
     let previous = unsafe { ResumeThread(thread.as_raw_handle()) };
     match previous {
         1 => Ok(()),
@@ -600,24 +464,22 @@ pub fn resume_initial_thread(pid: u32) -> io::Result<()> {
     }
 }
 
-/// Finds the one thread belonging to `pid` in a system-wide snapshot.
 #[allow(unsafe_code, reason = "Toolhelp thread snapshots have no safe wrapper")]
 fn initial_thread_id(pid: u32) -> io::Result<u32> {
     let size = size_u32::<THREADENTRY32>()?;
-    // SAFETY: the flags request only threads, so Windows ignores the PID.
-    // The invalid-handle sentinel is checked below.
+    // SAFETY: only threads are requested; the sentinel is checked below.
     let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, pid) };
     if raw == INVALID_HANDLE_VALUE {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: `raw` is a new snapshot handle that nothing else owns.
+    // SAFETY: `raw` is a new handle nothing else owns.
     let snapshot = unsafe { OwnedHandle::from_raw_handle(raw) };
 
     let mut entry = THREADENTRY32 {
         dwSize: size,
         ..Default::default()
     };
-    // SAFETY: the snapshot is open and `entry` is a sized local out-parameter.
+    // SAFETY: the snapshot is open and `entry` is a sized out-parameter.
     let mut found = unsafe { Thread32First(snapshot.as_raw_handle(), &raw mut entry) };
     let mut tid = None;
     while found != FALSE {
@@ -632,7 +494,7 @@ fn initial_thread_id(pid: u32) -> io::Result<u32> {
             ));
         }
         entry.dwSize = size;
-        // SAFETY: the snapshot stays open and `entry` is reset to its full size.
+        // SAFETY: the snapshot is open and `entry` keeps its full size.
         found = unsafe { Thread32Next(snapshot.as_raw_handle(), &raw mut entry) };
     }
     let error = io::Error::last_os_error();
@@ -642,26 +504,17 @@ fn initial_thread_id(pid: u32) -> io::Result<u32> {
     tid.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "the suspended child has no thread"))
 }
 
-/// Marks this process's standard input, output and error handles as not
-/// inheritable.
-///
-/// Call it before spawning the detached supervisor, so that the supervisor does
-/// not hold a caller's pipe open (`$x = ck start …` would otherwise hang).
-///
-/// Safety contract: `GetStdHandle` for each of the three handles, skipping null
-/// and invalid ones, then `SetHandleInformation` to clear
-/// `HANDLE_FLAG_INHERIT`. The handles are borrowed, never closed.
+/// Makes the std handles non-inheritable, so the detached supervisor does not hold a caller's pipe
+/// open.
 #[allow(unsafe_code, reason = "std cannot change a handle's inherit flag")]
 pub fn stop_std_handle_inheritance() -> io::Result<()> {
     for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
-        // SAFETY: `GetStdHandle` takes a constant and returns a borrowed handle,
-        // or null or INVALID_HANDLE_VALUE, which are skipped below.
+        // SAFETY: returns a borrowed handle; null and invalid are skipped.
         let handle = unsafe { GetStdHandle(which) };
         if handle.is_null() || handle == INVALID_HANDLE_VALUE {
             continue;
         }
-        // SAFETY: `handle` is this process's open std handle; only its inherit
-        // flag changes, and it is not closed.
+        // SAFETY: only the inherit flag of an open handle changes.
         let set = unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) };
         if set == FALSE {
             return Err(io::Error::last_os_error());
@@ -670,7 +523,6 @@ pub fn stop_std_handle_inheritance() -> io::Result<()> {
     Ok(())
 }
 
-/// Memory that a Win32 call allocated and that `LocalFree` releases.
 struct LocalMemory(*mut c_void);
 
 impl Drop for LocalMemory {
@@ -679,19 +531,16 @@ impl Drop for LocalMemory {
         if self.0.is_null() {
             return;
         }
-        // SAFETY: the pointer came from a Win32 call whose memory is released
-        // with `LocalFree`, and this guard is its only owner, so it is freed once.
+        // SAFETY: a Win32 allocation this guard alone owns, freed once.
         unsafe { LocalFree(self.0) };
     }
 }
 
-/// Builds a self-relative security descriptor from SDDL.
 #[allow(unsafe_code, reason = "SDDL conversion has no safe wrapper")]
 fn security_descriptor(sddl: &str) -> io::Result<LocalMemory> {
     let wide = wide_nul(OsStr::new(sddl))?;
     let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
-    // SAFETY: `wide` is NUL-terminated and outlives the call; `descriptor` is a
-    // local out-parameter, and the optional size out-parameter is null.
+    // SAFETY: `wide` is NUL-terminated and outlives the call; the out-parameters are local or null.
     let converted = unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
             wide.as_ptr(),
@@ -706,37 +555,31 @@ fn security_descriptor(sddl: &str) -> io::Result<LocalMemory> {
     Ok(LocalMemory(descriptor))
 }
 
-/// The owner and DACL of an object, read back from the system.
 struct SecurityInfo {
-    /// Owns the self-relative descriptor that `owner` and `dacl` point into.
+    /// Owns the descriptor that `owner` and `dacl` point into.
     descriptor: LocalMemory,
-    /// Null when the descriptor has no owner.
+    /// Null when there is no owner.
     owner: PSID,
-    /// Null for a NULL DACL, which admits everyone.
+    /// Null DACL admits everyone.
     dacl: *mut ACL,
 }
 
-/// One entry of a DACL.
 struct Ace {
     kind: u8,
     flags: u32,
-    /// Access mask for a plain allow entry.
     mask: u32,
-    /// The SID in string form for an allow entry; `None` for any other kind.
+    /// `None` for a non-allow entry.
     allowed_sid: Option<String>,
 }
 
 impl SecurityInfo {
-    /// Reads the owner and DACL from a handle the caller keeps open.
     #[allow(unsafe_code, reason = "security descriptors are read through Win32")]
     fn read(handle: HANDLE, kind: SE_OBJECT_TYPE) -> io::Result<Self> {
         let which = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
         let mut owner: PSID = ptr::null_mut();
         let mut dacl: *mut ACL = ptr::null_mut();
         let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
-        // SAFETY: the caller keeps `handle` open for the call; `owner`,
-        // `dacl` and `descriptor` are local out-parameters, and group
-        // and SACL are null because they are not requested.
+        // SAFETY: `handle` stays open; out-parameters are local, group and SACL not requested.
         let status = unsafe {
             GetSecurityInfo(
                 handle,
@@ -759,19 +602,16 @@ impl SecurityInfo {
         })
     }
 
-    /// Whether `user` owns the object.
     #[allow(unsafe_code, reason = "EqualSid has no safe wrapper")]
     fn owner_is(&self, user: &ProcessUser) -> bool {
         if self.owner.is_null() {
             return false;
         }
-        // SAFETY: `self.owner` points into the descriptor that `self` owns, and
-        // `user` keeps its own SID alive for the call.
+        // SAFETY: `self` and `user` keep both SIDs alive.
         let equal = unsafe { EqualSid(self.owner, user.sid()) };
         equal != FALSE
     }
 
-    /// Whether the DACL is protected from inheriting its parent's entries.
     #[allow(
         unsafe_code,
         reason = "GetSecurityDescriptorControl has no safe wrapper"
@@ -779,8 +619,7 @@ impl SecurityInfo {
     fn dacl_protected(&self) -> io::Result<bool> {
         let mut control = 0_u16;
         let mut revision = 0_u32;
-        // SAFETY: the descriptor is owned by `self` and alive; the
-        // out-parameters are locals.
+        // SAFETY: the descriptor is alive and the out-parameters are local.
         let read = unsafe {
             GetSecurityDescriptorControl(self.descriptor.0, &raw mut control, &raw mut revision)
         };
@@ -790,32 +629,28 @@ impl SecurityInfo {
         Ok(control & SE_DACL_PROTECTED != 0)
     }
 
-    /// The DACL's entries, or `None` for a NULL DACL.
+    /// `None` for a NULL DACL.
     #[allow(unsafe_code, reason = "ACL entries are read through Win32")]
     fn aces(&self) -> io::Result<Option<Vec<Ace>>> {
         if self.dacl.is_null() {
             return Ok(None);
         }
-        // SAFETY: `self.dacl` points at the ACL header inside the descriptor
-        // that `self` owns.
+        // SAFETY: `self.dacl` points at an ACL header inside the owned descriptor.
         let header = unsafe { self.dacl.read() };
         let mut aces = Vec::with_capacity(usize::from(header.AceCount));
         for index in 0..u32::from(header.AceCount) {
             let mut ace: *mut c_void = ptr::null_mut();
-            // SAFETY: `index` is below the ACL's entry count, the ACL lives in
-            // `self`, and `ace` is a local out-parameter.
+            // SAFETY: `index` is in range and `ace` is a local out-parameter.
             let found = unsafe { GetAce(self.dacl, index, &raw mut ace) };
             if found == FALSE {
                 return Err(io::Error::last_os_error());
             }
-            // SAFETY: `ace` points at an entry inside the live ACL, and every
-            // entry starts with an ACE_HEADER.
+            // SAFETY: every entry in the live ACL starts with an `ACE_HEADER`.
             let ace_header = unsafe { ace.cast::<ACE_HEADER>().read() };
             let (mask, allowed_sid) = if ace_header.AceType == ACCESS_ALLOWED_ACE_TYPE {
-                // SAFETY: the OS returned an allow ACE, which starts with
-                // ACCESS_ALLOWED_ACE, inside the live ACL.
+                // SAFETY: an allow ACE starts with `ACCESS_ALLOWED_ACE` inside the live ACL.
                 let allow = unsafe { ace.cast::<ACCESS_ALLOWED_ACE>().read() };
-                // An allow entry stores its SID at `SidStart`, inside the ACL.
+                // The SID is at `SidStart`.
                 let sid = ace
                     .cast::<u8>()
                     .wrapping_add(mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart))
@@ -835,52 +670,44 @@ impl SecurityInfo {
     }
 }
 
-/// The user a process runs as: the `TOKEN_USER` of its token.
 struct ProcessUser {
-    /// `u64` elements keep the buffer aligned for `TOKEN_USER`, which starts
-    /// with a pointer. The SID it points at lies in the same buffer.
+    /// `u64` keeps it aligned for `TOKEN_USER`; the SID points into the same buffer.
     buffer: Vec<u64>,
 }
 
 impl ProcessUser {
-    /// The user this process runs as.
     #[allow(unsafe_code, reason = "GetCurrentProcess has no safe wrapper")]
     fn current() -> io::Result<Self> {
-        // SAFETY: `GetCurrentProcess` takes no arguments and returns a
-        // pseudo-handle that needs no closing.
+        // SAFETY: returns a pseudo-handle that needs no closing.
         let process = unsafe { GetCurrentProcess() };
         Self::of_process(process)
     }
 
-    /// The user that process `pid` runs as.
     #[allow(unsafe_code, reason = "OpenProcess has no safe wrapper")]
     fn of_pid(pid: u32) -> io::Result<Self> {
-        // SAFETY: `OpenProcess` takes no pointers; a null result is checked below.
+        // SAFETY: no pointers; a null result is checked below.
         let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) };
         if raw.is_null() {
             return Err(io::Error::last_os_error());
         }
-        // SAFETY: `raw` is a new process handle that nothing else owns.
+        // SAFETY: `raw` is a new handle nothing else owns.
         let process = unsafe { OwnedHandle::from_raw_handle(raw) };
         Self::of_process(process.as_raw_handle())
     }
 
-    /// Reads `TokenUser` from the token of `process`, which the caller keeps open.
     #[allow(unsafe_code, reason = "token calls have no safe wrapper")]
     fn of_process(process: HANDLE) -> io::Result<Self> {
         let mut raw_token: HANDLE = ptr::null_mut();
-        // SAFETY: `process` is open for the duration of the call, and
-        // `raw_token` is a local out-parameter.
+        // SAFETY: `process` is open and `raw_token` is local.
         let opened = unsafe { OpenProcessToken(process, TOKEN_QUERY, &raw mut raw_token) };
         if opened == FALSE {
             return Err(io::Error::last_os_error());
         }
-        // SAFETY: on success `raw_token` is a new token handle that nothing else owns.
+        // SAFETY: a new token handle nothing else owns.
         let token = unsafe { OwnedHandle::from_raw_handle(raw_token) };
 
         let mut needed = 0_u32;
-        // SAFETY: a null buffer of length 0 only asks for the size, which is
-        // written to the local `needed`.
+        // SAFETY: a null buffer only asks for the size.
         let sized = unsafe {
             GetTokenInformation(
                 token.as_raw_handle(),
@@ -890,8 +717,7 @@ impl ProcessUser {
                 &raw mut needed,
             )
         };
-        // The size query fails by design (ERROR_INSUFFICIENT_BUFFER); only a
-        // missing size means a real error.
+        // The size query fails by design; only a missing size is an error.
         if sized == FALSE && needed == 0 {
             return Err(io::Error::last_os_error());
         }
@@ -905,9 +731,7 @@ impl ProcessUser {
         let mut buffer = vec![0_u64; length.div_ceil(mem::size_of::<u64>())];
         let buffer_ptr = buffer.as_mut_ptr().cast::<c_void>();
         let mut returned = 0_u32;
-        // SAFETY: `buffer_ptr` points at `buffer`, which this function owns and
-        // which is at least `needed` bytes long; `returned` is a local
-        // out-parameter.
+        // SAFETY: `buffer_ptr` points at at least `needed` owned bytes.
         let read = unsafe {
             GetTokenInformation(
                 token.as_raw_handle(),
@@ -923,14 +747,13 @@ impl ProcessUser {
         Ok(Self { buffer })
     }
 
-    /// The user SID. It points into `self.buffer`, so it is valid while `self` lives.
+    /// Valid while `self` lives.
     #[allow(
         unsafe_code,
         reason = "reads the TOKEN_USER that GetTokenInformation wrote"
     )]
     fn sid(&self) -> PSID {
-        // SAFETY: `of_process` filled the buffer with a TOKEN_USER and checked
-        // that it is large enough; `u64` elements keep it aligned for one.
+        // SAFETY: filled with a checked, aligned `TOKEN_USER`.
         let user = unsafe { self.buffer.as_ptr().cast::<TOKEN_USER>().read() };
         user.User.Sid
     }
@@ -938,8 +761,7 @@ impl ProcessUser {
     #[allow(unsafe_code, reason = "EqualSid has no safe wrapper")]
     fn same_user(&self, other: &Self) -> bool {
         let (mine, theirs) = (self.sid(), other.sid());
-        // SAFETY: both SIDs point into buffers that the system filled and that
-        // `self` and `other` keep alive for the call.
+        // SAFETY: both SIDs are kept alive by `self` and `other`.
         let equal = unsafe { EqualSid(mine, theirs) };
         equal != FALSE
     }
@@ -949,13 +771,11 @@ impl ProcessUser {
     }
 }
 
-/// `sid` in string form (`S-1-5-…`). The caller keeps the SID alive and valid
-/// for the call: it points into a buffer or descriptor the system filled.
+/// The caller keeps `sid` valid for the call.
 #[allow(unsafe_code, reason = "ConvertSidToStringSidW has no safe wrapper")]
 fn sid_to_string(sid: PSID) -> io::Result<String> {
     let mut wide: PWSTR = ptr::null_mut();
-    // SAFETY: the caller keeps `sid` valid for the call, and `wide` is a local
-    // out-parameter.
+    // SAFETY: `sid` is valid and `wide` is local.
     let converted = unsafe { ConvertSidToStringSidW(sid, &raw mut wide) };
     if converted == FALSE {
         return Err(io::Error::last_os_error());
@@ -963,8 +783,7 @@ fn sid_to_string(sid: PSID) -> io::Result<String> {
     let _allocation = LocalMemory(wide.cast());
     let mut units = Vec::new();
     loop {
-        // SAFETY: the system wrote a NUL-terminated string at `wide`, and the
-        // loop stops at the NUL, so every unit read lies inside it.
+        // SAFETY: a NUL-terminated string; reads stop at the NUL.
         let unit = unsafe { wide.wrapping_add(units.len()).read() };
         if unit == 0 {
             break;
@@ -974,8 +793,7 @@ fn sid_to_string(sid: PSID) -> io::Result<String> {
     String::from_utf16(&units).map_err(io::Error::other)
 }
 
-/// `value` as a NUL-terminated UTF-16 string. An interior NUL is refused,
-/// because Win32 would silently cut the string short there.
+/// An interior NUL is refused, since Win32 would truncate.
 fn wide_nul(value: &OsStr) -> io::Result<Vec<u16>> {
     let mut wide: Vec<u16> = value.encode_wide().collect();
     if wide.contains(&0) {
@@ -988,7 +806,6 @@ fn wide_nul(value: &OsStr) -> io::Result<Vec<u16>> {
     Ok(wide)
 }
 
-/// The size of `T` as the `u32` that Win32 length fields take.
 fn size_u32<T>() -> io::Result<u32> {
     u32::try_from(mem::size_of::<T>()).map_err(io::Error::other)
 }
@@ -1067,7 +884,7 @@ mod tests {
             child.try_wait().unwrap().is_none(),
             "the child exited before its Job closed"
         );
-        // The suspended child cannot exit on its own, regardless of exit code.
+        // A suspended child cannot exit on its own.
         drop(job);
 
         time::timeout(Duration::from_secs(10), child.wait())

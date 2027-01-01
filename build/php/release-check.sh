@@ -1,24 +1,11 @@
 #!/usr/bin/env bash
-# The publish gate's run check (D25), used by php-publish.yml's `prepare`
-# job before anything is created. It accepts a candidate build only when it
-# is a clean, successful "PHP build" dispatch on main at the commit being
-# published. A pure function of its inputs: it reads two files and the
-# environment, and touches no network, so tests/release-check-selftest.sh
-# (T6) can test every refusal.
+# The publish gate's run check (D25): accepts only a clean, successful "PHP build" dispatch on
+# main at the published commit. Pure: reads two files and the environment.
 #
 # Usage: build/php/release-check.sh
 #
-# Environment (all required):
-#   RUN_JSON                path of the candidate run's JSON, as the REST API
-#                           returns GET /repos/<repo>/actions/runs/<id>
-#   BUILD_INFO              path of the run's build-info.json artifact
-#   RUN_ID                  the run id the publish dispatch names
-#   COMMIT                  the commit the publish dispatch names
-#   EXPECTED_WORKFLOW_PATH  .github/workflows/php-build.yml
-#   GITHUB_SHA, GITHUB_REF, GITHUB_REPOSITORY  the publish run's own, as
-#                           GitHub sets them
-#
-# Prints one line on success. Exits 1 with the reason on stderr otherwise.
+# Environment (all required): RUN_JSON, BUILD_INFO, RUN_ID, COMMIT, EXPECTED_WORKFLOW_PATH,
+# GITHUB_SHA, GITHUB_REF, GITHUB_REPOSITORY.
 
 RC_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 # shellcheck source=lib/common.sh
@@ -28,9 +15,6 @@ rc_refuse() {
   ck_die "release-check: refused: $*"
 }
 
-# rc_get <file> <what> <jq path> <string|number|boolean>: prints the value at
-# the path, refusing a file that is not a JSON object, a missing value or one
-# of another JSON type.
 rc_get() {
   local file=$1 what=$2 path=$3 type=$4 value
   if ! value=$(jq -er --arg type "$type" \
@@ -42,7 +26,6 @@ rc_get() {
   printf '%s\n' "$value"
 }
 
-# rc_expect <what> <actual> <expected>
 rc_expect() {
   [ "$2" = "$3" ] || rc_refuse "$1 is \"$2\", expected \"$3\""
 }
@@ -57,7 +40,7 @@ rc_main() {
     [ -n "${!var:-}" ] || rc_refuse "$var is not set"
   done
 
-  # The dispatch inputs and the publish run itself.
+  # The dispatch inputs and this publish run.
   [[ $RUN_ID =~ $digits ]] || rc_refuse "the run id is not a number"
   [[ $COMMIT =~ $hex40 ]] || rc_refuse "the commit is not 40 lower-case hex characters"
   [[ $GITHUB_SHA =~ $hex40 ]] || rc_refuse "GITHUB_SHA is not 40 lower-case hex characters"
@@ -72,7 +55,7 @@ rc_main() {
   [ -f "$RUN_JSON" ] || rc_refuse "RUN_JSON is not a file"
   [ -f "$BUILD_INFO" ] || rc_refuse "BUILD_INFO is not a file"
 
-  # The candidate run, as GitHub reports it.
+  # The candidate run.
   value=$(rc_get "$RUN_JSON" "the run's id" .id number)
   rc_expect "the run's id" "$value" "$RUN_ID"
   value=$(rc_get "$RUN_JSON" "the run's workflow path" .path string)
@@ -92,7 +75,7 @@ rc_main() {
   value=$(rc_get "$RUN_JSON" "the run's conclusion" .conclusion string)
   rc_expect "the run's conclusion" "$value" success
 
-  # What the run wrote about itself. Only a clean run restored no cache.
+  # Only a clean run restored no cache.
   keys=$(jq -cr 'if type == "object" then keys | join(",") else "" end' "$BUILD_INFO" 2>/dev/null) ||
     rc_refuse "build-info is not JSON"
   rc_expect "build-info's keys" "$keys" \
@@ -112,9 +95,7 @@ rc_main() {
   value=$(rc_get "$BUILD_INFO" "build-info's run attempt" .run_attempt number)
   [[ $value =~ $digits ]] || rc_refuse "build-info's run attempt is not a positive number"
 
-  # The exact scope is replayed through plan-matrix.sh by the publish
-  # workflow. Check its shape here so that nothing untrusted reaches jq's
-  # join or a shell command in an unexpected form.
+  # Check the scope's shape so nothing untrusted reaches jq's join or a command.
   if ! jq -e '
     type == "object"
     and (.lines | type == "array" and length > 0

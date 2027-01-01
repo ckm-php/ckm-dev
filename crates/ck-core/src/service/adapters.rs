@@ -1,37 +1,6 @@
-//! How an installed web-stack runtime becomes a service (M3a).
-//!
-//! One function per runtime name, each building the [`ServiceSpec`] the
-//! supervisor registers: the program under `runtimes/<name>/<version>/bin`,
-//! the generated config under `<data>/config/` (the config module owns
-//! every file name), the fixed port (D15), the stop method and the
-//! timeouts. Nothing here reads the catalog or the network, and no IPC
-//! message ever carries what these functions build: a request names a
-//! registered service id only.
-//!
-//! Every runtime service here is ready once its ports accept a loopback
-//! connect, runs in the profile's data folder and inherits nothing beyond
-//! the manager's short allow-list.
-//!
-//! - **Nginx** stops with `SIGQUIT` on Unix, sent to the verified master.
-//!   Windows retains the `nginx -s quit` adapter for its future runtime.
-//! - **MySQL** stops through `mysqladmin shutdown` and is protected
-//!   (D20): a stop that times out returns `stop_failed` and leaves the
-//!   database running, so the manager never kills it.
-//! - **PHP-FPM** stops with `SIGQUIT` and is Unix only: PHP-FPM is not
-//!   built on Windows, so there is no Windows stop command to invent.
-//! - **PostgreSQL** stops with `SIGINT` (its fast shutdown) to the
-//!   postmaster alone and is protected like MySQL. Unix only.
-//! - **Valkey** stops with `SIGTERM`, which saves its snapshot first, and
-//!   is protected like MySQL because it holds data. Unix only.
-//! - **Mailpit** stops with `SIGTERM` and is not protected. It listens on
-//!   two ports: SMTP is the primary one, the web inbox an extra one, which
-//!   refuses a `Host` that is a name other than `localhost`. Unix only.
-//! - **A site's start-up command** is the one service that is not a
-//!   runtime: `/bin/sh` runs the user's script in the site directory, with
-//!   the user's search path, locale and agent sockets, and stops with
-//!   `SIGTERM` (the group is killed after the timeout). It is ready by its
-//!   declared port, or, with none, once it stays alive two seconds. Unix
-//!   only.
+//! How an installed runtime becomes a service: program, generated config, fixed port (D15), stop
+//! method and timeouts. MySQL, PostgreSQL and Valkey are protected (D20); a site's start-up command
+//! runs under `/bin/sh`.
 
 #[cfg(unix)]
 use std::ffi::OsStr;
@@ -52,46 +21,33 @@ use crate::service::supervise::RestartPolicy;
 #[cfg(unix)]
 use crate::site::{Site, Startup, startup};
 
-/// How long Nginx may take to accept connections, and to stop after
-/// `nginx -s quit`. The master answers and quits at once.
+/// The master answers and quits at once.
 const NGINX_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// How long MySQL may take to accept connections, and to stop after
-/// `mysqladmin shutdown`. A first start builds its datadir and a shutdown
-/// flushes it, so both ends of its life are the slow ones.
+/// A first start builds the datadir and a shutdown flushes it.
 const MYSQL_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// How long PHP-FPM may take to accept connections: the master forks its
-/// first pool before it listens.
+/// The master forks a pool before it listens.
 #[cfg(unix)]
 const PHP_FPM_READY_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// How long PHP-FPM may take to stop after `SIGQUIT`. Unprotected, so the
-/// manager kills a pool that ignores the signal after this.
+/// Unprotected: killed after this.
 #[cfg(unix)]
 const PHP_FPM_STOP_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// How long PostgreSQL may take to accept connections (a start after a
-/// crash replays its log first), and to stop after `SIGINT` (a fast
-/// shutdown ends the sessions, then writes a checkpoint).
+/// A start after a crash replays its log; a fast stop writes a checkpoint.
 const POSTGRESQL_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// How long Valkey may take to accept connections, and to stop after
-/// `SIGTERM`: the stop writes the whole snapshot to disk first.
+/// The stop writes the snapshot first.
 const VALKEY_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The stop limits of the protected services (MySQL, PostgreSQL, Valkey).
-/// They are never killed, and the engine's shutdown stops its services one
-/// after the other, so these limits in a row are its longest part.
+/// Protected services are never killed and stop one after another.
 const PROTECTED_STOP_LIMITS: [Duration; 3] = [MYSQL_TIMEOUT, POSTGRESQL_TIMEOUT, VALKEY_TIMEOUT];
 
-/// Room in a shutdown for the unprotected services: they usually stop
-/// within a second, and each is killed after its own limit.
+/// Room for the unprotected services.
 const SHUTDOWN_MARGIN: Duration = Duration::from_secs(60);
 
-/// How long an engine shutdown may take: every protected service's stop
-/// limit in a row, plus [`SHUTDOWN_MARGIN`]. Every wait for a stopping
-/// engine (the client's shutdown, a restore, the package removal) uses it.
+/// The longest an engine shutdown may take; every wait for one uses it.
 pub const SHUTDOWN_BUDGET: Duration = shutdown_budget();
 
 const fn shutdown_budget() -> Duration {
@@ -104,17 +60,11 @@ const fn shutdown_budget() -> Duration {
     Duration::from_secs(seconds)
 }
 
-/// How long Mailpit may take to accept connections on both ports, and to
-/// stop after `SIGTERM`.
 #[cfg(unix)]
 const MAILPIT_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// The Nginx service of the runtime at `root` (`runtimes/nginx/<version>`):
-/// the master reads the generated `nginx.conf` and listens on the web port
-/// (D15). `-p <data>` is its prefix; every path the config names is
-/// absolute, so the prefix changes nothing it says.
+/// The Nginx service; every path in the config is absolute.
 pub fn nginx(paths: &Paths, root: &Path) -> Result<ServiceSpec> {
-    // Nginx compiles variables in `root` after parsing the quoted token.
     if paths.data.to_string_lossy().contains('$') {
         return Err(crate::error::Error::Internal(
             "the Nginx web root cannot contain '$' because Nginx treats it as variable syntax"
@@ -158,22 +108,13 @@ pub fn nginx(paths: &Paths, root: &Path) -> Result<ServiceSpec> {
     })
 }
 
-/// The MySQL service of the runtime at `root` (`runtimes/mysql/<version>`):
-/// `mysqld` starts with the generated `mysql.cnf` as its defaults file and
-/// listens on the fixed MySQL port (D15). Its datadir sits outside
-/// `runtimes/`, so upgrades and uninstalls never touch the databases (see
-/// the generated file).
-///
-/// `mysqladmin shutdown`, the stop helper, connects through the same
-/// defaults file — the `[client]` socket, no host — as `root@localhost`,
-/// the account the one-time initialization creates with no password, so
-/// no credentials travel on the command line. Protected (D20): the
-/// manager never kills it.
+/// The MySQL service; its datadir is outside `runtimes/`. The stop uses the private socket as
+/// `root@localhost`, so no credentials on the command line. Protected (D20).
 pub fn mysql(paths: &Paths, root: &Path) -> Result<ServiceSpec> {
     mysql_on(paths, root, ports::MYSQL)
 }
 
-/// [`mysql`] waiting for `port`: the contract tests keep off the fixed one.
+/// [`mysql`] on `port`, for contract tests.
 pub(crate) fn mysql_on(paths: &Paths, root: &Path, port: u16) -> Result<ServiceSpec> {
     let mut defaults = OsString::from("--defaults-file=");
     defaults.push(config::mysql_cnf_path(paths));
@@ -198,14 +139,7 @@ pub(crate) fn mysql_on(paths: &Paths, root: &Path, port: u16) -> Result<ServiceS
     })
 }
 
-/// The PHP-FPM service of one installed PHP line (Unix only: PHP-FPM is
-/// not built on Windows). `line` is the minor line ("8.5") and `root` the
-/// folder of the line's selected installed patch, exactly what the config
-/// module rendered for that line.
-///
-/// FPM runs in the foreground (D24) with the line's pool and ini, on the
-/// line's fixed port. `SIGQUIT` is FPM's own graceful stop: the master
-/// drains its workers before it exits.
+/// The PHP-FPM service of a line (Unix only), foreground (D24). `SIGQUIT` drains its workers.
 #[cfg(unix)]
 pub fn php_fpm(paths: &Paths, line: &str, root: &Path) -> Result<ServiceSpec> {
     let port = ports::php_fpm(line).ok_or_else(|| {
@@ -239,25 +173,14 @@ pub fn php_fpm(paths: &Paths, line: &str, root: &Path) -> Result<ServiceSpec> {
     })
 }
 
-/// The PostgreSQL service of the runtime at `root`
-/// (`runtimes/postgresql/<version>`), whose major is `major`, on the fixed
-/// port (D15).
+/// The PostgreSQL service for `major` on the fixed port (D15).
 #[cfg(unix)]
 pub fn postgresql(paths: &Paths, root: &Path, major: &str) -> Result<ServiceSpec> {
     postgresql_on(paths, root, major, ports::POSTGRESQL)
 }
 
-/// [`postgresql`] on `port`, which a test picks free. `postgres` runs in
-/// the foreground on the major's data folder (`<data>/db/postgresql/<major>`,
-/// outside `runtimes/`) with the generated `postgresql.conf`, and with the
-/// fixed settings ([`config::postgresql_fixed`]: loopback, the port, the
-/// socket folder, the logins file) on its command line too, where nothing
-/// in the data folder can override them.
-///
-/// Protected (D20): it holds data, so the manager never kills it. `SIGINT`
-/// to the postmaster alone is PostgreSQL's fast shutdown: it ends the
-/// sessions, writes a checkpoint and exits; its own children are its to
-/// stop.
+/// [`postgresql`] on `port`. Loopback settings go on the command line, where nothing in the data
+/// folder can override them. Protected (D20); `SIGINT` is its fast shutdown.
 #[cfg(unix)]
 pub(crate) fn postgresql_on(
     paths: &Paths,
@@ -295,11 +218,7 @@ pub(crate) fn postgresql_on(
     })
 }
 
-/// The Valkey service of the runtime at `root` (`runtimes/valkey/<version>`):
-/// `valkey-server` reads the generated `valkey.conf`, which holds the
-/// loopback address, the fixed port (D15) and the data folder outside
-/// `runtimes/`. Protected (D20): it holds data, so the manager never kills
-/// it; `SIGTERM` saves the snapshot before it exits.
+/// The Valkey service. Protected (D20); `SIGTERM` saves the snapshot.
 #[cfg(unix)]
 pub fn valkey(paths: &Paths, root: &Path) -> Result<ServiceSpec> {
     Ok(ServiceSpec {
@@ -320,23 +239,14 @@ pub fn valkey(paths: &Paths, root: &Path) -> Result<ServiceSpec> {
     })
 }
 
-/// The Mailpit service of the runtime at `root` (`runtimes/mailpit/<version>`)
-/// on the fixed SMTP and inbox ports (D15).
+/// The Mailpit service of the runtime at `root`, on the fixed ports (D15).
 #[cfg(unix)]
 pub fn mailpit(paths: &Paths, root: &Path) -> Result<ServiceSpec> {
     mailpit_on(paths, root, ports::MAIL_SMTP, ports::MAIL_UI)
 }
 
-/// [`mailpit`] on the given ports, which a test picks free. Mailpit has no
-/// config file: everything is an argument, both addresses loopback only
-/// (D20), the message store in `<data>/db/mailpit`. It accepts any SMTP
-/// login, so an app configured with a user and password still delivers,
-/// and it makes no version check.
-///
-/// `--allowed-hosts` lists `127.0.0.1` and `localhost`; Mailpit also
-/// admits any IP-literal host. A request naming any other host is refused,
-/// so a website cannot reach the inbox by pointing its own name at
-/// 127.0.0.1 (DNS rebinding). An empty list would allow every host.
+/// [`mailpit`] on given ports. Loopback only (D20). `--allowed-hosts` blocks DNS rebinding; an
+/// empty list would allow any host.
 #[cfg(unix)]
 pub(crate) fn mailpit_on(paths: &Paths, root: &Path, smtp: u16, ui: u16) -> Result<ServiceSpec> {
     let address = |port: u16| OsString::from(format!("127.0.0.1:{port}"));
@@ -371,28 +281,20 @@ pub(crate) fn mailpit_on(paths: &Paths, root: &Path, smtp: u16, ui: u16) -> Resu
     })
 }
 
-/// How long a start-up command that declares a port may take to listen.
 #[cfg(unix)]
 const SITE_COMMAND_PORT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// How long a start-up command with no port must stay alive to count as
-/// started.
 #[cfg(unix)]
 const SITE_COMMAND_ALIVE: Duration = Duration::from_secs(2);
 
-/// How long a start-up command may take to stop after `SIGTERM`; then its
-/// whole group is killed.
 #[cfg(unix)]
 const SITE_COMMAND_STOP_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The shell every start-up script runs in: POSIX `sh`, at its fixed path.
+/// POSIX `sh` at its fixed path.
 #[cfg(unix)]
 const SITE_COMMAND_SHELL: &str = "/bin/sh";
 
-/// What a start-up command takes from the engine's own environment, when
-/// set there: the user's name, the locale and the agent and runtime
-/// sockets a tunnel needs. `TMPDIR` comes with every service; `PATH` is
-/// set from the engine's ([`site_command_path_var`]).
+/// What a start-up command inherits from the engine; `PATH` is set separately.
 #[cfg(unix)]
 const SITE_COMMAND_INHERITED: [&str; 19] = [
     "USER",
@@ -416,15 +318,8 @@ const SITE_COMMAND_INHERITED: [&str; 19] = [
     "XDG_RUNTIME_DIR",
 ];
 
-/// The start-up command of `site`, whose script the registry wrote at
-/// `script` (`config::write_site_command`): `/bin/sh <script>` as an
-/// argument list, in the site directory, with no input.
-///
-/// Its environment: the engine's `PATH` with CK Dev's terminal commands
-/// first (`engine_path`, the engine's own, passed in so this stays pure),
-/// the names in [`SITE_COMMAND_INHERITED`], and `SITE_NAME`,
-/// `SITE_DOMAIN`, `SITE_DIR` and `SITE_URL`. Never protected: it holds no
-/// data of CK Dev's, so a stop that times out kills its group.
+/// A site's start-up command: `/bin/sh <script>` in the site directory, with CK Dev's commands
+/// first on `PATH` and `SITE_*` variables. Never protected: it holds no data of ours.
 #[cfg(unix)]
 pub fn site_command(
     paths: &Paths,
@@ -470,12 +365,8 @@ pub fn site_command(
     })
 }
 
-/// A start-up command's `PATH`: CK Dev's terminal commands
-/// (`launchers::commands_dir`), then the absolute folders of the engine's
-/// own `PATH`, or the system folders when it has none. An empty or
-/// relative entry would look up programs in the site directory, so it is
-/// dropped. A data folder whose path cannot sit in a `PATH` (it holds a
-/// `:`) leaves out CK Dev's commands.
+/// CK Dev's commands then absolute engine `PATH` entries. Empty or relative ones would search the
+/// site directory. A `:` in the data path leaves ours out.
 #[cfg(unix)]
 fn site_command_path_var(paths: &Paths, engine_path: Option<&OsStr>) -> OsString {
     let mut engine: Vec<PathBuf> = engine_path
@@ -494,7 +385,6 @@ fn site_command_path_var(paths: &Paths, engine_path: Option<&OsStr>) -> OsString
         .unwrap_or_else(|_| "/usr/bin:/bin".into())
 }
 
-/// The shared prefix and config arguments for Nginx.
 fn nginx_args(paths: &Paths) -> Vec<OsString> {
     vec![
         "-p".into(),
@@ -504,8 +394,7 @@ fn nginx_args(paths: &Paths) -> Vec<OsString> {
     ]
 }
 
-/// `<root>/bin/<name>`: a service program always sits in its own runtime's
-/// `bin/`, never on `PATH` (a spec's environment carries none).
+/// Never looked up on `PATH`.
 fn bin(root: &Path, name: &str) -> PathBuf {
     root.join("bin").join(name)
 }
@@ -516,7 +405,6 @@ mod tests {
     use crate::paths::Profile;
     #[cfg(unix)]
     use crate::service::spec::StopSignal;
-    /// A standard profile whose paths are absolute on every OS.
     fn fixture() -> Paths {
         let base = std::env::temp_dir().join("ck-adapters");
         Paths {
@@ -526,7 +414,6 @@ mod tests {
         }
     }
 
-    /// `spec.args[i]` as text, for assertions.
     fn arg(spec: &ServiceSpec, index: usize) -> String {
         spec.args[index].to_string_lossy().into_owned()
     }
@@ -594,9 +481,7 @@ mod tests {
             panic!("mysql stops through a command: {:?}", spec.stop);
         };
         assert_eq!(*program, root.join("bin").join("mysqladmin"));
-        // `-u root`: the [client] socket carries the instance, and the
-        // one-time initialization creates root@localhost with no password —
-        // without the flag mysqladmin would try the OS username.
+        // `-u root`: without it mysqladmin would use the OS user name.
         assert_eq!(args.len(), 4);
         assert_eq!(args[0].to_string_lossy(), defaults);
         assert_eq!(args[1].to_string_lossy(), "-u");
@@ -656,9 +541,7 @@ mod tests {
         spec.validate().unwrap();
     }
 
-    /// Every wait for a stopping engine outlasts all the protected
-    /// services stopping in a row at their full limits, with room to spare:
-    /// a new protected service raises the budget or fails here.
+    /// A new protected service must raise the budget or fail here.
     #[cfg(unix)]
     #[test]
     fn the_shutdown_waits_cover_every_protected_stop_in_a_row() {
@@ -698,14 +581,11 @@ mod tests {
                 wait >= in_a_row + Duration::from_secs(30),
                 "{name} is {wait:?}, the protected stops take {in_a_row:?}"
             );
-            // Two databases at 60 s each, one after the other, whatever
-            // the limits become.
             assert!(wait >= Duration::from_secs(150), "{name} is {wait:?}");
         }
     }
 
-    /// Protected, stopped by `SIGINT` (fast shutdown), with the fixed
-    /// settings on the command line, where `ALTER SYSTEM` cannot reach.
+    /// The fixed settings are on the command line, where `ALTER SYSTEM` cannot reach.
     #[cfg(unix)]
     #[test]
     fn postgresql_runs_protected_on_its_major_and_stops_by_sigint() {
@@ -791,7 +671,7 @@ mod tests {
         for (index, want) in want.into_iter().enumerate() {
             assert_eq!(arg(&spec, index), want);
         }
-        // SMTP is the primary port; readiness waits for the inbox too.
+        // SMTP is the primary port.
         assert_eq!(spec.port, ports::MAIL_SMTP);
         assert_eq!(spec.extra_ports, [ports::MAIL_UI]);
         assert!(!spec.protected);
@@ -811,10 +691,6 @@ mod tests {
         );
     }
 
-    /// A start-up command runs `/bin/sh` on its script in the site
-    /// directory, with CK Dev's commands first on the engine's PATH, the
-    /// user's names, locale and sockets, and the site's own variables;
-    /// ready by its port when it declares one, else by staying alive.
     #[cfg(unix)]
     #[test]
     fn a_site_command_runs_its_script_in_the_site_directory() {
@@ -876,8 +752,6 @@ mod tests {
         assert_eq!(env_of(&spec, "SITE_URL"), "https://teamwear.test:8443/");
         spec.validate().unwrap();
 
-        // A declared port is the readiness, with the longer wait; no PATH
-        // in the engine falls back to the system folders.
         let spec = site_command(&paths, &site, &tunnel(Some(25432)), &script, None).unwrap();
         assert_eq!((spec.port, spec.ready), (25432, ReadyCheck::Port));
         assert_eq!(spec.ready_timeout, SITE_COMMAND_PORT_TIMEOUT);
@@ -902,7 +776,6 @@ mod tests {
             env_of(&spec, "PATH"),
             format!("{}:/usr/local/bin:/usr/bin", ours.display())
         );
-        // Nothing absolute left: the system folders.
         let spec = site_command(
             &paths,
             &site,

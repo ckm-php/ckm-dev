@@ -1,13 +1,6 @@
-//! The `ck` command: a development and test tool for the core, never
-//! shipped (D48). The package holds the app alone.
-//!
-//! Exit codes: 0 ok, 2 usage (from clap), and the rest from
-//! `ck_core::ErrorCode::exit_code` (1 other, 3 supervisor unavailable,
-//! 4 unknown service, 5 port in use, 6 start failed, 7 stop failed, 8 busy,
-//! 9 version mismatch).
+//! The `ck` command: a development and test tool, never shipped (D48).
+//! Exit codes: 0 ok, 2 usage, others from `ck_core::ErrorCode::exit_code`.
 
-// The hidden Linux helper's file arguments, and the site command's web root
-// on every OS.
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -753,9 +746,8 @@ mod tests {
         assert_eq!(name, "php");
         assert_eq!(version.as_deref(), Some("8.5.13-ck1"));
 
-        // The single slots and the tools may leave the version out: the
-        // newest is installed.
-        for runtime in [
+        // These may omit the version.
+        let unnamed = [
             "nginx",
             "mysql",
             "postgresql",
@@ -764,22 +756,30 @@ mod tests {
             "phpmyadmin",
             "adminer",
             "composer",
-        ] {
+        ];
+        // Every runtime without side-by-side lines.
+        assert_eq!(
+            unnamed.as_slice(),
+            ck_core::runtime_kinds::ALL
+                .iter()
+                .filter(|runtime| !runtime.has_parallel_lines())
+                .map(|runtime| runtime.name)
+                .collect::<Vec<_>>()
+        );
+        for runtime in unnamed {
             let cli = Cli::try_parse_from(["ck", "install", runtime]).expect("parse install");
             let Command::Install { name, version, .. } = cli.command else {
                 panic!("install command was not parsed");
             };
             assert_eq!((name.as_str(), version), (runtime, None));
         }
-        // `ck update composer` names no version; `commands::update` refuses
-        // a missing version for every other runtime.
+        // `ck update composer` takes no version.
         let cli = Cli::try_parse_from(["ck", "update", "composer"]).expect("parse update");
         let Command::Update { name, version, .. } = cli.command else {
             panic!("update command was not parsed");
         };
         assert_eq!((name.as_str(), version), ("composer", None));
 
-        // PostgreSQL's version has two numbers.
         let cli = Cli::try_parse_from(["ck", "update", "postgresql", "18.8-20261230-01"])
             .expect("parse update");
         let Command::Update { name, version, .. } = cli.command else {
@@ -790,7 +790,7 @@ mod tests {
             ("postgresql", Some("18.8-20261230-01"))
         );
 
-        // `ck update node` names the major that it stays within.
+        // `node` takes the major.
         let cli = Cli::try_parse_from(["ck", "update", "node", "22"]).expect("parse update");
         let Command::Update { name, version, .. } = cli.command else {
             panic!("update command was not parsed");
@@ -1040,8 +1040,6 @@ mod tests {
             (None, None, true, true, true)
         );
 
-        // `--all` conflicts with a runtime; the flags need `--all`; a
-        // runtime still needs both its name and version.
         for args in [
             &["ck", "uninstall", "--all", "php"][..],
             &["ck", "uninstall", "--all", "php", "8.5.13-ck1"][..],
@@ -1056,7 +1054,7 @@ mod tests {
             );
         }
 
-        // Without `--yes` it asks on a terminal and refuses anywhere else.
+        // Without `--yes`: ask on a terminal, else refuse.
         assert_eq!(confirmation(true, false), Confirm::Go);
         assert_eq!(confirmation(true, true), Confirm::Go);
         assert_eq!(confirmation(false, true), Confirm::Ask);

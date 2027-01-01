@@ -1,18 +1,6 @@
-//! Which services the supervisor manages.
-//!
-//! A standard profile registers the real web stack: the installed
-//! `nginx`, the installed `mysql`, and on Unix the installed `postgresql`,
-//! `valkey` and `mailpit` and one `php-<line>` service per installed PHP
-//! line — PHP-FPM, PostgreSQL, Valkey and Mailpit are not built for
-//! Windows — and on Unix each site's start-up command, last. The specs
-//! come from the service adapters, the installed layout and the site list
-//! alone: no catalog, no network, and the IPC still carries service ids
-//! only.
-//!
-//! A debug build's isolated test profile keeps `state/dev-services.json`
-//! instead, so tests can run the dummy service. A release binary cannot
-//! read programs from the data folder at all, so its isolated branch
-//! registers nothing.
+//! Which services the supervisor manages. A standard profile registers the installed runtimes and
+//! site start-up commands; a debug test profile reads `dev-services.json`; a release binary never
+//! reads programs from the data folder.
 
 use std::path::{Path, PathBuf};
 
@@ -22,40 +10,28 @@ use crate::config;
 use crate::error::{Error, Result};
 use crate::install::{self, InstalledRuntime};
 use crate::paths::{Paths, Profile};
-use crate::runtime;
+use crate::runtime_kinds::{self, Kind};
 use crate::service::adapters;
+use crate::service::restart;
 use crate::service::spec::{ServiceId, ServiceSpec, StopSignal};
 use crate::site;
 use crate::version::Build;
 
-/// `state/dev-services.json`.
-///
-/// ```json
-/// {"services": [{"id": "dummy", "program": "/abs/ck-test-service",
-///   "args": ["--port", "47001"], "env": [], "port": 47001,
-///   "stop": {"signal": "term"},
-///   "protected": false, "ready_timeout_ms": 5000, "stop_timeout_ms": 2000}]}
-/// ```
-///
-/// An entry may add `"restart": {"min_uptime_ms": 300, "first_delay_ms": 200,
-/// "max_in_window": 2, "window_ms": 60000}`, so tests of restart on crash
-/// run in seconds; without it the service has the production policy.
+/// `state/dev-services.json`. An entry may add a fast `restart` policy for tests.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DevServicesFile {
     pub services: Vec<DevService>,
 }
 
-/// One entry of [`DevServicesFile`]. Every field is required except `env`
-/// and `restart`.
+/// One entry of [`DevServicesFile`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DevService {
     pub id: ServiceId,
-    /// Absolute path of the program.
     pub program: PathBuf,
     pub args: Vec<String>,
-    /// Added after the cleared environment's short allow-list.
+    /// Added after the allow-list.
     #[serde(default)]
     pub env: Vec<(String, String)>,
     pub port: u16,
@@ -67,8 +43,7 @@ pub struct DevService {
     pub restart: Option<DevRestart>,
 }
 
-/// A restart on crash policy for a test service (`RestartPolicy`, in
-/// milliseconds).
+/// A restart policy in milliseconds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DevRestart {
@@ -78,7 +53,7 @@ pub struct DevRestart {
     pub window_ms: u64,
 }
 
-/// `{"signal": "term"}` (Unix only) or `{"command": {"program": …, "args": […]}}`.
+/// `{"signal": "term"}` (Unix) or `{"command": …}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DevStop {
@@ -90,19 +65,12 @@ pub enum DevStop {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DevStopCommand {
-    /// Absolute path of the program.
     pub program: PathBuf,
     pub args: Vec<String>,
 }
 
-/// The services to register.
-///
-/// A standard profile derives the real web-stack services from the
-/// installed runtimes ([`real`]). A debug build's isolated profile reads
-/// `dev-services.json` (a missing file means none) and validates each
-/// spec; a file that is not valid JSON for [`DevServicesFile`] is an
-/// error. A release build's isolated branch registers nothing, so a
-/// release binary never reads programs from the data folder.
+/// Standard profiles derive services from the installed runtimes ([`real`]); a debug test profile
+/// reads `dev-services.json`.
 pub fn load(paths: &Paths) -> Result<Vec<ServiceSpec>> {
     match paths.profile {
         Profile::Standard => real(paths),
@@ -110,38 +78,22 @@ pub fn load(paths: &Paths) -> Result<Vec<ServiceSpec>> {
     }
 }
 
-/// Reads every store a supervisor start reads — the site list, the
-/// installed runtimes and their selections, the PHP settings with each
-/// line's build manifest, the Nginx, MySQL and PostgreSQL settings, or a debug
-/// build's dev services — and writes nothing. Apply & restart calls it before it stops
-/// anything, so a store the new supervisor would refuse is refused while
-/// every service still runs.
-///
-/// It also rehearses the read-only half of the start's CA check
-/// ([`check_ca`]) with no profile validator; [`preflight_with_ca`] adds
-/// one.
-///
-/// The configs, the MySQL initialization and the certificate issuance are
-/// not rehearsed here: they write, and their failures are reported by the
-/// start itself.
+/// Reads every store a start reads and writes nothing, so Apply & restart refuses a bad store
+/// before stopping anything.
 pub fn preflight(paths: &Paths) -> Result<()> {
     preflight_with_ca(paths, None)
 }
 
-/// [`preflight`], with `validate_ca` checking an existing CA's profile as
-/// the start does (`ck_certs::validate_ca_profile`, which this crate
-/// cannot name: ck-certs depends on it).
+/// [`preflight`] with a CA profile check, which `ck-certs` provides.
 pub fn preflight_with_ca(paths: &Paths, validate_ca: Option<CaValidator>) -> Result<()> {
     site::load(paths)?;
     match paths.profile {
         Profile::Standard => {
             let installed = install::installed(paths)?;
-            for name in runtime::SINGLE_SLOTS {
-                selected(paths, &installed, name)?;
+            for slot in runtime_kinds::of_kind(Kind::Slot) {
+                selected(paths, &installed, slot.name)?;
             }
-            // The PHP lines with their settings store and extension
-            // choices, and the Nginx, MySQL and PostgreSQL settings, as
-            // `config::generate` reads them on every OS.
+            // As `config::generate` reads them.
             config::php_lines_configured(paths, &installed)?;
             config::service_stores(paths)?;
         }
@@ -155,11 +107,7 @@ pub fn preflight_with_ca(paths: &Paths, validate_ca: Option<CaValidator>) -> Res
 /// Checks a CA file's profile; an error refuses the CA.
 pub type CaValidator = fn(&Path) -> Result<()>;
 
-/// What the start's CA step refuses without writing (the certificate
-/// provider runs it before any service is registered): a certificate
-/// without its key, which is never regenerated, and, when both exist and
-/// `validate` is given, a certificate whose profile is not the CA's. No CA
-/// at all is fine: the start issues one.
+/// The CA checks a start would refuse: a certificate without its key, or a wrong profile.
 fn check_ca(paths: &Paths, validate: Option<CaValidator>) -> Result<()> {
     let cert = paths.ca_cert_file();
     let key = paths.ca_key_file();
@@ -176,57 +124,32 @@ fn check_ca(paths: &Paths, validate: Option<CaValidator>) -> Result<()> {
     }
 }
 
-/// The real web-stack services of a standard profile.
-///
-/// 1. [`install::installed`] lists `runtimes/` directly: no catalog and no
-///    network, so an expired or missing catalog never stops an installed
-///    runtime from running, and nothing is fetched here.
-/// 2. [`config::generate`] writes the configs those services run with,
-///    and its notes on skipped PHP extensions go to the log; the terminal
-///    commands' scripts are rewritten beside them (`launchers::refresh`).
-/// 3. One adapter builds each spec: the selected or newest installed
-///    `nginx` and `mysql` ([`selected`]), and on Unix the selected
-///    `postgresql` (its data folder initialized once first), `valkey` and
-///    `mailpit` and one `php-<line>` per installed PHP line —
-///    none of those is built for Windows, so none is registered there.
-///
-/// The specs are registered in reverse stop order: the manager's
-/// `stop_all` walks them backwards, so the sites' start-up commands stop
-/// first, then the front door (nginx), and the database goes down last.
-/// Starts run one at a time, so a command waiting on its port never holds
-/// up the web stack. A runtime that is not installed produces no service,
-/// and every spec is validated before it is returned; a site's start-up
-/// command that cannot be registered is logged and left out
-/// ([`site_commands`]), never refusing the start.
+/// Registers from installed runtimes and configs, never the catalog, in reverse stop order so the
+/// database stops last. A command that cannot register is skipped.
 fn real(paths: &Paths) -> Result<Vec<ServiceSpec>> {
     let installed = install::installed(paths)?;
-    // A corrupt or invalid site store refuses the start (fail closed), the
-    // same way the catalog state does; a missing store is simply no sites.
+    // A corrupt site store refuses the start.
     let sites = site::load(paths)?;
     for note in config::generate(paths, &installed, &sites)? {
         super::log::warn(note);
     }
-    // The terminal commands run what this start runs. They never refuse
-    // the start: a failure is logged and the old scripts stay.
+    restart::save_applied_sites(paths, &sites)?;
+    // Never refuses the start; old scripts stay.
     if let Err(error) = crate::launchers::refresh(paths) {
         super::log::warn(format!("the terminal commands were not rewritten: {error}"));
     }
     let mysql = selected(paths, &installed, "mysql")?;
     if mysql.is_some() && config::mysql_init_pending(paths) {
-        // The block below is the only slow part of a first start; say so,
-        // because the client's not-started error carries this log's tail.
+        // The slow part of a first start, said so the client's error tail explains it.
         super::log::info(
             "the one-time MySQL initialization is running; \
              the supervisor answers once it completes",
         );
     }
-    // A fresh MySQL datadir is initialized once, before any service starts;
-    // a failure refuses the supervisor start. The binary that builds it is
-    // the one about to run, so the schema and the server always match.
+    // A fresh datadir is initialized once, by the binary about to run.
     crate::mysql_auth::sweep_check_files(paths);
     config::ensure_mysql_initialized(paths, mysql)?;
-    // PostgreSQL's data folder the same way, on Unix only (not built for
-    // Windows).
+    // Unix only.
     let postgresql = if cfg!(unix) {
         selected(paths, &installed, "postgresql")?
     } else {
@@ -290,12 +213,8 @@ fn real(paths: &Paths) -> Result<Vec<ServiceSpec>> {
     Ok(specs)
 }
 
-/// The start-up commands of `sites` (Unix): each script written to its
-/// private file, then its spec. One site's problem — a script that cannot
-/// be written, an id another site's command already has — is logged with
-/// its slug, never its script, and leaves that command out, so the rest
-/// of the engine still starts. Then the scripts of commands that are gone
-/// are removed. `engine_path` is the engine's own `PATH`.
+/// Writes each command's script and spec; one site's problem only leaves that command out. Removes
+/// scripts of gone commands.
 #[cfg(unix)]
 fn site_commands(
     paths: &Paths,
@@ -322,7 +241,7 @@ fn site_commands(
     specs
 }
 
-/// One site's start-up command, refused when `taken` already holds its id.
+/// Refused when `taken` holds its id.
 #[cfg(unix)]
 fn site_command(
     paths: &Paths,
@@ -349,11 +268,7 @@ pub(crate) fn selection_path(paths: &Paths, name: &str) -> PathBuf {
     paths.state_dir().join(format!("{name}.active"))
 }
 
-/// The installed version of a single slot `name` (`nginx`, `mysql`,
-/// `postgresql`, `valkey`, `mailpit`, `phpmyadmin` or `adminer`) to register or serve: the recorded selection when one
-/// exists, else the newest. The selection file
-/// is a Linux/macOS convention (D26 keeps Windows as it stands), so on
-/// Windows this is just the newest.
+/// The selected version, else the newest; Windows has no selection files (D26).
 pub(crate) fn selected<'a>(
     paths: &Paths,
     installed: &'a [InstalledRuntime],
@@ -379,13 +294,7 @@ pub(crate) fn selected<'a>(
     Ok(Some(selected))
 }
 
-/// The installed version of `name` to run, when any is installed: the
-/// newest, because a service runs one version at a time (D11 is a site's
-/// choice, not a service's).
-///
-/// Versions compare numerically, never as strings: `1.25.10` is newer than
-/// `1.25.9` ([`version_rank`]). Ties break by the folder name, so the
-/// choice never depends on the order of the list.
+/// The newest installed version: a service runs one at a time (D11 is a site's choice).
 pub(crate) fn newest<'a>(
     installed: &'a [InstalledRuntime],
     name: &str,
@@ -401,13 +310,8 @@ pub(crate) fn newest<'a>(
         })
 }
 
-/// The rank of one version folder name among its siblings: its dotted
-/// numbers, read laxly (any count, leading zeros allowed), then the build
-/// part as [`Build`] orders it, so it agrees with [`PatchVersion`] on which
-/// build is newest; nothing for any other name, which sorts below every
-/// shaped one. Ties break by the name itself in [`newest`].
-///
-/// [`PatchVersion`]: crate::version::PatchVersion
+/// Ranks a folder name by dotted numbers then build part, agreeing with [`PatchVersion`]; other
+/// names sort last.
 fn version_rank(version: &str) -> Option<(Vec<u64>, Build)> {
     let (numbers, build) = match version.split_once('-') {
         Some((numbers, suffix)) => (numbers, Build::parse_suffix(suffix)?),
@@ -420,8 +324,6 @@ fn version_rank(version: &str) -> Option<(Vec<u64>, Build)> {
     Some((rank, build))
 }
 
-/// The loader exists only in debug builds, so a release binary cannot read
-/// programs from the data folder at all.
 #[cfg(debug_assertions)]
 mod dev {
     use std::ffi::OsString;
@@ -457,8 +359,7 @@ mod dev {
             .collect()
     }
 
-    /// A test service is ready by its port, runs in the data folder and
-    /// inherits nothing, like every runtime service.
+    /// Like every runtime service.
     fn into_spec(service: DevService) -> ServiceSpec {
         let stop = match service.stop {
             DevStop::Signal(signal) => StopMethod::Signal(signal),
@@ -497,8 +398,6 @@ mod dev {
     }
 }
 
-/// A release binary never reads programs from the data folder, so its
-/// isolated branch registers nothing.
 #[cfg(not(debug_assertions))]
 mod dev {
     use crate::error::Result;
@@ -522,8 +421,6 @@ mod tests {
     use crate::ports;
     use crate::test_support::TempDir;
 
-    /// A standard profile with its layout ensured, as the supervisor has it
-    /// before the registry runs.
     fn standard(tag: &str) -> (TempDir, Paths) {
         let root = TempDir::new(tag);
         let paths = Paths {
@@ -535,20 +432,14 @@ mod tests {
         (root, paths)
     }
 
-    /// Plants one installed runtime version folder, as an install leaves it:
-    /// a private `runtimes/<name>/` first, then the version folder in it.
-    /// Real private folders are all [`install::installed`] needs: it lists
-    /// the layout, never a catalog.
+    /// Real private folders, as install leaves them.
     fn plant(paths: &Paths, name: &str, version: &str) {
         let name = RuntimeName::new(name).unwrap();
         let version = RuntimeVersion::new(version).unwrap();
         layout::create_private_dir(&paths.runtime_versions_dir(&name)).unwrap();
         layout::create_private_dir(&paths.runtime_dir(&name, &version)).unwrap();
         if name.as_str() == "mysql" {
-            // The registry runs the one-time initialization when its
-            // completion marker is missing and the datadir is empty; a
-            // planted test runtime has no real mysqld, so it stands as
-            // fully initialized: the marker, and data in the datadir.
+            // A planted runtime has no real `mysqld`, so mark the datadir initialized.
             fs::write(
                 crate::config::mysql_initialized_path(paths),
                 b"initialized\n",
@@ -557,7 +448,7 @@ mod tests {
             fs::write(paths.mysql_data_dir().join("mysql"), b"system schema").unwrap();
         }
         if name.as_str() == "postgresql" {
-            // The same for PostgreSQL's one-time initialization.
+            // Same for PostgreSQL.
             let major = version.as_str().split('.').next().unwrap();
             fs::write(
                 crate::config::postgresql_initialized_path(paths, major),
@@ -570,12 +461,10 @@ mod tests {
         }
     }
 
-    /// The ids of `specs`, in registration order.
     fn ids(specs: &[ServiceSpec]) -> Vec<String> {
         specs.iter().map(|spec| spec.id.to_string()).collect()
     }
 
-    /// `paths`'s program path of one planted runtime.
     fn program(paths: &Paths, name: &str, version: &str, bin: &str) -> PathBuf {
         let name = RuntimeName::new(name).unwrap();
         let version = RuntimeVersion::new(version).unwrap();
@@ -586,8 +475,7 @@ mod tests {
     fn only_an_isolated_profile_reads_dev_services() {
         let root = TempDir::new("registry-dev");
         let data = root.path().join("data");
-        // Absolute on every OS, and a stop command passes `validate` on
-        // Windows too, so only the profile check can make the list empty.
+        // Only the profile check can make the list empty.
         let program = root.path().join("service");
         let file = DevServicesFile {
             services: vec![DevService {
@@ -611,8 +499,6 @@ mod tests {
             data,
             profile: Profile::Standard,
         };
-        // The standard profile runs the real registry, which needs the
-        // layout the supervisor ensures before it.
         layout::ensure(&standard).unwrap();
         fs::write(
             standard.dev_services_file(),
@@ -620,8 +506,7 @@ mod tests {
         )
         .unwrap();
 
-        // The dummy stays a test-profile service: nothing is installed, and
-        // the standard profile never reads the file that names it.
+        // The standard profile never reads the dev file.
         assert!(load(&standard).unwrap().is_empty());
 
         let isolated = Paths {
@@ -647,12 +532,10 @@ mod tests {
         plant(&paths, "valkey", "9.2.2-ck1");
         plant(&paths, "mailpit", "1.35.1-ck1");
         plant(&paths, "postgresql", "18.7-20261230-01");
-        // A runtime no adapter serves is installed but never registered.
         plant(&paths, "node", "22.11.0");
 
         let specs = load(&paths).unwrap();
         if cfg!(unix) {
-            // The backing services, then the PHP lines, then the front door.
             assert_eq!(
                 ids(&specs),
                 [
@@ -674,7 +557,6 @@ mod tests {
         let unique: BTreeSet<_> = specs.iter().map(|spec| spec.id.clone()).collect();
         assert_eq!(unique.len(), specs.len(), "ids repeat: {:?}", ids(&specs));
 
-        // Every program sits in its runtime's own bin/, never on a PATH.
         let nginx = specs
             .iter()
             .find(|spec| spec.id.as_str() == "nginx")
@@ -710,8 +592,6 @@ mod tests {
             assert_eq!(postgresql.port, ports::POSTGRESQL);
         }
 
-        // The same layout gives the same specs on a second load, and the
-        // configs they run with were generated beside them.
         assert_eq!(load(&paths).unwrap(), specs);
         assert!(config::nginx_conf_path(&paths).exists());
         assert!(config::mysql_cnf_path(&paths).exists());
@@ -720,15 +600,12 @@ mod tests {
     #[test]
     fn the_newest_installed_version_of_a_service_runtime_wins() {
         let (_root, paths) = standard("registry-newest");
-        // Lexically "1.25.10" sorts below "1.25.9"; numerically it is newer.
         for version in ["1.9.0", "1.25.9", "1.25.10"] {
             plant(&paths, "nginx", version);
         }
         for version in ["8.4.3", "8.4.10"] {
             plant(&paths, "mysql", version);
         }
-        // The newest patch of a PHP line is the one its service runs, with
-        // a `-ck<N>` rebuild of one patch ranking above the plain patch.
         for version in ["8.5.12", "8.5.13", "8.5.13-ck1"] {
             plant(&paths, "php", version);
         }
@@ -758,26 +635,18 @@ mod tests {
 
     #[test]
     fn version_ranks_are_numeric_not_lexical() {
-        // The case a folder-name sort gets wrong: "1.25.10" < "1.25.9" as
-        // strings, newer as versions.
         assert!(version_rank("1.25.9") < version_rank("1.25.10"));
-        // Components compare left to right, however many there are.
         assert!(version_rank("8.4") < version_rank("8.10"));
         assert!(version_rank("1.27") < version_rank("1.27.1"));
-        // A `-ck<N>` rebuild ranks above the plain patch, below the next.
         assert!(version_rank("8.5.13") < version_rank("8.5.13-ck1"));
         assert!(version_rank("8.5.13-ck1") < version_rank("8.5.13-ck2"));
         assert!(version_rank("8.5.13-ck2") < version_rank("8.5.14"));
-        // A dated build ranks above every `-ck<N>` of the same version,
-        // below the next.
         assert!(version_rank("8.5.13-ck9") < version_rank("8.5.13-20261227-01"));
         assert!(version_rank("8.5.13-20261227-01") < version_rank("8.5.13-20261227-02"));
         assert!(version_rank("8.5.13-20261227-02") < version_rank("8.5.14"));
-        // A name outside the shape sorts below every shaped one; equal
-        // ranks break by name in `newest`.
         assert!(version_rank("snapshot") < version_rank("0.0"));
         assert_eq!(version_rank("1.0"), version_rank("1.00"));
-        // The build part has one spelling, as `PatchVersion` reads it.
+        // One spelling for the build part.
         for other in [
             "snapshot",
             "8.5.13-x1",
@@ -797,21 +666,17 @@ mod tests {
     #[test]
     fn a_runtime_without_an_adapter_or_an_install_produces_no_service() {
         let (_root, paths) = standard("registry-none");
-        // Nothing at all is installed.
         assert!(load(&paths).unwrap().is_empty());
-        // Installed runtimes no adapter serves stay unregistered too.
         plant(&paths, "node", "22.11.0");
         plant(&paths, "redis", "7.4.1");
         assert!(load(&paths).unwrap().is_empty());
-        // The configs were still generated, so a later install only adds.
         assert!(config::nginx_conf_path(&paths).exists());
     }
 
     #[test]
     fn the_registry_never_reads_the_catalog() {
         let (_root, paths) = standard("registry-no-catalog");
-        // A catalog no reader could accept: were the registry to read it,
-        // loading would fail. Only the installed layout decides.
+        // Only the installed layout decides, not the catalog.
         fs::write(paths.catalog_file(), b"not a catalog").unwrap();
         plant(&paths, "php", "8.4.8");
 
@@ -832,7 +697,7 @@ mod tests {
             .into_iter()
             .filter(|id| id.starts_with("php-"))
             .collect();
-        // PHP-FPM is not built on Windows, so only Unix registers a line.
+        // PHP-FPM is not built on Windows.
         if cfg!(windows) {
             assert!(php.is_empty());
         } else {
@@ -840,8 +705,6 @@ mod tests {
         }
     }
 
-    /// The CA failures a supervisor start would refuse are refused by the
-    /// preflight, before Apply & restart or an update stops anything.
     #[test]
     fn the_preflight_refuses_the_ca_the_start_would_refuse() {
         fn refuse(path: &Path) -> Result<()> {
@@ -852,11 +715,9 @@ mod tests {
         }
         let (_root, paths) = standard("registry-ca");
 
-        // No CA yet: the start issues one.
         preflight(&paths).unwrap();
         preflight_with_ca(&paths, Some(refuse)).unwrap();
 
-        // A certificate without its key is never regenerated.
         layout::create_private_dir(&paths.ca_dir()).unwrap();
         fs::write(paths.ca_cert_file(), b"certificate").unwrap();
         let error = preflight(&paths).unwrap_err();
@@ -864,7 +725,6 @@ mod tests {
         let error = preflight_with_ca(&paths, Some(accept)).unwrap_err();
         assert!(error.to_string().contains("without its key"), "{error}");
 
-        // Both files: the profile check decides, when the caller has one.
         fs::write(paths.ca_key_file(), b"key").unwrap();
         preflight(&paths).unwrap();
         preflight_with_ca(&paths, Some(accept)).unwrap();
@@ -872,8 +732,6 @@ mod tests {
         assert!(error.to_string().contains("is not the CA"), "{error}");
     }
 
-    /// A PHP settings store the start would refuse is refused by the
-    /// preflight, naming the file, before anything stops.
     #[test]
     fn the_preflight_refuses_a_bad_php_settings_store() {
         let (_root, paths) = standard("registry-php-settings");
@@ -887,7 +745,6 @@ mod tests {
         );
     }
 
-    /// So is an Nginx or MySQL settings store.
     #[test]
     fn the_preflight_refuses_a_bad_service_settings_store() {
         use crate::service_settings::Service;
@@ -910,9 +767,7 @@ mod tests {
         }
     }
 
-    /// A profile with one site, `myapp` in a folder with a space, whose
-    /// start-up command is `script` (and `port`), and that command's spec
-    /// as the registry registers it.
+    /// A site with `script` (and `port`) and its registered spec.
     #[cfg(target_os = "linux")]
     fn with_command(tag: &str, script: &str, port: Option<u16>) -> (TempDir, Paths, ServiceSpec) {
         let (root, paths) = standard(tag);
@@ -949,16 +804,12 @@ mod tests {
             .block_on(work)
     }
 
-    /// Whether `pid` is a live process, a zombie counting as gone.
+    /// A zombie counts as gone.
     #[cfg(target_os = "linux")]
     fn alive(pid: &str) -> bool {
         fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| !stat.contains(") Z "))
     }
 
-    /// The real `/bin/sh` runs the script from its private file in the
-    /// site directory, with CK Dev's commands first on PATH and the site's
-    /// variables; its output lands in its log; a stop leaves no process of
-    /// its group behind; and taking the command away removes the file.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_start_up_command_runs_logs_and_stops_with_its_whole_group() {
@@ -1007,8 +858,6 @@ mod tests {
         assert!(!file.exists(), "a command taken away leaves no script");
     }
 
-    /// A script that exits at once fails its start, and the reason carries
-    /// the end of its log.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_start_up_command_that_exits_at_once_fails_with_its_log() {
@@ -1027,8 +876,7 @@ mod tests {
         });
     }
 
-    /// A command that crashes after its minimum uptime is started again
-    /// (D39), as any service is.
+    /// Crash restart also covers start-up commands (D39).
     #[cfg(target_os = "linux")]
     #[test]
     fn a_crashed_start_up_command_is_restarted() {
@@ -1066,8 +914,6 @@ mod tests {
         });
     }
 
-    /// A declared port another program holds refuses the start, naming the
-    /// port, which is never changed.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_busy_start_up_port_refuses_the_start() {
@@ -1090,9 +936,7 @@ mod tests {
         drop(holder);
     }
 
-    /// Two stored sites whose commands would share an id (only a hand-edited
-    /// store can hold them): the first registers, the second is left out,
-    /// and the engine still starts.
+    /// Only a hand-edited store can hold them.
     #[cfg(unix)]
     #[test]
     fn a_start_up_id_collision_leaves_one_command_out_without_refusing_the_start() {

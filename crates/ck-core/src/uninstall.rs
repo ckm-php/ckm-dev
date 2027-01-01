@@ -1,21 +1,6 @@
-//! Taking CK Dev off a computer (Linux only so far, D26).
-//!
-//! - **User level** ([`user_cleanup`], "Remove CK Dev from this computer"
-//!   and `ck uninstall --all`): stops the engine, takes the CA out of the
-//!   user's own stores, removes the autostart entry and the terminal
-//!   commands (our stubs in `~/.local/bin` and the scripts in the data
-//!   folder) and, with `purge`,
-//!   deletes the data folder `Paths` names (only a real, private folder,
-//!   never a link, and only after the engine stopped; site folders are never
-//!   touched). No prompt.
-//! - **Root level** ([`root_cleanup`], the package's `prerm` on remove,
-//!   through `ck-desktop pkg-prerm`): stops every user's packaged
-//!   supervisor with SIGTERM (never SIGKILL) and one bounded wait, takes
-//!   the marked block out of `/etc/hosts` and removes the system CA. Each
-//!   step runs even when an earlier one failed, and it never fails the
-//!   removal.
-//!
-//! macOS and Windows answer "not supported on this OS yet" (D26).
+//! Taking CK Dev off a computer (Linux, D26). [`user_cleanup`] stops the engine, removes our CA,
+//! autostart and commands, and optionally the data folder; [`root_cleanup`] (package removal) stops
+//! every supervisor, the hosts block and system CA, and never fails the removal.
 
 use std::time::Duration;
 
@@ -26,9 +11,7 @@ use crate::paths::Paths;
 /// The executables the deb installs.
 pub const PACKAGED_PROGRAMS: [&str; 1] = ["/usr/bin/ck-desktop"];
 
-/// Executables older debs installed. A supervisor one of them still runs
-/// (started before an upgrade) is recognised and stopped at package
-/// removal like a current one.
+/// Older debs' executables, so their supervisors are still stopped.
 pub const LEGACY_PROGRAMS: [&str; 1] = ["/usr/bin/ck"];
 
 /// Whether this OS has the cleanup (D26).
@@ -37,28 +20,21 @@ pub const SUPPORTED: bool = cfg!(target_os = "linux");
 /// The step that finishes the removal after the user-level cleanup.
 pub const REMOVE_PACKAGE_COMMAND: &str = "sudo apt remove ck-dev";
 
-/// The one wait, in total, for every signalled supervisor to stop its
-/// services and exit; they stop at the same time, so one shutdown's
-/// budget covers them all. A supervisor still running after it is left
-/// running.
+/// One wait for all supervisors at once; any still running is left.
 pub const SUPERVISOR_STOP_WAIT: Duration = crate::service::adapters::SHUTDOWN_BUDGET;
 
-/// The suffix the kernel adds to `/proc/<pid>/exe` when the file the
-/// process started from was replaced or removed (an upgrade).
+/// Added to `/proc/<pid>/exe` when the file was replaced or removed.
 const DELETED_SUFFIX: &str = " (deleted)";
 
 /// What the user-level cleanup did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UserCleanup {
-    /// An engine was running and stopped.
     pub engine_stopped: bool,
     pub autostart_removed: bool,
-    /// A terminal command stub of ours, or the data folder's launcher
-    /// scripts, was removed.
+    /// A stub of ours or the launcher scripts was removed.
     pub launchers_removed: bool,
     pub data_removed: bool,
-    /// Each step that could not finish ("<store>: <reason>"); the others
-    /// still ran.
+    /// Steps that could not finish; the others still ran.
     pub problems: Vec<String>,
 }
 
@@ -87,26 +63,18 @@ pub async fn user_cleanup(paths: &Paths, purge: bool) -> Result<UserCleanup> {
 #[cfg(not(target_os = "linux"))]
 const LINUX_ONLY: &str = "removing CK Dev from this computer is not supported on this OS yet (D26)";
 
-/// Whether a process is a packaged supervisor: `exe_link` is the kernel's
-/// executable link text (one of [`PACKAGED_PROGRAMS`] or
-/// [`LEGACY_PROGRAMS`], with or without
-/// ` (deleted)`) and `args` the arguments after the program, exactly
-/// `supervisor run` with or without `--detached`.
+/// A packaged executable with exactly `supervisor run [--detached]`.
 pub fn is_packaged_supervisor(exe_link: &str, args: &[&str]) -> bool {
-    // `supervisor run`, then `--detached` as `client::ensure` spawns it.
     let (run, _detached) = SUPERVISOR_RUN_ARGS.split_at(2);
     is_packaged_program(exe_link) && (args == run || args == SUPERVISOR_RUN_ARGS)
 }
 
-/// Whether `exe_link` names one of [`PACKAGED_PROGRAMS`] or
-/// [`LEGACY_PROGRAMS`], with or without ` (deleted)`.
 fn is_packaged_program(exe_link: &str) -> bool {
     let program = exe_link.strip_suffix(DELETED_SUFFIX).unwrap_or(exe_link);
     PACKAGED_PROGRAMS.contains(&program) || LEGACY_PROGRAMS.contains(&program)
 }
 
-/// The root-level cleanup. Takes no input; the caller has checked it runs
-/// as root.
+/// The caller has checked it runs as root.
 pub fn root_cleanup() -> RootCleanup {
     #[cfg(target_os = "linux")]
     {
@@ -139,7 +107,6 @@ mod imp {
     use crate::service::record;
     use crate::{autostart, client, hosts, launchers, layout, site, trust};
 
-    /// How often the wait looks again.
     const POLL: Duration = Duration::from_millis(250);
 
     pub(super) async fn user_cleanup(
@@ -153,8 +120,7 @@ mod imp {
             Ok(was_running) => done.engine_stopped = *was_running,
             Err(error) => done.problems.push(format!("engine: {error}")),
         }
-        // Before the purge: the stores' scratch copies live in the data
-        // folder.
+        // The stores' scratch copies live in the data folder.
         for failure in remove_stores(paths).failed {
             done.problems
                 .push(format!("{}: {}", failure.store, failure.reason));
@@ -169,7 +135,7 @@ mod imp {
         }
         if purge {
             if engine.is_err() {
-                // MySQL may still have its files open.
+                // MySQL may still have files open.
                 done.problems
                     .push("data folder: kept, because the engine did not stop".to_owned());
             } else {
@@ -182,10 +148,8 @@ mod imp {
         done
     }
 
-    /// Deletes the data folder when it is the real, private folder `paths`
-    /// names (never a link, never through one), holds CK Dev's `run/` and
-    /// `state/` folders, no recorded service is still alive and no site's
-    /// folder lies inside it. `Ok(false)` when there is no data folder.
+    /// Deletes only the real data folder: holding `run/` and `state/`, with no live service and no
+    /// site inside. `Ok(false)` when absent.
     fn purge_data(paths: &Paths) -> Result<bool> {
         let data = &paths.data;
         match fs::symlink_metadata(data) {
@@ -214,16 +178,12 @@ mod imp {
                 root.display()
             )));
         }
-        // `remove_dir_all` removes links inside the folder, never what
-        // they point at.
+        // `remove_dir_all` removes links, never their targets.
         fs::remove_dir_all(data).map_err(|e| Error::io("remove", data, e))?;
         Ok(true)
     }
 
-    /// A recorded service whose process may still run: its identity still
-    /// matches, or cannot be checked (a failed inspection is not proof of
-    /// exit). A record without an identity was never adoptable and blocks
-    /// nothing.
+    /// A service that may still run; a failed inspection is not proof of exit.
     fn live_service(paths: &Paths) -> Result<Option<String>> {
         for scanned in record::scan(paths)? {
             let Some(found) = scanned.record else {
@@ -239,13 +199,8 @@ mod imp {
         Ok(None)
     }
 
-    /// A site folder (the site directory or its running directory) inside
-    /// the data folder, which adding a site refuses but a hand-edited list
-    /// could hold. The list is parsed without the on-disk checks, so a site
-    /// whose folder is gone does not block the purge; a list that cannot be
-    /// read does. A site folder around the data folder is not checked: the
-    /// purge removes only the data folder, so no file of such a site's own
-    /// is touched.
+    /// A site folder inside the data folder, which only a hand edit allows. An unreadable list
+    /// blocks the purge.
     fn site_inside(paths: &Paths) -> Result<Option<PathBuf>> {
         let store = site::store_path(paths);
         let bytes = match fs::read(&store) {
@@ -288,11 +243,8 @@ mod imp {
         done
     }
 
-    /// Sends SIGTERM to every packaged supervisor of every user, then waits
-    /// at most `wait` in total for them to exit. Never SIGKILL: each one
-    /// stops its services itself, and MySQL is protected (D20). Returns how
-    /// many exited, and a line for each one that could not be signalled or
-    /// is still running.
+    /// `SIGTERM` to every packaged supervisor, then one bounded wait. Never `SIGKILL`: MySQL is
+    /// protected (D20).
     fn stop_supervisors(wait: Duration) -> (usize, Vec<String>) {
         let mut problems = Vec::new();
         let entries = match fs::read_dir("/proc") {
@@ -345,14 +297,8 @@ mod imp {
         (signalled - pending.len(), problems)
     }
 
-    /// Signals `pid` with SIGTERM when it is a packaged supervisor, and
-    /// returns its start time. The start time is read before and after the
-    /// executable link and the arguments, so both belong to the process
-    /// that is signalled. The executable link is matched first, so another
-    /// program's arguments are never read, and only a process in this
-    /// mount namespace counts: in another one (a container) the same path
-    /// names another file. The owner is not compared: as root every
-    /// supervisor belongs to another user.
+    /// The start time is read before and after, so both belong to the signalled process. Only this
+    /// mount namespace counts; owner is not compared, since root sees others' processes.
     fn signal_if_supervisor(pid: Pid) -> std::result::Result<Option<u64>, String> {
         let Ok(Some(first)) = identity::read(pid) else {
             return Ok(None);
@@ -381,7 +327,7 @@ mod imp {
         }
         match identity::read(pid) {
             Ok(Some(again)) if again.start_time == first.start_time => {}
-            // It exited, or the pid now names another process.
+            // Exited, or the pid was reused.
             _ => return Ok(None),
         }
         match unix::signal_process(pid, Signal::Term) {
@@ -391,11 +337,9 @@ mod imp {
         }
     }
 
-    /// A process's mount namespace link under `/proc/<pid>`.
     const MOUNT_NS: &str = "ns/mnt";
 
-    /// Whether two `ns/mnt` links name the same namespace (`mnt:[<inode>]`).
-    /// A link that cannot be read is not the same.
+    /// An unreadable link is not the same.
     fn same_mount_namespace(theirs: &Path, ours: &Path) -> bool {
         match (fs::read_link(theirs), fs::read_link(ours)) {
             (Ok(theirs), Ok(ours)) => theirs == ours,
@@ -403,8 +347,7 @@ mod imp {
         }
     }
 
-    /// Whether the process signalled at `start_time` still runs. A failed
-    /// inspection is not proof of exit.
+    /// A failed inspection is not proof of exit.
     fn still_running(pid: Pid, start_time: u64) -> bool {
         match identity::read(pid) {
             Ok(Some(now)) => now.start_time == start_time,
@@ -413,9 +356,7 @@ mod imp {
         }
     }
 
-    /// The arguments after the program in `/proc/<pid>/cmdline`, where the
-    /// kernel ends each argument with a NUL. `None` for an empty line (a
-    /// kernel thread or a zombie) or text that is not UTF-8.
+    /// `None` for a kernel thread, a zombie or non-UTF-8.
     fn program_args(cmdline: &[u8]) -> Option<Vec<&str>> {
         let text = std::str::from_utf8(cmdline).ok()?.strip_suffix('\0')?;
         let mut parts = text.split('\0');
@@ -441,8 +382,7 @@ mod imp {
         use crate::trust::{StoreFailure, UserStores};
         use crate::{autostart, layout};
 
-        /// An isolated profile: the autostart entry lands under the
-        /// temporary home, never the user's own `~/.config`.
+        /// Autostart lands under the temporary home.
         fn profile(dir: &TempDir) -> Paths {
             let home = dir.path().join("home");
             fs::create_dir_all(&home).unwrap();
@@ -453,9 +393,7 @@ mod imp {
             }
         }
 
-        /// The store removal the cleanup is handed, in place of the real
-        /// one that runs `certutil`: it records the call and reports one
-        /// store it could not change.
+        /// A fake for the `certutil` removal that reports one failure.
         fn fake_stores(called: &std::cell::Cell<bool>) -> impl FnOnce(&Paths) -> UserStores + '_ {
             move |_: &Paths| {
                 called.set(true);
@@ -518,7 +456,7 @@ mod imp {
             let site = paths.home.join("projects").join("myapp");
             fs::create_dir_all(&site).unwrap();
             fs::write(site.join("index.php"), "<?php").unwrap();
-            // A link inside the data folder to the site: only the link goes.
+            // Only the link goes.
             symlink(&site, paths.data.join("state").join("to-site")).unwrap();
             let called = std::cell::Cell::new(false);
 
@@ -533,8 +471,6 @@ mod imp {
             assert!(!paths.autostart_file().unwrap().exists());
         }
 
-        /// A store with the running-directory and HTTPS fields parses, and a
-        /// running directory that resolves into the data folder keeps it.
         #[tokio::test]
         async fn a_running_directory_inside_the_data_folder_blocks_the_purge() {
             let dir = TempDir::new("uninstall-web-dir");
@@ -606,8 +542,6 @@ mod imp {
             assert!(real.join("keep").exists(), "the link's target is untouched");
         }
 
-        /// A recorded service whose process is still alive (here the test
-        /// process itself) keeps the data folder.
         #[tokio::test]
         async fn a_live_recorded_service_blocks_the_purge() {
             let dir = TempDir::new("uninstall-live");
@@ -640,8 +574,6 @@ mod imp {
             assert!(paths.data.join("state").join("marker").exists());
         }
 
-        /// Only the same `mnt:[<inode>]` text counts; a link that cannot be
-        /// read never does.
         #[test]
         fn only_the_same_mount_namespace_counts() {
             let dir = TempDir::new("uninstall-ns");
@@ -684,8 +616,7 @@ mod imp {
 mod tests {
     use super::{LEGACY_PROGRAMS, PACKAGED_PROGRAMS, is_packaged_supervisor};
 
-    /// The deb holds the app alone; the old CLI's path only recognises a
-    /// supervisor an older deb started.
+    /// The old CLI path only recognises older debs' supervisors.
     #[test]
     fn only_a_packaged_supervisor_matches() {
         assert_eq!(PACKAGED_PROGRAMS, ["/usr/bin/ck-desktop"]);
@@ -703,7 +634,6 @@ mod tests {
             assert!(is_packaged_supervisor(exe, &["supervisor", "run"]), "{exe}");
         }
         for (exe, args) in [
-            // Another program, or ours from another place.
             (
                 "/usr/local/bin/ck",
                 &["supervisor", "run", "--detached"][..],
@@ -719,7 +649,6 @@ mod tests {
             ),
             ("/usr/bin/ck(deleted)", &["supervisor", "run"][..]),
             (" /usr/bin/ck", &["supervisor", "run"][..]),
-            // Our program, but not the supervisor.
             ("/usr/bin/ck-desktop", &[][..]),
             ("/usr/bin/ck-desktop", &["--background"][..]),
             ("/usr/bin/ck", &["supervisor", "stop"][..]),

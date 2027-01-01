@@ -1,27 +1,6 @@
-//! Packs a relocated runtime folder into the `tar.gz` users unpack into
-//! `runtimes/<name>/<version>/`.
-//!
-//! The archive (frozen in `build/php/README.md`):
-//!
-//! - holds the folder's contents at the top level, with no wrapping folder
-//!   and no `./` prefix;
-//! - lists every folder, regular file and safe symbolic link, sorted by
-//!   path bytes, so each folder comes before its contents;
-//! - gives each entry mtime [`PACK_MTIME`], uid and gid 0 and empty owner
-//!   names, mode 0755 for folders and for files with any execute bit, 0644
-//!   for other files and 0777 for links, in GNU headers with no PAX
-//!   records;
-//! - carries only links `ck_core::extract` accepts (validated by the shared
-//!   `ck_core::extract::link_target`): official runtime trees ship soname
-//!   chains (`libmysqlclient.so` → `.so.24` → the real file), so a link may
-//!   point at another link as long as the chain resolves to a file or folder
-//!   inside the tree within [`LINK_CHAIN_MAX`] hops, and no link sits on the
-//!   way to any link or its target. `pack` fails on any other link, on a
-//!   dangling or cyclic chain, on devices and other special files, and on
-//!   any name that `ck_core::extract` refuses;
-//!
-//! The same tree always packs to the same bytes. Packing runs on Linux and
-//! macOS only and only produces Unix release assets, never Windows ZIPs.
+//! Packs a relocated runtime folder into a deterministic `tar.gz` (format in
+//! `build/php/README.md`). Only links `ck_core::extract` accepts are kept.
+//! Linux and macOS only.
 
 use std::path::Path;
 
@@ -42,17 +21,10 @@ pub struct PackSpec {
     pub name: RuntimeName,
     pub version: RuntimeVersion,
     pub platform: Platform,
-    /// The SPDX licence expression for the catalog entry.
     pub license: String,
 }
 
-/// Packs `root` into `out`, whose file name must be
-/// [`crate::asset_file_name`] of `spec`, and returns its descriptor. The
-/// caller writes the descriptor.
-///
-/// The whole tree is checked before anything is written. The archive is
-/// written to a temporary file next to `out`, synced, then renamed over
-/// `out`; `out` must not be inside `root`.
+/// Checks the whole tree first, then writes atomically. `out` must not be inside `root`.
 pub fn pack(root: &Path, out: &Path, spec: &PackSpec) -> Result<Descriptor> {
     imp::pack(root, out, spec)
 }
@@ -83,15 +55,10 @@ mod unix {
     const EXECUTABLE_MODE: u32 = 0o755;
     const FILE_MODE: u32 = 0o644;
     const LINK_MODE: u32 = 0o777;
-    /// The most links one chain may follow to reach a real entry; beyond
-    /// this the chain is cyclic or too deep to be honest about.
+    /// Longer chains are treated as cyclic.
     const LINK_CHAIN_MAX: usize = 10;
 
-    /// One folder, regular file or safe link of the tree. A link carries
-    /// its target as it is written to disk, and the path that target
-    /// resolves to under the root, for the checks after the walk.
     struct Entry {
-        /// The `/`-separated path under the root, as the archive names it.
         name: String,
         path: PathBuf,
         kind: Kind,
@@ -137,13 +104,13 @@ mod unix {
             Ok(descriptor)
         });
         if result.is_err() {
-            // Best effort: the first error is the one worth reporting.
+            // The first error matters more.
             let _ = fs::remove_file(&temp);
         }
         result
     }
 
-    /// The archive would otherwise pack itself, or an older copy of itself.
+    /// Or the archive would pack itself.
     fn check_out_is_outside(root: &Path, out: &Path) -> Result<()> {
         let parent = out
             .parent()
@@ -161,15 +128,14 @@ mod unix {
         Ok(())
     }
 
-    /// Every folder and regular file under `root`, sorted by name bytes.
-    /// Refuses anything else, and any tree `ck_core::extract` would refuse.
+    /// Refuses anything `ck_core::extract` would.
     fn walk(root: &Path) -> Result<Vec<Entry>> {
         let metadata = fs::symlink_metadata(root).map_err(|e| Error::io("read", root, e))?;
         if !metadata.is_dir() {
             return Err(refused(root, "is not a folder"));
         }
         let mut entries = Vec::new();
-        // ck-core's extractor refuses two names equal after `to_lowercase`.
+        // The extractor refuses names equal after lowercasing.
         let mut folded: HashMap<String, String> = HashMap::new();
         let mut bytes: u64 = 0;
         let mut pending = vec![(root.to_path_buf(), String::new())];
@@ -241,14 +207,7 @@ mod unix {
         Ok(entries)
     }
 
-    /// Every link over the full entry set: no link on the way to the link
-    /// or to its target, and the target chain resolves inside the tree to a
-    /// file or a folder within [`LINK_CHAIN_MAX`] hops — official runtime
-    /// trees ship soname chains (`libmysqlclient.so` → `.so.24` → the real
-    /// file), so a link may point at another link as long as the chain
-    /// ends. A chain that ends dangling, or walks in a circle, is refused.
-    /// These are the extractor's rules plus termination, checked once
-    /// instead of per entry.
+    /// The extractor's link rules plus termination; soname chains must end inside the tree.
     fn check_links(entries: &[Entry]) -> Result<()> {
         let kind_of = |name: &str| {
             entries
@@ -293,8 +252,7 @@ mod unix {
         Ok(())
     }
 
-    /// The name rules of `ck_core::extract::names`, which must keep the name
-    /// as it is.
+    /// The extractor's name rules.
     fn check_name(name: &str, path: &Path) -> Result<()> {
         match EntryPath::parse(name.as_bytes()) {
             Ok(Some(parsed)) if parsed.as_str() == name => Ok(()),
@@ -310,7 +268,6 @@ mod unix {
         Error::Invalid(format!("cannot pack {}: it {why}", path.display()))
     }
 
-    /// `.<file>.<pid>.tmp` next to `out`.
     fn temp_path(out: &Path, file: &str) -> PathBuf {
         let mut name = OsString::from(".");
         name.push(file);
@@ -318,8 +275,6 @@ mod unix {
         out.with_file_name(name)
     }
 
-    /// Writes the archive to `temp` and syncs it. Returns its SHA-256 and
-    /// size, taken from the bytes written.
     fn write_archive(entries: &[Entry], temp: &Path) -> Result<(Sha256Digest, u64)> {
         let file = OpenOptions::new()
             .write(true)
@@ -339,8 +294,7 @@ mod unix {
         Ok((sha256, size))
     }
 
-    /// One entry with fixed metadata. A fresh GNU header has zeroed owner
-    /// names, times and device numbers.
+    /// A fresh GNU header has zeroed names, times and devices.
     fn append<W: Write>(builder: &mut Builder<W>, entry: &Entry) -> Result<()> {
         let mut header = Header::new_gnu();
         header.set_mtime(PACK_MTIME);
@@ -377,9 +331,7 @@ mod unix {
         result.map_err(|e| Error::io("pack", &entry.path, e))
     }
 
-    /// The file's bytes and whether any execute bit is set, both from the
-    /// open handle. Reading it whole keeps the header's size and the data in
-    /// step even if the file changes underneath.
+    /// Read whole, so header size and data agree if the file changes.
     fn read_file(path: &Path) -> Result<(Vec<u8>, bool)> {
         let file = File::open(path).map_err(|e| Error::io("open", path, e))?;
         let metadata = file.metadata().map_err(|e| Error::io("read", path, e))?;
@@ -396,7 +348,6 @@ mod unix {
         Ok((data, metadata.permissions().mode() & 0o111 != 0))
     }
 
-    /// Hashes and counts every byte written through it.
     struct Hashing<W> {
         inner: W,
         hasher: Sha256,
@@ -432,7 +383,7 @@ mod unix {
     }
 }
 
-/// Windows has no Unix modes to read, and no build packs there.
+/// No build packs on Windows.
 #[cfg(not(unix))]
 mod other {
     use std::path::Path;
@@ -463,7 +414,6 @@ mod tests {
     use crate::asset_file_name;
     use crate::test_support::TempDir;
 
-    /// The fixture tree: path, bytes and the mode it is created with.
     const FILES: [(&str, &[u8], u32); 5] = [
         ("bin/php", b"#!/bin/sh\n", 0o700),
         ("bin-x", b"sorts between bin and bin/php\n", 0o600),
@@ -489,7 +439,6 @@ mod tests {
         asset_file_name(&spec.name, &spec.version, spec.platform)
     }
 
-    /// [`FILES`] plus an empty `ext/`, all with the given modes.
     fn fixture(tree: &Path) {
         for (name, contents, mode) in FILES {
             let path = tree.join(name);
@@ -501,12 +450,11 @@ mod tests {
         fs::set_permissions(tree.join("ext"), Permissions::from_mode(0o700)).unwrap();
     }
 
-    /// Packs `tree` into the new folder `dir`; the descriptor and the bytes.
     fn pack_into(dir: &Path, tree: &Path) -> (Descriptor, Vec<u8>) {
         fs::create_dir(dir).unwrap();
         let out = dir.join(file_name());
         let descriptor = pack(tree, &out, &spec()).unwrap();
-        // Only the archive: the temporary file was renamed.
+        // The temp file was renamed.
         assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
         (descriptor, fs::read(out).unwrap())
     }
@@ -518,7 +466,7 @@ mod tests {
         fixture(&tree);
         let first = pack_into(&temp.0.join("a"), &tree);
 
-        // Neither times nor owner-only mode bits reach the archive.
+        // Times and owner-only bits must not reach the archive.
         File::options()
             .write(true)
             .open(tree.join("bin/php"))
@@ -579,31 +527,25 @@ mod tests {
     #[test]
     fn links_and_names_ck_core_refuses_are_refused() {
         let temp = TempDir::new();
-        // A link to nothing in the tree.
         refuses(&temp.0, "link to nothing", |tree| {
             symlink("php-gone", tree.join("bin/php-link")).unwrap();
         });
-        // A link whose target climbs out of the tree.
         refuses(&temp.0, "link out", |tree| {
             symlink("../../etc/passwd", tree.join("bin/php-link")).unwrap();
         });
-        // A link through another link: bin/php-link is a link on the way to
-        // bin/outer's target.
+        // bin/php-link is on the way to bin/outer's target.
         refuses(&temp.0, "link through a link", |tree| {
             symlink("php", tree.join("bin/php-link")).unwrap();
             symlink("php-link/inner", tree.join("bin/outer")).unwrap();
         });
-        // A chain that ends dangling.
         refuses(&temp.0, "chain to nothing", |tree| {
             symlink("php-gone", tree.join("bin/one")).unwrap();
             symlink("one", tree.join("bin/two")).unwrap();
         });
-        // A chain that walks in a circle.
         refuses(&temp.0, "chain in a circle", |tree| {
             symlink("two", tree.join("bin/one")).unwrap();
             symlink("one", tree.join("bin/two")).unwrap();
         });
-        // An absolute target.
         refuses(&temp.0, "link to an absolute path", |tree| {
             symlink("/etc/passwd", tree.join("bin/php-link")).unwrap();
         });
@@ -613,13 +555,12 @@ mod tests {
         refuses(&temp.0, "trailing-dot", |tree| {
             fs::write(tree.join("lib/libz."), b"").unwrap();
         });
-        // macOS file systems usually fold case themselves.
+        // macOS usually folds case itself.
         #[cfg(target_os = "linux")]
         refuses(&temp.0, "case-twin", |tree| {
             fs::write(tree.join("lib/LIBZ.so.1"), b"").unwrap();
         });
 
-        // A wrong archive name, and an archive inside the folder it packs.
         let tree = temp.0.join("tree");
         fixture(&tree);
         let out = temp.0.join("out");
@@ -630,7 +571,7 @@ mod tests {
         assert!(!tree.join(file_name()).exists());
     }
 
-    /// Packing the fixture after `change` fails and writes nothing.
+    /// Must fail and write nothing.
     fn refuses(base: &Path, case: &str, change: impl Fn(&Path)) {
         let dir = base.join(case);
         let tree = dir.join("tree");
@@ -651,7 +592,7 @@ mod tests {
             fs::write(tree.join("lib/private/libcrypto.so.3"), b"crypto\n").unwrap();
             symlink("libcrypto.so.3", tree.join("lib/private/libcrypto.so")).unwrap();
             symlink("../lib/libz.so.1", tree.join("ext/up")).unwrap();
-            // The MySQL soname chain: a link to a link that ends on a file.
+            // The MySQL soname chain.
             fs::write(tree.join("lib/private/libaio.so.1.0.2"), b"aio\n").unwrap();
             symlink("libaio.so.1.0.2", tree.join("lib/private/libaio.so.1")).unwrap();
             symlink("libaio.so.1", tree.join("lib/private/libaio.so")).unwrap();

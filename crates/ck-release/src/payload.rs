@@ -1,38 +1,9 @@
-//! The unsigned catalog payload (`ck-core`'s schema 1): built from the
-//! downloaded release files, and read back for signing.
+//! The unsigned catalog payload (`ck-core` schema 1), built from downloaded release files.
 //!
-//! `--releases <dir>` holds one folder per runtime release, named by its tag
-//! `<name>-<version>` (D25), as `gh release download <tag> -D <dir>/<tag>`
-//! writes it: the archives, their descriptors and `SHA256SUMS`. [`build`]
-//! measures each archive's SHA256 and size, which must equal its descriptor
-//! and `SHA256SUMS`, then [`assemble`]s the payload.
-//!
-//! [`assemble`] groups descriptors by name and version into one runtime each,
-//! with one artifact per OS and CPU. Each artifact URL is [`artifact_url`]:
-//! `<prefix><name>-<version>/<file>`, where the prefix ends in
-//! `/releases/download/`. Before it returns, [`assemble`] parses its own
-//! output again with `ck_core::catalog::schema::parse` and checks every URL
-//! with the given transport policy; the CLI always passes the release rules
-//! (`TransportPolicy::current(Profile::Standard)`) and
-//! [`release_prefix`](crate::release_prefix).
-//!
-//! With [`PayloadSpec::notes`], each runtime whose notes file
-//! `<name>-<version>.txt` is in that folder carries its note
-//! ([`crate::notes`]). Without it, no runtime carries notes.
-//!
-//! `--app <dir>` adds the signed `app` entry: the app's own release folder,
-//! named by its tag `v<X.Y.Z>` as `gh release download v<X.Y.Z> -D <dir>`
-//! writes it, outside `--releases` ([`read_app`]). Its URL is
-//! [`app_artifact_url`], `<prefix>v<X.Y.Z>/ck-dev_<X.Y.Z>_amd64.deb`, and its
-//! notes file `ck-dev-<X.Y.Z>.txt` is required. The entry depends only on
-//! that folder and that notes file, so every later build that passes the
-//! same `--app` carries the entry unchanged, and a build without it drops
-//! the entry.
-//!
-//! [`build_on`] is the incremental build: it starts from a verified
-//! [`Base`] (the served catalog) at its sequence + 1, measures only the new
-//! releases, and carries every other base entry, notes included, exactly as
-//! it was signed.
+//! `--releases` holds one folder per release tag (D25). [`build`] checks each archive against
+//! its descriptor and `SHA256SUMS`, and [`assemble`] parses its own output as the app would.
+//! `--app` adds the signed `app` entry ([`read_app`]); [`build_on`] extends a verified base,
+//! measuring only new releases.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File};
@@ -58,33 +29,21 @@ use crate::{
     asset_file_name, check_archive_format, lock, notes, parse_app_tag, to_pretty_json, version,
 };
 
-/// What every artifact URL prefix ends with.
 const RELEASE_DOWNLOAD: &str = "/releases/download/";
 
 /// The inputs besides the release files.
 #[derive(Debug, Clone)]
 pub struct PayloadSpec<'a> {
-    /// The release download folder, ending in `/releases/download/`, for
-    /// example `https://github.com/ckm-php/ckm-dev/releases/download/`.
+    /// Ends in `/releases/download/`.
     pub prefix: &'a str,
-    /// Higher than every catalog published before.
+    /// Higher than every published catalog.
     pub sequence: u64,
-    /// Unix seconds.
     pub expires: u64,
-    /// The notes folder (`--notes`), or `None` for no notes.
     pub notes: Option<&'a Path>,
 }
 
-/// Measures the release files under `releases` and, with `app`, the app's
-/// release folder (see the module notes), and assembles the payload from
-/// what was measured.
-///
-/// Refuses, besides what [`assemble`] and [`read_app`] refuse: a folder
-/// whose name is not the tag of its descriptors, an app release folder
-/// inside `releases`, an archive whose SHA256 or size differs from its
-/// descriptor or from `SHA256SUMS`, and any file or folder that is not an
-/// archive, a descriptor or `SHA256SUMS`. `SHA256SUMS` lists every archive
-/// once and nothing else, in `sha256sum`'s text form with LF line ends.
+/// Refuses mismatched hashes or sizes, unexpected files, and a tag folder that does not
+/// match its descriptors.
 pub fn build(
     releases: &Path,
     app: Option<&Path>,
@@ -99,36 +58,25 @@ pub fn build(
 /// What happens to the base catalog's app entry in [`build_on`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppChange<'a> {
-    /// Carry the base's entry, or none when it has none.
+    /// Carry the base's entry, if any.
     Keep,
-    /// `--drop-app`: leave the base's entry out; the base must have one.
+    /// `--drop-app`: requires a base entry.
     Drop,
-    /// `--app <dir>`: the entry of this app release, newer than the base's.
+    /// `--app`: must be newer than the base's.
     New(&'a Path),
 }
 
 /// What an incremental build changes on top of its base.
 #[derive(Debug, Clone, Copy)]
 pub struct Change<'a> {
-    /// The new releases, one folder per tag, as for [`build`].
     pub releases: Option<&'a Path>,
-    /// Base releases to leave out, by tag `<name>-<version>`.
+    /// Base releases to leave out, by tag.
     pub drop: &'a [String],
     pub app: AppChange<'a>,
 }
 
-/// The payload at `base.sequence + 1`: the base's runtimes minus
-/// `change.drop`, carried whole (notes included), plus the releases under
-/// `change.releases`, measured as [`build`] measures them; and the app
-/// entry `change.app` gives.
-///
-/// Refuses a `spec.sequence` that is not the base's + 1; a `--drop` tag the
-/// base does not list once, or named twice; a new release whose name and
-/// version (ignoring case) the base lists, dropped ones included, since a
-/// carried entry is never measured again; `--drop-app` without a base
-/// entry; a new app release that is not newer than the base's; a payload
-/// with no runtime; and what [`build`] and `sign`'s dated-build guard
-/// refuse, against the base as the previous catalog.
+/// The payload at `base.sequence + 1`: kept entries whole, new releases measured.
+/// Refuses a version the base lists (even if dropped) and the other rules of [`build`].
 pub fn build_on(
     base: &Base,
     change: &Change<'_>,
@@ -235,7 +183,6 @@ pub fn build_on(
     Ok(payload)
 }
 
-/// `<name>-<version>`: the tag of a runtime's release (D25).
 fn release_tag(runtime: &Runtime) -> String {
     format!("{}-{}", runtime.name, runtime.version)
 }
@@ -243,18 +190,13 @@ fn release_tag(runtime: &Runtime) -> String {
 /// The app's own release, measured from its folder by [`read_app`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppRelease {
-    /// `X.Y.Z`, from the folder's tag `v<X.Y.Z>`.
     pub version: String,
     pub platform: Platform,
     pub sha256: Sha256Digest,
     pub size: u64,
 }
 
-/// Reads the app's release folder `dir`, as `gh release download v<X.Y.Z>
-/// -D <dir>` writes it: named by its tag `v<X.Y.Z>`, and holding exactly the
-/// deb ([`app_file_name`]) and a `SHA256SUMS` that lists that deb once and
-/// nothing else. The deb's measured SHA256 must equal `SHA256SUMS`. Links
-/// are refused, the folder's included.
+/// Reads `v<X.Y.Z>/`: exactly the deb and `SHA256SUMS`, no links.
 pub fn read_app(dir: &Path) -> Result<AppRelease> {
     let metadata = fs::symlink_metadata(dir).map_err(|e| Error::io("read", dir, e))?;
     if !metadata.is_dir() {
@@ -341,8 +283,6 @@ pub fn read_app(dir: &Path) -> Result<AppRelease> {
     })
 }
 
-/// The descriptors found under `releases`, each with the SHA256 and size
-/// measured from its archive, sorted by name, version, OS and CPU.
 fn read_releases(releases: &Path) -> Result<Vec<Descriptor>> {
     let metadata = fs::symlink_metadata(releases).map_err(|e| Error::io("read", releases, e))?;
     if !metadata.is_dir() {
@@ -391,12 +331,10 @@ fn read_releases(releases: &Path) -> Result<Vec<Descriptor>> {
     Ok(descriptors)
 }
 
-/// The release file names besides the archives and their descriptors.
 const SUMS: &str = "SHA256SUMS";
 const TAR_GZ_SUFFIX: &str = archive_suffix(ArchiveFormat::TarGz);
 const ZIP_SUFFIX: &str = archive_suffix(ArchiveFormat::Zip);
 const DESCRIPTOR_SUFFIX: &str = ".json";
-/// `SHA256SUMS` lists a few archives; a larger file is not one.
 const MAX_SUMS_BYTES: u64 = 64 * 1024;
 
 fn archive_stem(name: &str) -> Option<&str> {
@@ -404,10 +342,9 @@ fn archive_stem(name: &str) -> Option<&str> {
         .or_else(|| name.strip_suffix(ZIP_SUFFIX))
 }
 
-/// One release folder, named by its tag: the archives, a descriptor
-/// `<stem>.json` for each `<stem>.tar.gz` or `<stem>.zip`, and `SHA256SUMS`.
+/// One tag folder: archives, descriptors and `SHA256SUMS`.
 fn read_release(tag: &str, folder: &Path) -> Result<Vec<Descriptor>> {
-    // Strip the complete suffix, including both extensions of `.tar.gz`.
+    // Strip both extensions of `.tar.gz`.
     let mut archives = BTreeMap::new();
     let mut described = BTreeSet::new();
     let mut has_sums = false;
@@ -537,10 +474,7 @@ fn read_release(tag: &str, folder: &Path) -> Result<Vec<Descriptor>> {
     Ok(descriptors)
 }
 
-/// The lines of a `SHA256SUMS` file as `sha256sum` writes them in text mode:
-/// `<64 lower-case hex>  <file>`, each ending in LF. Returns each line's
-/// number, file name and digest. Errors give the line number only, never the
-/// line.
+/// `sha256sum` text form with LF; errors give the line number only.
 fn read_sums(path: &Path) -> Result<Vec<(usize, String, Sha256Digest)>> {
     let invalid = |reason: String| Error::Invalid(format!("{}: {reason}", path.display()));
     let size = fs::symlink_metadata(path)
@@ -579,8 +513,7 @@ fn read_sums(path: &Path) -> Result<Vec<(usize, String, Sha256Digest)>> {
     Ok(lines)
 }
 
-/// The entries of `folder` with their own metadata (links are not
-/// followed), sorted by name. Refuses a name that is not UTF-8.
+/// Refuses non-UTF-8 names; links are not followed.
 pub(crate) fn entries(folder: &Path) -> Result<Vec<(String, PathBuf, fs::Metadata)>> {
     let mut entries = Vec::new();
     for entry in fs::read_dir(folder).map_err(|e| Error::io("list", folder, e))? {
@@ -618,15 +551,7 @@ pub(crate) fn measure(path: &Path) -> Result<(Sha256Digest, u64)> {
     Ok((Sha256Digest::from_bytes(hasher.finalize().into()), size))
 }
 
-/// Builds and checks the payload from descriptors whose hashes and sizes are
-/// trusted.
-///
-/// Refuses no descriptors, an expiry that is not in the future, two
-/// descriptors for one name, version (ignoring case, as `ck-core` compares
-/// them), OS and CPU, one name and version with two licences, any URL
-/// [`artifact_url`] refuses, and a bad notes file for one of its runtimes.
-/// Runtimes are sorted by name and version, and artifacts by OS and CPU.
-/// The payload has no `app` entry.
+/// Refuses duplicates, a past expiry, mixed licences and bad URLs or notes.
 pub fn assemble(
     descriptors: &[Descriptor],
     spec: &PayloadSpec<'_>,
@@ -635,10 +560,7 @@ pub fn assemble(
     assemble_with_app(descriptors, None, spec, policy)
 }
 
-/// [`assemble`], plus the `app` entry of `app` when given: its one package
-/// at [`app_artifact_url`] with kind `deb`, and the note of
-/// `ck-dev-<version>.txt` in [`PayloadSpec::notes`], which must exist. A
-/// runtime version the app cannot order is refused.
+/// [`assemble`] plus the `app` entry; its notes file is required.
 pub fn assemble_with_app(
     descriptors: &[Descriptor],
     app: Option<&AppRelease>,
@@ -653,8 +575,6 @@ pub fn assemble_with_app(
     finish(runtimes, app, spec)
 }
 
-/// One runtime per name and version of `descriptors`, with one artifact per
-/// OS and CPU sorted by OS and CPU, and its note from [`PayloadSpec::notes`].
 fn runtimes_from(
     descriptors: &[Descriptor],
     spec: &PayloadSpec<'_>,
@@ -677,7 +597,7 @@ fn runtimes_from(
         descriptor.validate()?;
         let platform = descriptor.platform();
         let what = format!("{} {} for {platform}", descriptor.name, descriptor.version);
-        // Versions are ASCII, so ASCII lower case folds every case.
+        // Versions are ASCII.
         let key = (
             descriptor.name.clone(),
             descriptor.version.as_str().to_ascii_lowercase(),
@@ -730,10 +650,6 @@ fn runtimes_from(
         .collect())
 }
 
-/// The payload of `runtimes` and `app`: refuses an expiry that is not in
-/// the future, sorts the runtimes by name and version (their artifacts are
-/// left as they are), parses the result again as the app does, and refuses
-/// a version the app cannot order.
 fn finish(mut runtimes: Vec<Runtime>, app: Option<App>, spec: &PayloadSpec<'_>) -> Result<Payload> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -753,7 +669,7 @@ fn finish(mut runtimes: Vec<Runtime>, app: Option<App>, spec: &PayloadSpec<'_>) 
         app,
     };
 
-    // What the app will read is what was built.
+    // Parse as the app will.
     let parsed = schema::parse(&to_pretty_json(&payload)?)?;
     if parsed != payload {
         return Err(Error::Invalid(
@@ -764,11 +680,7 @@ fn finish(mut runtimes: Vec<Runtime>, app: Option<App>, spec: &PayloadSpec<'_>) 
     Ok(payload)
 }
 
-/// The `app` entry for `app`: its one package at [`app_artifact_url`],
-/// with kind `deb`, and the note of `ck-dev-<version>.txt` in
-/// [`PayloadSpec::notes`]. The notes are required: an app update is never
-/// offered without them. The rest of the entry's rules are the app's own,
-/// applied when the payload is parsed again.
+/// Notes are required: an app update is never offered without them.
 fn app_entry(app: &AppRelease, spec: &PayloadSpec<'_>, policy: &TransportPolicy) -> Result<App> {
     if parse_app_version(&app.version).is_none() {
         return Err(Error::Invalid(format!(
@@ -799,12 +711,7 @@ fn app_entry(app: &AppRelease, spec: &PayloadSpec<'_>, policy: &TransportPolicy)
     })
 }
 
-/// `<prefix><name>-<version>/<file>`, where `<file>` is
-/// [`asset_file_name`]: the URL of one archive on its runtime release.
-///
-/// Refuses a prefix that does not end in `/releases/download/`, and a URL
-/// that is not in normal form, has a query or fragment, or that `policy`
-/// refuses as a first hop.
+/// Refuses a non-canonical or disallowed URL.
 pub fn artifact_url(
     prefix: &str,
     name: &RuntimeName,
@@ -816,10 +723,7 @@ pub fn artifact_url(
     release_url(prefix, &format!("{name}-{version}/{file}"), policy)
 }
 
-/// `<prefix>v<version>/<file>`, where `<file>` is [`app_file_name`]: the URL
-/// of the app's package on the app's own release. Refuses a version that is
-/// not `X.Y.Z`, a platform the app has no package for, and what
-/// [`artifact_url`] refuses.
+/// `<prefix>v<version>/<file>`.
 pub fn app_artifact_url(
     prefix: &str,
     version: &str,
@@ -839,7 +743,6 @@ pub fn app_artifact_url(
     release_url(prefix, &format!("{}/{file}", app_tag(version)), policy)
 }
 
-/// `<prefix><path>`, with the rules of [`artifact_url`].
 fn release_url(prefix: &str, path: &str, policy: &TransportPolicy) -> Result<String> {
     if !prefix.ends_with(RELEASE_DOWNLOAD) {
         return Err(Error::Invalid(format!(
@@ -864,14 +767,8 @@ fn release_url(prefix: &str, path: &str, policy: &TransportPolicy) -> Result<Str
     Ok(text)
 }
 
-/// Checks every artifact's release format and that its URL in `payload`
-/// is exactly the [`artifact_url`] of its runtime and platform under `prefix`.
-///
-/// An `app` entry must have at least one package, each of kind `deb`, and
-/// each URL exactly the [`app_artifact_url`] of the entry's version and the
-/// package's platform: so only the app's own `v<X.Y.Z>` release under
-/// `prefix`, and only a platform the app is released for. The app's parser
-/// stays lenient about other kinds; this tool never signs one.
+/// Every URL must be exactly the expected one. The app's parser is lenient about kinds;
+/// this tool signs only `deb`.
 pub fn check_urls(payload: &Payload, prefix: &str, policy: &TransportPolicy) -> Result<()> {
     for runtime in &payload.runtimes {
         for artifact in &runtime.artifacts {
@@ -937,21 +834,12 @@ pub fn parse_expires(text: &str) -> Result<u64> {
         .map_err(|_| Error::Invalid(format!("the expiry {text:?} is before 1970")))
 }
 
-/// Writes `payload` to `out` as two-space JSON with a trailing newline, the
-/// form the owner reviews as a diff and the bytes that get signed.
+/// Two-space JSON: what the owner reviews and what is signed.
 pub fn write(payload: &Payload, out: &Path) -> Result<()> {
     lock::write_atomic(out, &to_pretty_json(payload)?)
 }
 
-/// Reads a payload file for `sign` and `assets verify`, and returns its exact
-/// bytes and what they parse to.
-///
-/// The bytes must parse with `ck_core::catalog::schema::parse`, hold no field
-/// this tool does not write ([`check_known_fields`]), and be in canonical
-/// form: byte for byte what [`write`] writes for them, with one entry per
-/// name and version, runtimes sorted by name and version, and the artifacts
-/// of each runtime and of the `app` entry by OS and CPU, as
-/// [`assemble_with_app`] orders them.
+/// The bytes must parse, hold no unknown field and be canonical.
 pub fn read(path: &Path) -> Result<(Vec<u8>, Payload)> {
     let bytes = fs::read(path).map_err(|e| Error::io("read", path, e))?;
     let payload = schema::parse(&bytes)
@@ -981,13 +869,7 @@ pub fn read(path: &Path) -> Result<(Vec<u8>, Payload)> {
     Ok((bytes, payload))
 }
 
-/// Refuses a payload that holds a field this tool does not write.
-///
-/// The app ignores unknown payload fields, so a field added later can reach
-/// old apps; `sign` must still never sign a field that nobody reviewed. This
-/// mirror of `ck_core::catalog::schema::Payload` lists every field
-/// [`assemble`] writes and refuses the rest at every level, whatever the
-/// app's parser does.
+/// The app ignores unknown fields, but `sign` must never sign an unreviewed one.
 pub(crate) fn check_known_fields(bytes: &[u8]) -> Result<()> {
     serde_json::from_slice::<KnownPayload>(bytes)
         .map(|_| ())
@@ -1073,7 +955,7 @@ struct KnownArtifact {
     _format: IgnoredAny,
 }
 
-/// Shared with `assets`' tests, which read the same release folders.
+/// Shared with `assets` tests.
 #[cfg(test)]
 pub(crate) mod tests {
     use ck_core::catalog::schema::{Arch, Os};
@@ -1085,7 +967,6 @@ pub(crate) mod tests {
 
     pub(crate) const PREFIX: &str = "https://github.com/owner/repo/releases/download/";
 
-    /// 2100-01-01T00:00:00Z.
     const EXPIRES: u64 = 4_102_444_800;
 
     fn descriptor(version: &str, os: Os, cpu: Arch) -> Descriptor {
@@ -1115,13 +996,11 @@ pub(crate) mod tests {
         }
     }
 
-    /// The release rules, which a debug build also applies outside a test
-    /// profile.
+    /// The release rules, also in debug builds.
     pub(crate) fn release() -> TransportPolicy {
         TransportPolicy::current(Profile::Standard)
     }
 
-    // T2
     #[test]
     fn the_payload_parses_with_ck_core_and_its_urls_pass_the_release_policy() {
         let descriptors = [
@@ -1198,7 +1077,7 @@ pub(crate) mod tests {
             assert!(result.is_err(), "{prefix}: {result:?}");
         }
 
-        // A URL that is not exactly where `assemble` puts it.
+        // A URL not where `assemble` puts it.
         let mut moved = payload.clone();
         moved.runtimes[0].artifacts[0].url =
             format!("{PREFIX}php-8.5.12-ck1/php-7.4.33-ck1-linux-x86_64.tar.gz");
@@ -1293,8 +1172,7 @@ pub(crate) mod tests {
     const WINDOWS_8_5: &[u8] = b"php 8.5 for windows x86_64";
     pub(crate) const LINUX_7_4: &[u8] = b"php 7.4 for linux x86_64";
 
-    /// Writes the folder `<root>/php-<version>` as `gh release download`
-    /// leaves it: each archive, its descriptor and `SHA256SUMS`.
+    /// Like `gh release download`.
     fn write_release(root: &Path, version: &str, archives: &[(Os, Arch, &[u8])]) -> PathBuf {
         let folder = root.join(format!("php-{version}"));
         fs::create_dir_all(&folder).unwrap();
@@ -1315,8 +1193,7 @@ pub(crate) mod tests {
         folder
     }
 
-    /// `<root>/releases` with two releases, 8.5.12-ck1 for three platforms and
-    /// 7.4.33-ck1 for one.
+    /// `<root>/releases` with two releases, 8.5.12-ck1 for three platforms and 7.4.33-ck1 for one.
     pub(crate) fn good_releases(root: &Path) -> PathBuf {
         let releases = root.join("releases");
         write_release(
@@ -1343,7 +1220,6 @@ pub(crate) mod tests {
         fs::write(path, bytes).unwrap();
     }
 
-    // T3
     #[test]
     fn the_payload_holds_the_sizes_and_hashes_measured_from_the_release_files() {
         let temp = TempDir::new();
@@ -1386,7 +1262,6 @@ pub(crate) mod tests {
         check_urls(&payload, PREFIX, &release()).unwrap();
     }
 
-    // T3
     #[test]
     fn payload_build_refuses_a_mismatch_a_stray_file_and_a_wrong_folder() {
         let tag = "php-8.5.12-ck1";
@@ -1441,7 +1316,7 @@ pub(crate) mod tests {
         fs::create_dir(&notes).unwrap();
         fs::write(notes.join("README.md"), "# Notes\n").unwrap();
         fs::write(notes.join("php-8.5.12-ck1.txt"), "Fixes.\n").unwrap();
-        // Not in the payload, so never read: its bad body does not matter.
+        // Not in the payload, so never read.
         fs::write(notes.join("php-9.9.9-ck1.txt"), b"Bell \x07.\r\n").unwrap();
         let with_notes = PayloadSpec {
             notes: Some(&notes),
@@ -1458,8 +1333,6 @@ pub(crate) mod tests {
             [("7.4.33-ck1", None), ("8.5.12-ck1", Some("Fixes."))]
         );
 
-        // Without `--notes`, no runtime carries notes and the bytes hold no
-        // `notes` key.
         let plain = build(&releases, None, &spec(PREFIX), &release()).unwrap();
         assert!(plain.runtimes.iter().all(|runtime| runtime.notes.is_none()));
         let bytes = String::from_utf8(to_pretty_json(&plain).unwrap()).unwrap();
@@ -1552,8 +1425,7 @@ pub(crate) mod tests {
     const APP_DEB: &[u8] = b"ck-dev 0.3.0 for linux x86_64";
     const APP_NOTE: &str = "Updates from inside the app.";
 
-    /// Writes the app's release folder `<root>/v0.3.0` as `gh release
-    /// download` leaves it, the deb and `SHA256SUMS`, and returns it.
+    /// Writes the app's release folder as `gh release download` leaves it.
     pub(crate) fn write_app_release(root: &Path) -> PathBuf {
         write_app_version(root, "0.3.0", APP_DEB)
     }
@@ -1610,8 +1482,6 @@ pub(crate) mod tests {
         let (bytes, read_back) = read(&path).unwrap();
         assert_eq!(read_back, payload);
 
-        // Without `--app` there is no entry and no `app` key; with it, the
-        // runtimes keep those bytes and the entry follows them.
         let plain =
             to_pretty_json(&build(&releases, None, &with_notes, &release()).unwrap()).unwrap();
         assert!(
@@ -1622,7 +1492,6 @@ pub(crate) mod tests {
         let runtimes = plain.len() - "\n}\n".len();
         assert_eq!(bytes[..runtimes], plain[..runtimes]);
 
-        // A later build with the same `--app` carries the entry unchanged.
         let later = PayloadSpec {
             sequence: 4,
             ..with_notes
@@ -1761,8 +1630,7 @@ pub(crate) mod tests {
 
     pub(crate) const LINUX_8_5_13: &[u8] = b"php 8.5.13 for linux x86_64";
 
-    /// A new release folder `<root>/new-<version>/php-<version>` for Linux
-    /// only, and the `--releases` folder that holds it.
+    /// Linux only.
     pub(crate) fn new_release(root: &Path, version: &str) -> PathBuf {
         let releases = root.join(format!("new-{version}"));
         write_release(
@@ -1773,8 +1641,7 @@ pub(crate) mod tests {
         releases
     }
 
-    /// The base of [`good_releases`] at sequence 3, with the note
-    /// "Fixes." on 8.5.12-ck1 and, with `app`, the app entry 0.3.0.
+    /// The base of [`good_releases`] at sequence 3, with a note and optionally the app entry.
     pub(crate) fn good_base(root: &Path, app: bool) -> Base {
         let releases = good_releases(root);
         let notes = app_notes(root);
@@ -1822,8 +1689,7 @@ pub(crate) mod tests {
         let temp = TempDir::new();
         let base = good_base(&temp.0, false);
         let notes = temp.0.join("notes");
-        // A note fixed after signing reaches a carried entry only through a
-        // full build.
+        // A later note fix reaches a carried entry only through a full build.
         fs::write(notes.join("php-8.5.12-ck1.txt"), "Fixed later.\n").unwrap();
         fs::write(notes.join("php-8.5.13-ck1.txt"), "Newer.\n").unwrap();
         let new = new_release(&temp.0, "8.5.13-ck1");
@@ -1872,8 +1738,7 @@ pub(crate) mod tests {
             "a sequence other than the base's + 1",
         );
 
-        // A release the base lists is never measured again, whatever its
-        // case, and even when it is dropped in the same build.
+        // A listed release is never remeasured, even if dropped.
         let listed = good_releases(&temp.0.join("again"));
         let cased = new_release(&temp.0, "8.5.12-CK1");
         let drop_7_4 = ["php-7.4.33-ck1".to_owned()];
@@ -1932,7 +1797,6 @@ pub(crate) mod tests {
             (&base.payload.runtimes, &None)
         );
 
-        // The app-only case: a newer app release and nothing else.
         fs::write(notes.join("ck-dev-1.0.0.txt"), "Reads dated builds.\n").unwrap();
         let v1 = write_app_version(&temp.0.join("app"), "1.0.0", b"ck-dev 1.0.0");
         let updated = build_on(
@@ -2002,7 +1866,7 @@ pub(crate) mod tests {
             expect_refusal(build_on(base, &change, &spec, &release()), reason, case);
         }
 
-        // Beside the app update that reads it, the first dated build passes.
+        // Beside an app update that reads it, a dated build passes.
         let opener = build_on(
             &base,
             &change(Some(dated.as_path()), &[], AppChange::New(&v1)),
@@ -2013,9 +1877,6 @@ pub(crate) mod tests {
         assert!(versions(&opener).contains(&"8.5.13-20261227-01".to_owned()));
     }
 
-    /// Builds from [`good_releases`] and [`write_app_release`] with the
-    /// notes of [`app_notes`], after `change(app, notes)`, and expects a
-    /// refusal whose message holds `reason`.
     fn app_refuses(case: &str, reason: &str, change: impl Fn(&Path, &Path)) {
         let temp = TempDir::new();
         let releases = good_releases(&temp.0);
@@ -2033,8 +1894,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// Builds from [`good_releases`] after `change`, and expects a refusal
-    /// whose message holds `reason`.
     fn refuses(case: &str, reason: &str, change: impl Fn(&Path)) {
         let temp = TempDir::new();
         let releases = good_releases(&temp.0);

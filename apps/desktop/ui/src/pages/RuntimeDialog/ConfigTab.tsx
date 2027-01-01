@@ -5,7 +5,7 @@ import { Copy } from '../../components/icons';
 import { mapError, type MappedError } from '../../state/errorMap';
 import { Loading } from './fields';
 
-/** The configs a runtime's viewer offers; never phpMyAdmin's (it holds the cookie key). */
+/** Never phpMyAdmin's: it holds the cookie key. */
 function configChoices(name: string, line: string | null): { id: ConfigId; label: string }[] {
   switch (name) {
     case 'php':
@@ -33,9 +33,7 @@ function configChoices(name: string, line: string | null): { id: ConfigId; label
 
 interface ConfigTabProps {
   bridge: Bridge;
-  /** `php`, `nginx`, `mysql`, `postgresql` or `valkey`. */
   name: string;
-  /** The PHP line (`8.5`); null for every other runtime. */
   line: string | null;
 }
 
@@ -62,7 +60,7 @@ export function ConfigTab({ bridge, name, line }: ConfigTabProps) {
       </label>
     ) : null;
   const label = choices.find((choice) => choice.id === id)?.label ?? id;
-  // Keyed, so each file starts from "Loading…" with no text of the one before.
+  // Keyed, so each file starts from "Loading…".
   return (
     <ConfigText
       key={id}
@@ -75,7 +73,7 @@ export function ConfigTab({ bridge, name, line }: ConfigTabProps) {
   );
 }
 
-/** The runtimes whose generated files follow a settings form; the others' are fixed. */
+/** Others' files are fixed. */
 const HAS_SETTINGS = new Set(['php', 'nginx', 'mysql']);
 
 interface ConfigTextProps {
@@ -88,7 +86,7 @@ interface ConfigTextProps {
 
 function ConfigText({ bridge, id, label, picker, fromSettings }: ConfigTextProps) {
   const toast = useToast();
-  // Undefined while loading; null when the file is not generated yet.
+  // Undefined while loading; null when not generated.
   const [text, setText] = useState<string | null | undefined>(undefined);
   const [error, setError] = useState<MappedError | null>(null);
 

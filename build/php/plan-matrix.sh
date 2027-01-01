@@ -1,13 +1,7 @@
 #!/usr/bin/env bash
 # plan-matrix.sh <push|pull_request|workflow_dispatch|release> [<lines> <oses> <true|false>]
-# Dispatch filters are whitespace-delimited. Push and PR smoke all configured pairs,
-# and a test dispatch may pick any of them, paused OSes included. Release plans
-# the publishable (non-CI-only) lines on their active platforms, and a clean
-# dispatch must name exactly the active platforms of each line it selects: the
-# active OSes come from catalog/platforms.json through build/platforms.sh (D37),
-# and the `platforms` of catalog/php-lines.json stay the build coverage.
-# `publishable` is true only for a clean dispatch and for release plans.
-# Stdout is one JSON object; no network, build tools or build root are needed.
+# Push, PR and test dispatches may build paused OSes. Release plans publishable lines on active
+# platforms (D37); a clean dispatch must name exactly them. Prints one JSON object.
 
 PLAN_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 # shellcheck source=lib/common.sh

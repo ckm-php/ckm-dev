@@ -1,9 +1,5 @@
-//! The background supervisor: one per user and data folder, owning every
-//! service (D19).
-//!
-//! It runs as the hidden `ck supervisor run`, started on demand by
-//! `client::ensure`, until `ck supervisor stop`, logout or shutdown. It has no
-//! idle exit and does not start at login.
+//! The background supervisor: one per user and data folder, owning every service (D19). Started on
+//! demand; no idle exit, no start at login.
 
 use std::future::pending;
 use std::pin::pin;
@@ -38,31 +34,16 @@ pub mod lock;
 mod log;
 pub mod registry;
 
-/// How long the loop pauses after a failed accept, so that a lasting failure
-/// cannot keep the one thread busy.
+/// So a lasting failure cannot busy-loop.
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 
-/// How long the supervisor waits, once it has stopped listening, for open
-/// connections to close. Clients close first, after reading their reply.
+/// Clients close first, after reading their reply.
 const DRAIN_WAIT: Duration = Duration::from_secs(2);
 
-/// How much of a client's `hello` name is kept for the log.
 const CLIENT_NAME_CHARS: usize = 64;
 
-/// Runs the supervisor for `paths` until it is shut down. Call it inside a
-/// current-thread tokio runtime with I/O and time enabled.
-///
-/// - **Start order:** layout, lock, endpoint, signal handlers, registry,
-///   adoption, serve.
-/// - **Single instance:** when another supervisor holds the lock, it returns
-///   `Ok(())` at once and quietly.
-/// - **Detaching:** when `client::ensure` spawned it, the caller first runs
-///   [`detach`], before any runtime exists.
-/// - **Shutdown** (a `shutdown` request or signal): stop every service while
-///   still accepting clients, then close the listener and drain connections.
-///   When a protected service will not stop, the supervisor keeps running.
-/// - **Logs:** plain UTC lines on stderr, which `client::ensure` points at
-///   `logs/supervisor.log`, including one line per restart on crash (D39).
+/// Runs until shutdown on a current-thread runtime. Returns quietly if another supervisor holds the
+/// lock. A protected service that will not stop keeps it running.
 pub async fn run(paths: Paths, certs: &dyn CertProvider) -> Result<()> {
     layout::ensure(&paths)?;
     let Some(lock) = InstanceLock::try_acquire(&paths)? else {
@@ -79,9 +60,8 @@ pub async fn run(paths: Paths, certs: &dyn CertProvider) -> Result<()> {
 
     let served = serve(&mut listener, &permits, &endpoint, paths, certs).await;
 
-    // Only the lock holder may remove the socket, so the socket goes first.
-    // The lock is released right after, so a new supervisor can start while
-    // the last replies (including the one to `shutdown`) are read.
+    // Socket first, since only the lock holder may remove it; then the lock, so a new supervisor
+    // can start while last replies are read.
     let closed = listener.close();
     drop(lock);
     if served.is_ok() {
@@ -91,9 +71,7 @@ pub async fn run(paths: Paths, certs: &dyn CertProvider) -> Result<()> {
     served.and(closed)
 }
 
-/// Startup after the bind (signal handlers, certificates, registry,
-/// adoption), then the accept loop. Returns once a shutdown has stopped
-/// every service.
+/// Signals, certificates, registry, adoption, then the accept loop.
 async fn serve(
     listener: &mut Listener,
     permits: &Arc<Semaphore>,
@@ -102,10 +80,7 @@ async fn serve(
     certs: &dyn CertProvider,
 ) -> Result<()> {
     let mut signals = sys::Signals::install()?;
-    // The sites' certificates exist before any config names them (round
-    // 23, D30), so the HTTPS blocks always point at real files. A failure
-    // refuses the start; the registry's own load of the store would refuse
-    // the same corrupt file a moment later anyway.
+    // Certificates exist before any config names them (D30); failure refuses the start.
     let sites = site::load(&paths)?;
     certs.ensure_certs(&paths, &sites)?;
     let specs = registry::load(&paths)?;
@@ -177,9 +152,7 @@ async fn serve(
                     shared.stopping.store(false, Ordering::SeqCst);
                     shared.manager.resume_restarts();
                 } else {
-                    // Every service is stopped, so later requests get `Ok`.
-                    // Requests already queued arrived while this shutdown was
-                    // in progress and are duplicates.
+                    // Queued requests are duplicates of this shutdown.
                     requests.close();
                 }
                 if let Some(answer) = requester.take() {
@@ -196,32 +169,26 @@ async fn serve(
     }
 }
 
-/// What the accept loop woke up for.
 enum Event {
     Accepted(Result<Connection>),
     Shutdown {
         cause: String,
-        /// The connection waiting for the outcome, for a `shutdown` request.
         answer: Option<oneshot::Sender<Result<()>>>,
     },
     ShutdownFinished(Result<()>),
 }
 
-/// A `shutdown` request, passed from its connection to the accept loop.
 struct ShutdownRequest {
     client: String,
     answer: oneshot::Sender<Result<()>>,
 }
 
-/// What every connection shares.
 struct Shared {
     manager: Manager,
-    /// For `state/desired-services.json`, which only [`Shared::start`] and
-    /// [`Shared::stop`] write; restart on crash reads it and never writes it.
+    /// Only [`Shared::start`] and [`Shared::stop`] write `desired-services.json`.
     paths: Paths,
     hello: HelloReply,
-    /// Set while a shutdown stops the services; `start` is refused meanwhile,
-    /// so a shutdown cannot leave a service running behind it.
+    /// Set during shutdown so `start` is refused.
     stopping: AtomicBool,
     shutdowns: mpsc::Sender<ShutdownRequest>,
 }
@@ -232,14 +199,13 @@ fn shutdown_in_progress() -> Error {
     }
 }
 
-/// Hands a new connection to its own task, within [`MAX_CONNECTIONS`].
 async fn admit(accepted: Result<Connection>, permits: &Arc<Semaphore>, shared: &Arc<Shared>) {
     match accepted {
         Ok(connection) => match Arc::clone(permits).try_acquire_owned() {
             Ok(permit) => {
                 tokio::spawn(converse(connection, Arc::clone(shared), permit));
             }
-            // Dropping the connection closes it, unanswered.
+            // Closed unanswered.
             Err(_) => log::warn(format_args!(
                 "refused a connection: {MAX_CONNECTIONS} are already open"
             )),
@@ -252,11 +218,7 @@ async fn admit(accepted: Result<Connection>, permits: &Arc<Semaphore>, shared: &
     }
 }
 
-/// Serves one connection until the client closes it or goes quiet.
-///
-/// The first frame must come within [`FIRST_FRAME_TIMEOUT`], later ones within
-/// [`IDLE_TIMEOUT`]. The client closes first, so the server reads until EOF
-/// and never closes a connection whose reply may still be unread.
+/// The client closes first, so a reply is never cut off.
 async fn converse(mut connection: Connection, shared: Arc<Shared>, _permit: OwnedSemaphorePermit) {
     let mut client = "a client".to_owned();
     let mut wait = FIRST_FRAME_TIMEOUT;
@@ -264,7 +226,6 @@ async fn converse(mut connection: Connection, shared: Arc<Shared>, _permit: Owne
         let received = timeout(wait, connection.recv::<Request>(MAX_REQUEST_BYTES)).await;
         let request = match received {
             Ok(Ok(Some(request))) => request,
-            // Closed, as clients do after their last reply, or silent too long.
             Ok(Ok(None)) | Err(_) => return,
             Ok(Err(error)) => {
                 refuse(&mut connection, &client, &error).await;
@@ -283,9 +244,7 @@ async fn converse(mut connection: Connection, shared: Arc<Shared>, _permit: Owne
     }
 }
 
-/// A request that could not be read. When the client can be told why (a
-/// frame over the limit or malformed JSON) it gets an error reply; then the
-/// connection closes, because after an unread body the stream is out of step.
+/// Replies why when it can, then closes: the stream is out of step after an unread body.
 async fn refuse(connection: &mut Connection, client: &str, error: &Error) {
     log::warn(format_args!("dropped a connection from {client}: {error}"));
     if matches!(error, Error::FrameTooLarge { .. } | Error::Malformed(_)) {
@@ -294,9 +253,7 @@ async fn refuse(connection: &mut Connection, client: &str, error: &Error) {
     }
 }
 
-/// Sends a reply within [`IDLE_TIMEOUT`], so a client that stops reading
-/// cannot hold its connection forever. A reply over the size limit is
-/// replaced by an error.
+/// Bounded, so a client that stops reading cannot hold the connection.
 async fn reply<T: Serialize>(connection: &mut Connection, response: &Response<T>) -> Result<()> {
     let sent = send_within(connection, response).await;
     match sent {
@@ -317,7 +274,6 @@ async fn send_within<T: Serialize>(connection: &mut Connection, message: &T) -> 
         .map_err(|_| Error::Timeout("the client to read its reply"))?
 }
 
-/// The `data` of a reply, whichever request it answers.
 #[derive(Serialize)]
 #[serde(untagged)]
 enum Data {
@@ -329,8 +285,7 @@ enum Data {
 
 async fn dispatch(request: Request, shared: &Shared, client: &str) -> Response<Data> {
     let result = match request {
-        // Answered whatever protocol the client speaks: the client decides,
-        // and may still send `shutdown`, which never changes.
+        // Answered for any protocol: the client may still send `shutdown`.
         Request::Hello { protocol, .. } => {
             if protocol != PROTOCOL {
                 log::warn(format_args!(
@@ -357,10 +312,8 @@ async fn dispatch(request: Request, shared: &Shared, client: &str) -> Response<D
 
 impl Shared {
     async fn start(&self, service: &str, client: &str) -> Result<ServiceStatus> {
-        // There is no `.await` between this check and the manager taking the
-        // service's operation lock, and the runtime has one thread. So a
-        // shutdown either refuses this start, or its `stop_all` waits for it
-        // and then stops the service.
+        // No `.await` before the manager takes the lock and one thread, so shutdown refuses this
+        // start or waits for it.
         if self.stopping.load(Ordering::SeqCst) {
             return Err(Error::SupervisorUnavailable {
                 detail: "it is shutting down".to_owned(),
@@ -387,13 +340,8 @@ impl Shared {
         result
     }
 
-    /// Records the user's start or stop in `state/desired-services.json`, so
-    /// the app brings back what was left running. Shutdown's stop of every
-    /// service does not come here, so a restart or reboot keeps the list.
-    ///
-    /// Synchronous, with no `.await` between the read and the write: on the
-    /// one-thread runtime two changes never interleave. A failed write is
-    /// logged and never fails the start or stop, which already happened.
+    /// Records user start and stop. No `.await` between read and write; a failed write is only
+    /// logged.
     fn remember(&self, id: &ServiceId, running: bool) {
         let written = if running {
             desired::add(&self.paths, id)
@@ -408,10 +356,9 @@ impl Shared {
         }
     }
 
-    /// Asks the accept loop to shut down, and waits for the outcome.
     async fn shutdown(&self, client: &str) -> Result<()> {
         if self.shutdowns.is_closed() {
-            // The queue closes only after every service has stopped.
+            // The queue closes only after every service stopped.
             return Ok(());
         }
         if self.stopping.load(Ordering::SeqCst) {
@@ -472,21 +419,13 @@ fn log_outcome(action: &str, service: &str, result: &Result<ServiceStatus>) {
     }
 }
 
-/// Leaves the caller's session and drops what the caller handed down, for a
-/// supervisor that `client::ensure` spawned (`ck supervisor run --detached`).
-///
-/// On Unix it calls `setsid` (which fails for a process that already leads a
-/// group, as one typed in a shell does), then closes every inherited
-/// descriptor above standard error, such as a `flock` the caller holds. Call
-/// it first in `main`, while the process has one thread and owns no other
-/// descriptor. On Windows `ensure` already detached it through its creation
-/// flags, so there is nothing to do.
+/// `setsid`, then closes inherited descriptors (such as a caller's `flock`). Call first, while
+/// single-threaded.
 pub fn detach() -> Result<()> {
     sys::detach()
 }
 
-/// Waits, up to [`DRAIN_WAIT`], for every connection task to end. Those still
-/// open are cancelled when the caller drops the runtime.
+/// Waits up to [`DRAIN_WAIT`] for connections to end.
 async fn drain(permits: &Semaphore) {
     let all = u32::try_from(MAX_CONNECTIONS).unwrap_or(u32::MAX);
     if timeout(DRAIN_WAIT, permits.acquire_many(all))
@@ -508,8 +447,7 @@ mod unix {
 
     use crate::error::{Error, Result};
 
-    /// `ensure` spawned this process without a process group of its own, so
-    /// `setsid` can make it a session leader.
+    /// No process group, so `setsid` can make it a session leader.
     pub(super) fn detach() -> Result<()> {
         ck_sys::unix::new_session()
             .map_err(|e| Error::os("leave the caller's session (setsid)", e))?;
@@ -517,7 +455,6 @@ mod unix {
             .map_err(|e| Error::os("close the descriptors inherited from the caller", e))
     }
 
-    /// `SIGTERM` and `SIGINT`, each a request to shut down.
     pub(super) struct Signals {
         terminate: Signal,
         interrupt: Signal,
@@ -533,7 +470,7 @@ mod unix {
             })
         }
 
-        /// Waits for the next one and names it. Cancel safe.
+        /// Cancel safe.
         pub(super) async fn recv(&mut self) -> &'static str {
             tokio::select! {
                 _ = self.terminate.recv() => "SIGTERM",
@@ -549,13 +486,11 @@ mod windows {
 
     use crate::error::{Error, Result};
 
-    /// Nothing to do: `ensure` spawned this process already detached, through
-    /// its creation flags.
+    /// Windows: already detached by creation flags.
     pub(super) fn detach() -> Result<()> {
         Ok(())
     }
 
-    /// Ctrl+C, Ctrl+Break and closing the console, each a request to shut down.
     pub(super) struct Signals {
         ctrl_c: CtrlC,
         ctrl_break: CtrlBreak,
@@ -571,7 +506,7 @@ mod windows {
             })
         }
 
-        /// Waits for the next one and names it. Cancel safe.
+        /// Cancel safe.
         pub(super) async fn recv(&mut self) -> &'static str {
             tokio::select! {
                 _ = self.ctrl_c.recv() => "Ctrl+C",

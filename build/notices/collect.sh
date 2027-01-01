@@ -1,15 +1,7 @@
 #!/bin/sh
-# Collects the licence notices of everything the CK Dev deb ships into
-# build/notices/THIRD-PARTY-NOTICES.txt, one section per package: every crate
-# linked into the app (ck-desktop, the package's one program), then the font
-# and icon set bundled into the window's UI (Inter, lucide).
-# `tauri build` runs this before bundling (build.beforeBundleCommand), and the
-# deb maps the result to /usr/share/doc/ck-dev/copyright. Workspace members are
-# skipped: they are this project's own MIT code, named in the header instead.
-#
-# Fails if a shipped crate declares no licence in its Cargo manifest, or if the
-# UI packages' licence files are missing, because a distribution we cannot
-# describe is a distribution we do not ship.
+# Collects licence notices for everything in the deb into THIRD-PARTY-NOTICES.txt: the crates
+# in ck-desktop, Inter and lucide. Run before bundling; lands at
+# /usr/share/doc/ck-dev/copyright. Fails if a licence is missing.
 set -eu
 
 fail() {
@@ -28,9 +20,7 @@ out="$root/build/notices/THIRD-PARTY-NOTICES.txt"
 tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/ck_notices.XXXXXX") || fail "cannot create a temporary folder"
 trap 'rm -rf "$tmp_dir"' EXIT INT TERM
 
-# One package per line: name, version, declared licence, in-workspace flag.
-# The licence is the manifest's field; the licence *file* is located per package
-# below, because that is the text the notice must actually carry.
+# One line per package: name, version, licence, in-workspace.
 cargo metadata --format-version 1 --locked --manifest-path "$root/Cargo.toml" >"$tmp_dir/meta.json" ||
     fail "cargo metadata failed"
 
@@ -41,10 +31,7 @@ jq -r --arg root "$root" '
     | @tsv
 ' "$tmp_dir/meta.json" >"$tmp_dir/table.tsv" || fail "jq could not read the metadata"
 
-# The shipped dependency set: what `cargo tree --edges normal` resolves for
-# the shipped binary, the app. The development CLI (ck-cli) is never
-# packaged. Normal edges only: build and dev dependencies never leave the
-# build machine, so their notices do not travel with the binary.
+# Only the app's normal dependencies ship.
 cargo tree -p ck-desktop --edges normal --prefix none --locked --manifest-path "$root/Cargo.toml" |
     sed 's/ (.*//' |
     awk 'NF {print $1, substr($2, 2)}' |
@@ -55,17 +42,14 @@ cargo tree -p ck-desktop --edges normal --prefix none --locked --manifest-path "
 project_version=$(awk -F '\t' '$1 == "ck-desktop" {print $2; exit}' "$tmp_dir/table.tsv")
 [ -n "$project_version" ] || fail "ck-desktop is not in the metadata"
 
-# The registry sources of every crate version this machine has built. A crate
-# with no extracted source is unusual but not fatal: the script warns and falls
-# back to the manifest's declared licence rather than inventing a file.
+# A crate without extracted source falls back to its declared licence with a warning.
 registry_dirs=''
 for dir in "$HOME"/.cargo/registry/src/*/; do
     [ -d "$dir" ] && registry_dirs="$registry_dirs $dir"
 done
 [ -n "$registry_dirs" ] || fail "no cargo registry sources in ~/.cargo/registry/src"
 
-# The workspace crates in the shipped set, named in the header: they are CK
-# Dev's own code, under the project licence.
+# Our own crates, named in the header.
 workspace_crates=$(while read -r name version; do
     awk -F '\t' -v n="$name" -v v="$version" '$1 == n && $2 == v && $4 == "1" {print n}' "$tmp_dir/table.tsv"
 done <"$tmp_dir/deps.txt" | LC_ALL=C sort -u | paste -sd ',' - | sed 's/,/, /g')
@@ -77,7 +61,7 @@ done <"$tmp_dir/deps.txt" | LC_ALL=C sort -u | paste -sd ',' - | sed 's/,/, /g')
     cat "$root/LICENSE"
     printf '\nThis package also contains third-party software, listed below with\n'
     printf 'the licence each package declares. The workspace crates (%s)\n' "$workspace_crates"
-    printf 'are part of CK Dev and covered by the licence above.\n'
+    printf 'are part of CK Dev and covered by the MIT License above.\n'
 } >"$out"
 
 missing=0
@@ -136,9 +120,7 @@ done <"$tmp_dir/deps.txt"
 
 [ "$missing" -eq 0 ] || fail "$missing shipped package(s) declare no licence; refusing to write incomplete notices"
 
-# The UI bundles the Inter font and lucide's icons into the window's assets.
-# Each must carry its licence file and the licence we expect; a change of
-# either is a change to review, not to ship silently.
+# Their licence files must be present and unchanged.
 ui_modules="$root/apps/desktop/node_modules"
 ui_packages='@fontsource-variable/inter OFL-1.1
 lucide-react ISC'

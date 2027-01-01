@@ -1,20 +1,6 @@
-//! Round 23's TLS contract, end to end and self-contained: a real Nginx
-//! from a built candidate archive serves a site's HTTPS block with the
-//! certificate the profile's local CA issued, and a client whose root
-//! store holds that CA and nothing else completes the handshake — the
-//! handshake itself is the proof of the chain.
-//!
-//! `#[ignore]`: it needs a built Nginx archive. Set:
-//!
-//! - `CK_NGINX_ARCHIVE`: the built `tar.gz`, whose file name carries the
-//!   version (`nginx-<version>-<os>-<cpu>.tar.gz`).
-//! - `CK_SITES_TLS_EXPECT` (optional): the HTTP status to demand. The
-//!   default site runs on a PHP line that is not installed, so the
-//!   expected answer is `503` — the stub over TLS; a run with PHP
-//!   installed and a real page can demand `200`.
-//!
-//! Everything happens in a temporary data folder, removed on drop: never
-//! the real one, never the real hosts file, no elevation.
+//! A real Nginx serves a site over HTTPS with the profile CA's certificate, and a client trusting
+//! only that CA completes the handshake. `#[ignore]`; needs `CK_NGINX_ARCHIVE`, optionally
+//! `CK_SITES_TLS_EXPECT`. Temporary folder only.
 
 use std::io::Read;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
@@ -47,7 +33,6 @@ fn nginx_serves_a_sites_https_block_under_its_own_ca() {
     let expected = std::env::var("CK_SITES_TLS_EXPECT").unwrap_or_else(|_| "503".to_owned());
     let version = version_from_archive(&archive);
 
-    // A throwaway profile, built the way the supervisor's start builds it.
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -62,7 +47,6 @@ fn nginx_serves_a_sites_https_block_under_its_own_ca() {
     };
     layout::ensure(&paths).unwrap();
 
-    // The runtime, extracted exactly as the installer unpacks it.
     let root = paths.runtime_dir(
         &RuntimeName::new("nginx").unwrap(),
         &RuntimeVersion::new(version.clone()).unwrap(),
@@ -70,9 +54,7 @@ fn nginx_serves_a_sites_https_block_under_its_own_ca() {
     std::fs::create_dir_all(&root).unwrap();
     unpack(&archive, &root);
 
-    // The site: a real root with a page, on a line nothing installed
-    // serves, so the HTTPS answer is the 503 stub (or a real page in a
-    // PHP-bearing run, when `CK_SITES_TLS_EXPECT` says so).
+    // A line nothing installed serves, so HTTPS answers the 503 stub.
     let site_root = home.join("web");
     std::fs::create_dir_all(&site_root).unwrap();
     std::fs::write(site_root.join("index.php"), b"<?php echo 'alpha over TLS';").unwrap();
@@ -88,29 +70,25 @@ fn nginx_serves_a_sites_https_block_under_its_own_ca() {
     }];
     site::save(&paths, &sites).unwrap();
 
-    // The CA and the site's certificate, then the config that names them.
     RcgenProvider.ensure_certs(&paths, &sites).unwrap();
     let installed = install::installed(&paths).unwrap();
     config::generate(&paths, &installed, &sites).unwrap();
     let conf = config::nginx_conf_path(&paths);
 
-    // Nginx, started exactly as the adapter starts it — after the HTTPS
-    // port moves to a free reserved one, so this test never touches the
-    // port a real CK Dev could be serving.
+    // Start as the adapter does, on a free HTTPS port.
     let contents = std::fs::read_to_string(&conf).unwrap();
     let reserve = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let tls_port = reserve.local_addr().unwrap().port();
-    // 8443 is D15's HTTPS port; the generated line names it.
+    // D15's HTTPS port.
     let pinned = "listen 127.0.0.1:8443 ssl;";
     assert!(contents.contains(pinned));
-    // The plain web port moves too: a CK Dev running on this machine holds
-    // 8900, and nginx refuses to start when any one listen fails.
+    // The web port moves too: nginx fails if any listen does.
     let web = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let web_port = web.local_addr().unwrap().port();
     drop(web);
     let web_pinned = format!("listen 127.0.0.1:{};", ck_core::ports::WEB);
     assert!(contents.contains(&web_pinned));
-    // Prefixes, so the default servers' lines move with the sites'.
+    // Prefixes, so the default servers' lines move too.
     let rendered = contents
         .replace(
             "listen 127.0.0.1:8443 ",
@@ -122,7 +100,6 @@ fn nginx_serves_a_sites_https_block_under_its_own_ca() {
         )
         .replace(&web_pinned, &format!("listen 127.0.0.1:{web_port};"));
     layout::write_atomic(&conf, rendered.as_bytes()).unwrap();
-    // Nginx needs the port, so the reservation ends here.
     drop(reserve);
 
     let bin = root.join("bin").join("nginx");
@@ -138,21 +115,17 @@ fn nginx_serves_a_sites_https_block_under_its_own_ca() {
         .stderr(std::fs::File::create(&log).unwrap())
         .spawn()
         .expect("nginx starts");
-    // A panic anywhere below still stops nginx and removes the profile:
-    // the guard owns the child and the folder, and drops cleanly.
+    // The guard stops nginx and removes the profile even on panic.
     let guard = Cleanup {
         home: home.clone(),
         child,
     };
 
-    // Readiness: the reserved TLS port answers.
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, tls_port));
     let ready = wait_for(address, Duration::from_secs(10));
     let fetched = ready.then(|| fetch(&paths, tls_port));
 
-    // However the fetch went, nginx stops gracefully, like the manager
-    // stops it: the pid file it wrote makes `-s quit` work. The guard's
-    // drop then reaps the child and removes the profile.
+    // Graceful stop, as the manager does.
     let _ = Command::new(&bin)
         .arg("-p")
         .arg(&data)
@@ -161,8 +134,7 @@ fn nginx_serves_a_sites_https_block_under_its_own_ca() {
         .arg("-s")
         .arg("quit")
         .status();
-    // The conf goes back to its generated bytes before the profile goes:
-    // nothing of this test's port rewrite survives the run either way.
+    // Restore the generated bytes.
     layout::write_atomic(&conf, contents.as_bytes()).unwrap();
     drop(guard);
 
@@ -182,13 +154,9 @@ fn nginx_serves_a_sites_https_block_under_its_own_ca() {
         .unwrap_or_default()
         .to_owned();
     assert_eq!(status, expected, "{response}");
-
-    // The guard has already stopped the child and removed the profile.
 }
 
-/// The one root this client trusts: the profile's own CA. A completed
-/// handshake proves the site's certificate chains to it and to nothing
-/// else the system trusts.
+/// The only trusted root, so the handshake proves the chain.
 fn fetch(paths: &Paths, port: u16) -> String {
     let pem = std::fs::read_to_string(paths.ca_cert_file()).unwrap();
     let der = pem_to_der(&pem);
@@ -211,9 +179,7 @@ fn fetch(paths: &Paths, port: u16) -> String {
     response
 }
 
-/// `nginx-1.30.8-ck2-linux-x86_64.tar.gz` → `1.30.8-ck2`: the version is
-/// everything before the archive's last two dash-separated tokens, the OS
-/// and the CPU.
+/// The version is everything before the OS and CPU tokens.
 fn version_from_archive(archive: &Path) -> String {
     let name = archive
         .file_name()
@@ -232,8 +198,6 @@ fn version_from_archive(archive: &Path) -> String {
     parts.next().expect("a version").to_owned()
 }
 
-/// Unpacks the candidate archive into the version folder, as the
-/// installer's extractor does: one archive, one destination.
 fn unpack(archive: &Path, destination: &Path) {
     let file = std::fs::File::open(archive).unwrap();
     let mut tar = Archive::new(GzDecoder::new(file));
@@ -244,7 +208,6 @@ fn wait_for(address: SocketAddr, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         if TcpListener::bind(address).is_err() {
-            // Something already listens there: nginx is up.
             return true;
         }
         std::thread::sleep(Duration::from_millis(200));
@@ -252,9 +215,7 @@ fn wait_for(address: SocketAddr, timeout: Duration) -> bool {
     false
 }
 
-/// Stops nginx and removes the profile when dropped, so a panic inside
-/// the test leaks neither the process nor the folder. The normal path
-/// stops nginx gracefully first; this guard's kill is the fallback.
+/// Kill is only the fallback.
 struct Cleanup {
     home: PathBuf,
     child: std::process::Child,

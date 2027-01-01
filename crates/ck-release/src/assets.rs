@@ -1,5 +1,4 @@
-//! Checks a payload against the downloaded release files before it is
-//! signed: every artifact must match a real file, byte for byte.
+//! Checks a payload against the release files before signing, byte for byte.
 
 use std::fs;
 use std::path::Path;
@@ -14,47 +13,22 @@ use crate::{Error, Result, app_file_name, app_tag, asset_file_name, check_archiv
 /// The files and the base a payload is checked against.
 #[derive(Debug, Clone, Copy)]
 pub struct Files<'a> {
-    /// One folder per release tag, as `payload build` reads them. Required
-    /// without a base.
+    /// Required without a base.
     pub releases: Option<&'a Path>,
-    /// The app's release folder that `payload build --app` read.
     pub app: Option<&'a Path>,
-    /// The verified catalog an incremental payload was built on.
     pub base: Option<&'a Base>,
 }
 
-/// How many artifacts matched a file, and how many were carried unchanged
-/// from the base (app packages included in both).
+/// App packages included.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Report {
     pub matched: usize,
     pub carried: usize,
 }
 
-/// Checks every artifact in the payload file `payload` (read with
-/// [`payload::read`]) against `<releases>/<name>-<version>/<file>`, the
-/// layout `payload build` reads: the file must exist and have the artifact's
-/// size and SHA256.
-///
-/// `<file>` is the last segment of the artifact's URL, which must be the
-/// archive name `payload build` gives it ([`asset_file_name`]) for the
-/// artifact's platform and format. A URL can never point the check outside
-/// its release folder.
-///
-/// The `app` entry is checked the same way against `files.app`, the app's
-/// release folder that `payload build --app` read, which must be named by
-/// the entry's tag `v<X.Y.Z>`: each package must be the deb
-/// [`app_file_name`] names, of kind `deb`, with the entry's size and SHA256.
-/// A payload with an entry needs `files.app`, and `files.app` needs a
-/// payload with an entry, so an entry is never signed unchecked or dropped
-/// unnoticed.
-///
-/// With `files.base`, the payload's sequence must be the base's + 1. A
-/// runtime equal in every field to a base runtime is carried and needs no
-/// file; one with a base runtime's name and version (ignoring case) but any
-/// other difference is refused. Every other runtime needs its release files
-/// under `files.releases`. An app entry equal to the base's is carried, and
-/// `files.app` must then be absent.
+/// Each artifact must exist at `<releases>/<name>-<version>/<file>` with its size and hash;
+/// the `app` entry likewise under `files.app`, both or neither. With a base, the sequence is
+/// base + 1, identical entries are carried, and changed ones are refused.
 pub fn verify(payload: &Path, files: &Files<'_>) -> Result<Report> {
     let (_, payload) = payload::read(payload)?;
     let mut report = Report {
@@ -143,8 +117,6 @@ pub fn verify(payload: &Path, files: &Files<'_>) -> Result<Report> {
     Ok(report)
 }
 
-/// A runtime's artifacts against `<releases>/<name>-<version>/<file>`;
-/// returns how many matched.
 fn verify_runtime(runtime: &Runtime, releases: &Path) -> Result<usize> {
     let folder = releases.join(format!("{}-{}", runtime.name, runtime.version));
     for artifact in &runtime.artifacts {
@@ -167,7 +139,6 @@ fn verify_runtime(runtime: &Runtime, releases: &Path) -> Result<usize> {
     Ok(runtime.artifacts.len())
 }
 
-/// The app entry's packages against the release folder `dir`.
 fn verify_app(app: &App, dir: &Path) -> Result<usize> {
     let tag = app_tag(&app.version);
     if dir.file_name().and_then(|name| name.to_str()) != Some(tag.as_str()) {
@@ -205,8 +176,7 @@ fn verify_app(app: &App, dir: &Path) -> Result<usize> {
     Ok(app.artifacts.len())
 }
 
-/// `path` must be a regular file (not a link) of `size` bytes and SHA256
-/// `sha256`.
+/// A regular file with this size and hash.
 fn check_file(path: &Path, size: u64, sha256: Sha256Digest, what: &str) -> Result<()> {
     let metadata = fs::symlink_metadata(path).map_err(|e| Error::io("read", path, e))?;
     if !metadata.is_file() {
@@ -236,7 +206,6 @@ mod tests {
     use crate::payload::{AppChange, Change, PayloadSpec};
     use crate::test_support::TempDir;
 
-    /// Today's files: release folders and the app's folder, no base.
     fn full<'a>(releases: &'a Path, app: Option<&'a Path>) -> Files<'a> {
         Files {
             releases: Some(releases),
@@ -252,7 +221,6 @@ mod tests {
         );
     }
 
-    // T3
     #[test]
     fn every_artifact_must_match_its_release_file_byte_for_byte() {
         let temp = TempDir::new();
@@ -361,8 +329,7 @@ mod tests {
             app: None,
             base: Some(&base),
         };
-        // Four runtime artifacts and the app's deb carried, the new one
-        // measured; `new` holds only the new release's files.
+        // `new` holds only the new files.
         assert_eq!(
             verify(&path, &with_base).unwrap(),
             Report {
@@ -410,7 +377,6 @@ mod tests {
             "a base two sequences back",
         );
 
-        // A carried entry with another hash, signed or not, is refused.
         let mut changed = built.clone();
         let carried = changed
             .runtimes

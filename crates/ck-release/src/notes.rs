@@ -1,18 +1,7 @@
-//! The release notes the owner writes for each runtime build,
-//! `catalog/notes/<name>-<version>.txt`, and for each app release,
-//! `catalog/notes/ck-dev-<X.Y.Z>.txt`: one plain-text file per build.
+//! Release notes files: `catalog/notes/<name>-<version>.txt`, `ck-dev-<X.Y.Z>.txt` for the app.
 //!
-//! A notes file is UTF-8 text that ends in exactly one LF. That LF is not
-//! part of the note; what is left must pass
-//! `ck_core::catalog::schema::check_notes`, the rule the app applies to the
-//! signed `notes` field. `payload build --notes <dir>` reads the file of each
-//! runtime it puts in the payload ([`read_for`]) and, with `--app`, the app
-//! release's file, which must exist ([`read_app`]); `notes check` checks a
-//! whole folder ([`check_dir`]).
-//!
-//! The folder holds only notes files and `README.md`. Anything else is
-//! refused, so a misnamed file (a typo, another extension) fails the gate
-//! instead of silently leaving a build without its notes.
+//! UTF-8 ending in exactly one LF; the rest must pass the app's `check_notes`. Any other file
+//! in the folder is refused, so a typo cannot silently drop a note.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -23,16 +12,12 @@ use ck_core::catalog::schema::{self, RuntimeName, RuntimeVersion, parse_app_vers
 
 use crate::{APP_PACKAGE, Error, Result, lock, payload};
 
-/// The folder's name next to the lock file, in `catalog/`.
 const DIR_NAME: &str = "notes";
 
-/// The one file in the folder that is not a notes file.
 const README: &str = "README.md";
 
 const SUFFIX: &str = ".txt";
 
-/// The read bound: the most bytes a note may hold plus the final LF. A
-/// larger file is refused before it is read in full.
 const MAX_FILE_BYTES: u64 = schema::MAX_NOTES_BYTES as u64 + 1;
 
 /// `catalog/notes` in this repository; `--notes` overrides it.
@@ -50,10 +35,7 @@ pub fn app_file_name(version: &str) -> String {
     format!("{APP_PACKAGE}-{version}{SUFFIX}")
 }
 
-/// The note of the app release `version`, from its file in `dir`. Unlike a
-/// runtime's, it is required: the app shows it before an Update. Refuses a
-/// `dir` that is not a folder (or is a link), a missing file and an invalid
-/// one.
+/// Required, unlike a runtime's.
 pub fn read_app(dir: &Path, version: &str) -> Result<String> {
     let name = app_file_name(version);
     let Some((_, path, _)) = list(dir)?.into_iter().find(|(entry, ..)| *entry == name) else {
@@ -65,10 +47,7 @@ pub fn read_app(dir: &Path, version: &str) -> Result<String> {
     read_file(&path)
 }
 
-/// The notes of every runtime in `wanted` that has a file in `dir`, matched
-/// by its exact file name. Files for other runtimes are ignored. Refuses a
-/// `dir` that is not a folder (or is a link), and a matching entry that is
-/// not a valid notes file.
+/// Matched by exact file name; others are ignored.
 pub fn read_for(
     dir: &Path,
     wanted: &BTreeSet<(RuntimeName, RuntimeVersion)>,
@@ -87,12 +66,7 @@ pub fn read_for(
     Ok(notes)
 }
 
-/// Checks every entry of `dir`: `README.md`, or a notes file whose body is
-/// valid and whose name is `ck-dev-<X.Y.Z>.txt` (an app release) or
-/// `<name>-<version>.txt` with a valid runtime name and version. A name that
-/// starts with `ck-dev-` is always an app release's, so a misspelt app
-/// version is refused rather than read as a runtime. Returns how many notes
-/// files it checked.
+/// A `ck-dev-` name is always the app's, so a misspelt version is refused.
 pub fn check_dir(dir: &Path) -> Result<usize> {
     let mut count = 0;
     for (name, path, metadata) in list(dir)? {
@@ -126,23 +100,18 @@ pub fn check_dir(dir: &Path) -> Result<usize> {
     Ok(count)
 }
 
-/// What follows `ck-dev-` in `stem`, or `None` when it does not start so.
 fn app_version(stem: &str) -> Option<&str> {
     stem.strip_prefix(APP_PACKAGE)?.strip_prefix('-')
 }
 
-/// Whether some `-` splits `stem` into a valid runtime name and version.
-/// Both may hold `-`, so every split is tried.
+/// Names and versions may hold `-`, so every split is tried.
 fn is_runtime_tag(stem: &str) -> bool {
     stem.match_indices('-').any(|(at, _)| {
         RuntimeName::new(&stem[..at]).is_ok() && RuntimeVersion::new(&stem[at + 1..]).is_ok()
     })
 }
 
-/// Reads one notes file and returns the note: a regular file (a link is
-/// refused) of at most [`MAX_FILE_BYTES`], UTF-8, ending in exactly one LF,
-/// whose text before that LF passes `check_notes`. Errors never echo the
-/// text.
+/// Errors never echo the text.
 fn read_file(path: &Path) -> Result<String> {
     let invalid = |reason: String| Error::Invalid(format!("{}: {reason}", path.display()));
     let metadata = std::fs::symlink_metadata(path).map_err(|e| Error::io("read", path, e))?;
@@ -167,8 +136,6 @@ fn read_file(path: &Path) -> Result<String> {
     Ok(note.to_owned())
 }
 
-/// The entries of `dir` (see `payload::entries`), after checking that `dir`
-/// itself is a folder and not a link.
 fn list(dir: &Path) -> Result<Vec<(String, PathBuf, std::fs::Metadata)>> {
     let metadata = std::fs::symlink_metadata(dir).map_err(|e| Error::io("read", dir, e))?;
     if !metadata.is_dir() {
@@ -204,7 +171,6 @@ mod tests {
             "Security fixes.\nCurl 8.18.\n",
         )
         .unwrap();
-        // Both the name and the version hold `-`.
         fs::write(dir.join("php-fpm-8.5.13-ck2.txt"), "Rebuilt.\n").unwrap();
         assert_eq!(check_dir(dir).unwrap(), 2);
         assert_eq!(
@@ -271,8 +237,7 @@ mod tests {
         let error = read_app(dir, "0.3.1").unwrap_err().to_string();
         assert!(error.contains("ck-dev-0.3.1.txt is missing"), "{error}");
 
-        // Each would pass as a runtime tag (`ck-dev` and a version), but the
-        // prefix is the app's.
+        // `ck-dev` prefixed names are the app's.
         for name in [
             "ck-dev-0.3.txt",
             "ck-dev-v0.3.0.txt",

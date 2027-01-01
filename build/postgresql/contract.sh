@@ -1,16 +1,7 @@
 #!/usr/bin/env bash
-# Runs a packed PostgreSQL archive from a folder it was never built in, with
-# a space in its path and an empty environment, while the configured prefix
-# does not exist, so only relocation can find share/ and lib/:
-# - initdb as postgres with trust login, UTF-8, the builtin C.UTF-8 locale
-#   and libc's C for collate and ctype, so no host locale is needed;
-# - a server on a free loopback port and a private socket folder;
-# - SELECT 1 through psql over TCP and over the socket, the builtin
-#   provider, pgcrypto (host OpenSSL) and dblink (the tree's libpq, loaded by
-#   the server), and pg_config's relocated folders;
-# - a fast stop, never a kill.
-# LD_BIND_NOW=1 makes every program bind all its symbols at start, so a gap
-# in the bundled libraries fails here rather than at first use.
+# Runs a packed archive from a new folder with a space and an empty environment, with the
+# configured prefix absent: initdb, a server on a free port and private socket, queries over
+# TCP and socket, pgcrypto, dblink, then a fast stop. LD_BIND_NOW=1 exposes library gaps early.
 set -euo pipefail
 
 [[ $# == 1 && $1 == /* && -f $1 ]] || { echo 'usage: contract.sh <absolute postgresql-<version>-linux-x86_64.tar.gz>' >&2; exit 2; }
@@ -19,7 +10,6 @@ die() {
   echo "contract: $*" >&2
   exit 1
 }
-# build.sh's PG_PREFIX.
 readonly PREFIX=/opt/ck-dev-build/postgresql
 [[ ! -e $PREFIX ]] || die "$PREFIX exists, so this run would not prove relocation"
 for cmd in tar python3; do
@@ -33,7 +23,7 @@ version=${version%-linux-x86_64.tar.gz}
 upstream=${version%%-*}
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/ck-postgresql-contract.XXXXXXXX")
-# Unix socket paths are short; this one stays well inside the limit.
+# Socket paths must be short.
 sock=$(mktemp -d /tmp/ck-pg.XXXXXX)
 root="$work/moved tree/postgresql"
 data="$work/data"

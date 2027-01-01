@@ -1,8 +1,5 @@
-//! The supervisor and `ck status`, `start` and `stop`, driven by the dummy
-//! service in an isolated profile on free ports.
-//!
-//! Debug builds only: a release build ignores the test-profile variables, so
-//! these tests would reach the user's real data folder.
+//! The supervisor and `ck status`/`start`/`stop` with the dummy service. Debug only: release
+//! builds ignore the test profile and would reach real data.
 #![cfg(debug_assertions)]
 
 mod support;
@@ -18,12 +15,9 @@ use ck_core::supervisor::registry::DevRestart;
 
 use support::{Proc, Program, TestProfile, dummy, free_ports, hold_port, wait_until};
 
-/// How long a process may take to go after it was stopped or killed.
 const EXIT_WAIT: Duration = Duration::from_secs(10);
 
-/// A restart on crash policy that runs in seconds: `min_uptime_ms` of
-/// uptime, then restarts after `first_delay_ms`, doubling, at most
-/// `max_in_window` in a minute.
+/// Restart on crash in seconds.
 fn fast_restarts(min_uptime_ms: u64, first_delay_ms: u64, max_in_window: u32) -> DevRestart {
     DevRestart {
         min_uptime_ms,
@@ -44,9 +38,7 @@ fn start_spawns_one_supervisor_and_supervisor_stop_ends_everything() {
         "status never starts the supervisor"
     );
 
-    // Both race to start the supervisor, with their output piped: `ck` fails
-    // the test if a supervisor it started kept the pipes open. They start two
-    // services, because a second start of one service may get `busy`.
+    // Both race to start the supervisor; two services, since a second start may be `busy`.
     let (one, two) = thread::scope(|scope| {
         let one = scope.spawn(|| profile.start("one"));
         let two = scope.spawn(|| profile.start("two"));
@@ -56,8 +48,7 @@ fn start_spawns_one_supervisor_and_supervisor_stop_ends_everything() {
     assert_eq!(one.state, ServiceState::Running, "{one:?}");
     assert_eq!(two.state, ServiceState::Running, "{two:?}");
 
-    // A supervisor reports only the services it started, so both in one
-    // reply means one supervisor.
+    // Only its own services are reported, so both means one supervisor.
     let status = profile.status();
     let supervisor = status.supervisor.expect("a supervisor runs");
     for started in [&one, &two] {
@@ -70,7 +61,7 @@ fn start_spawns_one_supervisor_and_supervisor_stop_ends_everything() {
         Program::TestService,
     );
 
-    // The supervisor records what the user left running (round 25).
+    // Records what was left running.
     let mut wanted = desired::load(profile.paths()).unwrap().expect("written");
     wanted.sort();
     assert_eq!(wanted, [one.id.clone(), two.id.clone()]);
@@ -83,7 +74,7 @@ fn start_spawns_one_supervisor_and_supervisor_stop_ends_everything() {
         Some(left_running.clone())
     );
 
-    // Before `supervisor stop`, which it would otherwise start again.
+    // Before `supervisor stop`, which would start it again.
     profile.fails(&["start", "unknown", "--json"], ErrorCode::UnknownService);
 
     let stopped = profile.ok(&["supervisor", "stop", "--json"]);
@@ -92,7 +83,7 @@ fn start_spawns_one_supervisor_and_supervisor_stop_ends_everything() {
         !supervisor.is_alive() && !two_service.is_alive()
     });
     assert_eq!(profile.status().supervisor, None);
-    // Shutdown stops every service but leaves the list for the next launch.
+    // Shutdown keeps the list.
     assert_eq!(desired::load(profile.paths()).unwrap(), Some(left_running));
 }
 
@@ -113,9 +104,7 @@ fn supervisor_stop_completes_when_a_replacement_answers_hello() {
         .build()
         .unwrap();
     thread::scope(|scope| {
-        // One real, peer-checked listener models a handover without a gap.
-        // Only the advertised pid changes; otherwise a probe might see no
-        // listener and pass without ever recognizing a replacement.
+        // One real listener; only the pid changes, so there is no gap.
         let _runtime = runtime.enter();
         let mut listener = support::with_spawn_guard(|| Listener::bind(&endpoint, &lock)).unwrap();
         let stop = scope.spawn(|| profile.ok(&["supervisor", "stop", "--json"]));
@@ -159,7 +148,7 @@ fn supervisor_stop_completes_when_a_replacement_answers_hello() {
                 }
             }))
             .expect("ck completes all three exchanges");
-        // Keep the listener open until the stop command has returned.
+        // Keep listening until stop returns.
         let stopped = stop.join().unwrap();
         assert_eq!(stopped["was_running"].as_bool(), Some(true), "{stopped}");
         listener.close().unwrap();
@@ -200,8 +189,7 @@ async fn supervisor_serves_fresh_clients_during_a_protected_shutdown() {
     .expect("the first client sends shutdown");
 
     timeout(Duration::from_secs(4), async {
-        // This tells us that the graceful stop already reached the service,
-        // not just that a client is about to request it.
+        // The graceful stop reached the service.
         while !fs::read_to_string(&log_path).is_ok_and(|log| log.contains("ignored stop")) {
             sleep(Duration::from_millis(20)).await;
         }
@@ -257,16 +245,14 @@ async fn supervisor_serves_fresh_clients_during_a_protected_shutdown() {
     .await
     .expect("the supervisor resumes serving after a failed shutdown");
 
-    // Test-owned process only: let the profile's shutdown clean up the rest.
+    // Test-owned only.
     guarded.kill();
     wait_until(EXIT_WAIT, "the protected service to exit", || {
         !guarded.is_alive()
     });
 }
 
-/// A service (and its Windows stop command) gets the profile's data folder as
-/// its working directory, no `PATH`, and only the environment its spec adds —
-/// even when the supervisor itself was launched elsewhere with a `PATH`.
+/// Data folder as cwd, no `PATH`, only the spec's environment.
 #[test]
 fn services_get_the_data_folder_and_no_inherited_path() {
     const SENTINEL: &str = "ck-test-inherited-path-sentinel";
@@ -295,7 +281,7 @@ fn services_get_the_data_folder_and_no_inherited_path() {
     profile.start("env");
 
     let id = ServiceId::new("env").expect("a valid id");
-    // macOS reports `/private/var/...` for a temp path spelled `/var/...`.
+    // macOS temp is `/private/var`.
     #[cfg(target_os = "macos")]
     let expected_data = profile
         .paths()
@@ -361,7 +347,7 @@ fn a_busy_port_fails_the_start_and_is_never_reassigned() {
         (ServiceState::Stopped, None, port)
     );
 
-    // The test's listener still holds the port and accepts.
+    // Our listener still holds the port.
     let _client =
         TcpStream::connect((Ipv4Addr::LOCALHOST, port)).expect("connect to the test's listener");
     listener
@@ -369,8 +355,6 @@ fn a_busy_port_fails_the_start_and_is_never_reassigned() {
         .expect("the test's listener still accepts");
 }
 
-/// Starts `svc` under a supervisor the test runs, then kills that supervisor
-/// as a crash would.
 fn crash_supervisor_with_a_running_service() -> (TestProfile, Proc) {
     let [port] = free_ports();
     let mut profile = TestProfile::new(vec![dummy("svc", port)]);
@@ -456,7 +440,7 @@ fn a_forged_record_is_discarded_and_its_process_never_signalled() {
     use ck_core::service::record::{self, RECORD_SCHEMA, ServiceRecord};
     use ck_sys::unix::Pid;
 
-    /// The test's own child, killed and reaped even when an assertion fails.
+    /// Reaped even when an assertion fails.
     struct OwnChild(Child);
 
     impl Drop for OwnChild {
@@ -476,8 +460,7 @@ fn a_forged_record_is_discarded_and_its_process_never_signalled() {
         .expect("read the child's identity")
         .expect("the child runs");
 
-    // Same id and port as the registered service, so only the start time
-    // tells the process apart.
+    // Same id and port; only the start time differs.
     let id = ServiceId::new("svc").expect("a valid id");
     let forged = ServiceRecord {
         schema: RECORD_SCHEMA,
@@ -510,8 +493,7 @@ fn a_forged_record_is_discarded_and_its_process_never_signalled() {
 
 #[test]
 fn a_service_that_ignores_stop_is_killed_unless_it_is_protected() {
-    // Long enough for the Windows stop command to start and deliver its
-    // message inside the grace time.
+    // Long enough for the Windows stop command within the grace time.
     const GRACE_MS: u64 = 2_000;
     let [plain_port, guarded_port] = free_ports();
     let mut plain = dummy("plain", plain_port);
@@ -524,7 +506,7 @@ fn a_service_that_ignores_stop_is_killed_unless_it_is_protected() {
     let mut profile = TestProfile::new(vec![plain, guarded]);
     profile.run_supervisor();
 
-    // An ordinary service is killed once the grace time has passed.
+    // Killed after the grace time.
     let started = profile.start("plain");
     let plain = profile.process(
         started.pid.expect("a running service has a pid"),
@@ -540,15 +522,14 @@ fn a_service_that_ignores_stop_is_killed_unless_it_is_protected() {
     wait_until(EXIT_WAIT, "the killed service to exit", || {
         !plain.is_alive()
     });
-    // The graceful step reached it (a signal on Unix, the stop command on
-    // Windows) and was ignored.
+    // The graceful step was reached and ignored.
     let log_file = profile
         .paths()
         .service_log(&ServiceId::new("plain").expect("a valid id"));
     let log = fs::read_to_string(log_file).expect("read the service log");
     assert!(log.contains("ignored stop"), "{log}");
 
-    // A protected service is never killed.
+    // Protected: never killed.
     let started = profile.start("guarded");
     let guarded = profile.process(
         started.pid.expect("a running service has a pid"),
@@ -565,7 +546,7 @@ fn a_service_that_ignores_stop_is_killed_unless_it_is_protected() {
         (ServiceState::Stopping, Some(guarded.pid()))
     );
 
-    // Ended here by pid, so that the drop guard's `supervisor stop` can finish.
+    // So the drop guard can finish.
     guarded.kill();
     wait_until(EXIT_WAIT, "the protected service to exit", || {
         !guarded.is_alive()
@@ -579,8 +560,7 @@ fn an_unexpected_leader_exit_kills_its_worker() {
 
     use ck_sys::unix::{Pid, process_group};
 
-    // Hold the callback port throughout. Dropping the listener or accepted
-    // socket cleans up the worker on failure, even if we never read its pid.
+    // Held so the worker cleans up on failure.
     let callback = hold_port();
     callback.set_nonblocking(true).unwrap();
     let worker_port = callback.local_addr().unwrap().port();
@@ -613,8 +593,7 @@ fn an_unexpected_leader_exit_kills_its_worker() {
     assert_ne!(pid.get(), leader.pid());
     assert_eq!(process_group(pid).unwrap().get(), leader.pid());
 
-    // Kill only the leader. The supervisor must clean up the rest of the
-    // group; the worker won't exit on its own while this connection is open.
+    // Only the leader; the supervisor must clean up the group.
     leader.kill();
     wait_until(EXIT_WAIT, "the supervisor to publish the exit", || {
         profile.status().service("svc").state == ServiceState::Failed
@@ -623,10 +602,7 @@ fn an_unexpected_leader_exit_kills_its_worker() {
     assert!(!profile.paths().record_file(&started.id).exists());
 }
 
-/// A stop-command service, the stop shape Nginx and MySQL use: it starts,
-/// reports ready, and stops through its own helper command. The Windows
-/// branch of every other test already runs this path; this one covers Unix,
-/// where the other services stop by signal.
+/// Unix coverage of the stop-command shape Nginx and MySQL use.
 #[cfg(unix)]
 #[test]
 fn a_stop_command_service_starts_ready_and_stops() {
@@ -657,8 +633,7 @@ fn a_stop_command_service_starts_ready_and_stops() {
 fn a_service_that_exits_while_starting_fails_the_start() {
     let [port] = free_ports();
     let mut service = dummy("svc", port);
-    // It exits long before it would listen, so readiness can only see the
-    // exit.
+    // Exits before listening.
     service
         .args
         .extend(["--ready-delay-ms", "5000", "--exit-after-ms", "100"].map(str::to_owned));
@@ -670,9 +645,7 @@ fn a_service_that_exits_while_starting_fails_the_start() {
     assert_eq!((service.state, service.pid), (ServiceState::Failed, None));
 }
 
-/// Restart on crash (D39): a service the user started that is killed after
-/// its minimum uptime comes back on a new process, counted, with one log
-/// line; the user's next stop clears the count.
+/// D39: back on a new process, counted; the user's stop clears it.
 #[test]
 fn a_crash_after_the_minimum_uptime_is_restarted() {
     let [port] = free_ports();
@@ -709,14 +682,12 @@ fn a_crash_after_the_minimum_uptime_is_restarted() {
     );
 }
 
-/// A service that keeps crashing is restarted up to the cap, then left
-/// failed with the reason: it reads as crashed.
+/// After the cap it reads as crashed.
 #[test]
 fn a_crash_loop_gives_up_after_the_cap() {
     let [port] = free_ports();
     let mut service = dummy("svc", port);
-    // Every process runs well past the minimum uptime, even on a loaded
-    // machine, then exits with code 3.
+    // Runs past the minimum uptime, then exits 3.
     service
         .args
         .extend(["--exit-after-ms", "2000"].map(str::to_owned));
@@ -752,7 +723,6 @@ fn a_crash_loop_gives_up_after_the_cap() {
     );
 }
 
-/// A stop while a restart waits replaces it: the service stays stopped.
 #[test]
 fn a_stop_while_a_restart_waits_keeps_the_service_stopped() {
     let [port] = free_ports();
@@ -795,8 +765,7 @@ fn a_stop_while_a_restart_waits_keeps_the_service_stopped() {
     );
 }
 
-/// An exit before the minimum uptime, and a clean exit (code 0), are not
-/// crashes: neither is restarted.
+/// Neither counts as a crash.
 #[test]
 fn an_early_exit_and_a_clean_exit_are_not_restarted() {
     use std::io::Write as _;
@@ -825,7 +794,7 @@ fn an_early_exit_and_a_clean_exit_are_not_restarted() {
             .iter()
             .all(|id| status.service(id).state == ServiceState::Failed)
     });
-    // Well past the 100 ms a restart would have waited.
+    // Well past a 100 ms restart.
     thread::sleep(Duration::from_millis(800));
     let status = profile.status();
     for id in ["early", "clean"] {
@@ -846,9 +815,7 @@ fn an_early_exit_and_a_clean_exit_are_not_restarted() {
     assert!(reason.contains("ended on its own"), "{clean:?}");
 }
 
-/// `ck use` changes a PHP selection while the engine runs: it stops the
-/// supervisor (whose instance lock the change takes), makes the change,
-/// starts a new supervisor and brings back what was running.
+/// `ck use` restarts the engine and restores what ran.
 #[cfg(unix)]
 #[test]
 fn a_runtime_change_stops_the_engine_around_it_and_brings_back_what_ran() {
@@ -859,7 +826,6 @@ fn a_runtime_change_stops_the_engine_around_it_and_brings_back_what_ran() {
     let one = profile.start("one");
     assert_eq!(one.state, ServiceState::Running, "{one:?}");
     let before = profile.status().supervisor.expect("a supervisor runs");
-    // A PHP patch on disk, as an install leaves it.
     let php = RuntimeName::new("php").unwrap();
     let version = RuntimeVersion::new("8.5.12-ck1").unwrap();
     fs::create_dir_all(profile.paths().runtime_dir(&php, &version)).unwrap();

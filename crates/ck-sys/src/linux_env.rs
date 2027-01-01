@@ -1,20 +1,8 @@
-//! The Linux desktop's startup environment (D26).
-//!
-//! Snap-packaged terminals (VS Code and others) export GTK and GIO paths
-//! into every child they launch: a GTK app started from such a terminal
-//! loads the snap's older glibc-linked modules and crashes, and reads its
-//! GNOME schemas from the snap instead of the system. GTK3's Wayland
-//! backend additionally reads an xsettings key that modern GNOME has
-//! removed, and that read is fatal — which is why Tauri's own Linux
-//! packaging pins the X11 backend for every launch.
-//!
-//! This module only **reads** the environment and decides. The fix itself
-//! is a restart through a `Command` with a clean child environment
-//! (`ck-desktop`'s `restart_sanitized`): safe Rust all the way, no
-//! process-global mutation, and a clean session's own values survive,
-//! because only keys whose values hold a snap mount path are dropped.
+//! The Linux desktop's startup environment (D26): snap terminals inject GTK and GIO paths that
+//! crash a GTK app, and GTK3 needs X11. This only reads and decides; `ck-desktop` restarts with a
+//! clean environment.
 
-/// The variables snap terminals inject into their children.
+/// The variables snap terminals inject into children.
 pub const TAINTED_ENV_KEYS: &[&str] = &[
     "GTK_PATH",
     "GTK_MODULES",
@@ -26,23 +14,17 @@ pub const TAINTED_ENV_KEYS: &[&str] = &[
     "XDG_DATA_DIRS",
 ];
 
-/// Whether `key` is one this module checks. Pure, so tests cover the list
-/// without reading the process environment.
+/// Whether `key` is one this module checks.
 pub fn is_tainted_env_key(key: &str) -> bool {
     TAINTED_ENV_KEYS.contains(&key)
 }
 
-/// Whether a variable value holds a snap mount path (`/snap/…`, including
-/// the home-relative `~/snap/…` form). Ubuntu's own
-/// `/var/lib/snapd/desktop` in `XDG_DATA_DIRS` is clean: `snapd` does not
-/// contain `/snap/`. A value that is not valid UTF-8 counts as tainted,
-/// because it cannot be inspected.
+/// `/snap/` paths count; `/var/lib/snapd/desktop` is clean. Non-UTF-8 counts too.
 pub fn is_snap_tainted(value: &std::ffi::OsStr) -> bool {
     value.to_str().is_none_or(|text| text.contains("/snap/"))
 }
 
-/// Whether the key must be dropped from a child environment: set, and
-/// either snap-tainted or not inspectable as UTF-8.
+/// Whether to drop `key` from a child environment: snap-tainted or not UTF-8.
 pub fn key_needs_removal(key: &str) -> bool {
     match std::env::var_os(key) {
         Some(value) => is_snap_tainted(&value),
@@ -50,15 +32,8 @@ pub fn key_needs_removal(key: &str) -> bool {
     }
 }
 
-/// Whether this process should restart through a clean child environment
-/// before any GTK code runs: a snap-tainted variable is present, or the
-/// X11 backend is not pinned yet (GTK3's Wayland backend is unusable on
-/// modern GNOME, so every Linux launch pins X11, exactly as Tauri's own
-/// Linux packaging does).
-///
-/// The child environment is built with `Command`: keys pass through unless
-/// [`key_needs_removal`] says otherwise, so a clean session keeps its own
-/// values, including a non-default `XDG_DATA_DIRS`.
+/// True when a tainted variable is present or X11 is not pinned yet (GTK3's Wayland backend is
+/// broken on modern GNOME).
 pub fn needs_sanitized_restart() -> bool {
     if TAINTED_ENV_KEYS.iter().any(|key| key_needs_removal(key)) {
         return true;
@@ -70,10 +45,7 @@ pub fn needs_sanitized_restart() -> bool {
 mod tests {
     use super::*;
 
-    /// The list is exact: every snap-tainted name the round 19 acceptance
-    /// found, and nothing a clean session needs. `PATH`, `HOME`,
-    /// `DISPLAY`, `WAYLAND_DISPLAY`, `XDG_RUNTIME_DIR` and `GDK_BACKEND`
-    /// must survive.
+    /// The list is exact: nothing a clean session needs may be on it.
     #[test]
     fn the_tainted_family_is_exact() {
         assert_eq!(TAINTED_ENV_KEYS.len(), 8);
@@ -110,9 +82,6 @@ mod tests {
         assert!(!is_tainted_env_key(""));
     }
 
-    /// A snap mount path is tainted in both forms; the system's own snapd
-    /// integration path is not; a non-UTF-8 value cannot be inspected and
-    /// counts as tainted.
     #[test]
     #[cfg(target_os = "linux")]
     fn snap_tainted_values_are_told_apart_from_clean_ones() {

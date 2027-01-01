@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Check the runtime's target and prevent undeclared dynamic dependencies.
+# Check the target and refuse undeclared dynamic dependencies.
 set -euo pipefail
 
 [[ $# == 3 ]] || { echo 'usage: audit.sh <nginx executable> <os> <cpu>' >&2; exit 2; }
@@ -8,9 +8,7 @@ case "$2/$3" in
   linux/x86_64)
     header=$(LC_ALL=C readelf -hW "$binary")
     [[ $header == *ELF64* && $header == *'Advanced Micro Devices X86-64'* ]]
-    # `libssl` and `libcrypto` are the system OpenSSL the SSL module links
-    # (round 23); the deb's Depends and the catalog README carry them. The
-    # t64-renamed sonames on newer hosts resolve to the same libraries.
+    # libssl and libcrypto are the system's OpenSSL.
     LC_ALL=C readelf -dW "$binary" | awk '
       /RPATH|RUNPATH/ { bad = 1 }
       /NEEDED/ && $0 !~ /\[(libc|libm|libpthread|librt|libdl|libssl|libcrypto)\.so\.[0-9a-zA-Z]+\]/ { bad = 1 }

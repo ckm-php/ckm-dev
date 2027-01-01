@@ -1,18 +1,6 @@
-//! The owner's catalog signing key (D25, D28): where it is read from, and
-//! what it is.
-//!
-//! - `sign` and `key check` refuse to run in CI ([`refuse_in_ci`]), and run
-//!   on Linux and macOS only ([`load`] fails elsewhere).
-//! - The owner's key A sits passphrase-free at [`default_path`]
-//!   (`~/.ck-dev-keys/ck-catalog-key-a.pem`, D28), outside every
-//!   repository; `sign` reads it when `--key` is omitted. The cloud backup
-//!   copy stays passphrase-encrypted (D25).
-//! - An encrypted key is decrypted by hand and piped in on stdin
-//!   (`--key -`), as `openssl pkey` prints it, so this tool never sees the
-//!   passphrase. Stdin that is a terminal is refused, so a key is never
-//!   typed or pasted into one.
-//! - Key material is never printed, and no error quotes it. Our own buffers
-//!   are wiped with `zeroize`.
+//! The owner's catalog signing key (D25, D28).
+//! `sign` and `key check` refuse in CI and run on Linux and macOS only. Key material is
+//! never printed and buffers are wiped.
 
 use std::ffi::OsString;
 use std::fmt;
@@ -26,32 +14,24 @@ use zeroize::Zeroizing;
 
 use crate::{Error, Result};
 
-/// The variables that mark a CI run. `sign` and `key check` refuse to run
-/// when either is set, to any value.
+/// The variables that mark a CI run.
 pub const CI_VARIABLES: [&str; 2] = ["CI", "GITHUB_ACTIONS"];
 
-/// The first and last lines of the one PEM block a key may hold.
 const PEM_BEGIN: &[u8] = b"-----BEGIN PRIVATE KEY-----";
 const PEM_END: &[u8] = b"-----END PRIVATE KEY-----";
 
-/// What an encrypted key starts with, so its error can say what to do.
 const PEM_ENCRYPTED: &[u8] = b"-----BEGIN ENCRYPTED PRIVATE KEY-----";
 
-/// The PKCS#8 DER of every Ed25519 private key, before its 32-byte seed
-/// (RFC 8410): a SEQUENCE of version 0, the Ed25519 algorithm identifier,
-/// and an OCTET STRING holding an OCTET STRING of 32 bytes.
+/// PKCS#8 DER of an Ed25519 private key before its 32-byte seed (RFC 8410).
 const DER_PREFIX: [u8; 16] = [
     0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
 ];
 
-/// The whole DER: the prefix, then the seed.
 const DER_LEN: usize = DER_PREFIX.len() + 32;
 
-/// The base64 text of [`DER_LEN`] bytes, which needs no padding.
 const BODY_LEN: usize = DER_LEN / 3 * 4;
 
-/// What [`render`](KeyCheck::render) prints for a key in the trust it was
-/// checked against. Runbook step E looks for exactly this phrase.
+/// Runbook step E looks for this exact phrase.
 pub const COMPILED: &str = "compiled release key";
 
 /// What [`render`](KeyCheck::render) prints for any other key.
@@ -60,9 +40,7 @@ pub const NOT_COMPILED: &str = "not compiled in";
 /// Where `--key` reads the key from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeySource {
-    /// `--key -`: all of stdin.
     Stdin,
-    /// `--key <file>`: a key file (see [`load`]).
     File(PathBuf),
 }
 
@@ -77,10 +55,7 @@ impl KeySource {
     }
 }
 
-/// The owner's default signing key A (D28): passphrase-free at
-/// `~/.ck-dev-keys/ck-catalog-key-a.pem`, outside every repository. `sign`
-/// reads it when `--key` is omitted; the cloud backup copy stays
-/// passphrase-encrypted (D25).
+/// Key A, passphrase-free, outside every repository (D28).
 pub fn default_path() -> PathBuf {
     let home = std::env::var_os("HOME").unwrap_or_default();
     PathBuf::from(home)
@@ -88,17 +63,13 @@ pub fn default_path() -> PathBuf {
         .join("ck-catalog-key-a.pem")
 }
 
-/// An Ed25519 signing key, held as its 32-byte seed and wiped on drop. It
-/// has no `Clone`, and its `Debug` prints no key material.
+/// Seed wiped on drop; no `Clone`, no key in `Debug`.
 pub struct SecretKey {
     seed: Zeroizing<[u8; 32]>,
 }
 
 impl SecretKey {
-    /// Reads an unencrypted PKCS#8 PEM, as `openssl pkey` prints it: exactly
-    /// one `PRIVATE KEY` block, whose DER is 48 bytes: the fixed Ed25519
-    /// prefix `302e020100300506032b657004220420`, then the seed. Anything
-    /// else fails, and no error quotes the input.
+    /// Exactly one unencrypted `PRIVATE KEY` block; errors never quote the input.
     pub fn from_pem(pem: &[u8]) -> Result<Self> {
         let malformed = |reason: &str| {
             Error::Invalid(format!(
@@ -119,7 +90,7 @@ impl SecretKey {
             return Err(malformed("it does not start with a PRIVATE KEY block"));
         }
 
-        // Copies of key material live only in these buffers, wiped on drop.
+        // Key copies live only in wiped buffers.
         let mut body = Zeroizing::new([0_u8; BODY_LEN]);
         let mut body_len = 0;
         let mut ended = false;
@@ -148,9 +119,7 @@ impl SecretKey {
             return Err(malformed("the PRIVATE KEY block has no end line"));
         }
 
-        // Larger than the DER, so a short or long body decodes and is then
-        // refused by its length. The decode error is not quoted: it names the
-        // offending byte.
+        // Larger than the DER so wrong lengths are refused. The decode error is not quoted.
         let mut der = Zeroizing::new([0_u8; BODY_LEN]);
         let der_len = STANDARD
             .decode_slice(&body[..body_len], der.as_mut_slice())
@@ -169,19 +138,14 @@ impl SecretKey {
         SigningKey::from_bytes(&self.seed).verifying_key()
     }
 
-    /// Signs `message`.
-    ///
-    /// ed25519-dalek's `zeroize` feature is off, so the `SigningKey` built
-    /// here and in [`verifying_key`](Self::verifying_key) (the seed and its
-    /// expanded secret) is not wiped when dropped; it lives only for the call.
+    /// ed25519-dalek's `zeroize` is off, so the `SigningKey` is not wiped; it lives only for the call.
     pub(crate) fn sign(&self, message: &[u8]) -> Result<Signature> {
         SigningKey::from_bytes(&self.seed)
             .try_sign(message)
             .map_err(|_| Error::Invalid("the key cannot sign the payload".to_owned()))
     }
 
-    /// A key from 32 bytes of OS randomness, as its PEM: a throwaway key for
-    /// tests.
+    /// A key from 32 bytes of OS randomness, as its PEM: a throwaway key for tests.
     #[cfg(test)]
     pub(crate) fn random_pem() -> String {
         let mut seed = [0_u8; 32];
@@ -206,9 +170,7 @@ impl fmt::Debug for SecretKey {
     }
 }
 
-/// Fails when any of [`CI_VARIABLES`] is set, to any value, even an empty
-/// one. `var` reads one variable; the CLI passes `std::env::var_os`, and
-/// tests pass their own, because CI runs the tests with `CI` set.
+/// Any value counts. `var` is injected because CI runs the tests with `CI` set.
 pub fn refuse_in_ci(var: impl Fn(&str) -> Option<OsString>) -> Result<()> {
     match CI_VARIABLES.into_iter().find(|name| var(name).is_some()) {
         Some(name) => Err(Error::Invalid(format!(
@@ -219,19 +181,13 @@ pub fn refuse_in_ci(var: impl Fn(&str) -> Option<OsString>) -> Result<()> {
     }
 }
 
-/// Reads the key from `source` into a buffer wiped on drop, then
-/// [`SecretKey::from_pem`]. Linux and macOS only; elsewhere it fails.
-///
-/// A key file must be a regular file (not a link), owned by the current
-/// user (`ck_sys::unix::effective_uid`), with mode 0600 (no group or other
-/// access), and outside the repository this tool was built from.
+/// A key file must be a regular file owned by us, mode 0600, outside the repository.
 #[cfg(unix)]
 pub fn load(source: &KeySource) -> Result<SecretKey> {
     SecretKey::from_pem(&unix::read(source)?)
 }
 
-/// Signing keys are read on Linux and macOS only: the key-file checks need
-/// a Unix owner and mode.
+/// The key-file checks need Unix owner and mode.
 #[cfg(not(unix))]
 pub fn load(_source: &KeySource) -> Result<SecretKey> {
     Err(Error::Invalid(
@@ -252,16 +208,13 @@ mod unix {
     use super::KeySource;
     use crate::{Error, Result};
 
-    /// The most key input read. An Ed25519 PEM is about 120 bytes.
     const MAX_KEY_BYTES: usize = 16 * 1024;
 
     pub(super) fn read(source: &KeySource) -> Result<Zeroizing<Vec<u8>>> {
         match source {
             KeySource::Stdin => {
                 refuse_terminal(io::stdin().is_terminal())?;
-                // Through a copy of the descriptor, not `io::stdin()`, whose
-                // process-wide buffer would keep key bytes that are never
-                // wiped.
+                // A descriptor copy: `io::stdin()` would keep key bytes in an unwiped buffer.
                 let what = Path::new("standard input");
                 let fd = io::stdin()
                     .as_fd()
@@ -273,8 +226,7 @@ mod unix {
         }
     }
 
-    /// A key typed or pasted at a terminal would sit in the terminal's
-    /// scrollback; the runbook always pipes it from `openssl pkey`.
+    /// A typed key would stay in scrollback.
     pub(super) fn refuse_terminal(stdin_is_terminal: bool) -> Result<()> {
         if stdin_is_terminal {
             return Err(Error::Invalid(
@@ -286,15 +238,13 @@ mod unix {
         Ok(())
     }
 
-    /// The repository this tool was built from.
     fn repository() -> Result<PathBuf> {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
         root.canonicalize()
             .map_err(|e| Error::io("resolve", &root, e))
     }
 
-    /// Reads the key file at `path` after its checks (see [`super::load`]).
-    /// `repository` is a canonical path the key must not sit in.
+    /// `repository` is a canonical path the key must not be inside.
     pub(super) fn read_key_file(path: &Path, repository: &Path) -> Result<Zeroizing<Vec<u8>>> {
         let refuse =
             |reason: &str| Error::Invalid(format!("the key file {}: {reason}", path.display()));
@@ -314,8 +264,7 @@ mod unix {
             )));
         }
         let mut file = File::open(path).map_err(|e| Error::io("open", path, e))?;
-        // The checks read the open file, which must be the one inspected
-        // above: a file swapped in between is refused.
+        // The checks read the open file, so a swapped file is refused.
         let opened = file.metadata().map_err(|e| Error::io("inspect", path, e))?;
         if !opened.file_type().is_file()
             || (opened.dev(), opened.ino()) != (linked.dev(), linked.ino())
@@ -334,8 +283,7 @@ mod unix {
         read_capped(&mut file, path)
     }
 
-    /// Reads all of `reader` into one buffer, allocated once and wiped on
-    /// drop, so no copy of the key is left in a freed allocation.
+    /// One allocation, so no key copy stays in freed memory.
     fn read_capped(reader: &mut impl Read, what: &Path) -> Result<Zeroizing<Vec<u8>>> {
         let mut buffer = Zeroizing::new(vec![0_u8; MAX_KEY_BYTES + 1]);
         let mut filled = 0;
@@ -361,23 +309,14 @@ mod unix {
 /// What `key check` prints about a key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyCheck {
-    /// The public key, 64 lower-case hex characters: the line that goes into
-    /// `ck_core::catalog::trust::RELEASE_KEYS`.
+    /// The line that goes into `RELEASE_KEYS`.
     pub public_key: String,
-    /// `ck_core::catalog::trust::key_id` of the public key.
     pub key_id: String,
-    /// Whether the public key is one of the trust's keys.
     pub compiled: bool,
 }
 
 impl KeyCheck {
-    /// `key<TAB>value` lines, in this order:
-    ///
-    /// ```text
-    /// public_key  <64 hex>
-    /// key_id      <16 hex>
-    /// trust       compiled release key | not compiled in
-    /// ```
+    /// `key<TAB>value` lines.
     pub fn render(&self) -> String {
         let trust = if self.compiled {
             COMPILED
@@ -413,7 +352,7 @@ mod tests {
 
     #[test]
     fn key_check_prints_the_public_key_its_id_and_whether_it_is_compiled_in() {
-        // RFC 8032, section 7.1, test 1.
+        // RFC 8032 7.1 test 1.
         let key = SecretKey {
             seed: Zeroizing::new(hex32(
                 "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
@@ -430,8 +369,7 @@ mod tests {
         assert_eq!(format!("{key:?}"), "SecretKey(..)");
     }
 
-    /// RFC 8032, section 7.1, test 1: the seed, and its key as `openssl pkey`
-    /// prints it.
+    /// RFC 8032 7.1 test 1.
     const RFC_8032_SEED: &str = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
     const RFC_8032_PEM: &str = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIJ1hsZ3v/VpguoRK9JLsLMREScVpezJpGXA7rAMcrn9g\n-----END PRIVATE KEY-----\n";
     const RFC_8032_BODY: &str = "MC4CAQAwBQYDK2VwBCIEIJ1hsZ3v/VpguoRK9JLsLMREScVpezJpGXA7rAMcrn9g";
@@ -442,7 +380,6 @@ mod tests {
         check(key, &Trust::new(Vec::new(), 0).unwrap()).public_key
     }
 
-    // T2
     #[test]
     fn only_one_unencrypted_ed25519_pem_block_reads_and_no_error_quotes_the_key() {
         let read = |pem: &str| public_key(&SecretKey::from_pem(pem.as_bytes()).unwrap());
@@ -508,12 +445,11 @@ mod tests {
         for (case, pem, expected) in cases {
             let error = SecretKey::from_pem(pem.as_bytes()).unwrap_err().to_string();
             assert!(error.contains(expected), "{case}: {error}");
-            // The characters that hold the seed.
+            // The seed's characters.
             assert!(!error.contains(&RFC_8032_BODY[24..56]), "{case}: {error}");
         }
     }
 
-    // T2
     #[test]
     fn any_ci_variable_refuses_even_when_empty() {
         assert!(refuse_in_ci(|_| None).is_ok());
@@ -530,7 +466,6 @@ mod tests {
         }
     }
 
-    // T2
     #[cfg(unix)]
     #[test]
     fn a_key_on_stdin_must_be_piped_not_typed_at_a_terminal() {
@@ -539,7 +474,6 @@ mod tests {
         assert!(error.contains("typed at a terminal"), "{error}");
     }
 
-    // T2
     #[cfg(unix)]
     #[test]
     fn a_key_file_must_be_a_private_regular_file_outside_the_repository() {
@@ -552,7 +486,7 @@ mod tests {
         let temp = TempDir::new();
         let repository = temp.0.join("repository");
         fs::create_dir(&repository).unwrap();
-        // The temp folder may sit behind a link (macOS `/var`).
+        // macOS temp sits behind a link.
         let repository = repository.canonicalize().unwrap();
         let write = |path: &Path, mode: u32| {
             fs::write(path, RFC_8032_PEM).unwrap();
@@ -563,7 +497,6 @@ mod tests {
         let private = temp.0.join("key.pem");
         write(&private, 0o600);
         assert_eq!(read(&private).unwrap().as_slice(), RFC_8032_PEM.as_bytes());
-        // The same file through `load`, against the real repository.
         let key = load(&KeySource::File(private.clone())).unwrap();
         assert_eq!(public_key(&key), RFC_8032_PUBLIC);
 

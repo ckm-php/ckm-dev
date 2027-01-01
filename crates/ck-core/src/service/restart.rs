@@ -1,48 +1,6 @@
-//! The engine around a change: stop the supervisor, do the change, start it
-//! again and put back exactly the services that were running.
-//!
-//! - [`apply`] is the window's Apply & restart and `ck apply`: a restart with
-//!   no change, so the stores (sites, runtime selections) are rendered.
-//! - [`around`] runs a runtime change (install, select, uninstall) with the
-//!   supervisor stopped, because those changes hold its instance lock.
-//! - [`update_in_place`] replaces a slot's version and keeps it only when
-//!   the slot's service reaches `Running` on it; otherwise the old version
-//!   comes back.
-//! - [`recover_pending`] resolves the updates an interrupted run left.
-//! - [`keep_newest`] is the launch's rule for every single slot
-//!   (`runtime::SINGLE_SLOTS`): a slot switches to its newest installed
-//!   version through the same check, and older versions are removed.
-//! - [`apply_settings`] saves a runtime's settings and keeps them only
-//!   when its check passes; otherwise the previous store comes back.
-//! - [`apply_site_rewrite`] puts a site's URL rewrite into Nginx's config:
-//!   `nginx -t` first, then a running Nginx alone restarts, and the previous
-//!   rules come back when it does not.
-//! - [`refresh_adminer`] puts a PostgreSQL login change into Adminer's
-//!   server block of the running config alone, `nginx -t` first, then a
-//!   running Nginx alone restarts, and the previous bytes come back when
-//!   it does not.
-//!
-//! Each is written against [`Session`], so tests drive it with an in-memory
-//! supervisor instead of processes. [`Live`] is the real session over the
-//! same IPC the CLI and the window use.
-//!
-//! Only services that were `Running` are remembered, and a `Failed` one
-//! whose restart on crash waits (D39), because it is meant to be up. A
-//! service that was `Starting` never reached a steady state and another
-//! `Failed` or `Stopped` one was not meant to be up, so neither is started
-//! behind the user's back. A check never passes on a service that crashed
-//! and was restarted meanwhile (`restarts` above 0): restart on crash must
-//! not mask a change that breaks it.
-//!
-//! A preflight reads every store the new supervisor will read *before*
-//! anything stops, so a broken store is refused while every service still
-//! runs; with [`Live::with_ca_check`] that includes the CA the start would
-//! refuse. A stop that fails while the supervisor still answers puts back
-//! what went down; one that outlived the client's wait is waited for
-//! (bounded, never killed), then a new supervisor brings the services back.
-//! Any failure after the stop began carries the remembered list
-//! ([`Error::RestartInterrupted`]), and services still down after that are
-//! named in its source, so the caller can say exactly what to retry.
+//! The engine around a change: stop the supervisor, change, start it again and bring back
+//! exactly the services that were running. A preflight reads the stores before anything
+//! stops. Written against [`Session`] so tests use an in-memory supervisor.
 
 use std::fs;
 use std::future::Future;
@@ -68,14 +26,11 @@ use crate::supervisor::lock::InstanceLock;
 use crate::supervisor::registry::{self, CaValidator};
 use crate::{branding, client, client::Client, config, install, layout, logs};
 
-/// What a restart did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestartReport {
     /// Whether a supervisor was running before the restart.
     pub supervisor_was_running: bool,
-    /// The services that were running, in status order, each started again.
-    /// One the new supervisor no longer registers (its runtime was
-    /// uninstalled) is left out.
+    /// Services that were running and were started again; ones no longer registered are left out.
     pub restarted: Vec<String>,
     /// The services that were running and did not come back.
     pub failed: Vec<ServiceFailure>,
@@ -84,8 +39,7 @@ pub struct RestartReport {
 }
 
 impl RestartReport {
-    /// The error for the services that did not come back, or `None` when
-    /// every one did. Its code is `start_failed`.
+    /// The error (`start_failed`) for the services that did not come back, if any.
     pub fn problem(&self) -> Option<Error> {
         if self.failed.is_empty() {
             return None;
@@ -109,27 +63,20 @@ impl RestartReport {
     }
 }
 
-/// One service that was running before the restart and is not running after
-/// it, with the reason its start gave.
+/// A service that was running before the restart and is not running after it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServiceFailure {
     pub service: String,
     pub reason: String,
 }
 
-/// What [`around`], [`update_in_place`] and [`recover_pending`] return once
-/// the supervisor was stopped: the change's own result, and what happened to
-/// the engine after it. An `Err` from those functions instead means the
-/// change never ran (a status error, a refused preflight, or a stop that
-/// failed; [`restore`] then put back what it could, through a new
-/// supervisor when the old one was still shutting down, and the error
-/// names what stayed down).
+/// What was done once the supervisor was stopped. An `Err` from [`around`],
+/// [`update_in_place`] or [`recover_pending`] instead means the change never ran.
 #[derive(Debug)]
 pub struct Around<T> {
     /// The change's result.
     pub work: Result<T>,
-    /// The engine after the change. `Ok(None)` when no supervisor ran before
-    /// and none was asked for: it stays stopped.
+    /// `Ok(None)` when no supervisor ran before and none was asked for.
     pub restart: Result<Option<RestartReport>>,
 }
 
@@ -170,9 +117,7 @@ pub trait Session {
     /// Stops every service and the supervisor; `Ok(false)` when none ran.
     fn stop_supervisor(&mut self) -> impl Future<Output = Result<bool>> + Send;
 
-    /// Waits, bounded, for a supervisor that is still shutting down (its
-    /// stop outlived [`Session::stop_supervisor`]'s wait) to exit. `true`
-    /// once none runs; never stops or kills anything itself.
+    /// Waits, bounded, for a shutting-down supervisor to exit. Never kills anything.
     fn wait_until_stopped(&mut self) -> impl Future<Output = bool> + Send;
 
     /// Starts a supervisor. It reads the service registry and the stores
@@ -191,19 +136,10 @@ pub trait Session {
     -> impl Future<Output = Result<ServiceStatus>> + Send;
 }
 
-/// Reads the running set, checks the stores, stops the supervisor, starts
-/// it again, then starts each remembered service and reports the new
-/// status: [`around`] with no change and a forced start.
+/// [`around`] with no change and a forced start (`ck apply`).
 ///
-/// A supervisor that was not running is started (that is what "apply"
-/// means), with nothing to put back. A service that fails to come back is
-/// reported in [`RestartReport::failed`] and the other services still
-/// start. A store the new supervisor would refuse is an error before
-/// anything stops. A failure to stop or start the supervisor itself is an
-/// [`Error::RestartInterrupted`] naming what was running; when the stop
-/// failed, the services it took down are started again first ([`restore`]:
-/// on the old supervisor when it still runs, or on a new one once a
-/// shutdown that outlived its wait finished), and any still down are named.
+/// Errors: a bad store refuses before anything stops; a failed stop or start is
+/// [`Error::RestartInterrupted`], naming what was running.
 pub async fn apply<S: Session + ?Sized>(session: &mut S) -> Result<RestartReport> {
     around(session, true, || Ok(()))
         .await?
@@ -213,18 +149,8 @@ pub async fn apply<S: Session + ?Sized>(session: &mut S) -> Result<RestartReport
         })
 }
 
-/// Runs `work` with the supervisor stopped, then puts the engine back.
-///
-/// 1. Remembers the `Running` services.
-/// 2. When a supervisor will be started afterwards (one runs now, or
-///    `force_start`), checks the stores first; a refusal stops nothing.
-/// 3. Stops the supervisor, then runs `work`.
-/// 4. Starts the supervisor again when one ran before or `force_start`
-///    asks for it, and starts each remembered service; otherwise it stays
-///    stopped.
-///
-/// A failed `work` still gets step 4: [`Around::work`] carries its error
-/// and [`Around::restart`] the engine's state.
+/// Runs `work` with the supervisor stopped, then puts the engine back, even if `work` failed.
+/// Only services that were running are started again.
 pub async fn around<S, T, F>(session: &mut S, force_start: bool, work: F) -> Result<Around<T>>
 where
     S: Session + ?Sized,
@@ -242,13 +168,8 @@ where
     Ok(Around { work, restart })
 }
 
-/// Restarts one service: stop, then start (`ck restart <service>`, the
-/// runtime dialog's Restart). The supervisor records the stop as the
-/// user's, so a start that then fails would drop the service from the ones
-/// to bring back at the next launch; in that case only this service's
-/// entry is put back as it was ([`desired::put_back`]), so a change
-/// another client made meanwhile is kept. A restart that runs keeps the
-/// supervisor's record.
+/// Restarts one service. The supervisor records the stop as the user's, so if the start
+/// fails, only this service's desired entry is put back.
 pub async fn restart_service<S>(
     session: &mut S,
     paths: &Paths,
@@ -257,8 +178,7 @@ pub async fn restart_service<S>(
 where
     S: Session + ?Sized,
 {
-    // Read now, judged only if the restart fails: an unreadable list never
-    // stops a restart that runs.
+    // Read now, used only if the restart fails, so a bad list never blocks a restart.
     let before = desired::load(paths);
     let outcome = match session.stop_service(service).await {
         Ok(_) => session.start_service(service).await,
@@ -267,8 +187,7 @@ where
     if matches!(&outcome, Ok(status) if status.state == ServiceState::Running) {
         return outcome;
     }
-    // An id the supervisor cannot know has no entry; the outcome already
-    // says why.
+    // An unknown id has no entry.
     let Ok(id) = ServiceId::new(service) else {
         return outcome;
     };
@@ -287,15 +206,9 @@ where
     }
 }
 
-/// Takes a removed site's start-up command `id` out of the engine. A
-/// running supervisor still registers it until its next start, and restart
-/// on crash would keep it going, so it is stopped there; the supervisor
-/// then drops it from the services to bring back. With no engine, or a
-/// supervisor that no longer knows it, only that list's entry goes, so a
-/// later site of the same slug does not start it at launch. This never
-/// starts a supervisor. An error is the reason the command may still run
-/// until Stop all. A stop refused as busy (its start or another stop is
-/// still running) is tried again for up to [`BUSY_WAIT`].
+/// Stops a removed site's start-up command. It stays registered until the next start, and
+/// restart on crash would keep it going. Never starts a supervisor. A busy stop is retried
+/// for [`BUSY_WAIT`].
 pub async fn stop_removed<S>(session: &mut S, paths: &Paths, id: &ServiceId) -> Result<()>
 where
     S: Session + ?Sized,
@@ -322,8 +235,7 @@ where
     let stopped = match session.status().await {
         Ok(None) => Ok(()),
         Ok(Some(_)) => match stop_unless_busy(session, id, wait, poll).await {
-            // The supervisor records the stop itself; the entry is still
-            // taken out here, so a failed write there cannot bring it back.
+            // Take it out here too, so a failed supervisor write cannot bring it back.
             Ok(_) => Ok(()),
             Err(error)
                 if matches!(
@@ -337,8 +249,7 @@ where
         },
         Err(error) => Err(error),
     };
-    // Unlisted, as it was before the site had a command. A missing file
-    // stays missing: a first run is not "the user stopped everything".
+    // A missing file stays missing: a first run is not "the user stopped everything".
     let forgotten = desired::put_back(paths, id, Some(&[]));
     match (stopped, forgotten) {
         (Ok(()), forgotten) => forgotten,
@@ -374,35 +285,9 @@ where
     }
 }
 
-/// Updates `name` to `version` in place, keeping the new version only when
-/// the slot's service reaches `Running` on it.
-///
-/// 1. Remembers the `Running` services, checks the stores, stops the
-///    supervisor.
-/// 2. [`RuntimeService::begin_update`] installs and selects `version`,
-///    recording the pending update. `Ok(None)` (already current) and a
-///    refusal just put the engine back.
-/// 3. Starts the supervisor and the slot's service (`nginx`, `mysql` or
-///    `php-<line>`); reaching `Running` through its readiness probe is the
-///    check. A service that was not running before is stopped again.
-/// 4. Passed: [`runtime::finish`] removes the old version, and the
-///    remembered services come back.
-/// 5. Failed: stops the supervisor, [`runtime::rollback`] selects the old
-///    version again and removes the new one when this update installed it
-///    (a version already on disk, as [`keep_newest`] switches to, stays),
-///    and the engine is put back.
-///    [`Around::work`] is an error saying the old version was kept and why;
-///    a port another program holds is named as such.
-///
-/// A supervisor that was not running before is stopped again at the end.
-/// `work` is `Ok(Some(update))` for a kept update, `Ok(None)` when
-/// `version` was already selected.
-///
-/// The services to bring back at the next launch
-/// (`state/desired-services.json`): the entries of the services this
-/// update stopped and started (the running ones and the slot's) are put
-/// back as they were at the end ([`put_back_desired`]), because the check's
-/// start and stop are not the user's; any other entry is left as it is.
+/// Updates `name` to `version`, keeping it only if the slot's service reaches `Running`;
+/// otherwise the old version comes back. The desired services are left as they were, because
+/// the check's start and stop are not the user's.
 pub async fn update_in_place<S, F>(
     session: &mut S,
     paths: &Paths,
@@ -421,8 +306,7 @@ where
     .await
 }
 
-/// [`update_in_place`] around any first half: `begin` installs or just
-/// selects the new version (`begin_update` or `runtime::begin_switch`).
+/// [`update_in_place`] with any first half: `begin` installs or selects the new version.
 async fn in_place<S, B>(
     session: &mut S,
     paths: &Paths,
@@ -455,8 +339,6 @@ where
     }
 }
 
-/// [`in_place`] without the desired-services put-back; `touched` gets the
-/// services it may start or stop.
 async fn replace<S, B>(
     session: &mut S,
     paths: &Paths,
@@ -477,7 +359,6 @@ where
 
     let update = match begin() {
         Ok(Some(update)) => {
-            // An id that does not parse fails the check before any start.
             if let Ok(id) = update.service_id() {
                 touched.push(id.to_string());
             }
@@ -533,20 +414,9 @@ where
     Ok(Around { work, restart })
 }
 
-/// Resolves the updates an interrupted run left (`state/<slot>.pending`),
-/// for the app's start.
-///
-/// An update whose slot service is `Running` with `next` selected passed
-/// its check: [`runtime::finish`] keeps it, with nothing stopped. So is
-/// one that can only go forward ([`PendingUpdate::only_next_remains`]:
-/// `previous` is gone, `next` installed and selected), whatever runs.
-/// Every other one is rolled back, all of them inside one [`around`] (the
-/// supervisor stops once and comes back with the services that were
-/// running). With no pending update nothing is touched. A finish or
-/// rollback that fails, or a marker whose state cannot be read, leaves its
-/// marker for the next start; the first such error is [`Around::work`]'s,
-/// and the other markers are still resolved. An `Err` (a refused preflight
-/// or a failed stop) comes after the finishes but before any rollback.
+/// Resolves updates an interrupted run left. One that passed, or can only go forward
+/// ([`PendingUpdate::only_next_remains`]), is finished; the rest are rolled back. A failure
+/// keeps its marker for the next start.
 pub async fn recover_pending<S: Session + ?Sized>(
     session: &mut S,
     paths: &Paths,
@@ -613,30 +483,13 @@ pub struct Newest {
     pub switched: Vec<PendingUpdate>,
     /// The older versions of each slot removed afterwards.
     pub removed: Vec<crate::install::InstalledRuntime>,
-    /// One error per failure: a switch that did not happen or did not
-    /// pass its check (that slot keeps every version), or a status read or
-    /// removal that failed.
+    /// One error per failed switch, status read or removal.
     pub problems: Vec<Error>,
 }
 
-/// The launch's rule for every single slot (`runtime::SINGLE_SLOTS`): each
-/// keeps its newest installed version, through the same check the Update
-/// action runs.
-///
-/// 1. Reads which services are up (starting, running or stopping); a slot
-///    whose service is up is left whole, for the Update action.
-/// 2. For each other slot with a newer installed version its update rule
-///    allows ([`runtime::switch_targets`]), switches to it with
-///    [`runtime::begin_switch`] (no catalog, no network) inside
-///    [`update_in_place`]'s check: the service must reach `Running` on it.
-///    Passed: the old version is removed. Failed: the old selection comes
-///    back and both versions stay on disk.
-/// 3. Removes the versions older than each slot's selection
-///    ([`runtime::prune_extras`]), which never removes a newer one.
-///
-/// Every failure is one entry in [`Newest::problems`] and the other slots
-/// still run. Nothing at all happens on Windows (D26), and a first launch
-/// with nothing installed only reads the status.
+/// At launch, each single slot switches to its newest installed version through the update
+/// check, then older versions go; a newer one is never removed. A slot whose service is up
+/// is left alone. Does nothing on Windows (D26).
 pub async fn keep_newest<S: Session + ?Sized>(session: &mut S, paths: &Paths) -> Newest {
     let mut newest = Newest::default();
     let mut active = match active_services(session).await {
@@ -710,8 +563,8 @@ async fn active_services<S: Session + ?Sized>(session: &mut S) -> Result<Vec<Ser
         .collect())
 }
 
-/// The `Running` services and those waiting to restart after a crash, or
-/// `None` when no supervisor answers.
+/// Running services and those waiting to restart after a crash (D39); `None` with no
+/// supervisor.
 async fn remember<S: Session + ?Sized>(session: &mut S) -> Result<Option<Vec<String>>> {
     Ok(session.status().await?.map(|services| {
         services
@@ -725,9 +578,7 @@ async fn remember<S: Session + ?Sized>(session: &mut S) -> Result<Option<Vec<Str
     }))
 }
 
-/// Stops the supervisor; `Ok(false)` when none ran. A failed stop puts
-/// back what went down ([`restore`]) and names what was running, and what
-/// stayed down ([`left_down`]).
+/// Stops the supervisor; `Ok(false)` when none ran. A failed stop puts services back.
 async fn stop<S: Session + ?Sized>(session: &mut S, running: &[String]) -> Result<bool> {
     match session.stop_supervisor().await {
         Ok(was_running) => Ok(was_running),
@@ -757,13 +608,8 @@ async fn leave<S: Session + ?Sized>(
         .map(Some)
 }
 
-/// Whether a start of `service` that ended in `outcome` leaves the engine
-/// short of a service: the one rule for the launch's boot, Start all,
-/// Apply and every put-back. A service the engine no longer registers (its
-/// runtime is gone) is not missed. Neither is a site's start-up command the
-/// engine answered for: it is the user's own program, whose failure shows
-/// on its site, never as the engine's. An engine that went away misses
-/// every service.
+/// Whether this outcome leaves the engine short of a service: the one rule for boot, Start
+/// all, Apply and put-backs. A gone runtime or a site's own start-up command does not count.
 pub fn engine_short_of(service: &str, outcome: std::result::Result<ServiceState, &Error>) -> bool {
     let site_command = ServiceId::new(service).is_ok_and(|id| startup::is_service(&id));
     match outcome {
@@ -950,40 +796,11 @@ const LOG_TAIL_LINES: usize = 20;
 /// How far back that tail reads.
 const LOG_TAIL_BYTES: u64 = 8 * 1024;
 
-/// Saves `change` and keeps it only when its check passes; a save restarts
-/// the engine, because the supervisor renders every config at its start.
+/// Saves `change` and keeps it only if its check passes (PHP loads the ini; the affected
+/// services are `Running` again). Otherwise the previous store bytes come back, unless
+/// another save changed them meanwhile. `php_check` is [`PhpCheckTarget::run`] outside tests.
 ///
-/// 1. Checks the settings against the store's rules, and that a PHP line is
-///    installed; a refusal stops nothing.
-/// 2. Remembers the `Running` services, checks the current stores
-///    ([`Session::preflight`]) and stops the supervisor.
-/// 3. With it stopped, and holding its instance lock so no engine starts
-///    meanwhile, snapshots the store's exact bytes (or that it is absent)
-///    and writes the new store atomically. A write that fails puts the
-///    engine back with the store unchanged.
-/// 4. Starts the supervisor, which renders every config from the stores,
-///    and brings back the remembered services.
-/// 5. The check:
-///    - PHP: `php -n -c <ini> -m` on the line's generated ini through
-///      `php_check`, with the names that ini loads
-///      ([`php_settings::check_target`]).
-///    - Each of [`SettingsChange::services`] that was `Running` before is
-///      `Running` again, read from the status, not from the start's reply.
-/// 6. Failed: stops the supervisor, puts the store's bytes back (or removes
-///    the file) under the instance lock, unless another save changed the
-///    store meanwhile ([`restore_settings`]), and brings back the same
-///    remembered services. The error names the check's failure first, then
-///    up to [`LOG_TAIL_LINES`] lines of the failed service's log.
-///
-/// A supervisor that was not running is started for the check and stopped
-/// again. In the services to bring back at the next launch
-/// (`state/desired-services.json`), the entries of the remembered services,
-/// the ones this save stopped and started, are put back as they were
-/// ([`put_back_desired`]), so a stopped service stays stopped and another
-/// client's change to any other entry is kept. `Ok` carries the report of the restart
-/// that kept the change, `None` when no supervisor ran; another service
-/// that did not come back is in its [`RestartReport::problem`] and does not
-/// undo the change. `php_check` is [`PhpCheckTarget::run`] outside tests.
+/// Errors: a refusal before the stop changes nothing.
 pub async fn apply_settings<S, P>(
     session: &mut S,
     paths: &Paths,
@@ -1070,16 +887,13 @@ where
     }
 }
 
-/// A settings store's exact bytes before and after a save; `None` for no
-/// file.
 struct Saved {
     before: Option<Vec<u8>>,
     written: Option<Vec<u8>>,
 }
 
-/// Snapshots the store and writes the new one, holding the supervisor's
-/// instance lock so no engine starts between the two, then reads back what
-/// was written for [`restore_settings`].
+/// Snapshots the store and writes the new one under the supervisor's instance lock, so no
+/// engine starts in between.
 fn write_settings(paths: &Paths, change: &SettingsChange) -> Result<Saved> {
     layout::ensure(paths)?;
     let _engine = InstanceLock::try_acquire(paths)?.ok_or_else(|| {
@@ -1095,8 +909,7 @@ fn write_settings(paths: &Paths, change: &SettingsChange) -> Result<Saved> {
     match service_settings::snapshot_store(&path) {
         Ok(written) => Ok(Saved { before, written }),
         Err(error) => {
-            // Best effort, still under the lock: the read's error is the
-            // one to report.
+            // Best effort, still under the lock: report the read's error.
             let _ = service_settings::restore_store(&path, before);
             Err(error)
         }
@@ -1111,14 +924,8 @@ enum Restored {
     ChangedMeanwhile,
 }
 
-/// Puts back the store [`write_settings`] replaced, only while it still
-/// holds exactly the bytes that save wrote: a store changed meanwhile is
-/// another save's, and is left. Every save writes under the instance lock,
-/// and so does this when it can take it, so no save writes between the
-/// comparison and the restore. After a stop that worked the lock must be
-/// free (an engine started meanwhile refuses the restore); after a failed
-/// stop the engine that still runs may hold it, which keeps every other
-/// save out as well.
+/// Puts back the store only while it still holds the bytes this save wrote. Runs under the
+/// instance lock when it can, so no other save writes in between.
 fn restore_settings(
     paths: &Paths,
     change: &SettingsChange,
@@ -1140,11 +947,7 @@ fn restore_settings(
     Ok(Restored::Back)
 }
 
-/// Puts back, in the services to bring back at the next launch, the entry
-/// of each `touched` service as `before` (a [`desired::load`]) had it,
-/// leaving every other entry as it is now ([`desired::put_back`]). With no
-/// readable list before, nothing is put back: the supervisor's own writes
-/// read the list first, so they could not have changed it either.
+/// Restores the desired entry of each `touched` service as `before` had it; others stay.
 fn put_back_desired(
     paths: &Paths,
     before: Option<&Option<Vec<ServiceId>>>,
@@ -1173,7 +976,6 @@ impl From<Error> for CheckFailure {
     }
 }
 
-/// [`apply_settings`]'s steps 4 and 5.
 async fn settings_check<S, P>(
     session: &mut S,
     paths: &Paths,
@@ -1226,8 +1028,7 @@ where
     Ok(report)
 }
 
-/// Why a check fails on a service that runs only because restart on crash
-/// started it again.
+/// Restart on crash must not make a change that breaks a service pass its check.
 fn restarted_reason(restarts: u32) -> String {
     match restarts {
         1 => "it crashed and was restarted once".to_owned(),
@@ -1235,9 +1036,6 @@ fn restarted_reason(restarts: u32) -> String {
     }
 }
 
-/// A failed settings check: stops the supervisor, puts the store's bytes
-/// back ([`restore_settings`]) and brings back the remembered services on
-/// them.
 #[allow(clippy::too_many_arguments)] // the shape of `undo`, plus the store's snapshot
 async fn undo_settings<S: Session + ?Sized>(
     session: &mut S,
@@ -1251,8 +1049,7 @@ async fn undo_settings<S: Session + ?Sized>(
 ) -> Error {
     let CheckFailure { reason, log } = failure;
     let stop = session.stop_supervisor().await;
-    // Tried whatever the stop did: a running supervisor read its stores at
-    // its start, so the previous bytes take effect at the next one.
+    // Tried whatever the stop did: the previous bytes apply at the next start.
     let restored = restore_settings(paths, change, saved, stop.is_ok());
     let error = match (stop, restored) {
         (Ok(_), Ok(Restored::Back)) => {
@@ -1301,7 +1098,7 @@ async fn undo_settings<S: Session + ?Sized>(
         }
     };
     match log {
-        // A full stop before the tail, so a one-line summary ends there.
+        // A full stop before the log tail ends a one-line summary.
         Some(log) => {
             let error = error.to_string();
             let stop = if error.ends_with('.') { "" } else { "." };
@@ -1311,8 +1108,7 @@ async fn undo_settings<S: Session + ?Sized>(
     }
 }
 
-/// The last [`LOG_TAIL_LINES`] lines of `id`'s log, headed by its name;
-/// `None` when it has none or cannot be read.
+/// The last lines of `id`'s log, or `None`.
 pub(crate) fn log_tail(paths: &Paths, id: &ServiceId) -> Option<String> {
     let chunk = logs::tail(paths, &format!("service:{id}"), LOG_TAIL_BYTES).ok()?;
     let skip = chunk.lines.len().saturating_sub(LOG_TAIL_LINES);
@@ -1337,9 +1133,7 @@ fn interrupted(running: Vec<String>, error: Error) -> Error {
     }
 }
 
-/// `error`, or, when remembered services are still down after
-/// [`restore`], a `start_failed` naming every one of them with `error` as
-/// the reason, so the caller can say exactly what to retry.
+/// If services are still down after [`restore`], name them all so the caller can retry.
 fn left_down(error: Error, down: &[String]) -> Error {
     if down.is_empty() {
         return error;
@@ -1350,17 +1144,8 @@ fn left_down(error: Error, down: &[String]) -> Error {
     }
 }
 
-/// After a failed stop: puts back each remembered service, and returns
-/// those still down.
-///
-/// - The supervisor still answers and runs (a protected service refused to
-///   stop): each remembered service it no longer runs is started there.
-/// - It is still shutting down (the stop outlived the client's wait, so it
-///   refuses starts as unavailable), or it is gone, or it cannot be read:
-///   this waits, bounded, for it to exit ([`Session::wait_until_stopped`]),
-///   then starts a supervisor and every remembered service. Nothing is
-///   ever killed; if it still runs after the wait, every remembered
-///   service counts as down.
+/// After a failed stop, puts services back and returns those still down. A supervisor that
+/// is shutting down is waited for, never killed.
 async fn restore<S: Session + ?Sized>(session: &mut S, running: &[String]) -> Vec<String> {
     if running.is_empty() {
         return Vec::new();
@@ -1383,10 +1168,7 @@ async fn restore<S: Session + ?Sized>(session: &mut S, running: &[String]) -> Ve
     down
 }
 
-/// [`restore`] on a supervisor that answers: starts the remembered services
-/// `services` does not show running. `None` when it refuses a start as
-/// unavailable (it is shutting down, or just went away), so the caller
-/// waits for it instead.
+/// Starts missing services on a running supervisor; `None` if it is shutting down.
 async fn restart_in_place<S: Session + ?Sized>(
     session: &mut S,
     running: &[String],
@@ -1413,10 +1195,7 @@ async fn restart_in_place<S: Session + ?Sized>(
     Some(down)
 }
 
-/// Waits up to two seconds for a stopped supervisor's instance lock. It
-/// removes its socket just before it releases the lock, so `shutdown` can
-/// see it gone a moment early; the change that runs next takes the lock.
-/// A lock still held then is left to that change, which refuses.
+/// The socket goes just before the lock, so wait briefly for the instance lock.
 async fn lock_released(paths: &Paths) {
     for _ in 0..100 {
         match InstanceLock::try_acquire(paths) {
@@ -1426,14 +1205,11 @@ async fn lock_released(paths: &Paths) {
     }
 }
 
-/// How long [`restore`] waits for a supervisor that is still shutting
-/// down: as long as a whole shutdown may take.
+/// As long as a whole shutdown may take.
 pub(crate) const RESTORE_WAIT: Duration = crate::service::adapters::SHUTDOWN_BUDGET;
 
-/// How often that wait looks at the instance lock.
 const RESTORE_POLL: Duration = Duration::from_millis(100);
 
-/// How long `nginx -t` may take.
 const NGINX_CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// One `nginx -t` of a config that is not the live one.
@@ -1448,9 +1224,7 @@ pub struct NginxCheck {
 }
 
 impl NginxCheck {
-    /// Runs the check as the user, with a service's cleared environment.
-    /// `-t` tolerates ports the running Nginx holds and writes no pid. The
-    /// error carries Nginx's own error line.
+    /// `-t` accepts ports the running Nginx holds and writes no pid.
     pub fn run(&self) -> Result<()> {
         let mut command = Command::new(&self.program);
         command
@@ -1505,30 +1279,13 @@ pub struct RewriteApplied {
 #[error("{error}")]
 pub struct RewriteError {
     pub error: Error,
-    /// It was refused before any write, so the site list and Nginx are as
-    /// they were. Otherwise the error says what is left.
+    /// Refused before any write, so nothing changed.
     pub unchanged: bool,
 }
 
-/// Saves a site's URL rewrite and puts it into Nginx's config.
-///
-/// 1. Checks that the site exists and that custom rules pass
-///    [`site::rewrite::check`].
-/// 2. With no supervisor running or no Nginx installed, saves and stops
-///    there: the next engine start renders the config.
-/// 3. Renders the whole `nginx.conf` with the new rules into a private
-///    folder under `run/` and runs `nginx_check` on it; a refusal changes
-///    nothing, and one that names a line of the site's custom rules says
-///    which.
-/// 4. Saves and writes the checked text over `nginx.conf` alone, so a site
-///    changed during the check waits for the next start. A stopped Nginx is
-///    left stopped and reads it then.
-/// 5. A running Nginx is restarted alone ([`restart_service`]).
-/// 6. When it is not `Running` after that, puts the site list's previous
-///    bytes back, rewrites `nginx.conf` and restarts Nginx again, also when
-///    the put-back failed. The error says what happened.
-///
-/// `nginx_check` is [`NginxCheck::run`] outside tests.
+/// Saves a site's URL rewrite and puts it into Nginx's config: checked with `nginx -t`
+/// first, then only Nginx restarts. If it does not come back, the previous config and site
+/// list return. Without a running engine it is only saved.
 pub async fn apply_site_rewrite<S, C>(
     session: &mut S,
     paths: &Paths,
@@ -1554,16 +1311,203 @@ where
         })
 }
 
-/// The Nginx a checked rewrite goes into, under a running supervisor.
-struct CheckedNginx {
+/// The Nginx a change to its sites goes into, under a running supervisor.
+struct NginxTarget {
     installed: Vec<InstalledRuntime>,
-    /// The `nginx.conf` that passed the check.
-    conf: String,
+    /// The selected Nginx's folder.
+    root: PathBuf,
     running: bool,
 }
 
-/// Everything [`apply_site_rewrite`] does before it writes: `None` when
-/// there is no config to render now.
+/// `None` when no supervisor runs or no Nginx is installed.
+async fn nginx_target<S>(session: &mut S, paths: &Paths) -> Result<Option<NginxTarget>>
+where
+    S: Session + ?Sized,
+{
+    let Some(services) = session.status().await? else {
+        return Ok(None);
+    };
+    let installed = install::installed(paths)?;
+    let Some(nginx) = registry::selected(paths, &installed, "nginx")? else {
+        return Ok(None);
+    };
+    let root = paths.runtime_dir(&nginx.name, &nginx.version);
+    let running = services
+        .iter()
+        .any(|status| status.id.as_str() == "nginx" && status.state == ServiceState::Running);
+    Ok(Some(NginxTarget {
+        installed,
+        root,
+        running,
+    }))
+}
+
+fn check_nginx<C>(
+    paths: &Paths,
+    target: &NginxTarget,
+    sites: &[Site],
+    slug: &str,
+    nginx_check: C,
+) -> Result<String>
+where
+    C: Fn(&NginxCheck) -> Result<()>,
+{
+    let conf = config::render_nginx_marked(paths, &target.installed, sites)?;
+    let candidate = NginxCandidate::write(paths, &conf.text)?;
+    nginx_check(&NginxCheck {
+        program: adapters::nginx(paths, &target.root)?.program,
+        prefix: paths.data.clone(),
+        conf: candidate.conf(),
+    })
+    .map_err(|error| {
+        let rules = conf.custom_rules.iter().filter(|(owner, _)| owner == slug);
+        in_rules(error, &candidate.conf(), rules.map(|(_, lines)| lines))
+    })?;
+    Ok(conf.text)
+}
+
+/// The site list `nginx.conf` was last rendered from, or `None` when none
+/// was kept yet.
+fn load_applied(paths: &Paths) -> Result<Option<Vec<Site>>> {
+    let path = paths.applied_sites_file();
+    match fs::read(&path) {
+        Ok(bytes) => site::parse(&bytes, &path).map(Some),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(Error::io("read", path, e)),
+    }
+}
+
+/// Keeps `sites` as the list `nginx.conf` was rendered from.
+pub(crate) fn save_applied_sites(paths: &Paths, sites: &[Site]) -> Result<()> {
+    layout::ensure_private_dir(&paths.state_dir())?;
+    let bytes = serde_json::to_vec_pretty(sites)
+        .map_err(|e| Error::Internal(format!("the site list cannot be serialized: {e}")))?;
+    layout::write_atomic(&paths.applied_sites_file(), &bytes)
+}
+
+/// The live `nginx.conf`, or `None` when none was written yet.
+fn read_nginx_conf(paths: &Paths) -> Result<Option<Vec<u8>>> {
+    let path = config::nginx_conf_path(paths);
+    match fs::read(&path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(Error::io("read", path, e)),
+    }
+}
+
+/// Restarts a running Nginx on the new `conf`. On failure, restores `before` (unless the
+/// file was rewritten meanwhile), runs `undo` and starts Nginx again.
+async fn restart_on_new_conf<S, U>(
+    session: &mut S,
+    paths: &Paths,
+    conf: &str,
+    before: Option<&[u8]>,
+    what: &str,
+    undo: U,
+) -> Result<()>
+where
+    S: Session + ?Sized,
+    U: FnOnce() -> Result<()>,
+{
+    let failure = match restart_nginx(session, paths).await {
+        Ok(()) => return Ok(()),
+        Err(failure) => failure,
+    };
+    // Read before the rollback's restart adds to it.
+    let log = log_tail(paths, &ServiceId::new("nginx")?);
+    // Only this change's bytes give way: a start meanwhile wrote its own.
+    let put_back = read_nginx_conf(paths).and_then(|now| {
+        if now.as_deref() != Some(conf.as_bytes()) {
+            return Err(Error::Internal(
+                "nginx.conf was written again meanwhile and was left as it is".to_owned(),
+            ));
+        }
+        // With no earlier file there is nothing to return to.
+        before.map_or(Ok(()), |before| {
+            layout::write_atomic(&config::nginx_conf_path(paths), before)
+        })
+    });
+    // The store is undone only with its config, so the two never disagree.
+    let put_back = put_back.and_then(|()| undo());
+    // Also after a failed put-back, so Nginx is not left down.
+    let restarted = restart_nginx(session, paths).await;
+    let undone = match (put_back, restarted) {
+        (Ok(()), Ok(())) => "the previous config is back".to_owned(),
+        (Ok(()), Err(error)) => {
+            format!("the previous config is back, but Nginx did not start on it: {error}")
+        }
+        (Err(problem), Ok(())) => {
+            format!("the change could not be undone: {problem}; Nginx was started again")
+        }
+        (Err(problem), Err(error)) => {
+            format!("the change could not be undone: {problem}; Nginx did not start again: {error}")
+        }
+    };
+    let mut message = format!("Nginx did not come back with {what}, so {undone} ({failure})");
+    if let Some(log) = log {
+        message.push('\n');
+        message.push_str(&log);
+    }
+    Err(Error::Internal(message))
+}
+
+/// Takes a removed site out of the running Nginx's config, checked with `nginx -t`, then
+/// only Nginx restarts. `nginx_check` is [`NginxCheck::run`] outside tests.
+pub async fn drop_site_from_nginx<S, C>(
+    session: &mut S,
+    paths: &Paths,
+    slug: &str,
+    nginx_check: C,
+) -> Result<()>
+where
+    S: Session + ?Sized,
+    C: Fn(&NginxCheck) -> Result<()>,
+{
+    let Some(target) = nginx_target(session, paths).await? else {
+        return Ok(());
+    };
+    let sites = match load_applied(paths)? {
+        Some(mut sites) => {
+            let given = sites.len();
+            sites.retain(|site| site.slug != slug);
+            // Added after the last start: Nginx never served it.
+            if sites.len() == given {
+                return Ok(());
+            }
+            sites
+        }
+        None => {
+            let mut sites = site::load(paths)?;
+            sites.retain(|site| site.slug != slug);
+            sites
+        }
+    };
+    let conf = check_nginx(paths, &target, &sites, slug, nginx_check)?;
+    let before = read_nginx_conf(paths)?;
+    config::write_nginx_conf(paths, &conf)?;
+    if target.running {
+        restart_on_new_conf(
+            session,
+            paths,
+            &conf,
+            before.as_deref(),
+            "the config without the removed site",
+            || Ok(()),
+        )
+        .await?;
+    }
+    save_applied_sites(paths, &sites)
+}
+
+/// A checked rewrite, not yet written.
+struct CheckedNginx {
+    /// The `nginx.conf` that passed the check.
+    conf: String,
+    /// `None` when Nginx was never given the site, so `conf` only checked the rules.
+    sites: Option<Vec<Site>>,
+    running: bool,
+}
+
 async fn check_rewrite<S, C>(
     session: &mut S,
     paths: &Paths,
@@ -1576,38 +1520,32 @@ where
     C: Fn(&NginxCheck) -> Result<()>,
 {
     // The site exists and the rules pass, before anything is run.
-    let (proposed, _) = site::rewritten(paths, slug, rewrite.clone())?;
-    let Some(services) = session.status().await? else {
+    let (stored, changed) = site::rewritten(paths, slug, rewrite.clone())?;
+    let Some(target) = nginx_target(session, paths).await? else {
         return Ok(None);
     };
-    let installed = install::installed(paths)?;
-    let Some(nginx) = registry::selected(paths, &installed, "nginx")? else {
-        return Ok(None);
+    let (sites, given) = match load_applied(paths)? {
+        None => (stored, true),
+        Some(mut sites) => {
+            let given = sites.iter().any(|site| site.slug == slug);
+            if !given {
+                sites.push(changed);
+            }
+            for site in sites.iter_mut().filter(|site| site.slug == slug) {
+                site.rewrite = rewrite.clone();
+            }
+            (sites, given)
+        }
     };
-    let root = paths.runtime_dir(&nginx.name, &nginx.version);
-    let conf = config::render_nginx_marked(paths, &installed, &proposed)?;
-    let candidate = NginxCandidate::write(paths, &conf.text)?;
-    nginx_check(&NginxCheck {
-        program: adapters::nginx(paths, &root)?.program,
-        prefix: paths.data.clone(),
-        conf: candidate.conf(),
-    })
-    .map_err(|error| {
-        let rules = conf.custom_rules.iter().filter(|(owner, _)| owner == slug);
-        in_rules(error, &candidate.conf(), rules.map(|(_, lines)| lines))
-    })?;
-    let running = services
-        .iter()
-        .any(|status| status.id.as_str() == "nginx" && status.state == ServiceState::Running);
+    let conf = check_nginx(paths, &target, &sites, slug, nginx_check)?;
     Ok(Some(CheckedNginx {
-        installed,
-        conf: conf.text,
-        running,
+        conf,
+        sites: given.then_some(sites),
+        running: target.running,
     }))
 }
 
-/// Nginx names a line of the whole config; one inside `rules` is told as a
-/// line of the user's own text. Anything else is returned as it is.
+/// Turns an Nginx line number inside `rules` into a line of the user's own text.
 fn in_rules<'a>(
     error: Error,
     conf: &Path,
@@ -1640,8 +1578,8 @@ async fn save_rewrite<S: Session + ?Sized>(
     nginx: Option<CheckedNginx>,
 ) -> Result<RewriteApplied> {
     let Some(CheckedNginx {
-        installed,
         conf,
+        sites: Some(sites),
         running,
     }) = nginx
     else {
@@ -1653,6 +1591,7 @@ async fn save_rewrite<S: Session + ?Sized>(
     };
     let store = site::store_path(paths);
     let read = || fs::read(&store).map_err(|e| Error::io("read", &store, e));
+    let previous = read_nginx_conf(paths)?;
     let before = read()?;
     // Read again by the save, so a site changed during the check stays.
     let site = site::set_rewrite(paths, slug, rewrite)?;
@@ -1662,74 +1601,36 @@ async fn save_rewrite<S: Session + ?Sized>(
         layout::write_atomic(&store, &before)?;
         return Err(error);
     }
-    if !running {
-        return Ok(RewriteApplied {
-            site,
-            applied: false,
-        });
+    if running {
+        // As with the settings, a list changed meanwhile is another save's.
+        let undo = || -> Result<()> {
+            if read()? != written {
+                return Err(Error::Internal(
+                    "the site list was changed meanwhile and was left as it is".to_owned(),
+                ));
+            }
+            layout::write_atomic(&store, &before)
+        };
+        restart_on_new_conf(
+            session,
+            paths,
+            &conf,
+            previous.as_deref(),
+            "the new rewrite rules",
+            undo,
+        )
+        .await?;
     }
-    let failure = match restart_nginx(session, paths).await {
-        Ok(()) => {
-            return Ok(RewriteApplied {
-                site,
-                applied: true,
-            });
-        }
-        Err(failure) => failure,
-    };
-
-    // Read before the rollback's restart adds to it.
-    let log = log_tail(paths, &ServiceId::new("nginx")?);
-    // As with the settings, a list changed meanwhile is another save's.
-    let put_back = read().and_then(|now| {
-        if now != written {
-            return Err(Error::Internal(
-                "the site list was changed meanwhile and was left as it is".to_owned(),
-            ));
-        }
-        layout::write_atomic(&store, &before)?;
-        let previous = config::render_nginx_conf(paths, &installed, &site::load(paths)?)?;
-        config::write_nginx_conf(paths, &previous)
-    });
-    // Also after a failed put-back, so Nginx is not left down.
-    let restarted = restart_nginx(session, paths).await;
-    let undone = match (put_back, restarted) {
-        (Ok(()), Ok(())) => "the previous ones are back".to_owned(),
-        (Ok(()), Err(error)) => {
-            format!("the previous ones are back, but Nginx did not start on them: {error}")
-        }
-        (Err(problem), Ok(())) => {
-            format!("the previous ones could not be put back: {problem}; Nginx was started again")
-        }
-        (Err(problem), Err(error)) => format!(
-            "the previous ones could not be put back: {problem}; Nginx did not start again: {error}"
-        ),
-    };
-    let mut message =
-        format!("Nginx did not come back with the new rewrite rules, so {undone} ({failure})");
-    if let Some(log) = log {
-        message.push('\n');
-        message.push_str(&log);
-    }
-    Err(Error::Internal(message))
+    save_applied_sites(paths, &sites)?;
+    Ok(RewriteApplied {
+        site,
+        applied: running,
+    })
 }
 
-/// Puts PostgreSQL's login mode, as it applies now
-/// ([`config::postgresql_password`]), into Adminer's server block in the
-/// `nginx.conf` Nginx runs, and restarts a running Nginx alone.
-///
-/// Only that one line of the live file changes
-/// ([`config::with_adminer_pg_mode`]): sites, rewrites and settings saved
-/// since the last start wait for the next one. Nothing is written when the
-/// file serves no Adminer offering PostgreSQL or already says the mode.
-/// The new text passes `nginx_check` before it replaces the file, so a
-/// refusal changes nothing, and a file written again meanwhile is left
-/// with an error; when a running Nginx does not come back on it,
-/// the previous bytes are put back and Nginx restarted again. The password
-/// change calls it after its own check passed; the next engine start
-/// renders the same mode anyway.
-///
-/// `nginx_check` is [`NginxCheck::run`] outside tests.
+/// Changes only Adminer's PostgreSQL login line in the live `nginx.conf`, checked with
+/// `nginx -t`, then restarts a running Nginx alone. Other pending changes wait for the next
+/// start. A file rewritten meanwhile is left, with an error.
 pub async fn refresh_adminer<S, C>(session: &mut S, paths: &Paths, nginx_check: C) -> Result<()>
 where
     S: Session + ?Sized,
@@ -1765,9 +1666,7 @@ where
             conf: candidate.conf(),
         })?;
     }
-    // A start that wrote its own config while the check ran wins: it
-    // rendered the login mode as it applies now. One that wrote these same
-    // bytes changes nothing.
+    // A start that wrote its own config meanwhile wins.
     match fs::read(&path) {
         Ok(now) if now == before || now == conf.as_bytes() => {}
         Ok(_) => {
@@ -1789,40 +1688,15 @@ where
     if !running {
         return Ok(());
     }
-    let failure = match restart_nginx(session, paths).await {
-        Ok(()) => return Ok(()),
-        Err(failure) => failure,
-    };
-    let log = log_tail(paths, &ServiceId::new("nginx")?);
-    // Only this change's bytes give way: a start meanwhile wrote its own.
-    let put_back = match fs::read(&path) {
-        Ok(now) if now == conf.as_bytes() => layout::write_atomic(&path, &before),
-        Ok(_) => Err(Error::Internal(
-            "nginx.conf was written again meanwhile and was left as it is".to_owned(),
-        )),
-        Err(e) => Err(Error::io("read", &path, e)),
-    };
-    // Also after a failed put-back, so Nginx is not left down.
-    let restarted = restart_nginx(session, paths).await;
-    let undone = match (put_back, restarted) {
-        (Ok(()), Ok(())) => "the previous config is back".to_owned(),
-        (Ok(()), Err(error)) => {
-            format!("the previous config is back, but Nginx did not start on it: {error}")
-        }
-        (Err(problem), Ok(())) => {
-            format!("the previous config could not be put back: {problem}; Nginx was started again")
-        }
-        (Err(problem), Err(error)) => format!(
-            "the previous config could not be put back: {problem}; Nginx did not start again: {error}"
-        ),
-    };
-    let mut message =
-        format!("Nginx did not come back with Adminer's new login mode, so {undone} ({failure})");
-    if let Some(log) = log {
-        message.push('\n');
-        message.push_str(&log);
-    }
-    Err(Error::Internal(message))
+    restart_on_new_conf(
+        session,
+        paths,
+        &conf,
+        Some(&before),
+        "Adminer's new login mode",
+        || Ok(()),
+    )
+    .await
 }
 
 /// Restarts Nginx alone and checks that it stayed up.
@@ -1872,14 +1746,11 @@ impl NginxCandidate {
 
 impl Drop for NginxCandidate {
     fn drop(&mut self) {
-        // Best effort: a leftover holds no secret and the next check
-        // replaces it.
         let _ = fs::remove_dir_all(&self.0);
     }
 }
 
-/// The real session: one IPC connection at a time to the profile's
-/// supervisor.
+/// The real session over IPC.
 pub struct Live<'a> {
     paths: &'a Paths,
     client: Option<Client>,
@@ -1914,8 +1785,7 @@ impl<'a> Live<'a> {
         })
     }
 
-    /// Keeps the connection after a reply, even an error reply (the
-    /// supervisor answered, so it is still in step); drops it otherwise.
+    /// An error reply keeps the connection; any other failure drops it.
     fn settle(&mut self, reply: Result<ServiceStatus>) -> Result<ServiceStatus> {
         match reply {
             Ok(status) => Ok(status),
@@ -1971,7 +1841,6 @@ impl Session for Live<'_> {
         let deadline = tokio::time::Instant::now() + RESTORE_WAIT;
         loop {
             match InstanceLock::try_acquire(self.paths) {
-                // Taken and dropped at once: no supervisor holds it.
                 Ok(Some(_)) => return true,
                 Ok(None) => {}
                 Err(_) => return false,
@@ -2006,8 +1875,7 @@ mod tests {
     use super::*;
     use crate::service::ServiceId;
 
-    /// An in-memory supervisor: a registry, a running set, and the calls it
-    /// received.
+    /// An in-memory supervisor.
     #[derive(Debug)]
     struct Fake {
         supervisor: bool,
@@ -2226,7 +2094,6 @@ mod tests {
                 });
             }
             if self.shutting_down {
-                // As the IPC carries the supervisor's refusal.
                 return Err(Error::Remote {
                     code: ErrorCode::SupervisorUnavailable,
                     message: "no supervisor is available: it is shutting down".to_owned(),
@@ -2346,8 +2213,6 @@ mod tests {
                 reason: "php-8-5 failed to start: it exited while starting".to_owned(),
             }]
         );
-        // The failure did not stop the other service, and the final status
-        // shows the truth.
         assert_eq!(
             states(&report.services),
             [
@@ -2357,8 +2222,6 @@ mod tests {
         );
     }
 
-    /// A site's start-up command that does not come back is its site's
-    /// news (its status says so), never a failure of the engine's.
     #[tokio::test]
     async fn a_failed_site_command_is_not_an_engine_failure() {
         let command = startup::service_id("teamwear").unwrap().to_string();
@@ -2377,8 +2240,6 @@ mod tests {
     #[tokio::test]
     async fn the_supervisor_start_re_reads_the_service_store() {
         let mut fake = Fake::new(&["nginx"]).running(&["nginx"]);
-        // The store gained a PHP line before the restart, which the new
-        // supervisor registers; the old one never knew it.
         fake.next_registry = Some(vec!["nginx".to_owned(), "php-8-5".to_owned()]);
 
         let report = apply(&mut fake).await.unwrap();
@@ -2413,7 +2274,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_service_that_fails_after_the_restart_never_blocks_the_others() {
-        // The first start fails, the second succeeds: the loop keeps going.
         let mut fake = Fake::new(&["nginx", "mysql"])
             .running(&["nginx", "mysql"])
             .failing(&["nginx"]);
@@ -2448,7 +2308,6 @@ mod tests {
     #[tokio::test]
     async fn a_failed_stop_puts_back_what_went_down_and_names_what_ran() {
         let mut fake = Fake::new(&["mysql", "nginx"]).running(&["mysql", "nginx"]);
-        // The shutdown took nginx down, then the protected mysql refused.
         fake.stop_fails_after = Some(vec!["nginx".to_owned()]);
 
         let error = apply(&mut fake).await.unwrap_err();
@@ -2477,9 +2336,6 @@ mod tests {
         );
     }
 
-    /// The stop outlived the client's wait: restore lets the old supervisor
-    /// finish, then starts a new one and puts the services back, instead
-    /// of having its starts refused as "shutting down".
     #[tokio::test]
     async fn after_a_stop_that_timed_out_restore_waits_for_the_exit_then_starts() {
         let mut fake = Fake::new(&["mysql", "nginx"]).running(&["mysql", "nginx"]);
@@ -2487,7 +2343,6 @@ mod tests {
 
         let error = apply(&mut fake).await.unwrap_err();
 
-        // Nothing is left down, so the stop's own error is the one reported.
         match &error {
             Error::RestartInterrupted { running, source } => {
                 assert_eq!(running, &["mysql", "nginx"]);
@@ -2513,8 +2368,6 @@ mod tests {
         assert_eq!(fake.running, set(&["mysql", "nginx"]));
     }
 
-    /// An old supervisor that never exits is never killed: every service
-    /// left down is named, so the window can offer Retry.
     #[tokio::test]
     async fn a_supervisor_that_never_exits_leaves_an_error_naming_every_service_down() {
         let mut fake = Fake::new(&["mysql", "nginx"]).running(&["mysql", "nginx"]);
@@ -2600,8 +2453,7 @@ mod tests {
         assert!(outcome.work.is_ok());
         assert_eq!(outcome.restart.unwrap(), None);
         assert!(!fake.supervisor);
-        // No preflight: nothing will read the stores, so a broken one must
-        // not block a change made offline.
+        // No preflight, so a broken store cannot block a change made offline.
         assert_eq!(fake.calls, ["status", "stop"]);
 
         let outcome = around(&mut fake, true, || Ok(())).await.unwrap();
@@ -2610,8 +2462,6 @@ mod tests {
         assert!(fake.supervisor);
     }
 
-    /// An uninstall removes a running slot: the new supervisor does not
-    /// register it, which is not a service that failed to come back.
     #[tokio::test]
     async fn a_service_whose_runtime_is_gone_is_not_a_failure() {
         let mut fake = Fake::new(&["nginx", "php-8-5"]).running(&["nginx", "php-8-5"]);
@@ -2667,9 +2517,14 @@ mod tests {
             &paths,
             NginxCheck::run,
         ));
+        send(drop_site_from_nginx(
+            &mut Live::new(&paths),
+            &paths,
+            "myapp",
+            NginxCheck::run,
+        ));
     }
 
-    /// A signed catalog of Nginx versions served by a fake transport.
     struct Runtimes {
         trust: crate::catalog::trust::Trust,
         transport: crate::download::transport::FakeTransport,
@@ -2737,7 +2592,6 @@ mod tests {
         }
     }
 
-    /// A tar.gz holding `bin/tool`.
     fn archive(text: &str) -> Vec<u8> {
         use flate2::Compression;
         use flate2::write::GzEncoder;
@@ -2753,7 +2607,6 @@ mod tests {
         builder.into_inner().unwrap().finish().unwrap()
     }
 
-    /// An isolated profile for one update test.
     #[cfg(unix)]
     struct Profile {
         _root: crate::test_support::TempDir,
@@ -2788,7 +2641,6 @@ mod tests {
             .to_owned()
         }
 
-        /// Writes the Nginx selection file.
         fn select(&self, version: &str) {
             std::fs::write(
                 crate::supervisor::registry::selection_path(&self.paths, "nginx"),
@@ -2797,8 +2649,6 @@ mod tests {
             .unwrap();
         }
 
-        /// Puts an empty Nginx version folder on disk beside the selected
-        /// one; the slot rules read only the names.
         fn plant(&self, version: &str) {
             let name = crate::catalog::schema::RuntimeName::new("nginx").unwrap();
             let version = crate::catalog::schema::RuntimeVersion::new(version).unwrap();
@@ -2808,8 +2658,7 @@ mod tests {
         }
     }
 
-    /// Runs `future` on its own runtime, so a test holds the spawn guard
-    /// outside it.
+    /// So a test can hold the spawn guard outside the runtime.
     #[cfg(unix)]
     fn block_on<F: Future>(future: F) -> F::Output {
         tokio::runtime::Builder::new_current_thread()
@@ -2828,10 +2677,6 @@ mod tests {
     #[cfg(unix)]
     const NEWER: &str = "1.30.8-ck3";
 
-    /// The check passes: the old version goes, and nginx, which was not
-    /// running before, is stopped again while the running set comes back.
-    /// The check's own start and stop leave no trace in the services to
-    /// bring back: a profile without that file still has none.
     #[cfg(unix)]
     #[test]
     fn a_passed_update_removes_the_old_version() {
@@ -2879,9 +2724,6 @@ mod tests {
         });
     }
 
-    /// The check fails on a port conflict: the old version is selected
-    /// again, the new one removed, the engine comes back with the old one,
-    /// and the error says so.
     #[cfg(unix)]
     #[test]
     fn a_failed_check_rolls_back_and_keeps_the_old_version() {
@@ -2948,9 +2790,6 @@ mod tests {
         });
     }
 
-    /// A service that crashed and was restarted during a check fails it,
-    /// both an update's and a settings save's: restart on crash never masks
-    /// a change that breaks the service.
     #[cfg(unix)]
     #[test]
     fn a_service_restarted_after_a_crash_fails_the_checks() {
@@ -3000,10 +2839,6 @@ mod tests {
         });
     }
 
-    /// A restart whose start fails keeps the service in the list to bring
-    /// back at the next launch, and keeps another client's change made
-    /// meanwhile; a restart that runs leaves the list as the supervisor
-    /// wrote it.
     #[cfg(unix)]
     #[test]
     fn a_failed_restart_keeps_the_service_to_bring_back() {
@@ -3026,8 +2861,6 @@ mod tests {
                 desired
             );
 
-            // Another client starts MySQL while the restart runs: its entry
-            // stays, and nginx's comes back.
             fake.meanwhile = Some("mysql".to_owned());
             restart_service(&mut fake, &profile.paths, "nginx")
                 .await
@@ -3055,9 +2888,6 @@ mod tests {
         });
     }
 
-    /// The engine is short of a service it failed to start, but not of a
-    /// gone runtime or of a site's start-up command it answered for; an
-    /// engine that went away is short of everything.
     #[test]
     fn a_site_command_never_counts_against_the_engine() {
         let command = startup::service_id("teamwear").unwrap().to_string();
@@ -3087,10 +2917,6 @@ mod tests {
         }
     }
 
-    /// A removed site's start-up command: stopped on a running engine, which
-    /// drops it from the list to bring back; with no engine nothing starts
-    /// one and only a listed entry goes (no list stays no list); a failed
-    /// stop is reported and the entry still goes.
     #[cfg(unix)]
     #[test]
     fn a_removed_sites_command_is_stopped_and_forgotten() {
@@ -3119,7 +2945,6 @@ mod tests {
             assert_eq!(fake.running, set(&["nginx"]));
             assert_eq!(left(), [ServiceId::new("nginx").unwrap()]);
 
-            // The supervisor started after the removal: it never knew it.
             listed(&["nginx", command]);
             let mut fake = Fake::new(&["nginx"]).recording(&profile.paths);
             stop_removed(&mut fake, &profile.paths, &id).await.unwrap();
@@ -3145,15 +2970,12 @@ mod tests {
             assert!(matches!(err, Error::StopFailed { .. }), "{err:?}");
             assert_eq!(left(), [ServiceId::new("nginx").unwrap()]);
 
-            // The supervisor stopped it but kept the entry: it still goes.
             listed(&["nginx", command]);
             let mut fake = Fake::new(&["nginx", command]).running(&["nginx", command]);
             stop_removed(&mut fake, &profile.paths, &id).await.unwrap();
             assert_eq!(fake.calls, ["status", &format!("stop {command}")]);
             assert_eq!(left(), [ServiceId::new("nginx").unwrap()]);
 
-            // A stop refused as busy while its start runs is tried again;
-            // one still busy after the wait is reported.
             let stop = format!("stop {command}");
             let (wait, poll) = (Duration::from_secs(5), Duration::from_millis(1));
             listed(&["nginx", command]);
@@ -3178,9 +3000,6 @@ mod tests {
         });
     }
 
-    /// At launch: no marker touches nothing; a marker whose service runs
-    /// the new version is finished in place; one whose service does not
-    /// run is rolled back with the supervisor stopped.
     #[cfg(unix)]
     #[test]
     fn recovery_finishes_a_running_update_and_rolls_back_the_rest() {
@@ -3196,7 +3015,6 @@ mod tests {
             assert_eq!(outcome.work.unwrap(), Recovered::default());
             assert!(fake.calls.is_empty());
 
-            // An update that passed its check before the app went away.
             let passed = service
                 .begin_update("nginx", NEW, || at(NOW))
                 .unwrap()
@@ -3212,7 +3030,6 @@ mod tests {
             assert_eq!(profile.selected(), NEW);
             drop(fake);
 
-            // An update whose service is not running at the next launch.
             let unchecked = service
                 .begin_update("nginx", NEWER, || at(NOW))
                 .unwrap()
@@ -3241,10 +3058,6 @@ mod tests {
         });
     }
 
-    /// A marker whose old version is gone while the new one is installed
-    /// and selected can only go forward: it is finished at launch, with no
-    /// supervisor running and nothing started, instead of a rollback that
-    /// refuses at every launch.
     #[cfg(unix)]
     #[test]
     fn recovery_rolls_forward_when_only_the_new_version_remains() {
@@ -3275,9 +3088,6 @@ mod tests {
         });
     }
 
-    /// The Update button when the newer version is already on disk: `ck1`
-    /// selected and running, `ck2` beside it. The update switches without
-    /// asking the catalog, keeps `ck2` and removes `ck1`.
     #[cfg(unix)]
     #[test]
     fn an_update_to_a_version_already_on_disk_needs_no_catalog() {
@@ -3314,11 +3124,6 @@ mod tests {
         });
     }
 
-    /// At launch with an older build selected: `ck1` selected, `ck2` and
-    /// an older build on disk, no engine running. The launch runs the update's check on
-    /// `ck2` (no catalog: it takes no transport), keeps it, removes every
-    /// older build, leaves the engine stopped, and leaves the services to
-    /// bring back exactly as they were.
     #[cfg(unix)]
     #[test]
     fn the_launch_switches_to_the_newest_version_on_disk() {
@@ -3377,10 +3182,6 @@ mod tests {
         });
     }
 
-    /// A newer version that fails its check at launch: the old selection
-    /// stays, the newer folder stays on disk (it was there before), nothing
-    /// in the slot is removed, and the boot gets the reason. A slot whose
-    /// service is up is left alone entirely.
     #[cfg(unix)]
     #[test]
     fn the_launch_keeps_both_versions_when_the_newer_fails_or_the_slot_runs() {
@@ -3418,7 +3219,6 @@ mod tests {
             assert!(!profile.paths.desired_services_file().exists());
             drop(fake);
 
-            // Nginx runs (the engine was left running): no switch, no prune.
             let mut fake = Fake::new(&["nginx"])
                 .running(&["nginx"])
                 .locking(&profile.paths);
@@ -3434,7 +3234,6 @@ mod tests {
         });
     }
 
-    /// The Nginx basics with only `client_max_body_size_mb` set.
     #[cfg(unix)]
     fn nginx_body(mb: u32) -> SettingsChange {
         SettingsChange::Service(ServiceSettings::Nginx(
@@ -3445,15 +3244,11 @@ mod tests {
         ))
     }
 
-    /// The PHP probe of a change that is not PHP's: never called.
     #[cfg(unix)]
     fn no_php(_: &PhpCheckTarget) -> Result<()> {
         panic!("only a PHP change runs php -m")
     }
 
-    /// A PHP 8.5 build in `paths`: `curl` and `opcache` by default (opcache
-    /// as the Zend one), `sodium` by default but not shipped, `soap` and
-    /// `xsl` optional, `pdo` built in.
     #[cfg(unix)]
     fn php_build(paths: &Paths) -> std::path::PathBuf {
         crate::layout::ensure(paths).unwrap();
@@ -3484,8 +3279,6 @@ mod tests {
         }
     }
 
-    /// The check passes: the new store stays, and the engine comes back
-    /// with exactly what ran, through one restart.
     #[cfg(unix)]
     #[test]
     fn settings_that_pass_their_check_are_kept() {
@@ -3527,10 +3320,6 @@ mod tests {
         });
     }
 
-    /// The check fails: the store's previous bytes come back exactly (as
-    /// hand-written, not as a save would write them), or the store is
-    /// removed when there was none, and the engine comes back on them. A
-    /// service that did not come back is named with its log's last lines.
     #[cfg(unix)]
     #[test]
     fn a_failed_check_puts_back_the_exact_store_or_none() {
@@ -3548,7 +3337,6 @@ mod tests {
             let lines: String = (1..=25).map(|n| format!("log line {n}\n")).collect();
             std::fs::write(&log, lines).unwrap();
             let mut fake = Fake::new(&["nginx"]).running(&["nginx"]);
-            // Only the start on the new settings fails.
             fake.refuse_once = Some((
                 "nginx".to_owned(),
                 Error::StartFailed {
@@ -3614,9 +3402,6 @@ mod tests {
         });
     }
 
-    /// A stopped service is not started by the save, and the services to
-    /// bring back at the next launch are left exactly as they were. With no
-    /// supervisor, one is started for the check and stopped again.
     #[cfg(unix)]
     #[test]
     fn a_stopped_service_stays_stopped() {
@@ -3665,8 +3450,6 @@ mod tests {
         });
     }
 
-    /// A line that is not installed is refused before anything stops or
-    /// is written: there is no build to check its settings on.
     #[cfg(unix)]
     #[test]
     fn settings_for_a_line_that_is_not_installed_are_refused() {
@@ -3694,10 +3477,6 @@ mod tests {
         });
     }
 
-    /// A failed check puts the previous store back only while the store
-    /// still holds what this save wrote, under the instance lock (released
-    /// again before the engine restarts); a store another save changed
-    /// meanwhile is left as it is, and the error says so.
     #[cfg(unix)]
     #[test]
     fn a_rollback_leaves_a_store_changed_meanwhile() {
@@ -3736,9 +3515,6 @@ mod tests {
         });
     }
 
-    /// The services to bring back at the next launch: only the entries of
-    /// the services this save stopped and started are put back as they
-    /// were; another client's change to any other entry meanwhile is kept.
     #[cfg(unix)]
     #[test]
     fn a_save_puts_back_only_its_own_entries_to_bring_back() {
@@ -3761,7 +3537,6 @@ mod tests {
                 paths,
                 &php_change(|s| s.ini.memory_limit_mb = Some(256)),
                 |_| {
-                    // Another client stops MySQL while the save runs.
                     desired::remove(paths, &id("mysql")).unwrap();
                     Ok(())
                 },
@@ -3774,12 +3549,6 @@ mod tests {
         });
     }
 
-    /// A PostgreSQL login change reaches Adminer's server block: the live
-    /// file with only the mode changed, never a store saved since the start,
-    /// checked first, and a running Nginx alone restarts. With no Adminer,
-    /// or nothing to change, nothing is written or restarted; a stopped
-    /// Nginx is not started. A refused check changes nothing; an Nginx that
-    /// does not come back gets the previous bytes and is started again.
     #[cfg(unix)]
     #[test]
     fn a_login_change_reaches_adminers_block_and_restarts_nginx_alone() {
@@ -3795,7 +3564,6 @@ mod tests {
                 .unwrap();
             };
             plant("postgresql", "18.7-20261230-01");
-            // A built cluster, so its flag counts.
             std::fs::create_dir_all(paths.postgresql_data_dir("18")).unwrap();
             std::fs::write(paths.postgresql_data_dir("18").join("PG_VERSION"), "18\n").unwrap();
             layout::ensure_private_dir(&paths.state_dir()).unwrap();
@@ -3835,7 +3603,6 @@ mod tests {
             config::generate(paths, &install::installed(paths).unwrap(), &sites).unwrap();
             let started = std::fs::read_to_string(&conf).unwrap();
             assert!(started.contains("CK_ADMINER_PG_PASSWORD off;"), "{started}");
-            // Saved after the start: it waits for the next one.
             site::set_rewrite(paths, "myapp", ping()).unwrap();
             assert!(!started.contains("location = /ping"), "{started}");
             let with = |mode: &str| {
@@ -3845,7 +3612,6 @@ mod tests {
                 )
             };
 
-            // A refused check: nothing written, nothing restarted.
             save(true);
             let mut fake = Fake::new(&services).running(&services);
             let checked = std::cell::RefCell::new(None);
@@ -3860,7 +3626,6 @@ mod tests {
             assert_eq!(std::fs::read_to_string(&conf).unwrap(), started);
             assert!(changes(&fake).is_empty(), "{:?}", fake.calls);
 
-            // A start writes nginx.conf while the check runs: its bytes stay.
             let mut fake = Fake::new(&services).running(&services);
             let error = refresh_adminer(&mut fake, paths, |_| {
                 std::fs::write(&conf, "# a start's own\n").unwrap();
@@ -3879,13 +3644,11 @@ mod tests {
                 refresh_adminer(&mut fake, paths, passes).await.unwrap();
                 assert_eq!(std::fs::read_to_string(&conf).unwrap(), with(mode));
                 assert_eq!(changes(&fake), ["stop nginx", "start nginx"]);
-                // Again: the file already says it.
                 let mut fake = Fake::new(&services).running(&services);
                 refresh_adminer(&mut fake, paths, passes).await.unwrap();
                 assert!(changes(&fake).is_empty(), "{:?}", fake.calls);
             }
 
-            // Another major's flag does not count.
             service_settings::save_postgresql(
                 paths,
                 service_settings::PostgresqlSettings {
@@ -3899,7 +3662,6 @@ mod tests {
             assert_eq!(std::fs::read_to_string(&conf).unwrap(), started);
             assert!(changes(&fake).is_empty(), "{:?}", fake.calls);
 
-            // Nginx does not come back: the previous bytes, started again.
             save(true);
             let mut fake = Fake::new(&services).running(&services);
             fake.refuse_once = Some((
@@ -3921,7 +3683,6 @@ mod tests {
                 ["stop nginx", "start nginx", "stop nginx", "start nginx"]
             );
 
-            // A stopped Nginx gets the file and stays stopped.
             let mut fake = Fake::new(&services).running(&["postgresql"]);
             refresh_adminer(&mut fake, paths, passes).await.unwrap();
             assert_eq!(std::fs::read_to_string(&conf).unwrap(), with("on"));
@@ -3929,9 +3690,6 @@ mod tests {
         });
     }
 
-    /// An installed Nginx and PHP 8.5 and one site with the front
-    /// controller, its store hand-written in the old form. Returns the
-    /// store's bytes.
     #[cfg(unix)]
     fn rewrite_site(profile: &Profile) -> Vec<u8> {
         let paths = &profile.paths;
@@ -3946,6 +3704,8 @@ mod tests {
         .into_bytes();
         crate::layout::ensure_private_dir(&paths.state_dir()).unwrap();
         std::fs::write(site::store_path(paths), &bytes).unwrap();
+        let _ = std::fs::remove_file(paths.applied_sites_file());
+        let _ = std::fs::remove_file(config::nginx_conf_path(paths));
         bytes
     }
 
@@ -3956,9 +3716,6 @@ mod tests {
         }
     }
 
-    /// A refused candidate leaves the store and every service as they were,
-    /// whether Nginx runs or not. A stopped Nginx gets the checked rules in
-    /// its config and is not started; with no engine they are only saved.
     #[cfg(unix)]
     #[test]
     fn a_rewrite_is_checked_first_and_never_starts_a_stopped_nginx() {
@@ -3990,8 +3747,6 @@ mod tests {
                 assert!(!candidate.borrow().parent().unwrap().exists());
             }
 
-            // Nginx names a line of the whole candidate: one inside the
-            // custom rules is told as a line of them, any other as it is.
             for (marker, told) in [
                 ("return 204;", Some("on line 2 of your rules")),
                 ("worker_processes", None),
@@ -4025,8 +3780,6 @@ mod tests {
                 }
             }
 
-            // What is written is what was checked, although a site changed
-            // during the check; that change stays saved for the next start.
             let checked = std::cell::RefCell::new(String::new());
             let mut fake = Fake::new(&["mysql", "nginx"]).running(&["mysql"]);
             let done = apply_site_rewrite(&mut fake, paths, "myapp", ping(), |check| {
@@ -4058,7 +3811,22 @@ mod tests {
             );
             assert_eq!(fake.calls, ["status"]);
 
-            std::fs::remove_file(&conf).unwrap();
+            rewrite_site(&profile);
+            save_applied_sites(paths, &[]).unwrap();
+            let mut fake = Fake::new(&["mysql", "nginx"]).running(&["mysql", "nginx"]);
+            let done = apply_site_rewrite(&mut fake, paths, "myapp", ping(), |check| {
+                let contents = std::fs::read_to_string(&check.conf).unwrap();
+                assert!(contents.contains("return 204;"), "{contents}");
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+            assert!(!done.applied);
+            assert_eq!(site::load(paths).unwrap()[0].rewrite, ping());
+            assert!(!conf.exists());
+            assert_eq!(fake.calls, ["status"]);
+
             rewrite_site(&profile);
             let mut fake = Fake::new(&["mysql", "nginx"]);
             fake.supervisor = false;
@@ -4075,8 +3843,6 @@ mod tests {
         });
     }
 
-    /// Only Nginx restarts; when it does not come back, the store's exact
-    /// previous bytes and their rules do.
     #[cfg(unix)]
     #[test]
     fn a_rewrite_restarts_only_nginx_and_comes_back_when_that_fails() {
@@ -4104,6 +3870,7 @@ mod tests {
             );
 
             let old = rewrite_site(&profile);
+            std::fs::write(&conf, "# the previous config\n").unwrap();
             let mut fake = Fake::new(&["mysql", "nginx"]).running(&["mysql", "nginx"]);
             fake.refuse_once = Some((
                 "nginx".to_owned(),
@@ -4119,15 +3886,13 @@ mod tests {
 
             assert!(!failed.unchanged);
             let error = failed.to_string();
-            assert!(error.contains("the previous ones are back"), "{error}");
+            assert!(error.contains("the previous config is back"), "{error}");
             assert!(error.contains("it exited while starting"), "{error}");
             assert_eq!(std::fs::read(site::store_path(paths)).unwrap(), old);
-            let restored = std::fs::read_to_string(&conf).unwrap();
-            assert!(
-                restored.contains("try_files $uri $uri/ /index.php?$query_string;"),
-                "{restored}"
+            assert_eq!(
+                std::fs::read_to_string(&conf).unwrap(),
+                "# the previous config\n"
             );
-            assert!(!restored.contains("return 204;"), "{restored}");
             assert_eq!(fake.running, set(&["mysql", "nginx"]));
             assert_eq!(
                 fake.calls,
@@ -4141,8 +3906,6 @@ mod tests {
                 ]
             );
 
-            // Another save lands while Nginx fails: it stays, and Nginx is
-            // still started again.
             rewrite_site(&profile);
             let mut fake = Fake::new(&["mysql", "nginx"]).running(&["mysql", "nginx"]);
             fake.refuse_once = Some((
@@ -4160,17 +3923,81 @@ mod tests {
                 .to_string();
 
             assert!(error.contains("changed meanwhile"), "{error}");
-            assert!(!error.contains("the previous ones are back"), "{error}");
+            assert!(!error.contains("the previous config is back"), "{error}");
             assert!(error.contains("it exited while starting"), "{error}");
             assert_eq!(std::fs::read(site::store_path(paths)).unwrap(), b"[]");
             assert_eq!(fake.running, set(&["mysql", "nginx"]));
         });
     }
 
-    /// The PHP check runs on the line's generated ini and `bin/php`, and
-    /// expects the extensions that ini loads: the default ones the build
-    /// ships, opcache by its `php -m` name, and the one turned on; never
-    /// the default one the build does not ship.
+    #[cfg(unix)]
+    #[test]
+    fn a_removed_site_restarts_only_nginx_from_the_applied_sites() {
+        block_on(async {
+            let profile = Profile::new();
+            let paths = &profile.paths;
+            rewrite_site(&profile);
+            let conf = config::nginx_conf_path(paths);
+            let kept = site::load(paths).unwrap().remove(0);
+            let mut gone = kept.clone();
+            gone.slug = "gone".to_owned();
+            let given = [kept.clone(), gone];
+            let previous = "# the previous config\n";
+            let setup = || {
+                rewrite_site(&profile);
+                save_applied_sites(paths, &given).unwrap();
+                config::write_nginx_conf(paths, previous).unwrap();
+                site::set_rewrite(paths, "myapp", ping()).unwrap();
+            };
+            let services = ["mysql", "nginx"];
+
+            setup();
+            let mut fake = Fake::new(&services).running(&services);
+            drop_site_from_nginx(&mut fake, paths, "gone", |_| Ok(()))
+                .await
+                .unwrap();
+            assert_eq!(
+                fake.calls,
+                ["status", "stop nginx", "start nginx", "status"]
+            );
+            let written = std::fs::read_to_string(&conf).unwrap();
+            assert!(written.contains("myapp.test"), "{written}");
+            assert!(!written.contains("gone.test"), "{written}");
+            assert!(!written.contains("return 204;"), "{written}");
+            assert_eq!(
+                load_applied(paths).unwrap().unwrap(),
+                std::slice::from_ref(&kept)
+            );
+
+            setup();
+            let mut fake = Fake::new(&services).running(&services);
+            drop_site_from_nginx(&mut fake, paths, "gone", |_| {
+                Err(Error::Internal("Nginx refused the config".to_owned()))
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(std::fs::read_to_string(&conf).unwrap(), previous);
+            assert_eq!(fake.calls, ["status"]);
+
+            setup();
+            let mut fake = Fake::new(&services).running(&services);
+            fake.refuse_once = Some((
+                "nginx".to_owned(),
+                Error::StartFailed {
+                    service: "nginx".to_owned(),
+                    reason: "it exited while starting".to_owned(),
+                },
+            ));
+            let error = drop_site_from_nginx(&mut fake, paths, "gone", |_| Ok(()))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("the previous config is back"), "{error}");
+            assert_eq!(std::fs::read_to_string(&conf).unwrap(), previous);
+            assert_eq!(load_applied(paths).unwrap().unwrap(), given);
+        });
+    }
+
     #[cfg(unix)]
     #[test]
     fn the_php_check_expects_the_extensions_the_ini_loads() {

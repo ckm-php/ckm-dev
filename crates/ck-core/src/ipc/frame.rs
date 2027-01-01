@@ -1,6 +1,4 @@
-//! Framing: a 4-byte big-endian length, then that many bytes of JSON.
-//!
-//! The length is checked against the limit before the body is read.
+//! Framing: a 4-byte big-endian length, then JSON. The length is checked before the body is read.
 
 use std::io;
 
@@ -10,11 +8,9 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::error::{Error, Result};
 
-/// Bytes in the length prefix.
 const HEADER_BYTES: usize = 4;
 
-/// Writes one frame. A body over `limit` bytes gives
-/// [`Error::FrameTooLarge`](crate::Error::FrameTooLarge) and writes nothing.
+/// Writes one frame; over `limit` nothing is written.
 pub async fn write_frame<W, T>(writer: &mut W, message: &T, limit: u32) -> Result<()>
 where
     W: AsyncWrite + Unpin,
@@ -33,7 +29,7 @@ where
         }
     };
 
-    // One buffer, so the length and the body leave in a single write.
+    // One write for the length and body.
     let mut frame = Vec::with_capacity(HEADER_BYTES + body.len());
     frame.extend_from_slice(&len.to_be_bytes());
     frame.extend_from_slice(&body);
@@ -47,21 +43,16 @@ where
         .map_err(|e| Error::os("send a message", e))
 }
 
-/// Reads one frame.
-///
-/// - `Ok(None)`: the peer closed cleanly before the first byte of a frame.
-/// - [`Error::FrameTooLarge`](crate::Error::FrameTooLarge): the length is over
-///   `limit`; the body is not read.
-/// - [`Error::FrameTruncated`](crate::Error::FrameTruncated): the stream ended
-///   inside the length or the body.
-/// - [`Error::Malformed`](crate::Error::Malformed): the body is not a `T`.
+/// Reads one frame; `Ok(None)` on a clean close.
+/// Errors: [`Error::FrameTooLarge`](crate::Error::FrameTooLarge),
+/// [`Error::FrameTruncated`](crate::Error::FrameTruncated),
+/// [`Error::Malformed`](crate::Error::Malformed).
 pub async fn read_frame<R, T>(reader: &mut R, limit: u32) -> Result<Option<T>>
 where
     R: AsyncRead + Unpin,
     T: DeserializeOwned,
 {
-    // `read_exact` cannot tell "nothing came" from "part of the length came",
-    // so the length is read in a loop.
+    // `read_exact` cannot tell a clean close from a cut-off length.
     let mut header = [0u8; HEADER_BYTES];
     let mut filled = 0;
     while filled < HEADER_BYTES {
@@ -117,7 +108,6 @@ mod tests {
         let read: Option<Value> = read_frame(&mut input, 64).await.unwrap();
         assert_eq!(read, Some(message.clone()));
 
-        // A body over the limit writes nothing.
         let mut nothing = Vec::new();
         let result = write_frame(&mut nothing, &message, len - 1).await;
         assert!(matches!(result, Err(Error::FrameTooLarge { .. })));

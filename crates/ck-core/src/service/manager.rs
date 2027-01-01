@@ -1,51 +1,5 @@
-//! Starts, stops and watches service processes.
-//!
-//! **Start:**
-//! 1. Port check: bind `127.0.0.1:port` and drop it, for each port the spec
-//!    declares; on macOS and Windows also try a connect. Busy gives
-//!    `port_in_use`; the port is never changed. A service whose port is 0
-//!    declares none.
-//! 2. Spawn with an argument list and a cleared environment plus a short
-//!    allow-list and the spec's inherited names, in the spec's working folder
-//!    (the data folder by default), in its own process group (Unix) or a Job
-//!    (Windows). An unprotected service gets a kill-on-close Job; a protected
-//!    one a Job with no such limit. If Job setup fails, no restart is allowed
-//!    until the child is confirmed gone. Output goes to the service's log.
-//! 3. Write the identity record.
-//! 4. Readiness, by the spec's `ready`: a TCP connect every
-//!    [`READY_POLL_INTERVAL`] while the child is alive, up to the spec's
-//!    `ready_timeout`; or, for a service with no port, the child still alive
-//!    after the spec's window. A port-less service's failed start carries the
-//!    last lines of its log, the only account of what went wrong.
-//!
-//! **Stop:**
-//! 1. The graceful step from the spec.
-//! 2. Wait `stop_timeout`.
-//! 3. Still alive and protected: `stop_failed`, and it stays `stopping`.
-//! 4. An adopted service also stops only gracefully. Otherwise kill the group
-//!    (Unix) or terminate the Job (Windows), then wait up to [`KILL_WAIT`].
-//!
-//! One operation per service at a time; a second one gets `busy`. `status`
-//! reads a snapshot and never waits.
-//!
-//! **Watching.** A task owns each spawned child and notices its exit. On
-//! Unix it cleans up unprotected groups before reaping. Only after that does
-//! a `running` service become `failed`, or a `stopping` one `stopped`.
-//! Adopted processes are checked every [`ADOPTED_CHECK_INTERVAL`] instead.
-//! A start that fails after the spawn uses the stop sequence, keeping the
-//! record and staying `stopping` if the process cannot be cleaned up.
-//!
-//! **Restart on crash (D39).** An owned child that was `running` for the
-//! spec's `restart.min_uptime`, with no stop in progress, and that exits
-//! non-zero or by a signal while its id is in `desired-services.json` is
-//! started again after the policy's delay ([`supervise`]), by the same
-//! start path a user start takes: the port is checked and never changed,
-//! nothing is killed, and the desired list is never written. A user start
-//! or stop replaces a restart that waits; `stop_all` turns restarts off.
-//! A clean exit, a failed start, an adopted or blocked service are never
-//! restarted. Too many crashes in the window leave the service `failed`.
-//!
-//! The manager expects `layout::ensure` to have created the data folders.
+//! Starts, stops and watches services: ports are never changed, protected services never killed,
+//! one operation per service at a time. Crashed services restart (D39).
 
 use std::collections::BTreeSet;
 #[cfg(unix)]
@@ -80,6 +34,7 @@ use crate::service::restart;
 use crate::service::spec::{ReadyCheck, ServiceId, ServiceSpec};
 use crate::service::state::ServiceState;
 use crate::service::supervise::{self, Decision};
+use crate::site::startup;
 
 /// How often readiness is tried while a service starts.
 pub const READY_POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -87,18 +42,21 @@ pub const READY_POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// How long to wait for exit after a force-kill.
 pub const KILL_WAIT: Duration = Duration::from_secs(5);
 
-/// How often adopted processes are checked for exit. The timer runs only while
-/// adopted services exist.
+/// How often adopted processes are checked for exit.
 pub const ADOPTED_CHECK_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Must be well within a client's wait for the start.
+#[cfg(unix)]
+const ORPHAN_STOP_WAIT: Duration = Duration::from_secs(3);
 
 /// What [`Manager::adopt`] did with one record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecordOutcome {
-    /// The process matched its record and now counts as running (Unix).
+    /// Matched its record and counts as running (Unix).
     Adopted(ServiceId),
-    /// The file was deleted and nothing was signalled.
+    /// The file was deleted; only an orphaned start-up command is ever signalled.
     Discarded { file: PathBuf, reason: String },
-    /// The file was kept and the service cannot start. Nothing was signalled.
+    /// The file was kept and the service cannot start.
     Preserved { file: PathBuf, reason: String },
 }
 
@@ -186,27 +144,24 @@ mod windows_tests {
     }
 }
 
-/// Owns every service. It is `Send + Sync`, shared between connections
-/// behind an `Arc`.
+/// Owns every service.
 #[derive(Debug)]
 pub struct Manager {
     paths: Arc<Paths>,
-    /// In the order of the specs; `stop_all` walks it backwards.
+    /// `stop_all` walks it backwards.
     services: Vec<Arc<Service>>,
     supervision: Arc<Supervision>,
 }
 
 impl Drop for Manager {
-    /// A restart that still waits must not start a service of a manager
-    /// that is gone.
+    /// A waiting restart must not outlive the manager.
     fn drop(&mut self) {
         self.supervision.enabled.store(false, Ordering::SeqCst);
     }
 }
 
 impl Manager {
-    /// Registers `specs`, each validated, with unique ids. Every service
-    /// starts `stopped`.
+    /// Registers validated specs with unique ids.
     pub fn new(paths: Paths, specs: Vec<ServiceSpec>) -> Result<Self> {
         let supervision = Arc::new(Supervision {
             enabled: AtomicBool::new(true),
@@ -231,30 +186,19 @@ impl Manager {
         })
     }
 
-    /// Sends restart on crash's lines (one per scheduled restart, and the
-    /// give-up) to `log`. Only the first call counts.
+    /// Where restart-on-crash lines go; the first call wins.
     pub fn set_log(&self, log: fn(&str)) {
         let _ = self.supervision.log.set(log);
     }
 
-    /// Turns restart on crash back on after [`Manager::stop_all`] turned it
-    /// off, for a shutdown that failed and left the supervisor running.
+    /// After a failed shutdown.
     pub fn resume_restarts(&self) {
         self.supervision.enabled.store(true, Ordering::SeqCst);
     }
 
-    /// Reads the identity records once, at supervisor start.
-    ///
-    /// On Unix, a record for a registered service can be adopted if its
-    /// identity matches a live, unclaimed group leader outside our group.
-    /// An unverifiable claim preserves all non-structurally-refused claims
-    /// for that pid and blocks their services. Verified conflicts, stale and
-    /// invalid records are deleted.
-    /// Nothing is signalled.
-    /// On Windows every record is deleted.
-    ///
-    /// On Unix it also starts the liveness check of the adopted processes,
-    /// which ends once none is left or the manager is dropped.
+    /// Reads the records once at start and adopts matching, unclaimed processes (Unix).
+    /// Unverifiable claims block their services; stale ones are deleted. Only orphaned start-up
+    /// commands are signalled. Windows deletes every record.
     pub async fn adopt(&self) -> Result<Vec<RecordOutcome>> {
         if self.services.iter().any(|service| {
             let inner = service.lock();
@@ -266,7 +210,11 @@ impl Manager {
         }
         let scanned = record::scan(&self.paths)?;
         #[cfg(unix)]
-        let outcomes = self.adopt_records(&scanned, identity::verify);
+        let outcomes = {
+            let (scanned, mut outcomes) = self.stop_orphaned_commands(scanned).await;
+            outcomes.extend(self.adopt_records(&scanned, identity::verify));
+            outcomes
+        };
         #[cfg(windows)]
         let outcomes = scanned
             .into_iter()
@@ -280,6 +228,83 @@ impl Manager {
         #[cfg(unix)]
         self.watch_adopted();
         Ok(outcomes)
+    }
+
+    /// Sends `SIGTERM` to start-up commands that cannot be adopted (site or command gone, port
+    /// changed) after the usual identity checks; never kills. One that stays keeps its record.
+    #[cfg(unix)]
+    async fn stop_orphaned_commands(
+        &self,
+        scanned: Vec<ScannedRecord>,
+    ) -> (Vec<ScannedRecord>, Vec<RecordOutcome>) {
+        let mut claims = HashMap::<u32, usize>::new();
+        for record in scanned.iter().filter_map(|entry| entry.record.as_ref()) {
+            *claims.entry(record.pid).or_default() += 1;
+        }
+        let mut rest = Vec::new();
+        let mut signalled = Vec::new();
+        for entry in scanned {
+            // Left to adoption's rules.
+            let orphan = entry
+                .record
+                .as_ref()
+                .filter(|record| claims.get(&record.pid) == Some(&1))
+                .and_then(|record| {
+                    self.orphaned_command(record)
+                        .map(|command| (record.service.clone(), command))
+                });
+            match orphan {
+                None => rest.push(entry),
+                Some((service, command)) => {
+                    let _ = unix::signal_group(command.pid, unix::Signal::Term);
+                    signalled.push((entry.file, service, command));
+                }
+            }
+        }
+
+        let deadline = Instant::now() + ORPHAN_STOP_WAIT;
+        let mut outcomes = Vec::new();
+        for (file, id, command) in signalled {
+            while !matches!(command.has_exited(), Ok(true)) && Instant::now() < deadline {
+                tokio::time::sleep(READY_POLL_INTERVAL).await;
+            }
+            if matches!(command.has_exited(), Ok(true)) {
+                let reason = format!(
+                    "stopped the start-up command it recorded (process {}), which could not be \
+                     adopted",
+                    command.pid
+                );
+                outcomes.push(discard(file, reason));
+                continue;
+            }
+            let reason = format!(
+                "its start-up command (process {}) did not stop when asked; it is not killed",
+                command.pid
+            );
+            if let Some(service) = self.services.iter().find(|service| service.spec.id == id) {
+                service.lock().block(ServiceState::Failed, reason.clone());
+            }
+            outcomes.push(RecordOutcome::Preserved { file, reason });
+        }
+        (rest, outcomes)
+    }
+
+    /// The start-up command a record names, if it cannot be adopted but passes the stop checks.
+    #[cfg(unix)]
+    fn orphaned_command(&self, record: &ServiceRecord) -> Option<Adopted> {
+        let adoptable = self
+            .services
+            .iter()
+            .any(|service| service.spec.id == record.service && service.spec.port == record.port);
+        if adoptable || !startup::is_service(&record.service) {
+            return None;
+        }
+        let command = Adopted {
+            pid: Pid::new(record.pid).ok()?,
+            identity: record.identity.clone()?,
+            other_services: Vec::new(),
+        };
+        matches!(command.check_before_action(unix::process_owner), Ok(true)).then_some(command)
     }
 
     #[cfg(unix)]
@@ -305,8 +330,7 @@ impl Manager {
             })
             .collect();
 
-        // Do not delete or install any record until all same-pid claims have
-        // been considered, including a later lookup failure.
+        // Consider every same-pid claim before deleting or installing any record.
         scanned
             .iter()
             .zip(classified)
@@ -346,7 +370,7 @@ impl Manager {
             .collect()
     }
 
-    /// A snapshot of every service. Never waits for an operation.
+    /// Never waits for an operation.
     pub fn status(&self) -> Vec<ServiceStatus> {
         self.services
             .iter()
@@ -354,8 +378,7 @@ impl Manager {
             .collect()
     }
 
-    /// Starts `service`, or reports it as it is when it already runs. It
-    /// replaces a restart on crash that waits, and clears the restart count.
+    /// Starts `service`; clears the restart count and any waiting restart.
     pub async fn start(&self, service: &str) -> Result<ServiceStatus> {
         let service = Arc::clone(self.find(service)?);
         let op = service.try_begin()?;
@@ -368,8 +391,7 @@ impl Manager {
         .await
     }
 
-    /// Stops `service`, or reports it as it is when it is already stopped.
-    /// A service waiting to restart after a crash is `stopped` instead.
+    /// A service waiting to restart becomes `stopped`.
     pub async fn stop(&self, service: &str) -> Result<ServiceStatus> {
         let service = Arc::clone(self.find(service)?);
         let op = service.try_begin()?;
@@ -381,15 +403,12 @@ impl Manager {
         .await
     }
 
-    /// Stops every service, for shutdown. If one fails to stop, the others
-    /// are still stopped before returning the error. Restart on crash is off
-    /// from here on ([`Manager::resume_restarts`]).
+    /// Stops all for shutdown, continuing past failures; turns restarts off.
     pub async fn stop_all(&self) -> Result<()> {
         self.supervision.enabled.store(false, Ordering::SeqCst);
         let mut first_error = None;
         for service in self.services.iter().rev() {
-            // Shutdown waits for an operation in progress instead of failing
-            // with `busy`.
+            // Wait instead of failing with `busy`.
             let op = Arc::clone(&service.op).lock_owned().await;
             let task = tokio::spawn(stop_service(
                 Arc::clone(service),
@@ -428,8 +447,7 @@ impl Manager {
         else {
             return Err("its service is not registered".to_owned());
         };
-        // A port-less service records 0, so it still matches only a record
-        // with no port.
+        // Port 0 matches only a record without a port.
         if record.port != service.spec.port {
             return Err(format!(
                 "it was recorded with {}, but the service now uses {}",
@@ -457,8 +475,8 @@ impl Manager {
         if let Err(AdmissionFailure::Refused(error)) = guards {
             return Err(error.to_string());
         }
-        // A proven exit or identity mismatch is still stale when the group
-        // lookup fails. If both checks pass, recheck identity after the lookup.
+        // A proven exit or mismatch stays stale even if the group lookup fails; otherwise recheck
+        // identity after it.
         let admission = identity.and(guards).and_then(|()| verify_identity());
         Ok(AdoptionClaim {
             service,
@@ -467,9 +485,7 @@ impl Manager {
         })
     }
 
-    /// Checks the adopted processes every [`ADOPTED_CHECK_INTERVAL`] until
-    /// none is left. It holds the services weakly, so it also ends with the
-    /// manager.
+    /// Holds services weakly, so it ends with the manager.
     #[cfg(unix)]
     fn watch_adopted(&self) {
         let mut watched: Vec<Weak<Service>> = self
@@ -512,7 +528,6 @@ struct PidClaims {
     unverifiable: Option<String>,
 }
 
-/// A port as records and status carry it, where 0 means none.
 #[cfg(unix)]
 fn port_words(port: u16) -> String {
     if port == 0 {
@@ -522,7 +537,6 @@ fn port_words(port: u16) -> String {
     }
 }
 
-/// Deletes a record file that was not adopted. Nothing is signalled.
 fn discard(file: PathBuf, reason: String) -> RecordOutcome {
     let reason = match record::delete(&file) {
         Ok(()) => reason,
@@ -531,8 +545,7 @@ fn discard(file: PathBuf, reason: String) -> RecordOutcome {
     RecordOutcome::Discarded { file, reason }
 }
 
-/// Distinguishes a proven refusal from an inspection error. The error variant
-/// alone is not enough: malformed OS identity data can also give `Internal`.
+/// Proven refusal versus inspection error; the error variant alone cannot tell.
 #[cfg(unix)]
 enum AdmissionFailure {
     Refused(Error),
@@ -555,7 +568,6 @@ impl AdmissionFailure {
     }
 }
 
-/// An adopted leader and the registry entries that must not also claim it.
 #[cfg(unix)]
 #[derive(Debug, Clone)]
 pub(super) struct Adopted {
@@ -585,7 +597,6 @@ impl Adopted {
         }
     }
 
-    /// True only if the recorded process is live and may be asked to stop.
     pub(super) fn check_before_action(
         &self,
         read_owner: impl Fn(Pid) -> io::Result<Option<Owner>>,
@@ -594,7 +605,7 @@ impl Adopted {
             return Ok(false);
         }
         self.check_guards().map_err(AdmissionFailure::into_error)?;
-        // Catch an exit or reuse during the group and registry lookups.
+        // Catch an exit or reuse during the lookups.
         self.has_exited_with(read_owner).map(|exited| !exited)
     }
 
@@ -635,26 +646,19 @@ impl Adopted {
     }
 }
 
-/// One registered service.
 #[derive(Debug)]
 struct Service {
     spec: ServiceSpec,
-    /// Held by the one start or stop in progress; a failed `try_lock` means
-    /// `busy`.
+    /// Held by the start or stop in progress.
     op: Arc<Mutex<()>>,
-    /// The status snapshot and the current process. Every transition is made
-    /// under this lock, and it is never held across an `.await`.
+    /// Every transition happens under this lock, never held across `.await`.
     inner: StdMutex<Inner>,
     supervision: Arc<Supervision>,
 }
 
-/// What restart on crash shares between the manager and its services.
 #[derive(Debug)]
 struct Supervision {
-    /// Off from the start of `stop_all` (and when the manager is dropped);
-    /// the supervisor turns it back on when a shutdown fails.
     enabled: AtomicBool,
-    /// Where the restart lines go: the supervisor's log, once it sets it.
     log: OnceLock<fn(&str)>,
 }
 
@@ -699,8 +703,7 @@ impl Service {
         }
     }
 
-    /// Every transition completes inside one critical section, so even a
-    /// poisoned lock holds a consistent snapshot.
+    /// A poisoned lock still holds a consistent snapshot.
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -713,17 +716,16 @@ impl Service {
             })
     }
 
-    /// Called by the watcher task when the owned child `generation` exits.
-    /// A crash (see the module's restart on crash) schedules a restart.
+    /// The watcher's call when the owned child exits; a crash schedules a restart.
     fn child_exited(self: &Arc<Self>, paths: &Arc<Paths>, generation: u64, exit: &Exit) {
-        // Read before the lock is taken: it is a file.
+        // Read before the lock: it is a file.
         let wanted = !exit.success && self.supervision.enabled() && self.desired(paths);
         let mut inner = self.lock();
         if !inner.is_current(generation) {
             return;
         }
         if inner.status.state == ServiceState::Starting {
-            // The start in progress sees this and ends the transition itself.
+            // The start in progress ends the transition.
             if let Some(process) = inner.process.as_mut() {
                 process.exited = Some(exit.description.clone());
             }
@@ -735,7 +737,7 @@ impl Service {
             && inner
                 .running_since
                 .is_some_and(|since| since.elapsed() >= self.spec.restart.min_uptime);
-        // A clean exit is never restarted, so it reads as the end it was.
+        // A clean exit is never restarted.
         let what = if exit.success {
             format!(
                 "ended on its own ({}) and is not restarted",
@@ -752,15 +754,12 @@ impl Service {
         }
     }
 
-    /// Whether the user wants this service running: its id is in
-    /// `desired-services.json`. An unreadable file says no.
+    /// An unreadable file says no.
     fn desired(&self, paths: &Paths) -> bool {
         matches!(desired::load(paths), Ok(Some(running)) if running.contains(&self.spec.id))
     }
 
-    /// Restart on crash's decision after `what` happened (a crash, or a
-    /// restart that did not start): schedule the next restart, or give up
-    /// and leave the service `failed`. Returns the line for the log.
+    /// Schedules a restart or gives up; returns the log line.
     fn after_crash(self: &Arc<Self>, inner: &mut Inner, paths: &Arc<Paths>, what: &str) -> String {
         let policy = self.spec.restart;
         let now = Instant::now();
@@ -791,8 +790,6 @@ impl Service {
                 inner.restarts.waiting = true;
                 inner.status.restarts = inner.status.restarts.saturating_add(1);
                 inner.status.restart_at = due_in(delay);
-                // A restart that did not start can leave it `stopped`; one
-                // that waits to restart is `failed`, so it reads as such.
                 if inner.status.state != ServiceState::Failed {
                     inner.enter(ServiceState::Failed);
                 }
@@ -812,8 +809,7 @@ impl Service {
         }
     }
 
-    /// One liveness check of the adopted process. False once there is nothing
-    /// left to watch.
+    /// False once there is nothing left to watch.
     #[cfg(unix)]
     fn check_adopted(&self, paths: &Paths) -> bool {
         let Some((generation, adopted)) = self.lock().adopted() else {
@@ -833,41 +829,29 @@ impl Service {
 #[derive(Debug)]
 struct Inner {
     status: ServiceStatus,
-    /// `Some` while a process may be alive, which is only in `starting`,
-    /// `running` or `stopping`.
+    /// `Some` only while `starting`, `running` or `stopping`.
     process: Option<Process>,
-    /// A process may still exist but cannot be managed as a running service.
+    /// A process may exist but cannot be managed.
     blocked: bool,
-    /// The last generation handed out.
     generations: u64,
-    /// When the owned child last became `running`, for the crash rule's
-    /// minimum uptime. `None` for an adopted process, which is never
-    /// restarted.
+    /// For the minimum uptime; `None` for adopted processes, never restarted.
     running_since: Option<Instant>,
     restarts: Restarts,
 }
 
-/// Restart on crash's bookkeeping since the user last started or stopped
-/// the service. `status.restarts` counts the restarts and
-/// `status.restart_at` is set while one waits.
 #[derive(Debug, Default)]
 struct Restarts {
-    /// When each restart was scheduled, oldest first, within the window.
     history: Vec<Instant>,
-    /// Handed out with each scheduled restart and moved on by every user
-    /// start or stop, so a restart task acts only while nothing replaced it.
+    /// Moved on by every user start or stop, so a stale restart task does nothing.
     ticket: u64,
-    /// A restart is scheduled and has not begun.
     waiting: bool,
 }
 
 #[derive(Debug)]
 struct Process {
-    /// Tells this process from a later one of the same service.
     generation: u64,
     handle: Handle,
-    /// How an owned child exited while it was `starting`. The start in
-    /// progress ends the transition.
+    /// An exit during `starting`; the start ends the transition.
     exited: Option<String>,
 }
 
@@ -883,8 +867,7 @@ impl Inner {
         self.status.since = now();
     }
 
-    /// A user start or stop: forgets restart on crash's history and
-    /// replaces a restart that waits. True when one waited.
+    /// A user action forgets the history and replaces a waiting restart.
     fn cancel_restart(&mut self) -> bool {
         self.restarts.ticket += 1;
         self.restarts.history.clear();
@@ -922,7 +905,6 @@ impl Inner {
         self.enter(ServiceState::Running);
     }
 
-    /// The generation and identity of the adopted process, if that is what runs.
     #[cfg(unix)]
     fn adopted(&self) -> Option<(u64, Adopted)> {
         match &self.process {
@@ -935,8 +917,7 @@ impl Inner {
         }
     }
 
-    /// The current process has gone, and no operation is ending it: a
-    /// `stopping` service is now `stopped`, any other `failed`.
+    /// `stopping` becomes `stopped`, anything else `failed`.
     fn process_gone(&mut self, paths: &Paths, error: String) {
         if self.status.state == ServiceState::Stopping {
             self.finish(paths, ServiceState::Stopped, None);
@@ -945,11 +926,8 @@ impl Inner {
         }
     }
 
-    /// Ends the current process's entry: its record is deleted, and the
-    /// service is `state` with no pid. `error` replaces `last_error` when set.
     fn finish(&mut self, paths: &Paths, state: ServiceState, error: Option<String>) {
-        // A record that cannot be deleted is harmless: it no longer matches a
-        // live process, so the next adoption deletes it.
+        // A stale record is deleted by the next adoption.
         let _ = record::remove(paths, &self.status.id);
         self.process = None;
         self.running_since = None;
@@ -962,12 +940,10 @@ impl Inner {
     }
 }
 
-/// The current time in RFC 3339 UTC, for `since`.
 fn now() -> Option<String> {
     OffsetDateTime::now_utc().format(&Rfc3339).ok()
 }
 
-/// The time `delay` from now in RFC 3339 UTC, for `restart_at`.
 fn due_in(delay: Duration) -> Option<String> {
     let delay = SignedDuration::try_from(delay).ok()?;
     OffsetDateTime::now_utc()
@@ -976,17 +952,14 @@ fn due_in(delay: Duration) -> Option<String> {
         .ok()
 }
 
-/// Restart on crash's start, `delay` after the crash. It starts the service
-/// only while nothing replaced this restart (`ticket`), restarts are still
-/// on, the user still wants the service running and it is not blocked. A
-/// user operation in progress wins: this restart is dropped.
+/// Starts the service after its delay only if nothing replaced this restart, the user still wants
+/// it and no operation is running.
 async fn restart_later(service: Weak<Service>, paths: Arc<Paths>, ticket: u64, delay: Duration) {
     tokio::time::sleep(delay).await;
     let Some(service) = service.upgrade() else {
         return;
     };
-    // No `.await` from these checks until the operation lock is taken, as
-    // in the supervisor's own start: on its one thread nothing interleaves.
+    // No `.await` before the operation lock, so nothing interleaves.
     let wanted = service.supervision.enabled() && service.desired(&paths);
     let op = match service.try_begin() {
         Ok(op) => op,
@@ -1019,9 +992,7 @@ async fn restart_later(service: Weak<Service>, paths: Arc<Paths>, ticket: u64, d
     let Err(error) = started else {
         return;
     };
-    // A restart that did not start (a busy port too) counts as an attempt.
-    // Between the start's end and here a user operation may have run: the
-    // ticket tells.
+    // A failed restart counts as an attempt; the ticket tells if a user acted meanwhile.
     let line = {
         let mut inner = service.lock();
         let retry = inner.restarts.ticket == ticket
@@ -1051,9 +1022,7 @@ fn start_failed(spec: &ServiceSpec, reason: String) -> Error {
     }
 }
 
-/// Waits for an operation's task. Operations run in their own task, so a
-/// caller that gives up (a closed connection) cannot leave a service halfway
-/// through a transition.
+/// Operations run in their own task so a closed connection cannot leave a transition half done.
 async fn join_op(task: JoinHandle<Result<ServiceStatus>>) -> Result<ServiceStatus> {
     task.await
         .map_err(|error| Error::Internal(format!("a service operation ended early: {error}")))?
@@ -1101,16 +1070,14 @@ async fn start_service(
     }
 
     let pid = spawned.pid();
-    // Read before the watcher takes the child: until then nothing can reap
-    // it, so `pid` is still its own.
+    // Read before the watcher can reap, so `pid` is still the child's.
     let identity = identity_of(pid);
     let link = {
         let mut inner = service.lock();
         let generation = inner.next_generation();
         let watcher = Arc::clone(&service);
         let watcher_paths = Arc::clone(&paths);
-        // The exit callback takes this lock, so it runs only after the
-        // process is installed below.
+        // The exit callback waits for this lock, so the process is installed first.
         let link = process::start_watcher(spawned, move |exit| {
             watcher.child_exited(&watcher_paths, generation, exit);
         });
@@ -1150,7 +1117,6 @@ async fn start_service(
     }
 }
 
-/// The steps up to and including the spawn.
 async fn launch(spec: &ServiceSpec, paths: &Paths) -> std::result::Result<Spawned, LaunchFailure> {
     spec.validate()?;
     process::check_ports(spec).await?;
@@ -1174,8 +1140,7 @@ fn handle_launch_failure(service: &Arc<Service>, failure: LaunchFailure) -> Erro
             }
             let service = Arc::downgrade(service);
             tokio::spawn(async move {
-                // A closed channel without confirmation must leave the
-                // service blocked for the life of this supervisor.
+                // Without confirmation, keep the service blocked for this supervisor's life.
                 if exit.await.is_ok()
                     && let Some(service) = service.upgrade()
                 {
@@ -1190,7 +1155,6 @@ fn handle_launch_failure(service: &Arc<Service>, failure: LaunchFailure) -> Erro
     }
 }
 
-/// The identity to record for a child that nothing has reaped yet.
 #[cfg(unix)]
 fn identity_of(pid: u32) -> std::result::Result<Option<ProcessIdentity>, String> {
     let pid = Pid::new(pid).map_err(|error| error.to_string())?;
@@ -1201,7 +1165,6 @@ fn identity_of(pid: u32) -> std::result::Result<Option<ProcessIdentity>, String>
     }
 }
 
-/// Windows never adopts, so its records carry no identity.
 #[cfg(windows)]
 fn identity_of(_pid: u32) -> std::result::Result<Option<ProcessIdentity>, String> {
     Ok(None)
@@ -1214,26 +1177,21 @@ fn exited_while_starting(spec: &ServiceSpec, paths: &Paths, description: &str) -
     )
 }
 
-/// The most of a service's log a failed start copies into its
-/// `last_error`, and so into the supervisor log: the output is the user's
-/// script's and may be long.
+/// The log tail is the user's script output and may be long.
 const START_LOG_TAIL_BYTES: usize = 1024;
 
-/// `reason`, followed for a service with no port by the last lines of its
-/// log, at most [`START_LOG_TAIL_BYTES`] of them: no port refused it, so
-/// the log is all that tells why it failed.
+/// Appends the log tail for port-less services and start-up commands.
 fn with_log_tail(spec: &ServiceSpec, paths: &Paths, reason: String) -> String {
-    match spec.ready {
-        ReadyCheck::Port => reason,
-        ReadyCheck::AliveFor(_) => match restart::log_tail(paths, &spec.id) {
-            Some(tail) => format!("{reason}\n{}", last_bytes(&tail, START_LOG_TAIL_BYTES)),
-            None => reason,
-        },
+    let own_script = startup::is_service(&spec.id);
+    if !own_script && matches!(spec.ready, ReadyCheck::Port) {
+        return reason;
+    }
+    match restart::log_tail(paths, &spec.id) {
+        Some(tail) => format!("{reason}\n{}", last_bytes(&tail, START_LOG_TAIL_BYTES)),
+        None => reason,
     }
 }
 
-/// The end of `text` within `limit` bytes, cut on a character boundary
-/// and marked as cut when it was.
 fn last_bytes(text: &str, limit: usize) -> String {
     if text.len() <= limit {
         return text.to_owned();
@@ -1248,7 +1206,6 @@ fn last_bytes(text: &str, limit: usize) -> String {
     )
 }
 
-/// Readiness passed: `running`, unless the child exited meanwhile.
 fn promote(service: &Service, paths: &Paths) -> Result<ServiceStatus> {
     let mut inner = service.lock();
     let exited = match inner.process.as_ref() {
@@ -1274,7 +1231,6 @@ fn promote(service: &Service, paths: &Paths) -> Result<ServiceStatus> {
     }
 }
 
-/// The start failed and no process of it is left: `failed`.
 fn fail_start(service: &Service, paths: &Paths, reason: String) -> Result<ServiceStatus> {
     let reason = with_log_tail(&service.spec, paths, reason);
     service
@@ -1283,9 +1239,7 @@ fn fail_start(service: &Service, paths: &Paths, reason: String) -> Result<Servic
     Err(start_failed(&service.spec, reason))
 }
 
-/// The start failed after the spawn: the child is stopped as a stop would do
-/// it. If it cannot be stopped or cleaned up, it keeps its record and the
-/// service stays `stopping`.
+/// Stops the child; if it cannot, it keeps its record and stays `stopping`.
 async fn abort_start(
     service: &Service,
     paths: &Paths,
@@ -1320,8 +1274,7 @@ async fn stop_service(
 ) -> Result<ServiceStatus> {
     let (generation, handle) = {
         let mut inner = service.lock();
-        // The user's stop, or shutdown's, replaces a restart on crash that
-        // waits; the service it would have started is stopped.
+        // A user stop replaces a waiting restart.
         if inner.cancel_restart() && inner.process.is_none() {
             inner.enter(ServiceState::Stopped);
         }
@@ -1349,8 +1302,7 @@ async fn stop_service(
     let halted = process::halt(&service.spec, &paths, &handle).await;
     let mut inner = service.lock();
     match halted {
-        // Still running or waiting for group cleanup: keep its record and
-        // do not let another start through.
+        // Still running: keep the record and refuse another start.
         Err(reason) if inner.is_current(generation) => {
             inner.status.last_error = Some(reason.clone());
             Err(Error::StopFailed {
@@ -1359,7 +1311,6 @@ async fn stop_service(
             })
         }
         _ => {
-            // An owned child's watcher has usually finished this already.
             if inner.is_current(generation) {
                 inner.finish(&paths, ServiceState::Stopped, None);
             }
@@ -1371,7 +1322,7 @@ async fn stop_service(
 #[cfg(all(test, unix))]
 mod tests {
     use std::net::{Ipv4Addr, TcpListener};
-    use std::os::unix::process::CommandExt;
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
     use std::process::{Child, Command};
 
     use super::*;
@@ -1382,7 +1333,6 @@ mod tests {
     use crate::service::supervise::RestartPolicy;
     use crate::test_support::TempDir;
 
-    /// Kills and reaps the test's own child, even when an assertion fails.
     struct OwnChild(Child);
 
     impl Drop for OwnChild {
@@ -1483,8 +1433,7 @@ mod tests {
         let outcomes = manager.adopt_records(&scanned, |pid, identity| {
             if identity.exe.as_ref() == Some(&unavailable) {
                 alias_reads.set(alias_reads.get() + 1);
-                // The alias verifies once, then its next lookup fails. An
-                // earlier claim for the same PID must not be deleted.
+                // An earlier claim for the same pid must not be deleted.
                 if alias_reads.get() == 2 {
                     return Err(Error::os(
                         "read the owner of a process",
@@ -1527,7 +1476,6 @@ mod tests {
                 ));
             } else {
                 assert_eq!(status.state, ServiceState::Stopped);
-                // Reaching the normal port check proves the start is not blocked.
                 assert!(matches!(start, Err(Error::PortInUse { .. })), "{start:?}");
             }
         }
@@ -1613,12 +1561,9 @@ mod tests {
         assert!(!paths.record_file(&ServiceId::new("mail").unwrap()).exists());
     }
 
-    /// A failed start quotes at most the last 1 KiB of the log, cut on a
-    /// character boundary and saying so.
     #[test]
     fn a_failed_start_quotes_at_most_the_last_kib_of_its_log() {
         assert_eq!(last_bytes("short", START_LOG_TAIL_BYTES), "short");
-        // "é" is two bytes; the cut falls inside the first one kept.
         let log = format!("{}é{}", "a".repeat(10), "b".repeat(1023));
         let quoted = last_bytes(&log, START_LOG_TAIL_BYTES);
         let (note, kept) = quoted.split_once('\n').unwrap();
@@ -1632,10 +1577,7 @@ mod tests {
         );
     }
 
-    /// A service with no port runs once it has stayed alive for its window
-    /// and records port 0. One that exits first is a failed start quoting its
-    /// log. A clean exit 0 later is not restarted, although the user wants it
-    /// running and its policy asks for no minimum uptime.
+    /// A clean exit later is not restarted.
     #[test]
     fn a_port_less_service_is_ready_once_it_stays_alive() {
         let root = TempDir::new("alive-for");
@@ -1665,9 +1607,7 @@ mod tests {
             },
         };
         let window = Duration::from_millis(300);
-        // An exit ends the wait at once, so a long window costs nothing and
-        // leaves no doubt that `broken` exits within it.
-        let specs = vec![
+        let mut specs = vec![
             spec("alive", "30", window),
             spec("brief", "2", window),
             spec("broken", "--ck-not-an-option", Duration::from_secs(5)),
@@ -1677,6 +1617,18 @@ mod tests {
                 ..spec("noisy", "", Duration::from_secs(5))
             },
         ];
+        let free = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        specs.push(ServiceSpec {
+            program: PathBuf::from("/bin/sh"),
+            args: vec!["-c".into(), "echo tunnel refused; exit 3".into()],
+            port: free,
+            ready: ReadyCheck::Port,
+            ..spec("site-tunnel-0badc0de", "", window)
+        });
         desired::add(&paths, &ServiceId::new("brief").unwrap()).unwrap();
         let manager = Manager::new(paths.clone(), specs).unwrap();
         let status = |id: &str| {
@@ -1712,13 +1664,15 @@ mod tests {
             let failed = status("broken");
             assert_eq!((failed.state, failed.pid), (ServiceState::Failed, None));
 
-            // Long output: only its last KiB reaches `last_error`.
             manager.start("noisy").await.unwrap_err();
             let noisy = status("noisy").last_error.unwrap();
             let (_, kept) = noisy
                 .split_once("(cut: only its last 1024 bytes follow)\n")
                 .unwrap_or_else(|| panic!("{noisy}"));
             assert!(kept.len() <= 1024 && kept.ends_with('7'), "{kept}");
+
+            let tunnel = manager.start("site-tunnel-0badc0de").await.unwrap_err();
+            assert!(tunnel.to_string().contains("tunnel refused"), "{tunnel}");
 
             let brief = manager.start("brief").await.unwrap();
             assert_eq!(brief.state, ServiceState::Running);
@@ -1798,9 +1752,75 @@ mod tests {
         .await
         .unwrap_err();
         assert!(error.contains("cannot verify the service before its stop command"));
-        // Preparing the helper would have opened the log synchronously.
+        // Preparing the helper would have opened the log.
         assert!(!paths.service_log(&spec.id).exists());
         assert!(child.0.try_wait().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn an_orphaned_startup_command_is_stopped_with_its_group() {
+        let root = TempDir::new("orphan");
+        let paths = Paths {
+            home: root.path().to_path_buf(),
+            data: root.path().join("data"),
+            profile: Profile::Isolated,
+        };
+        std::fs::create_dir_all(paths.records_dir()).unwrap();
+        let spawn = |group: i32| {
+            let _spawns = crate::test_support::spawn_guard();
+            OwnChild(
+                Command::new("sleep")
+                    .arg("30")
+                    .process_group(group)
+                    .spawn()
+                    .unwrap(),
+            )
+        };
+        let mut orphan = spawn(0);
+        let mut member = spawn(i32::try_from(orphan.0.id()).unwrap());
+        let mut stranger = spawn(0);
+        let gone = ServiceId::new("site-gone-0badc0de").unwrap();
+        let reused = ServiceId::new("site-reused-0badc0de").unwrap();
+        for (id, child) in [(&gone, &orphan), (&reused, &stranger)] {
+            let pid = Pid::new(child.0.id()).unwrap();
+            let mut identity = identity::read(pid).unwrap().expect("the child runs");
+            if *id == reused {
+                identity.start_time = identity.start_time.wrapping_add(1);
+            }
+            record::write(
+                &paths,
+                &ServiceRecord {
+                    schema: RECORD_SCHEMA,
+                    service: id.clone(),
+                    port: 0,
+                    pid: pid.get(),
+                    identity: Some(identity),
+                },
+            )
+            .unwrap();
+        }
+        let manager = Manager::new(paths.clone(), Vec::new()).unwrap();
+
+        let outcomes = manager.adopt().await.unwrap();
+
+        assert_eq!(outcomes.len(), 2, "{outcomes:?}");
+        assert!(
+            outcomes.iter().any(|outcome| matches!(
+                outcome,
+                RecordOutcome::Discarded { file, reason }
+                    if *file == paths.record_file(&gone)
+                        && reason.contains("stopped the start-up command")
+            )),
+            "{outcomes:?}"
+        );
+        assert!(record::scan(&paths).unwrap().is_empty());
+        for child in [&mut orphan, &mut member] {
+            assert!(child.0.wait().unwrap().signal().is_some());
+        }
+        assert!(
+            stranger.0.try_wait().unwrap().is_none(),
+            "a process with another identity must not be signalled"
+        );
     }
 
     #[tokio::test]
@@ -1836,8 +1856,7 @@ mod tests {
             Err(Error::IdentityMismatch { .. })
         ));
 
-        // Registered with the same id and port, so only the identity can
-        // decide.
+        // Same id and port, so only identity decides.
         let id = ServiceId::new("sleeper").unwrap();
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = listener.local_addr().unwrap().port();

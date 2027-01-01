@@ -1,26 +1,10 @@
 # shellcheck shell=bash
-# libpq: PostgreSQL's shared client library, linked by PHP (pgsql,
-# pdo_pgsql), built from the `postgresql` pin against the stack's own
-# OpenSSL and zlib. Only libpq, the headers its users include and pg_config
-# are built: no server, client tools or contrib. Sourced by deps/all.sh.
+# libpq from the `postgresql` pin, against the stack's OpenSSL and zlib: only libpq, headers
+# and pg_config.
 
-# ck_dep_libpq: the stamp, the source folder and the saved licence keep the
-# pin's name, postgresql (ck_stack_builds maps that pin to this recipe).
-#
-# - SYSCONFDIR, the one path libpq compiles in (the pg_service.conf folder,
-#   read only when a connection names a service), is <null folder>/postgresql
-#   (ck_platform_null_dir), which no account can create. The name holds
-#   "postgres", so PostgreSQL appends no subfolder.
-# - No ICU, readline, GSSAPI, LDAP, NLS or libcurl (the last four are off by
-#   default): libpq links only the stack's libssl and libcrypto and the C
-#   library. zlib is only for the tools not built here.
-# - The release tarball ships no bison or flex output, and configure refuses
-#   to run without both; building libpq runs bison for a generated header.
-# - --disable-rpath: relocation sets every library search path.
-# - pg_config stays in <prefix>/bin for PHP's configure, which is given the
-#   prefix and so never searches the system for another one. The server and
-#   internal headers (include/postgresql) and pg_service.conf.sample are
-#   removed again.
+# Stamp and licence keep the pin name, postgresql.
+# SYSCONFDIR points in the null folder. The tarball needs bison. --disable-rpath because
+# relocation sets paths. pg_config stays for PHP's configure; server headers are removed.
 ck_dep_libpq() {
   local version src jobs null prefix=$CK_DEPS_PREFIX config_h define dir got
   version=$(ck_dep_version postgresql)
@@ -57,7 +41,7 @@ ck_dep_libpq() {
   done
   ck_run rm -rf "$prefix/include/postgresql" "$prefix/share/postgresql"
 
-  # PHP's configure reads the header and library folders from pg_config.
+  # PHP's configure reads these from pg_config.
   for dir in includedir libdir; do
     got=$("$prefix/bin/pg_config" --"$dir") || ck_die "deps: libpq: pg_config --$dir failed"
     case "$dir:$got" in

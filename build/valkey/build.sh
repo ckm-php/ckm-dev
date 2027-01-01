@@ -1,8 +1,6 @@
 #!/usr/bin/env bash
-# Builds the Valkey runtime archive from the pinned GitHub tag archive:
-# fetch and verify the pin, check the commit the archive was made from,
-# build the server and the client with the bundled jemalloc and Lua (no TLS,
-# no systemd), strip them, audit both, and pack the tree with ck-release.
+# Builds Valkey from the pinned tag archive (bundled jemalloc and Lua, no TLS or systemd),
+# strips, audits and packs.
 
 valkey_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 # shellcheck source=../php/lib/common.sh
@@ -31,8 +29,7 @@ case "$os/$cpu" in
 esac
 ck_require_cmd git gzip tar make cc strip readelf awk
 
-# The tag archive is only as good as the tag; the commit it was cut from is
-# pinned here too (valkey-io/valkey tag 9.2.2).
+# Pinned too, since a tag can move (9.2.2).
 readonly VALKEY_COMMIT=c949477343c6fcdd984530d905f8b73f35951da8
 
 # shellcheck disable=SC2119 # Export all pins, then select the exact input.
@@ -51,16 +48,14 @@ commit=$(git get-tar-commit-id < <(gzip -dc -- "$archive")) ||
 src="$work/src"
 ck_unpack "$archive" "$src"
 jobs=$(ck_jobs)
-# A cleared environment, so no CFLAGS, PREFIX, MALLOC or BUILD_LUA from the
-# caller reaches make. BUILD_LUA stays unset: its default links Lua into the
-# server, which EVAL needs. SOURCE_DATE_EPOCH keeps the host name out of the
-# build id (src/mkreleasehdr.sh); the source tree's own time is used.
+# Cleared environment; BUILD_LUA unset keeps Lua in the server for EVAL.
+# SOURCE_DATE_EPOCH keeps the host name out of the build id.
 epoch=$(stat -c %Y "$src")
 env -i PATH=/usr/bin:/bin HOME="$work" LC_ALL=C TZ=UTC \
   SOURCE_DATE_EPOCH="$epoch" GIT_CEILING_DIRECTORIES="$work" \
   make -C "$src" -j "$jobs" BUILD_TLS=no USE_SYSTEMD=no MALLOC=jemalloc
 
-# Lua is in the server only if its module archive was linked in.
+# Checks Lua was linked in.
 LC_ALL=C readelf -sW "$src/src/valkey-server" | awk '$8 == "lua_pcall" { found = 1 } END { exit !found }' ||
   ck_die "valkey-server was built without Lua"
 
@@ -71,8 +66,7 @@ for bin in valkey-server valkey-cli; do
   chmod 755 "$tree/bin/$bin"
 done
 
-# Licences: Valkey's own, every bundled library linked into the two
-# binaries, and the SPDX texts the tree refers to.
+# Valkey's and every bundled library's licences.
 install -m 644 "$src/COPYING" "$tree/licenses/valkey.txt"
 install -m 644 "$src/deps/jemalloc/COPYING" "$tree/licenses/jemalloc.txt"
 install -m 644 "$src/deps/lua/COPYRIGHT" "$tree/licenses/lua.txt"
@@ -84,7 +78,7 @@ install -m 644 "$src/deps/lz4/LICENSE" "$tree/licenses/lz4.txt"
 for text in "$src"/LICENSES/*.txt; do
   install -m 644 "$text" "$tree/licenses/spdx/$(basename -- "$text")"
 done
-# linenoise and fast_float carry their licence only in a source header.
+# linenoise and fast_float state their licence only in a header.
 awk '{ print } index($0, "POSSIBILITY OF SUCH DAMAGE") { found = 1; exit } END { exit !found }' \
   "$src/deps/linenoise/linenoise.c" >"$tree/licenses/linenoise.txt" ||
   ck_die "the linenoise licence header was not found"

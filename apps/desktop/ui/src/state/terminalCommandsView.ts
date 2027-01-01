@@ -18,7 +18,7 @@ const MANAGER_NAMES: Record<NodeManager, string> = {
   asdf: 'asdf',
 };
 
-/** What another Node version manager on this computer means; null when there is none. */
+/** Null when there is none. */
 export function nodeManagerNote(managers: readonly NodeManager[]): string | null {
   const names = managers.map((manager) => MANAGER_NAMES[manager]);
   if (names.length === 0) return null;

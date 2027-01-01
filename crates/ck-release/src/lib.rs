@@ -1,31 +1,5 @@
-//! The release tool of the PHP build pipeline. It never ships.
-//!
-//! - [`lock`]: the tracked build inputs, `catalog/sources.lock.json` (the
-//!   pins) and `catalog/php-lines.json` (the PHP lines we build). This crate
-//!   is their only reader and the only writer of the lock (`lock set`,
-//!   `lock remove`).
-//! - [`pack`]: packs a relocated runtime folder into the archive users unpack,
-//!   and writes its [`Descriptor`].
-//! - [`payload`]: measures the downloaded release files, and the app's own
-//!   release with `--app`, and turns them into the unsigned catalog payload,
-//!   and reads a payload file back.
-//! - [`notes`]: the release notes files, `catalog/notes/<name>-<version>.txt`
-//!   for a runtime and `catalog/notes/ck-dev-<X.Y.Z>.txt` for the app, that
-//!   `payload build --notes` puts into the payload and `notes check` checks.
-//! - [`base`]: the served catalog an incremental payload builds on, checked
-//!   under the compiled keys so that carried entries are signed ones.
-//! - [`assets`]: checks a payload against the downloaded release files, and
-//!   its carried entries against the base.
-//! - [`version`]: which runtime versions the app can order, the guard for
-//!   the first dated build, and the next dated version of a runtime.
-//! - [`key`]: reads the owner's signing key (Linux and macOS only, never in
-//!   CI) and reports what it is.
-//! - [`sign`]: signs a payload into an envelope (D25), and verifies one with
-//!   the compiled keys.
-//!
-//! `build/php/README.md` freezes the formats and the CLI. Every failure is an
-//! [`Error`]: `Io` for a file-system call, `Core` for an error `ck-core`
-//! returns, and `Invalid` for every rule this tool adds, refusals included.
+//! The release tool of the PHP build pipeline; never shipped. `build/php/README.md` freezes its
+//! formats and CLI.
 
 use std::fs;
 use std::io;
@@ -54,7 +28,6 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 /// Every failure of the release tool.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    /// A file-system call on `path` failed.
     #[error("cannot {op} {}: {source}", path.display())]
     Io {
         op: &'static str,
@@ -63,7 +36,6 @@ pub enum Error {
         source: io::Error,
     },
 
-    /// A tracked file, a descriptor or an argument breaks a rule.
     #[error("{0}")]
     Invalid(String),
 
@@ -84,31 +56,19 @@ impl Error {
 /// The descriptor schema this tool writes and reads.
 pub const DESCRIPTOR_SCHEMA: u32 = 1;
 
-/// What `payload build` reads next to each archive: one runtime version for
-/// one OS and CPU. `pack` produces descriptors for Unix archives.
-///
-/// ```json
-/// {"schema": 1, "name": "php", "version": "8.5.12-ck1", "license": "PHP-3.01",
-///  "os": "linux", "cpu": "x86_64", "file": "php-8.5.12-ck1-linux-x86_64.tar.gz",
-///  "sha256": "<64 lower-case hex>", "size": 31457280, "format": "tar.gz"}
-/// ```
-///
-/// `os`, `cpu` and `format` take `ck-core`'s catalog values; `cpu` becomes
-/// the catalog's `arch`. `file` is always [`asset_file_name`].
+/// One runtime version for one OS and CPU, read by `payload build` next to each archive.
+/// `cpu` becomes the catalog's `arch`; `file` is [`asset_file_name`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Descriptor {
     pub schema: u32,
     pub name: RuntimeName,
     pub version: RuntimeVersion,
-    /// The SPDX licence expression for the catalog entry.
     pub license: String,
     pub os: Os,
     pub cpu: Arch,
-    /// The release asset's file name, and the archive's name on disk.
     pub file: String,
     pub sha256: Sha256Digest,
-    /// Exact size in bytes.
     pub size: u64,
     pub format: ArchiveFormat,
 }
@@ -167,8 +127,7 @@ impl Descriptor {
     }
 }
 
-/// `<name>-<version>-<os>-<cpu>.tar.gz` on Unix or `.zip` on Windows.
-/// This only builds a name; it does not validate platform eligibility.
+/// Builds a name only; does not check eligibility.
 pub fn asset_file_name(name: &RuntimeName, version: &RuntimeVersion, platform: Platform) -> String {
     let suffix = archive_suffix(platform_archive_format(platform));
     format!(
@@ -178,9 +137,7 @@ pub fn asset_file_name(name: &RuntimeName, version: &RuntimeVersion, platform: P
     )
 }
 
-/// The app's deb package name, as `build/deb` and `desktop-build.yml` give
-/// it. The app's release file and its notes file are named after it; no
-/// shipped crate needs the name, so it lives here.
+/// The app's deb package name; no shipped crate needs it.
 pub const APP_PACKAGE: &str = "ck-dev";
 
 /// The one platform the app is released for (a deb).
@@ -194,15 +151,13 @@ pub fn app_tag(version: &str) -> String {
     format!("v{version}")
 }
 
-/// The version in an app release tag `v<X.Y.Z>`, or `None` for any other
-/// text.
+/// The version in an app release tag `v<X.Y.Z>`, or `None` for any other text.
 pub fn parse_app_tag(tag: &str) -> Option<&str> {
     tag.strip_prefix('v')
         .filter(|version| ck_core::catalog::schema::parse_app_version(version).is_some())
 }
 
-/// `ck-dev_<version>_amd64.deb`, the desktop build's file name, for
-/// [`APP_PLATFORM`]; `None` for a platform the app has no package for.
+/// The app's deb file name; `None` for a platform without a package.
 pub fn app_file_name(version: &str, platform: Platform) -> Option<String> {
     (platform == APP_PLATFORM).then(|| format!("{APP_PACKAGE}_{version}_amd64.deb"))
 }
@@ -221,7 +176,7 @@ const fn platform_archive_format(platform: Platform) -> ArchiveFormat {
     }
 }
 
-/// Release-tool rules only; the app's catalog schema and trust are unchanged.
+/// Release-tool rules only.
 pub(crate) fn check_archive_format(
     platform: Platform,
     format: ArchiveFormat,
@@ -240,9 +195,7 @@ pub(crate) fn check_archive_format(
     Ok(())
 }
 
-/// The release download folder every artifact URL sits under, from
-/// `ck-core`'s compiled catalog URL:
-/// `https://github.com/ckm-php/ckm-dev/releases/download/`.
+/// Derived from `ck-core`'s catalog URL.
 pub fn release_prefix() -> Result<&'static str> {
     ck_core::catalog::trust::release_download_prefix().ok_or_else(|| {
         Error::Invalid("this build has no catalog URL, so no release prefix".to_owned())
@@ -265,8 +218,7 @@ pub fn parse_cpu(text: &str) -> Result<Arch> {
         .ok_or_else(|| Error::Invalid(format!("{text:?} is not a CPU (x86_64, aarch64)")))
 }
 
-/// Pretty JSON with two-space indents and a trailing newline: the form of
-/// every file this tool writes.
+/// The form of every file this tool writes.
 pub(crate) fn to_pretty_json<T: Serialize>(value: &T) -> Result<Vec<u8>> {
     let mut bytes = serde_json::to_vec_pretty(value)
         .map_err(|error| Error::Invalid(format!("cannot serialize: {error}")))?;
@@ -274,8 +226,7 @@ pub(crate) fn to_pretty_json<T: Serialize>(value: &T) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Unix seconds as an RFC 3339 time, such as `2027-01-31T00:00:00Z`;
-/// `None` when out of range.
+/// Unix seconds as an RFC 3339 time, such as `2027-01-31T00:00:00Z`; `None` when out of range.
 pub(crate) fn rfc3339(seconds: u64) -> Option<String> {
     let seconds = i64::try_from(seconds).ok()?;
     OffsetDateTime::from_unix_timestamp(seconds)

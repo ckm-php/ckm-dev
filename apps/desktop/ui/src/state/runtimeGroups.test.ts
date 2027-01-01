@@ -5,7 +5,6 @@ import {
   groupSlots,
   navGroupOf,
   phpLines,
-  restartsServices,
   runtimeServices,
   runtimeSlots,
   slotTitle,
@@ -25,16 +24,19 @@ const row = (name: string, version: string, installed = false, selected = false)
     notes: null,
     installed,
     selected,
+    newest: false,
+    own_service: !['phpmyadmin', 'adminer', 'composer', 'node'].includes(name),
+    tool: name === 'composer' || name === 'node',
   };
 };
 
 const rows = [
   row('nginx', '1.30.8-ck2'),
   row('nginx', '1.30.8-ck1', true, true),
-  row('php', '8.4.20-ck1'),
   row('php', '8.5.14-ck1'),
   row('php', '8.5.13-ck1', true, true),
   row('php', '8.5.12-ck1', true),
+  row('php', '8.4.20-ck1'),
   row('mysql', '8.4.13.1-ck1'),
 ];
 
@@ -85,6 +87,12 @@ describe('runtimeSlots', () => {
   it('installs the newest version into an empty slot', () => {
     expect(slot('php-8-4')?.action).toEqual({ kind: 'install', version: '8.4.20-ck1' });
     expect(slot('mysql')?.current).toBeNull();
+  });
+
+  it('takes the slot’s newest version from the core’s mark, not from its own ordering', () => {
+    const marked = { ...row('php', '8.5.14-ck1'), newest: true };
+    const [php] = runtimeSlots([row('php', '8.5.13-ck1'), marked], []);
+    expect(php.action).toEqual({ kind: 'install', version: '8.5.14-ck1' });
   });
 
   it('offers nothing but Settings when the version in use has no update', () => {
@@ -227,10 +235,10 @@ describe('sidebar groups', () => {
 
 describe('Node majors', () => {
   const nodeRows = [
-    row('node', '16.20.2-20261230-01', true, true),
-    row('node', '22.23.0-20261101-01', true, true),
-    row('node', '22.24.0-20261230-01'),
     row('node', '26.15.1-20261230-01'),
+    row('node', '22.24.0-20261230-01'),
+    row('node', '22.23.0-20261101-01', true, true),
+    row('node', '16.20.2-20261230-01', true, true),
   ];
   const nodeUpdate: CatalogUpdate = {
     name: 'node',
@@ -250,13 +258,12 @@ describe('Node majors', () => {
       ['node-22', 'Node 22', 'tool', 'update'],
       ['node-16', 'Node 16', 'tool', null],
     ]);
-    expect(restartsServices('node')).toBe(false);
   });
 });
 
 describe('phpLines', () => {
   const lines = phpLines(
-    runtimeSlots([...rows, row('php', '8.3.30-ck1', true, true), row('php', '8.6.0-ck1')], updates),
+    runtimeSlots([row('php', '8.6.0-ck1'), ...rows, row('php', '8.3.30-ck1', true, true)], updates),
     [{ php_line: '8.5' }, { php_line: '8.5' }, { php_line: '8.3' }, { php_line: '7.4' }],
   );
 

@@ -11,27 +11,19 @@ import type {
 } from '../bridge';
 
 /**
- * The runtime dialog's settings forms: drafts as the inputs hold them, the checks and the
- * settings a save sends. The checks mirror `ck_core::php_settings` and
- * `ck_core::service_settings`, which stay the authority: the window only checks early so the
- * user sees a problem before pressing Save.
- *
- * A number or text field holds its text, and `''` means "not set". A switch or choice holds
- * `undefined` for "not set": it shows the default, and picking the default unsets it again
- * (only what the user set is stored and rendered).
+ * Settings form drafts and checks. They mirror `ck_core`, which is the authority.
+ * `''` or `undefined` means not set; only what the user set is stored.
  */
 
 /** A whole-number field's range and unit. */
 export interface NumberRule {
   min: number;
   max: number;
-  /** `MB`, `s` or `''`. */
   unit: string;
-  /** -1 ("no limit") is allowed too. */
+  /** Also allows -1. */
   noLimit?: boolean;
 }
 
-/** Each field's problem, by field; an empty object when the form is valid. */
 type Problems<K extends string> = Partial<Record<K, string>>;
 
 type Rules = Record<string, NumberRule>;
@@ -65,12 +57,12 @@ export const MYSQL_RULES = {
   max_allowed_packet_mb: { min: 1, max: 1_024, unit: 'MB' },
 } as const satisfies Rules;
 
-/** The largest Additional directives text, in UTF-8 bytes. */
+/** UTF-8 bytes. */
 export const MAX_DIRECTIVES_BYTES = 8 * 1024;
 
 const MAX_TIMEZONE = 64;
 
-/** The stored key order, so equal settings serialise the same. */
+/** Stored key order. */
 const INI_KEYS = [
   'memory_limit_mb',
   'upload_max_filesize_mb',
@@ -94,9 +86,9 @@ const FPM_KEYS = [
   'request_terminate_timeout',
 ] as const satisfies readonly (keyof FpmSettings)[];
 
-// ---------- numbers ----------
+// Numbers.
 
-/** `''` is not set (undefined); null is not a whole number. */
+/** `''` is undefined; null is not a number. */
 function parseWhole(text: string): number | undefined | null {
   const trimmed = text.trim();
   if (trimmed === '') return undefined;
@@ -109,7 +101,7 @@ export function rangeText(rule: NumberRule): string {
   return rule.noLimit ? `${range}, or -1 for no limit` : range;
 }
 
-/** Why a number field's text is refused, or null (an empty field is fine: not set). */
+/** Empty is fine. */
 export function numberProblem(text: string, rule: NumberRule): string | null {
   const value = parseWhole(text);
   if (value === undefined) return null;
@@ -118,7 +110,6 @@ export function numberProblem(text: string, rule: NumberRule): string | null {
   return value < rule.min || value > rule.max ? `Use ${rangeText(rule)}.` : null;
 }
 
-/** The value a field takes: what was typed, or the default when it is empty or not a number. */
 function effective(text: string, fallback: number | undefined): number | undefined {
   return parseWhole(text) ?? fallback;
 }
@@ -153,7 +144,7 @@ function rangeProblems<R extends Rules>(
   return problems;
 }
 
-/** Copies the defined fields of `value` in `keys` order; undefined when none is defined. */
+/** Keeps `keys` order. */
 function pick<T extends object>(value: T | undefined, keys: readonly (keyof T)[]): T | undefined {
   if (!value) return undefined;
   const out = {} as T;
@@ -167,9 +158,8 @@ function pick<T extends object>(value: T | undefined, keys: readonly (keyof T)[]
   return any ? out : undefined;
 }
 
-// ---------- PHP: canonical settings ----------
+// PHP: canonical settings.
 
-/** One PHP line's settings with unset fields and empty parts left out, in the stored order. */
 function canonicalPhp(settings: PhpSettings): PhpSettings {
   const out: PhpSettings = {};
   const ini = pick(settings.ini, INI_KEYS);
@@ -188,7 +178,7 @@ function canonicalPhp(settings: PhpSettings): PhpSettings {
   return out;
 }
 
-// ---------- PHP: php.ini and Additional directives ----------
+// PHP: php.ini and directives.
 
 export type PhpIniNumber = keyof typeof PHP_INI_RULES;
 
@@ -229,11 +219,8 @@ const QUOTE_OPEN = 'a quote is not closed on the same line';
 const DOLLAR = "'$' is allowed only inside double quotes, and '${' only as ${NAME}";
 
 /**
- * Why PHP's ini scanner might not end the value on its line, or null, as the core's
- * `value_problem`: every `"…"` and `'…'` closes, read left to right; a `"` inside `'…'` and a `\`
- * before a `"` are refused; `$` only inside double quotes (elsewhere PHP reads the next character,
- * even a quote, as plain text), and there `${` only as `${NAME}`. A trailing `; …` comment is held
- * to the same rules.
+ * Mirrors the core's `value_problem`: quotes must close, no `"` inside `'…'` or after `\`,
+ * `$` only inside double quotes, `${` only as `${NAME}`.
  */
 function valueProblem(value: string): string | null {
   let open: string | null = null;
@@ -333,7 +320,7 @@ export function withPhpIni(settings: PhpSettings, draft: PhpIniDraft): PhpSettin
   return canonicalPhp({ ...settings, ini, directives: draft.directives });
 }
 
-// ---------- PHP: the FPM pool ----------
+// PHP: the FPM pool.
 
 export interface FpmDraft extends NumberDraft<typeof FPM_RULES> {
   pm: FpmMode | undefined;
@@ -343,7 +330,7 @@ export function fpmDraft(settings: PhpSettings): FpmDraft {
   return { ...numbersDraft(FPM_RULES, settings.fpm), pm: settings.fpm?.pm };
 }
 
-/** The ranges, then FPM's own order under `dynamic`: min spare ≤ start ≤ max spare ≤ children. */
+/** For `dynamic`: min spare ≤ start ≤ max spare ≤ children. */
 export function fpmProblems(draft: FpmDraft, defaults: FpmSettings): Problems<keyof FpmDraft> {
   const problems: Problems<keyof FpmDraft> = rangeProblems(FPM_RULES, draft);
   if (Object.keys(problems).length > 0 || (draft.pm ?? defaults.pm) !== 'dynamic') {
@@ -371,17 +358,14 @@ export function withFpm(settings: PhpSettings, draft: FpmDraft): PhpSettings {
   });
 }
 
-// ---------- PHP: extensions ----------
+// PHP: extensions.
 
 /** Each extension's switch, by name: on when the line loads it. */
 export function extensionsDraft(extensions: readonly PhpExtensionInfo[]): Record<string, boolean> {
   return Object.fromEntries(extensions.map((ext) => [ext.name, ext.enabled]));
 }
 
-/**
- * `settings` with its extension choices taken from the switches, against the build's defaults:
- * a default extension switched off is disabled, an optional one switched on is enabled.
- */
+/** Only differences from the build's defaults are stored. */
 export function withExtensions(
   settings: PhpSettings,
   extensions: readonly PhpExtensionInfo[],
@@ -396,7 +380,7 @@ export function withExtensions(
   return canonicalPhp({ ...settings, extensions: { enable, disable } });
 }
 
-// ---------- Nginx and MySQL ----------
+// Nginx and MySQL.
 
 export type NginxDraft = NumberDraft<typeof NGINX_RULES>;
 

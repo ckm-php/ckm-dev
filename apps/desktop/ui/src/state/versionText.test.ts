@@ -16,24 +16,9 @@ describe('versionText', () => {
 });
 
 describe('updateLabel', () => {
-  it('names the new upstream version, or the new build from its newest change', () => {
-    const change = (build: string) => ({ version: '', upstream: '', build, notes: null });
-    expect(updateLabel({ kind: 'upstream', newest: '8.5.14-ck1', changes: [change('1')] })).toBe(
-      'Update to 8.5.14',
-    );
-    expect(updateLabel({ kind: 'rebuild', newest: '1.30.8-ck2', changes: [change('2')] })).toBe(
-      'Update (build 2)',
-    );
-    expect(
-      updateLabel({
-        kind: 'rebuild',
-        newest: '8.5.13-20261227-02',
-        changes: [change('2026-12-27 #2')],
-      }),
-    ).toBe('Update (build 2026-12-27 #2)');
-    expect(updateLabel({ kind: 'rebuild', newest: '1.30.8-ck2', changes: [] })).toBe(
-      'Update (new build)',
-    );
+  it('names the new upstream version, and no build when only ours changed', () => {
+    expect(updateLabel({ kind: 'upstream', newest: '8.5.14-ck1' })).toBe('Update to 8.5.14');
+    expect(updateLabel({ kind: 'rebuild', newest: '1.30.8-ck2' })).toBe('Update');
   });
 });
 

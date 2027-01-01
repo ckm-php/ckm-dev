@@ -1,6 +1,4 @@
-//! The log commands behind the runtime dialog's, the site's and Settings'
-//! log views: a read by id. The window sends an id such as `engine`,
-//! `service:nginx` or `site:myapp:access`, never a path (`ck_core::logs`).
+//! Log commands by id, never a path.
 
 use ck_core::ErrorBody;
 use ck_core::logs::{self, LogChunk};

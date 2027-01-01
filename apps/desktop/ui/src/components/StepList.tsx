@@ -7,11 +7,10 @@ export interface StepListItem {
   id: string;
   label: string;
   status: StepListStatus;
-  /** The line under the label: a hint before the step, what it did after. */
+  /** A hint before, the result after. */
   note?: string | null;
-  /** A softer problem shown in the warning colour; the step still counts as done. */
+  /** The step still counts as done. */
   warning?: string | null;
-  /** Shown in place of the note when the step failed. */
   error?: string | null;
 }
 

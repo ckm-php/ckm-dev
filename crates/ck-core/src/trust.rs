@@ -1,56 +1,6 @@
-//! The trust stores (round 23, D30): the local CA installed on an explicit
-//! sync, never at service start, into every store a browser on Linux reads.
-//!
-//! The contract every future round keeps:
-//!
-//! - The CA is installed only as `ck-dev-ca.crt` in the system's local
-//!   folder, only by the `trust-apply` helper flag, and only after the
-//!   caller proved the file carries our `.test`-only CA profile
-//!   (`ck_certs::validate_ca_profile`): a local user cannot make root
-//!   trust an arbitrary certificate, because the profile a planted file
-//!   must match can only ever speak for `.test`.
-//! - The same one click also imports the CA into every browser NSS database
-//!   — the user's own `~/.pki/nssdb`, and the one inside each snap or
-//!   flatpak Chromium-family browser's sandbox home — and into every Firefox
-//!   profile (the deb's, the snap's and the flatpak's), all as the user and
-//!   without elevation. The system store alone leaves Chrome, Brave and Edge
-//!   warning, which is not a trust flow a user should have to finish by
-//!   hand.
-//! - Removal is the user's: `ck trust remove` takes the CA out of all the
-//!   stores and refreshes the system bundle.
-//!
-//! Round 24: [`status`] reports each store on its own ([`TrustStores`]), and
-//! [`browser_homes`] adds a snap/flatpak browser's sandbox home, whose
-//! `.pki/nssdb` is the store that browser actually reads.
-//!
-//! **A sandbox store is never opened in place** (round 24 review, H1). A
-//! confined snap or flatpak app can write its own home, and `certutil -d
-//! sql:<dir>` loads every `library=` line of `<dir>/pkcs11.txt` — so running
-//! the unconfined `certutil` on that folder would run the app's code outside
-//! its sandbox. Every store under `~/snap` or `~/.var/app` is therefore
-//! reached through an [`Anchor`] (round 24 re-audit, L-A): the folders from
-//! the sandbox home down are opened one at a time through the descriptor of
-//! the one above, never following a link, each proved a folder this user
-//! owns, and everything inside the store folder is then opened, created and
-//! renamed through that held descriptor. `cert9.db` and `key4.db` — never
-//! `pkcs11.txt` — are copied out (regular files this user owns, at most
-//! 64 MiB, no FIFO waited on: M-A) into a private 0700 folder under the data
-//! folder, and `certutil` runs there. A change goes back as **both** files
-//! (H-A: NSS signs a certificate's trust in `key4.db`, so a `cert9.db` alone
-//! reads as untrusted), each a new file renamed over the old one, `key4.db`
-//! first, and only while neither file changed since the copy and no SQLite
-//! write is unfinished beside them. A store that fails any check reads as
-//! `unknown` and is left alone. The user's own `~/.pki/nssdb` and
-//! `~/.mozilla/firefox` are opened in place, as before.
-//!
-//! A store counts as trusted only when our row's SSL trust holds `C`; a CA
-//! listed without it needs a sync (H-A). Every `certutil` run is the
-//! absolute `/usr/bin/certutil` (else an absolute `PATH` folder's) with an
-//! empty environment, and is killed after 10 s (M-A, L-F).
-//!
-//! Each user-level store is best-effort (M3): one that fails is recorded in
-//! [`UserStores::failed`], and the others — and the elevated system step —
-//! still run.
+//! The trust stores (D30): the CA goes into the system store and browser NSS databases only
+//! on an explicit sync, and only after its `.test`-only profile is proved. A sandbox store is
+//! never opened in place: its own `pkcs11.txt` could load code into an unconfined `certutil`.
 
 #[cfg(target_os = "linux")]
 use std::{
@@ -58,11 +8,12 @@ use std::{
     ffi::OsString,
     io::{Read, Write as _},
     os::fd::AsRawFd as _,
-    os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _},
+    os::unix::fs::{
+        DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
+    },
     path::Component,
     process::{Output, Stdio},
     sync::atomic::{AtomicU64, Ordering},
-    thread,
     time::{Duration, Instant},
 };
 use std::{fs, io, path::Path, path::PathBuf, process::Command};
@@ -73,13 +24,13 @@ use serde::Serialize;
 use crate::error::escape_untrusted;
 use crate::error::{Error, Result};
 use crate::paths::Paths;
+#[cfg(target_os = "linux")]
+use crate::proc_run::{self, Stopped};
 
 /// The one file name CK Dev owns in the system's local certificate folder.
 pub const INSTALLED_NAME: &str = "ck-dev-ca.crt";
 
-/// The nickname the CA carries in the NSS databases — the same name as
-/// `ck-certs`' common name, spelled here because `ck-core` cannot depend
-/// on `ck-certs`.
+/// Same as `ck-certs`' common name; `ck-core` cannot depend on `ck-certs`.
 pub const CA_NICKNAME: &str = "CK Dev Local CA";
 
 /// Debian and Ubuntu's local certificate folder, merged into the system
@@ -99,13 +50,11 @@ pub fn installed_path() -> PathBuf {
 pub enum StoreStatus {
     /// The store holds exactly this profile's CA.
     Current,
-    /// The store answers to our name but holds other bytes (another
-    /// profile's CA, or one from before this CA was reissued).
+    /// Our name, other bytes.
     NeedsSync,
     /// Nothing under our name.
     NotInstalled,
-    /// The store cannot be read here: `certutil` is not installed, or a
-    /// database cannot be opened. The panel must not claim trust.
+    /// The store cannot be read; the panel must not claim trust.
     Unknown,
 }
 
@@ -168,14 +117,8 @@ pub struct TrustStores {
 }
 
 impl TrustStores {
-    /// One verdict over every store that exists here, for callers that only
-    /// have room for one word (the CLI's `status` field, the old bridge).
-    ///
-    /// Every store current is `Current`; any store current or stale while
-    /// another is not is `NeedsSync` (a partial trust is the thing the
-    /// per-store panel exists to explain); nothing anywhere is
-    /// `NotInstalled`; the rest — unreadable stores — is `Unknown`. A
-    /// machine without Firefox has no Firefox store to be missing from.
+    /// One verdict over every store that exists: all current is `Current`; a partial trust is
+    /// `NeedsSync`; none is `NotInstalled`; otherwise `Unknown`.
     pub fn overall(&self) -> StoreStatus {
         let mut statuses = vec![self.system];
         statuses.extend(self.nss.iter().map(|store| store.status));
@@ -224,10 +167,7 @@ pub struct UserStores {
     pub failed: Vec<StoreFailure>,
 }
 
-/// A browser home and the NSS databases in it: the legacy `.pki/nssdb` and
-/// the XDG `<data>/pki/nssdb` that current NSS and Chromium use (final
-/// re-audit M-1: the snap Brave on the owner's machine reads
-/// `.local/share/pki/nssdb`).
+/// One browser home and its NSS databases: `.pki/nssdb` and the XDG `<data>/pki/nssdb`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrowserHome {
     /// `browsers`, `snap:<app>` or `flatpak:<id>`.
@@ -237,9 +177,8 @@ pub struct BrowserHome {
     /// The folder that browser sees as `$XDG_DATA_HOME`: `.local/share` in
     /// the user's and a snap's home, `data` in a flatpak's.
     pub data: PathBuf,
-    /// The sandbox folder the app itself may write — the same as `home` for
-    /// a snap or flatpak browser, `None` for the user's own home. A store
-    /// inside a sandbox is only ever worked on as a private copy.
+    /// The folder the app may write; `None` for the user's own home. Sandbox stores are only
+    /// worked on as a private copy.
     pub sandbox: Option<PathBuf>,
 }
 
@@ -254,13 +193,8 @@ impl BrowserHome {
         self.data.join("pki").join("nssdb")
     }
 
-    /// The NSS database folders to work on: each of the two that exists
-    /// (both when both do), else the one a sync creates — the XDG folder in
-    /// a sandbox, what current Chromium and NSS create there, and
-    /// `~/.pki/nssdb` in the user's own home, which deb Chromium browsers
-    /// still read. The legacy folder is never created beside an XDG one.
-    /// Existence is an `lstat`: a planted link counts, and is then refused
-    /// out loud by the anchored walk.
+    /// Each existing NSS folder, else the one a sync creates. An `lstat` check, so a planted
+    /// link counts.
     pub fn nss_dbs(&self) -> Vec<PathBuf> {
         let found: Vec<PathBuf> = [self.xdg_nss_db(), self.legacy_nss_db()]
             .into_iter()
@@ -310,13 +244,8 @@ fn own_home(home: &Path) -> BrowserHome {
     }
 }
 
-/// Every home whose NSS database a browser on this machine reads: this
-/// user's own, plus the sandbox home of each snap and flatpak app that is a
-/// known Chromium-family browser. Any other app is left alone, whatever its
-/// home holds (H1: an app's own `.pki` is not a reason to touch it).
-///
-/// The user's own home comes first even before `~/.pki` exists — the sync
-/// creates that database, as it always has.
+/// The user's home plus the sandbox home of each known snap or flatpak Chromium browser.
+/// Other apps are left alone, whatever their home holds.
 #[cfg(target_os = "linux")]
 pub fn browser_homes(home: &Path) -> Result<Vec<BrowserHome>> {
     let mut homes = vec![own_home(home)];
@@ -348,11 +277,8 @@ pub fn browser_homes(home: &Path) -> Result<Vec<BrowserHome>> {
     Ok(homes)
 }
 
-/// The home a snap or flatpak app sees as `$HOME`, resolved, when it is a
-/// real folder this user owns. A snap's is its `current` link (snapd keeps
-/// it), which must resolve inside the app's own folder; a flatpak's is the
-/// app folder itself. Nothing below the home is trusted here: each use
-/// checks every folder again.
+/// A snap or flatpak app's `$HOME`, resolved, if it is a real folder this user owns. Each use
+/// rechecks the folders below it.
 #[cfg(target_os = "linux")]
 fn sandbox_home(app: &Path, snap: bool) -> Option<PathBuf> {
     let app = fs::canonicalize(app).ok()?;
@@ -371,8 +297,6 @@ fn sandbox_home(app: &Path, snap: bool) -> Option<PathBuf> {
         .then_some(home)
 }
 
-/// The directories directly inside `dir`, sorted by name. A missing `dir`
-/// has none. A link is not a directory here.
 fn app_dirs(dir: &Path) -> Result<Vec<PathBuf>> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -393,8 +317,7 @@ fn app_dirs(dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(found)
 }
 
-/// Every store, read without elevation: the system store, each browser NSS
-/// database, and the Firefox profiles.
+/// Every store, read without elevation.
 #[cfg(target_os = "linux")]
 pub fn status(paths: &Paths) -> Result<TrustStores> {
     status_with(&Certutil::system(), paths)
@@ -424,10 +347,8 @@ fn status_within(runner: &dyn Runner, paths: &Paths, budget: Duration) -> Result
     })
 }
 
-/// Whether the system store holds exactly this profile's CA. Reading the
-/// installed file needs no elevation: the folder is world-readable. The
-/// site setup asks only this, so a browser store that cannot be read never
-/// forces a prompt.
+/// Whether the system store holds this profile's CA. Site setup asks only this, so an
+/// unreadable browser store never forces a prompt.
 #[cfg(target_os = "linux")]
 pub fn system_status(paths: &Paths) -> StoreStatus {
     let Ok(installed) = fs::read(installed_path()) else {
@@ -439,47 +360,48 @@ pub fn system_status(paths: &Paths) -> StoreStatus {
     }
 }
 
-/// Copies already-validated CA bytes into the system's local folder and
-/// refreshes the bundle. Runs as root, from the `trust-apply` helper. The
-/// bytes are the ones the caller read once and proved against the
-/// `.test`-only profile — this never re-opens any path, so nothing can
-/// change under the source between the check and the write, and a local
-/// user cannot make root trust anything wider.
+/// Installs the CA as root. It takes the bytes already validated and never re-opens a path,
+/// so the source cannot change between check and write.
 #[cfg(target_os = "linux")]
 pub fn install(bytes: &[u8]) -> Result<()> {
-    let installed = installed_path();
-    let dir = installed
-        .parent()
-        .ok_or_else(|| Error::Internal(format!("{} has no parent folder", installed.display())))?;
-    // Same folder, same name, hidden temporary: the bundle never sees a
-    // half-written certificate, and the rename is atomic.
-    let tmp = dir.join(format!(".{INSTALLED_NAME}.ck-new"));
-    fs::write(&tmp, bytes).map_err(|e| Error::io("write", &tmp, e))?;
-    fs::rename(&tmp, &installed).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        Error::io("install", &installed, e)
-    })?;
+    install_file(&installed_path(), bytes)?;
     refresh_bundle()
+}
+
+/// Writes through a new, randomly named temporary file, so nothing planted is written through.
+#[cfg(target_os = "linux")]
+fn install_file(installed: &Path, bytes: &[u8]) -> Result<()> {
+    let (dir, name) = installed
+        .parent()
+        .zip(installed.file_name())
+        .ok_or_else(|| Error::Internal(format!("{} is not a file", installed.display())))?;
+    let tmp = dir.join(format!(
+        ".{}.ck-new.{}",
+        name.to_string_lossy(),
+        crate::hosts::random_suffix()?
+    ));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|e| Error::io("create", &tmp, e))?;
+    file.write_all(bytes)
+        .and_then(|()| file.set_permissions(fs::Permissions::from_mode(0o644)))
+        .and_then(|()| file.sync_all())
+        .map_err(|e| Error::io("write", &tmp, e))
+        .and_then(|()| fs::rename(&tmp, installed).map_err(|e| Error::io("install", installed, e)))
+        .inspect_err(|_| {
+            let _ = fs::remove_file(&tmp);
+        })
 }
 
 /// Where `update-ca-certificates` keeps the per-certificate links it makes.
 #[cfg(target_os = "linux")]
 pub const SYSTEM_LINKS_DIR: &str = "/etc/ssl/certs";
 
-/// Removes the links `update-ca-certificates` made for our file: the name
-/// link (`ck-dev-ca.pem`, pointing at the installed file) and the hash link
-/// `openssl rehash` derived from it (`<hash>.0`, pointing at the name link
-/// by its bare name). The bundle refresh does not clean them — it only
-/// looks at the folder it reads, and our file is already gone, so its own
-/// change counter stays at zero — and they would otherwise dangle in
-/// `/etc/ssl/certs` forever.
-///
-/// Only symlinks are touched, and only two kinds: those whose target is
-/// exactly our installed path, and those whose target is exactly the name
-/// link (bare or absolute). The second kind goes even when the name link is
-/// already gone, so a hash link an earlier removal left dangling is still
-/// taken; a name link that points at another file is not ours, and its hash
-/// links stay.
+/// Removes `update-ca-certificates`' links to our file, which the bundle refresh leaves
+/// dangling. Only symlinks that point at our file or at its name link are touched.
 #[cfg(target_os = "linux")]
 fn remove_links(dir: &Path, installed: &Path) -> Result<()> {
     let name_link = installed
@@ -492,7 +414,7 @@ fn remove_links(dir: &Path, installed: &Path) -> Result<()> {
             dir.join(target)
         }
     };
-    // Decided before any link goes: the folder's order is unspecified.
+    // Decided before any link goes: folder order is unspecified.
     let name_link_ours =
         name_link
             .as_ref()
@@ -508,7 +430,6 @@ fn remove_links(dir: &Path, installed: &Path) -> Result<()> {
     for entry in entries {
         let entry = entry.map_err(|e| Error::io("list", dir, e))?;
         let path = entry.path();
-        // A folder holds files too; only links are ours to remove.
         let Ok(target) = fs::read_link(&path) else {
             continue;
         };
@@ -521,9 +442,8 @@ fn remove_links(dir: &Path, installed: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Removes the installed CA, its links and refreshes the bundle. Runs as
-/// root, from the `trust-remove` helper. The file goes by name: a foreign
-/// file at CK Dev's reserved name is exactly the thing worth removing.
+/// Removes the installed CA (by name, even a foreign file there) and its links, and refreshes
+/// the bundle. Runs as root.
 #[cfg(target_os = "linux")]
 pub fn remove() -> Result<()> {
     remove_in(
@@ -533,9 +453,7 @@ pub fn remove() -> Result<()> {
     )
 }
 
-/// [`remove`] on any folder. The bundle is refreshed every time, also when
-/// the file was already gone or a link could not be removed, so the bundle
-/// never keeps a CA whose file is gone; the first error is returned.
+/// The bundle is refreshed even after a failure, so it never keeps a removed CA.
 #[cfg(target_os = "linux")]
 fn remove_in(dir: &Path, installed: &Path, refresh: impl FnOnce() -> Result<()>) -> Result<()> {
     let links = remove_links(dir, installed);
@@ -547,17 +465,12 @@ fn remove_in(dir: &Path, installed: &Path, refresh: impl FnOnce() -> Result<()>)
     links.and(file).and(refreshed)
 }
 
-/// Merges the local folder into the system bundle. `update-ca-certificates`
-/// is Debian and Ubuntu's tool, and it lives in `/usr/sbin` — a stripped
-/// root environment (pkexec) has no `/usr/sbin` on PATH, so the absolute
-/// paths come first and the bare name is only the last resort for a dev
-/// machine where the tool may sit elsewhere.
+/// Run by absolute path only, so `PATH` never picks what root runs.
 #[cfg(target_os = "linux")]
 fn refresh_bundle() -> Result<()> {
     let tools = [
         "/usr/sbin/update-ca-certificates",
         "/sbin/update-ca-certificates",
-        "update-ca-certificates",
     ];
     for tool in tools {
         match Command::new(tool).status() {
@@ -569,13 +482,12 @@ fn refresh_bundle() -> Result<()> {
                     status.code().unwrap_or(-1),
                 )));
             }
-            // The next known location is tried before giving up.
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => return Err(Error::os("run update-ca-certificates", e)),
         }
     }
     Err(Error::Internal(
-        "update-ca-certificates cannot be found (looked in /usr/sbin, /sbin and PATH); \
+        "update-ca-certificates cannot be found (looked in /usr/sbin and /sbin); \
          only Debian and Ubuntu are supported so far (D26)"
             .to_owned(),
     ))
@@ -589,43 +501,36 @@ const BROWSER_TRUST: &str = "C,,";
 #[cfg(target_os = "linux")]
 const FIREFOX_TRUST: &str = "CT,C,C";
 
-/// How many certificates under our nickname one cleanup deletes before it
-/// gives up (L2). An import leaves one; this only bounds a store another
-/// tool filled.
+/// Bounds one cleanup of certificates under our nickname.
 #[cfg(target_os = "linux")]
 const MAX_DUPLICATES: usize = 16;
 
-/// How long one `certutil` run may take before it is killed (re-audit M-A):
-/// a hostile `cert9.db` (an endless recursive view) would otherwise hold a
-/// status read, or the engine gate of a sync, forever. A real run takes
-/// well under a second.
+/// Time limit for one `certutil` run: a hostile `cert9.db` could hang it forever.
 #[cfg(target_os = "linux")]
 const CERTUTIL_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// How often the runner checks whether `certutil` has exited.
 #[cfg(target_os = "linux")]
 const CERTUTIL_POLL: Duration = Duration::from_millis(10);
 
-/// The most bytes of one `certutil` output stream kept; the rest is read
-/// and dropped, so the tool never blocks on a full pipe.
+/// The rest is read and dropped, so the tool never blocks on a full pipe.
 #[cfg(target_os = "linux")]
-const MAX_OUTPUT: u64 = 4 * 1024 * 1024;
+const MAX_OUTPUT: usize = 4 * 1024 * 1024;
 
-/// The largest sandbox database file CK Dev copies (M-A). A browser's own
-/// `cert9.db` or `key4.db` is a few hundred KiB.
+/// Where `libnss3-tools`, or a local build, puts `certutil`.
+#[cfg(target_os = "linux")]
+const CERTUTIL_PATHS: [&str; 2] = ["/usr/bin/certutil", "/usr/local/bin/certutil"];
+
+/// The largest sandbox database file copied; a real one is a few hundred KiB.
 #[cfg(target_os = "linux")]
 const MAX_DB_BYTES: u64 = 64 * 1024 * 1024;
 
-/// The most profiles read from one Firefox root (M-A), and the most
-/// entries listed to find them.
+/// The most profiles read from one Firefox root, and entries listed to find them.
 #[cfg(target_os = "linux")]
 const MAX_PROFILES: usize = 32;
 #[cfg(target_os = "linux")]
 const MAX_ROOT_ENTRIES: usize = 1024;
 
-/// The files an unfinished SQLite write leaves beside a database. A copy
-/// taken while one exists is not the database the browser will see once it
-/// rolls the write back, so a sync or removal refuses the store instead.
+/// Files of an unfinished SQLite write; a copy taken while one exists is wrong.
 #[cfg(target_os = "linux")]
 const UNFINISHED: [&str; 4] = [
     "cert9.db-journal",
@@ -638,25 +543,19 @@ const UNFINISHED: [&str; 4] = [
 #[cfg(target_os = "linux")]
 const STALE_SCRATCH: Duration = Duration::from_secs(60 * 60);
 
-/// How long the sandbox stores of one status read, sync or removal may
-/// take in all (final re-audit M-3). The user's own stores always run.
-/// Every `certutil` run of a sandbox store is clipped to it.
+/// Time budget for the sandbox stores of one operation; the user's own stores always run.
 #[cfg(target_os = "linux")]
 const SANDBOX_BUDGET: Duration = Duration::from_secs(30);
 
-/// The most of [`SANDBOX_BUDGET`] one sandbox home (or Firefox sandbox)
-/// may use, so one hostile app cannot starve the others.
+/// One sandbox home's share of the budget, so one hostile app cannot starve the others.
 #[cfg(target_os = "linux")]
 const SANDBOX_HOME_SHARE: Duration = Duration::from_secs(10);
 
-/// The most one scan of the open files of this user's processes may take
-/// before the write-back fails closed.
+/// Time limit for the open-files scan before a write-back fails closed.
 #[cfg(target_os = "linux")]
 const HELD_OPEN_LIMIT: Duration = Duration::from_secs(2);
 
-/// The folder under the data folder that holds the private copies of
-/// sandbox stores: `<data>/trust-scratch/<pid>.<n>/`, each 0700 and removed
-/// when its operation ends (or by the next run, after a crash).
+/// Holds the private copies of sandbox stores, each 0700.
 #[cfg(target_os = "linux")]
 const SCRATCH_DIR: &str = "trust-scratch";
 
@@ -665,18 +564,13 @@ fn scratch_root(paths: &Paths) -> PathBuf {
     paths.data.join(SCRATCH_DIR)
 }
 
-/// Runs one `certutil` command against one database folder. [`Certutil`]
-/// is the real tool; the tests use a recording fake, which is how they
-/// prove a sandbox's own folder never reaches `certutil`.
+/// Runs one `certutil` command on one database folder; tests use a fake.
 #[cfg(target_os = "linux")]
 trait Runner {
-    /// `certutil -d sql:<db> <args> [file]`, its output captured and its
-    /// stdin closed. `Ok(None)` when `certutil` is not installed.
+    /// `certutil -d sql:<db> <args> [file]`. `Ok(None)` when `certutil` is not installed.
     fn run(&self, db: &Path, args: &[&str], file: Option<&Path>) -> Result<Option<Output>>;
 
-    /// [`Runner::run`], stopped by `until` as well as by the tool's own
-    /// limit (a sandbox store's share of the time budget). A fake runner
-    /// ignores it; [`Watch`] refuses a run once `until` has passed.
+    /// [`Runner::run`] that also stops at `until`.
     fn run_until(
         &self,
         db: &Path,
@@ -689,12 +583,8 @@ trait Runner {
     }
 }
 
-/// `certutil` is `libnss3-tools`, which the deb depends on; a bare dev
-/// machine may not have it, and every caller treats `None` as "skipped"
-/// rather than failing a sync whose system-store half worked.
-///
-/// It is run by absolute path (re-audit L-F) with an empty environment —
-/// NSS needs none of it with `-d` given — and is killed at [`Self::timeout`].
+/// The real tool, run by absolute path with an empty environment and a time limit. A
+/// missing `certutil` is "skipped", not a failure.
 #[cfg(target_os = "linux")]
 struct Certutil {
     /// `None` when no `certutil` was found.
@@ -704,42 +594,20 @@ struct Certutil {
 
 #[cfg(target_os = "linux")]
 impl Certutil {
-    /// The installed tool: `/usr/bin/certutil` (where `libnss3-tools` puts
-    /// it), else the first `certutil` in an absolute `PATH` folder. A
-    /// relative `PATH` entry is never searched, so the working folder never
-    /// supplies the tool.
+    /// Never from `PATH`, where a user-writable file could run as the tool.
     fn system() -> Self {
-        let fixed = Path::new("/usr/bin/certutil");
-        let program = if fixed.is_file() {
-            Some(fixed.to_path_buf())
-        } else {
-            std::env::var_os("PATH").and_then(|path| {
-                std::env::split_paths(&path)
-                    .filter(|dir| dir.is_absolute())
-                    .map(|dir| dir.join("certutil"))
-                    .find(|candidate| candidate.is_file())
-            })
-        };
+        Self::first_of(&CERTUTIL_PATHS.map(Path::new))
+    }
+
+    fn first_of(candidates: &[&Path]) -> Self {
         Self {
-            program,
+            program: candidates
+                .iter()
+                .find(|candidate| candidate.is_file())
+                .map(|candidate| candidate.to_path_buf()),
             timeout: CERTUTIL_TIMEOUT,
         }
     }
-}
-
-/// Reads one output pipe to its end on its own thread, keeping the first
-/// [`MAX_OUTPUT`] bytes.
-#[cfg(target_os = "linux")]
-fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> thread::JoinHandle<Vec<u8>> {
-    thread::spawn(move || {
-        let mut kept = Vec::new();
-        if let Some(mut pipe) = pipe {
-            // A read error only shortens the captured text.
-            let _ = pipe.by_ref().take(MAX_OUTPUT).read_to_end(&mut kept);
-            let _ = io::copy(&mut pipe, &mut io::sink());
-        }
-        kept
-    })
 }
 
 #[cfg(target_os = "linux")]
@@ -758,7 +626,6 @@ impl Runner for Certutil {
         let Some(program) = &self.program else {
             return Ok(None);
         };
-        // The run's limit: the tool's own, clipped to the store's budget.
         let mut deadline = Instant::now() + self.timeout;
         if let Some(until) = until {
             deadline = deadline.min(until);
@@ -777,43 +644,24 @@ impl Runner for Certutil {
         if let Some(file) = file {
             command.arg(file);
         }
-        let mut child = match command.spawn() {
+        let child = match command.spawn() {
             Ok(child) => child,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(Error::os("run certutil", e)),
         };
-        let stdout = drain(child.stdout.take());
-        let stderr = drain(child.stderr.take());
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) if Instant::now() >= deadline => {
-                    // Killed and reaped; the readers end with the pipes.
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(Error::Timeout(
-                        "certutil, which was stopped; CK Dev leaves this store alone",
-                    ));
+        proc_run::wait_bounded(child, deadline, CERTUTIL_POLL, MAX_OUTPUT)
+            .map(Some)
+            .map_err(|stopped| match stopped {
+                Stopped::TimedOut => {
+                    Error::Timeout("certutil, which was stopped; CK Dev leaves this store alone")
                 }
-                Ok(None) => thread::sleep(CERTUTIL_POLL),
-                Err(e) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(Error::os("wait for certutil", e));
-                }
-            }
-        };
-        Ok(Some(Output {
-            status,
-            stdout: stdout.join().unwrap_or_default(),
-            stderr: stderr.join().unwrap_or_default(),
-        }))
+                Stopped::Wait(e) => Error::os("wait for certutil", e),
+                Stopped::Read(e) => Error::os("read from certutil", e),
+            })
     }
 }
 
-/// A failed `certutil` run, with the first line it printed. That line can
-/// quote a path a sandbox app chose; [`NssStore::failure`] escapes the whole
-/// reason before it reaches any output.
+/// The first output line can quote a sandbox-chosen path; it is escaped before any output.
 #[cfg(target_os = "linux")]
 fn certutil_failed(what: &str, db: &Path, output: &Output) -> Error {
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -835,18 +683,14 @@ fn certutil_failed(what: &str, db: &Path, output: &Output) -> Error {
 enum Listing {
     /// No row for our nickname.
     Absent,
-    /// A row whose SSL trust lacks `C`: the certificate is there but a
-    /// browser does not trust it for TLS (re-audit H-A: a `cert9.db` whose
-    /// trust signature in `key4.db` does not match lists as `,,`).
+    /// No `C` in SSL trust, as a `cert9.db` without its matching `key4.db` lists.
     Untrusted,
     /// Every row for our nickname is trusted as a TLS CA.
     Trusted,
 }
 
-/// Lists the database and reads our row. `None` without `certutil`; an
-/// error when the database cannot be read (L3: `certutil -L -n` exits the
-/// same for "no such nickname" and "bad database", so the whole list is
-/// read and searched instead).
+/// Reads our row. The whole list is searched, because `certutil -L -n` fails the same way
+/// for a missing nickname and a bad database.
 #[cfg(target_os = "linux")]
 fn listed(runner: &dyn Runner, db: &Path) -> Result<Option<Listing>> {
     let Some(output) = runner.run(db, &["-L"], None)? else {
@@ -858,9 +702,7 @@ fn listed(runner: &dyn Runner, db: &Path) -> Result<Option<Listing>> {
     Ok(Some(listing(&output.stdout)))
 }
 
-/// Our row in `certutil -L`'s table, matched on the exact nickname. A row
-/// is the nickname, padding, then the trust flags (`SSL,S/MIME,JAR/XPI`),
-/// which hold no spaces; the SSL field must hold `C` (a trusted CA).
+/// Matches the exact nickname; the SSL trust field must hold `C`.
 #[cfg(target_os = "linux")]
 fn listing(table: &[u8]) -> Listing {
     let mut found = Listing::Absent;
@@ -880,8 +722,7 @@ fn listing(table: &[u8]) -> Listing {
     found
 }
 
-/// Whether the certificate under our nickname is this profile's exact CA.
-/// Called only after [`listed`] found the nickname.
+/// Call only after [`listed`] found the nickname.
 #[cfg(target_os = "linux")]
 fn matches(runner: &dyn Runner, db: &Path, ca: &Path) -> Result<Option<bool>> {
     let Some(output) = runner.run(db, &["-L", "-n", CA_NICKNAME, "-a"], None)? else {
@@ -910,10 +751,7 @@ fn verdict(runner: &dyn Runner, db: &Path, ca: &Path) -> StoreStatus {
     }
 }
 
-/// Deletes every certificate under our nickname (L2): `certutil -D` takes
-/// one at a time, and an older CA under the same name would otherwise
-/// survive an import beside the new one. `Some(true)` when anything was
-/// deleted, `None` without `certutil`.
+/// Deletes every certificate under our nickname; `certutil -D` takes one at a time.
 #[cfg(target_os = "linux")]
 fn delete_all(runner: &dyn Runner, db: &Path) -> Result<Option<bool>> {
     let mut deleted = false;
@@ -957,8 +795,18 @@ fn import(runner: &dyn Runner, db: &Path, ca: &Path, trust: &str) -> Result<Opti
     Ok(Some(()))
 }
 
-/// Creates an empty database in `db`: `certutil -A` will not create one
-/// itself. `None` without `certutil`.
+/// Creates `dir` and its missing parents, each 0700; existing folders keep
+/// their mode.
+#[cfg(target_os = "linux")]
+fn create_private_dirs(dir: &Path) -> Result<()> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .map_err(|e| Error::io("create", dir, e))
+}
+
+/// `certutil -A` will not create a database itself.
 #[cfg(target_os = "linux")]
 fn create_db(runner: &dyn Runner, db: &Path) -> Result<Option<()>> {
     let Some(output) = runner.run(db, &["-N", "--empty-password"], None)? else {
@@ -970,10 +818,8 @@ fn create_db(runner: &dyn Runner, db: &Path) -> Result<Option<()>> {
     Ok(Some(()))
 }
 
-/// Every PEM certificate block of `text`, in order, each with every space
-/// and newline removed, so the comparison does not depend on the two
-/// writers' line wrapping. An END before its BEGIN is skipped, never
-/// sliced backwards.
+/// Every PEM block with whitespace removed, so line wrapping does not matter. A stray END is
+/// skipped.
 fn pem_bodies(text: &str) -> Vec<String> {
     let begin = "-----BEGIN CERTIFICATE-----";
     let end = "-----END CERTIFICATE-----";
@@ -996,8 +842,7 @@ fn pem_bodies(text: &str) -> Vec<String> {
     bodies
 }
 
-/// Whether `certutil` printed exactly the certificate in `ca`: every block
-/// is compared, so a second certificate under our name is not current.
+/// Compares every block, so a second certificate under our name is not current.
 fn same_pem(printed: &[u8], ca: &Path) -> bool {
     let Ok(ours) = fs::read_to_string(ca) else {
         return false;
@@ -1035,10 +880,8 @@ fn refused(path: &Path, reason: &str) -> Error {
     ))
 }
 
-/// Why `entry` could not be opened without following a link: the reason
-/// its `lstat` gives (Linux reports a link opened with `O_DIRECTORY |
-/// O_NOFOLLOW` as "not a folder", so the message comes from here), else the
-/// error itself. `shown` names it.
+/// Why `entry` could not be opened without following a link. The reason comes from `lstat`,
+/// because `O_NOFOLLOW` reports a link as "not a folder".
 #[cfg(target_os = "linux")]
 fn open_refused(entry: &Path, shown: &Path, dir: bool, error: io::Error) -> Error {
     match fs::symlink_metadata(entry)
@@ -1050,27 +893,20 @@ fn open_refused(entry: &Path, shown: &Path, dir: bool, error: io::Error) -> Erro
     }
 }
 
-/// A folder inside a sandbox, held open (re-audit L-A). It was reached from
-/// the sandbox root one folder at a time, each opened through the
-/// descriptor of the one above with `O_DIRECTORY | O_NOFOLLOW` and proved a
-/// folder this user owns. Everything inside it is then opened, created,
-/// listed and renamed through `/proc/self/fd/<fd>/<name>`, so a folder
-/// swapped for a link (or another folder) after the walk changes nothing:
-/// the descriptor still names the folder that was checked.
+/// A sandbox folder held open. It is walked down without following links, each folder owned
+/// by this user, and used through `/proc/self/fd`, so a later swap changes nothing.
 #[cfg(target_os = "linux")]
 #[derive(Debug)]
 struct Anchor {
     dir: fs::File,
-    /// The folder's path, for messages only: nothing is opened by it.
+    /// For messages only: nothing is opened by it.
     path: PathBuf,
 }
 
 #[cfg(target_os = "linux")]
 impl Anchor {
-    /// Walks from the sandbox `root` down to `dir`. With `create`, a missing
-    /// folder below the root is created (0700) the way a browser would at
-    /// its first start; otherwise `Ok(None)` when one is missing. The root
-    /// itself is never created.
+    /// Walks from the sandbox `root` to `dir`; with `create`, missing folders below the root are
+    /// created 0700.
     fn open(root: &Path, dir: &Path, create: bool) -> Result<Option<Self>> {
         let below = dir.strip_prefix(root).map_err(|_| {
             Error::Internal(format!(
@@ -1094,7 +930,6 @@ impl Anchor {
                 None if create => {
                     match fs::DirBuilder::new().mode(0o700).create(&entry) {
                         Ok(()) => {}
-                        // Created by someone else meanwhile: checked below.
                         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
                         Err(e) => return Err(Error::io("create", &path, e)),
                     }
@@ -1107,8 +942,6 @@ impl Anchor {
         Ok(Some(held))
     }
 
-    /// Opens one folder by `open` (a path, or an entry of the folder above)
-    /// without following a link, and proves it a folder this user owns.
     fn open_one(open: &Path, shown: &Path) -> Result<Option<Self>> {
         let dir = match ck_sys::unix::open_dir_no_follow(open) {
             Ok(dir) => dir,
@@ -1123,8 +956,7 @@ impl Anchor {
             dir,
             path: shown.to_path_buf(),
         };
-        // L-2: without `/proc` every entry would read as missing; that is a
-        // hard error, never "no database here".
+        // Without `/proc` every entry would look missing, so fail hard.
         match fs::metadata(held.fd_path()) {
             Ok(seen) if seen.dev() == meta.dev() && seen.ino() == meta.ino() => Ok(Some(held)),
             _ => Err(Error::Internal(format!(
@@ -1141,20 +973,16 @@ impl Anchor {
         PathBuf::from(format!("/proc/self/fd/{}", self.dir.as_raw_fd()))
     }
 
-    /// `name` inside the held folder. Its last component is still a name
-    /// the sandbox controls, so every caller opens it without following a
-    /// link (or creates it exclusively, or only renames over it).
+    /// The sandbox controls the last name: open it without following links.
     fn entry(&self, name: impl AsRef<Path>) -> PathBuf {
         self.fd_path().join(name)
     }
 
-    /// `name`'s real path, for messages.
     fn shown(&self, name: &str) -> PathBuf {
         self.path.join(name)
     }
 
-    /// An error when a SQLite write the browser has not finished left its
-    /// journal beside the databases.
+    /// Errors if a SQLite journal shows an unfinished write.
     fn no_unfinished_write(&self) -> Result<()> {
         for name in UNFINISHED {
             match fs::symlink_metadata(self.entry(name)) {
@@ -1172,15 +1000,8 @@ impl Anchor {
         Ok(())
     }
 
-    /// An error while a Firefox runs on this profile: Firefox holds a POSIX
-    /// record lock on the profile's `.parentlock` while it has the profile
-    /// open, and the kernel drops it when Firefox exits, even after a crash.
-    /// The lock is asked about, never taken; record locks are kernel-wide,
-    /// so a Firefox inside the snap or flatpak sandbox is seen too. (The
-    /// `lock` link says nothing: snap Firefox leaves it behind after a
-    /// normal quit.) No `.parentlock` means Firefox never opened the
-    /// profile. One that is not a plain file of this user, or cannot be
-    /// opened or asked, refuses the profile: Firefox may be running.
+    /// Errors while Firefox holds its record lock on `.parentlock`; the lock is only queried.
+    /// The `lock` link is no use, as snap Firefox leaves it behind. Anything unclear refuses.
     fn no_running_firefox(&self) -> Result<()> {
         const PARENT_LOCK: &str = ".parentlock";
         let shown = self.shown(PARENT_LOCK);
@@ -1208,7 +1029,6 @@ impl Anchor {
         }
         match ck_sys::unix::record_lock_holder(&file) {
             Ok(None) => Ok(()),
-            // The failure's label already names the profile.
             Ok(Some(_)) => Err(Error::Internal(
                 "Firefox is open — close it and try again".to_owned(),
             )),
@@ -1238,8 +1058,7 @@ impl Anchor {
     }
 }
 
-/// A database file as it was when it was copied: any write since (by a
-/// running browser, or a swap by the sandbox app) changes one of these.
+/// Any later write or swap changes one of these fields.
 #[cfg(target_os = "linux")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Snapshot {
@@ -1280,8 +1099,7 @@ impl Scratch {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        // L-4: a folder of an earlier process that had this pid. The root
-        // is our own 0700 folder, so nothing in it is anyone else's.
+        // A folder left by an earlier process with this pid, inside our own 0700 folder.
         if fs::symlink_metadata(&dir).is_ok() {
             fs::remove_dir_all(&dir).map_err(|e| Error::io("remove", &dir, e))?;
         }
@@ -1292,11 +1110,7 @@ impl Scratch {
         Ok(Self { dir })
     }
 
-    /// Removes the copies a CK Dev process left behind (re-audit L-B: a
-    /// crash skips the drop): a `<pid>.<n>` folder of a pid the kernel
-    /// reports gone, and any `<pid>.<n>` folder older than [`STALE_SCRATCH`]
-    /// (final re-audit L-3: a reused pid would otherwise keep it forever; no
-    /// operation runs that long). Anything else stays.
+    /// Removes copies left by a crash: dead pids, or older than [`STALE_SCRATCH`].
     fn sweep(root: &Path) {
         let Ok(entries) = fs::read_dir(root) else {
             return;
@@ -1321,7 +1135,6 @@ impl Scratch {
                 && ck_sys::unix::Pid::new(pid)
                     .is_ok_and(|pid| matches!(ck_sys::unix::process_exists(pid), Ok(false)));
             if stale || gone {
-                // Our own private folder: nothing in it is anyone else's.
                 let _ = fs::remove_dir_all(entry.path());
             }
         }
@@ -1331,16 +1144,12 @@ impl Scratch {
 #[cfg(target_os = "linux")]
 impl Drop for Scratch {
     fn drop(&mut self) {
-        // Our own private folder: nothing in it is anyone else's.
         let _ = fs::remove_dir_all(&self.dir);
     }
 }
 
-/// Copies the held folder's `name` into `to` (re-audit M-A): opened through
-/// the anchor without following a link and without waiting on a FIFO, then
-/// proved by `fstat` a regular file this user owns of at most
-/// [`MAX_DB_BYTES`], and read through that bound. `Ok(None)` when there is
-/// no such file; otherwise what the file was when it was opened.
+/// Copies `name` without following a link or waiting on a FIFO: only a regular file this
+/// user owns, up to [`MAX_DB_BYTES`]. `Ok(None)` when absent.
 #[cfg(target_os = "linux")]
 fn copy_in(store: &Anchor, to: &Path, name: &str) -> Result<Option<Snapshot>> {
     let shown = store.shown(name);
@@ -1386,10 +1195,8 @@ struct Staged<'a> {
 
 #[cfg(target_os = "linux")]
 impl<'a> Staged<'a> {
-    /// Writes `from/<name>` into a new 0600 file of the held folder
-    /// (`create_new`, so a planted name is never followed), synced. The
-    /// private copy must hold the file (L-3), as a regular file of at most
-    /// [`MAX_DB_BYTES`], read through that bound (M-2).
+    /// Writes a new 0600 file with `create_new`, so a planted name is never followed. The source
+    /// is size-limited.
     fn write(store: &'a Anchor, from: &Path, name: &str) -> Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let source = from.join(name);
@@ -1448,8 +1255,7 @@ impl<'a> Staged<'a> {
         Ok(staged)
     }
 
-    /// Renames the new file over `target`, atomically, inside the held
-    /// folder.
+    /// Renames the new file over `target`, atomically.
     fn place(mut self, target: &str) -> Result<()> {
         fs::rename(self.store.entry(&self.name), self.store.entry(target))
             .map_err(|e| Error::io("replace", self.store.shown(target), e))?;
@@ -1462,19 +1268,14 @@ impl<'a> Staged<'a> {
 impl Drop for Staged<'_> {
     fn drop(&mut self) {
         if !self.placed {
-            // Best effort: the error that stopped the write is the one
-            // worth reporting.
             let _ = fs::remove_file(self.store.entry(&self.name));
         }
     }
 }
 
-/// Whether a process of this user holds a file with one of `files`' device
-/// and inode open (final re-audit L-1): a running browser keeps its NSS
-/// database open, and a file replaced under it would lose its later
-/// writes. Every `/proc/<pid>/fd` of a process this uid owns is read; one
-/// that cannot be read is skipped. The scan stops at [`HELD_OPEN_LIMIT`]
-/// and then fails closed: `Err` means "could not check".
+/// Whether a process of this user holds one of `files` open: replacing it would lose a
+/// running browser's writes. Only database paths are `stat`ed, as `stat` can hang. `Err`
+/// means "could not check", so fail closed.
 #[cfg(target_os = "linux")]
 fn held_open(files: &[Snapshot]) -> std::result::Result<bool, ()> {
     if files.is_empty() {
@@ -1501,6 +1302,12 @@ fn held_open(files: &[Snapshot]) -> std::result::Result<bool, ()> {
             continue;
         };
         for fd in fds.flatten() {
+            if Instant::now() >= deadline {
+                return Err(());
+            }
+            if !fs::read_link(fd.path()).is_ok_and(|target| is_database(&target)) {
+                continue;
+            }
             let Ok(open) = fs::metadata(fd.path()) else {
                 continue;
             };
@@ -1515,9 +1322,18 @@ fn held_open(files: &[Snapshot]) -> std::result::Result<bool, ()> {
     Ok(false)
 }
 
-/// A sandbox store's database, copied into a private folder: `certutil`
-/// only ever runs on [`PrivateCopy::dir`], which holds nothing but the two
-/// database files (and whatever `certutil` itself writes there).
+/// A file renamed over while open reads as `<name> (deleted)`.
+#[cfg(target_os = "linux")]
+fn is_database(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            let name = name.strip_suffix(" (deleted)").unwrap_or(name);
+            name == "cert9.db" || name == "key4.db"
+        })
+}
+
+/// A private copy of a sandbox database; `certutil` only ever runs there.
 #[cfg(target_os = "linux")]
 struct PrivateCopy {
     scratch: Scratch,
@@ -1531,9 +1347,7 @@ struct PrivateCopy {
 
 #[cfg(target_os = "linux")]
 impl PrivateCopy {
-    /// Copies the held folder's database out. With `create`, a folder
-    /// without one gets a new empty database in the copy. `Ok(None)` when
-    /// that needs `certutil` and it is not installed.
+    /// With `create`, a folder without a database gets a new one. `Ok(None)` without `certutil`.
     fn open(
         runner: &dyn Runner,
         scratch_root: &Path,
@@ -1568,8 +1382,7 @@ impl PrivateCopy {
         &self.scratch.dir
     }
 
-    /// The checks every write runs first, and again before each rename: no
-    /// Firefox running on a Firefox profile, no unfinished SQLite write.
+    /// Checked before the write and again before each rename.
     fn writable(&self) -> Result<()> {
         if self.firefox {
             self.store.no_running_firefox()?;
@@ -1585,7 +1398,7 @@ impl PrivateCopy {
             }
             Err(()) => {
                 return Err(Error::Internal(format!(
-                    "could not check whether the browser is open; nothing was put back in {}",
+                    "could not check whether the browser is open ({})",
                     self.store.path.display()
                 )));
             }
@@ -1593,14 +1406,8 @@ impl PrivateCopy {
         self.store.no_unfinished_write()
     }
 
-    /// Puts the changed database back, both files (re-audit H-A: NSS keeps
-    /// the signature of a certificate's trust in `key4.db`, so a `cert9.db`
-    /// alone lists the CA untrusted). Each goes in as a new file renamed
-    /// over the old one, `key4.db` first, so the browser never sees new
-    /// trust without its signature. Nothing is put back when either file
-    /// changed since it was copied (a running browser wrote to it), or a
-    /// SQLite write is unfinished there; the check runs again before each
-    /// rename.
+    /// Puts back both files, `key4.db` first, since it signs the trust in `cert9.db`. Nothing goes
+    /// back if either changed since the copy or a write is unfinished.
     fn write_back(&self) -> Result<()> {
         let keys = Staged::write(&self.store, self.dir(), "key4.db")?;
         let certs = Staged::write(&self.store, self.dir(), "cert9.db")?;
@@ -1608,11 +1415,17 @@ impl PrivateCopy {
         self.store.unchanged("cert9.db", self.certs)?;
         self.store.unchanged("key4.db", self.keys)?;
         keys.place("key4.db")?;
-        self.writable()?;
-        self.store.unchanged("cert9.db", self.certs)?;
-        certs.place("cert9.db")?;
-        // Best effort: the renames are already visible; this only makes
-        // them durable sooner.
+        self.writable()
+            .and_then(|()| self.store.unchanged("cert9.db", self.certs))
+            .and_then(|()| certs.place("cert9.db"))
+            .map_err(|error| {
+                Error::Internal(format!(
+                    "{error}; only key4.db was put back in {}, not cert9.db — close the \
+                     browser and sync again",
+                    self.store.path.display()
+                ))
+            })?;
+        // Best effort: this only makes the renames durable sooner.
         let _ = self.store.dir.sync_all();
         Ok(())
     }
@@ -1626,10 +1439,8 @@ struct NssStore {
     label: String,
     /// The database folder: a `.pki/nssdb` or a Firefox profile.
     dir: PathBuf,
-    /// The sandbox folder an app may write, for a store inside one: the
-    /// store is reached only through an [`Anchor`] walked from it, and
-    /// `certutil` only sees a private copy. `None` for the user's own
-    /// stores, opened in place.
+    /// The app-writable sandbox folder: such a store is reached only through [`Anchor`] and a
+    /// private copy. `None` for the user's own stores.
     sandbox: Option<PathBuf>,
     /// A Firefox profile: a sandbox one is not written while Firefox runs.
     firefox: bool,
@@ -1637,8 +1448,7 @@ struct NssStore {
 
 #[cfg(target_os = "linux")]
 impl NssStore {
-    /// This store's verdict. A refused sandbox store is `Unknown`: the panel
-    /// must not claim trust it cannot check. A read never writes back.
+    /// A refused store is `Unknown`. A read never writes back.
     fn status(&self, runner: &dyn Runner, scratch_root: &Path, ca: &Path) -> StoreStatus {
         let Some(sandbox) = &self.sandbox else {
             if !self.dir.join("cert9.db").exists() {
@@ -1674,7 +1484,7 @@ impl NssStore {
     ) -> Result<bool> {
         let Some(sandbox) = &self.sandbox else {
             if create && !self.dir.join("cert9.db").exists() {
-                fs::create_dir_all(&self.dir).map_err(|e| Error::io("create", &self.dir, e))?;
+                create_private_dirs(&self.dir)?;
                 if create_db(runner, &self.dir)?.is_none() {
                     return Ok(false);
                 }
@@ -1723,8 +1533,7 @@ impl NssStore {
         else {
             return Ok(false);
         };
-        // An unchanged database is not written back: a running browser
-        // keeps the old file open and would lose its own later writes.
+        // Do not write back an unchanged database: a running browser would lose its later writes.
         if delete_all(runner, copy.dir())? != Some(true) {
             return Ok(false);
         }
@@ -1732,9 +1541,7 @@ impl NssStore {
         Ok(true)
     }
 
-    /// The label a failure names: the store, and the profile for Firefox.
-    /// The reason can quote paths and `certutil` text a sandbox app chose,
-    /// so it is escaped here, once, before it reaches any output (L-C).
+    /// Escapes the reason, which can quote sandbox-chosen text.
     fn failure(&self, error: &Error) -> StoreFailure {
         StoreFailure {
             store: self.label.clone(),
@@ -1768,10 +1575,8 @@ fn nss_stores(homes: &[BrowserHome]) -> Vec<NssStore> {
     stores
 }
 
-/// Where a Firefox keeps its profiles: the deb's own, the snap's (Ubuntu's
-/// default Firefox since 22.04, under the snap's `common` folder) and the
-/// flatpak's. The last two are sandbox-writable, so they get the private
-/// copy like a sandboxed Chromium store (M5).
+/// The deb, snap and flatpak profile roots. The last two are sandbox-writable, so they get
+/// private copies.
 #[cfg(target_os = "linux")]
 fn firefox_roots(home: &Path) -> [(&'static str, PathBuf, Option<PathBuf>); 3] {
     let snap = home.join("snap").join("firefox");
@@ -1791,11 +1596,8 @@ fn firefox_roots(home: &Path) -> [(&'static str, PathBuf, Option<PathBuf>); 3] {
     ]
 }
 
-/// Every Firefox profile that holds a `cert9.db`, across the three roots,
-/// and one failure per root that could not be read (re-audit M-B): each
-/// root stands alone, so a sandbox root an app made unreadable costs only
-/// itself, never the user's own `~/.mozilla` profiles. A root over
-/// [`MAX_PROFILES`] keeps its first profiles and records a failure too.
+/// Every Firefox profile with a `cert9.db`, and one failure per unreadable root, so one bad
+/// sandbox root never costs the others.
 #[cfg(target_os = "linux")]
 fn firefox_profiles(home: &Path) -> (Vec<NssStore>, Vec<StoreFailure>) {
     let mut found = Vec::new();
@@ -1822,7 +1624,7 @@ fn firefox_profiles(home: &Path) -> (Vec<NssStore>, Vec<StoreFailure>) {
         }
         for name in names.into_iter().take(MAX_PROFILES) {
             found.push(NssStore {
-                // A sandbox app names its profile folders (L-C).
+                // A sandbox app names its profile folders, so escape them.
                 label: format!("{label} ({})", escape_untrusted(&name.to_string_lossy())),
                 dir: root.join(&name),
                 sandbox: sandbox.clone(),
@@ -1833,12 +1635,8 @@ fn firefox_profiles(home: &Path) -> (Vec<NssStore>, Vec<StoreFailure>) {
     (found, failed)
 }
 
-/// The profile folders of one Firefox root that hold a `cert9.db`, sorted.
-/// A missing root has none. A sandbox root is proved first — every folder
-/// from the sandbox down, through an [`Anchor`] — and listed only through
-/// that anchor; inside it a profile counts by `symlink_metadata`, so a
-/// planted link is still listed — and then refused out loud, not skipped
-/// silently.
+/// A root's profiles with a `cert9.db`. A sandbox root is listed only through an [`Anchor`];
+/// a planted link is listed, then refused out loud.
 #[cfg(target_os = "linux")]
 fn root_profiles(root: &Path, sandbox: Option<&Path>) -> Result<Vec<OsString>> {
     let anchor = match sandbox {
@@ -1884,8 +1682,7 @@ fn root_profiles(root: &Path, sandbox: Option<&Path>) -> Result<Vec<OsString>> {
 struct Watch<'a> {
     inner: &'a dyn Runner,
     timed_out: Cell<bool>,
-    /// The current sandbox store's deadline (its share of the budget);
-    /// `None` for the user's own stores, which run unclipped.
+    /// `None` for the user's own stores.
     until: Cell<Option<Instant>>,
 }
 
@@ -1894,9 +1691,7 @@ impl Runner for Watch<'_> {
     fn run(&self, db: &Path, args: &[&str], file: Option<&Path>) -> Result<Option<Output>> {
         let until = self.until.get();
         let result = if until.is_some_and(|until| Instant::now() >= until) {
-            // No new run once the budget is spent (final re-audit: a store
-            // whose every run stays just under the tool's limit, through the
-            // removal loop, would otherwise hold a sync for minutes).
+            // No new run once the budget is spent, so many short runs cannot hold a sync.
             Err(Error::Timeout(
                 "certutil within the sandbox stores' time budget; CK Dev leaves this store alone",
             ))
@@ -1910,10 +1705,8 @@ impl Runner for Watch<'_> {
     }
 }
 
-/// One status read, sync or removal over the stores (final re-audit M-3):
-/// the sandbox stores share one time budget, after which the rest are
-/// skipped (`unknown` in a status, a failure in a sync or removal), and a
-/// Firefox root stops at its first profile that timed out.
+/// One operation over the stores: sandbox stores share a time budget, and a Firefox root
+/// stops at its first timeout.
 #[cfg(target_os = "linux")]
 struct Pass<'a> {
     runner: Watch<'a>,
@@ -1941,8 +1734,6 @@ impl<'a> Pass<'a> {
         }
     }
 
-    /// The deadline of a sandbox store: the budget's end, or its home's
-    /// share, whichever comes first. `None` for the user's own stores.
     fn until(&mut self, store: &NssStore) -> Option<Instant> {
         let sandbox = store.sandbox.as_ref()?;
         let started = match self.home_started.iter().find(|(home, _)| home == sandbox) {
@@ -2055,9 +1846,7 @@ fn firefox_status(
     }
 }
 
-/// The browser homes, or — when the snap and flatpak folders cannot be
-/// listed — the user's own home alone, with that failure recorded: one
-/// unreadable folder never costs the user's own store.
+/// One unreadable sandbox folder never costs the user's own store.
 #[cfg(target_os = "linux")]
 fn homes_best_effort(home: &Path, failed: &mut Vec<StoreFailure>) -> Vec<BrowserHome> {
     browser_homes(home).unwrap_or_else(|error| {
@@ -2077,11 +1866,7 @@ fn profiles_best_effort(home: &Path, failed: &mut Vec<StoreFailure>) -> Vec<NssS
     profiles
 }
 
-/// The user-level halves of a trust sync, before the elevated system-store
-/// step: every browser NSS database (the user's own and each snap/flatpak
-/// browser home) and every Firefox profile. Each store is best-effort: a
-/// failure is recorded and the next store still runs, so one bad sandbox
-/// never blocks the user's own stores or the system step.
+/// The user-level part of a sync, best-effort per store, before the elevated system step.
 #[cfg(target_os = "linux")]
 pub fn sync_user_stores(paths: &Paths, ca: &Path) -> UserStores {
     sync_with(&Certutil::system(), paths, ca)
@@ -2111,8 +1896,7 @@ fn sync_within(runner: &dyn Runner, paths: &Paths, ca: &Path, budget: Duration) 
     report
 }
 
-/// The user-level halves of a trust removal, best-effort per store like
-/// [`sync_user_stores`].
+/// The user-level part of a removal, best-effort per store.
 #[cfg(target_os = "linux")]
 pub fn remove_user_stores(paths: &Paths) -> UserStores {
     remove_with(&Certutil::system(), paths)
@@ -2152,8 +1936,7 @@ mod tests {
         StoreStatus, TrustStores,
     };
 
-    /// A throwaway CA with the profile's name: `certutil` stores the bytes
-    /// without validating them, so nothing here needs to chain to anything.
+    /// `certutil` does not validate the bytes, so nothing needs to chain.
     const FIXTURE_CA: &str = "-----BEGIN CERTIFICATE-----
 MIIC4zCCAcugAwIBAgIUVvvtZLWORFXifZETxkZEAD9ER6owDQYJKoZIhvcNAQEL
 BQAwGjEYMBYGA1UEAwwPQ0sgRGV2IExvY2FsIENBMB4XDTI2MTIwNzE3NTg0N1oX
@@ -2174,8 +1957,7 @@ tdf5OOn/20zblXqJhPeT2oSCIk+Q+u4=
 -----END CERTIFICATE-----
 ";
 
-    /// `certutil -L` as it prints a database holding the CA (observed on
-    /// Ubuntu 24.04's libnss3-tools).
+    /// As Ubuntu 24.04's `certutil -L` prints it.
     const LISTING_WITH_CA: &str = "
 Certificate Nickname                                         Trust Attributes
                                                              SSL,S/MIME,JAR/XPI
@@ -2183,26 +1965,17 @@ Certificate Nickname                                         Trust Attributes
 CK Dev Local CA                                              C,,
 ";
 
-    /// `certutil` is `libnss3-tools`: present on an installed app (the deb
-    /// depends on it), absent on some bare dev machines. The tests skip
-    /// there rather than fail a machine for a missing optional tool.
+    /// Tests skip where `certutil` is missing.
     fn certutil() -> bool {
-        Command::new("certutil")
-            .arg("-H")
-            .output()
-            .map(|_| true)
-            .unwrap_or(false)
+        Certutil::system().program.is_some()
     }
 
-    /// The CA written to a file the imports can read.
     fn fixture_ca(dir: &Path) -> PathBuf {
         let path = dir.join("ca.crt");
         std::fs::write(&path, FIXTURE_CA).unwrap();
         path
     }
 
-    /// The trust flags of the CA's row in one NSS database, read straight
-    /// from its files; `None` when it has no such row.
     fn trust_flags(db: &Path) -> Option<String> {
         let output = Command::new("certutil")
             .arg("-L")
@@ -2217,13 +1990,11 @@ CK Dev Local CA                                              C,,
             .map(|(_, flags)| flags.to_owned())
     }
 
-    /// Whether one NSS database lists the CA's nickname.
     fn listed(db: &Path) -> bool {
         trust_flags(db).is_some()
     }
 
-    /// `certutil -L` for a database whose CA row lost its trust (H-A: a
-    /// `cert9.db` put back without its `key4.db`).
+    /// A `cert9.db` put back without its `key4.db`.
     const LISTING_UNTRUSTED: &str = "
 Certificate Nickname                                         Trust Attributes
                                                              SSL,S/MIME,JAR/XPI
@@ -2231,7 +2002,6 @@ Certificate Nickname                                         Trust Attributes
 CK Dev Local CA                                              ,,
 ";
 
-    /// An empty NSS database, as a browser would create.
     fn database(dir: &Path) -> PathBuf {
         std::fs::create_dir_all(dir).unwrap();
         let status = Command::new("certutil")
@@ -2245,8 +2015,6 @@ CK Dev Local CA                                              ,,
         dir.to_path_buf()
     }
 
-    /// A profile whose home is `root` and whose data folder (and CA) sit
-    /// inside it, where `Paths::ca_cert_file` looks.
     fn profile(root: &TempDir) -> (Paths, PathBuf) {
         let home = std::fs::canonicalize(root.path()).unwrap();
         let data = home.join("data");
@@ -2260,10 +2028,8 @@ CK Dev Local CA                                              ,,
         (paths, ca)
     }
 
-    /// A `certutil` stand-in: it records the folder of every run, refuses
-    /// to run on a folder holding a `pkcs11.txt` (the H1 hole), and keeps
-    /// a count of copies of the CA under our nickname. Its import writes
-    /// both files, as NSS does (the trust signature lives in `key4.db`).
+    /// A `certutil` stand-in: refuses a folder holding `pkcs11.txt` and writes both database files,
+    /// as NSS does.
     struct Fake {
         runs: RefCell<Vec<PathBuf>>,
         copies: Cell<usize>,
@@ -2375,7 +2141,6 @@ CK Dev Local CA                                              ,,
             firefox_profiles: firefox,
         };
 
-        // Every store that exists is current; no Firefox is not a gap.
         assert_eq!(
             stores(
                 StoreStatus::Current,
@@ -2385,8 +2150,6 @@ CK Dev Local CA                                              ,,
             .overall(),
             StoreStatus::Current
         );
-        // The system store alone is exactly the partial trust the panel
-        // explains.
         assert_eq!(
             stores(
                 StoreStatus::Current,
@@ -2396,7 +2159,6 @@ CK Dev Local CA                                              ,,
             .overall(),
             StoreStatus::NeedsSync
         );
-        // Nothing anywhere.
         assert_eq!(
             stores(
                 StoreStatus::NotInstalled,
@@ -2406,12 +2168,10 @@ CK Dev Local CA                                              ,,
             .overall(),
             StoreStatus::NotInstalled
         );
-        // A store that cannot be read is never called trusted.
         assert_eq!(
             stores(StoreStatus::Unknown, &[StoreStatus::Unknown], no_firefox).overall(),
             StoreStatus::Unknown
         );
-        // Firefox counts only when it exists.
         assert_eq!(
             stores(
                 StoreStatus::Current,
@@ -2431,27 +2191,19 @@ CK Dev Local CA                                              ,,
     fn the_browser_homes_are_the_user_and_every_browser_sandbox() {
         let root = TempDir::new("trust-homes");
         let home = std::fs::canonicalize(root.path()).unwrap();
-        // A snap browser whose sandbox home has no `.pki` yet (Brave, as
-        // installed on the owner's machine) is still discovered by name.
         std::fs::create_dir_all(home.join("snap/brave/current")).unwrap();
-        // A non-browser snap is left alone, with or without a store of its
-        // own (H1: an app's own `.pki` is no reason to touch it).
         std::fs::create_dir_all(home.join("snap/code/current")).unwrap();
         std::fs::create_dir_all(home.join("snap/foo/current/.pki")).unwrap();
-        // A browser snap whose `current` leads out of its own folder is
-        // not a sandbox home.
+        // This `current` leads out of its own folder.
         std::fs::create_dir_all(home.join("snap/chromium")).unwrap();
         std::fs::create_dir_all(home.join("elsewhere")).unwrap();
         symlink(home.join("elsewhere"), home.join("snap/chromium/current")).unwrap();
-        // A flatpak browser is discovered by its id.
         std::fs::create_dir_all(home.join(".var/app/com.brave.Browser")).unwrap();
-        // A flatpak "browser" that is a link is not a folder.
         symlink(
             home.join("elsewhere"),
             home.join(".var/app/com.google.Chrome"),
         )
         .unwrap();
-        // A plain non-browser flatpak is left alone.
         std::fs::create_dir_all(home.join(".var/app/com.example.plain")).unwrap();
 
         let homes = super::browser_homes(&home).unwrap();
@@ -2475,7 +2227,6 @@ CK Dev Local CA                                              ,,
                 ("flatpak:com.brave.Browser", flatpak.clone(), Some(flatpak)),
             ]
         );
-        // Neither NSS folder exists yet: a sandbox gets the XDG one.
         assert_eq!(
             homes[1].nss_dbs(),
             [home.join("snap/brave/current/.local/share/pki/nssdb")]
@@ -2510,8 +2261,6 @@ CK Dev Local CA                                              ,,
             ),
             Listing::Absent
         );
-        // H-A: the row a lost trust signature leaves, and a CA trusted
-        // only as "valid", are not trusted for TLS.
         assert_eq!(
             super::listing(LISTING_UNTRUSTED.as_bytes()),
             Listing::Untrusted
@@ -2533,8 +2282,6 @@ CK Dev Local CA                                              ,,
         let _spawns = crate::test_support::spawn_guard();
         let root = TempDir::new("trust-symlink");
         let (paths, ca) = profile(&root);
-        // The snap's `nssdb` is a link to a store outside its sandbox,
-        // which holds a database of its own.
         let outside = paths.home.join("outside/nssdb");
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::write(outside.join("cert9.db"), b"outside").unwrap();
@@ -2594,7 +2341,6 @@ CK Dev Local CA                                              ,,
         let planted = "library=/home/someone/evil.so\nname=evil\n";
         std::fs::write(db.join("pkcs11.txt"), planted).unwrap();
         std::fs::write(db.join("foreign.txt"), b"not ours").unwrap();
-        // The same, in a snap Firefox profile.
         let profile = paths
             .home
             .join("snap/firefox/common/.mozilla/firefox/abcd.default");
@@ -2618,11 +2364,9 @@ CK Dev Local CA                                              ,,
         );
         assert!(runs.iter().any(|dir| dir.starts_with(&scratch)));
         for store in [&db, &profile] {
-            // The import reached both of the sandbox's database files
-            // through the copy (H-A: the trust signature is in key4.db)…
+            // Both files changed through the copy, and nothing else.
             assert_eq!(std::fs::read(store.join("cert9.db")).unwrap(), b"certs+ca");
             assert_eq!(std::fs::read(store.join("key4.db")).unwrap(), b"keys+sig");
-            // …and nothing else of the sandbox's changed or moved.
             assert_eq!(
                 std::fs::read_to_string(store.join("pkcs11.txt")).unwrap(),
                 planted
@@ -2651,11 +2395,9 @@ CK Dev Local CA                                              ,,
         };
         let scratch = super::scratch_root(&paths);
 
-        // Three copies under one name (an older CA, a reissued one…): all go.
         let fake = Fake::new(3);
         assert!(store.remove(&fake, &scratch).unwrap());
         assert_eq!(fake.copies.get(), 0);
-        // An import clears first, so it never leaves a second copy.
         let fake = Fake::new(2);
         assert!(
             store
@@ -2664,13 +2406,10 @@ CK Dev Local CA                                              ,,
         );
         assert_eq!(fake.copies.get(), 1);
 
-        // L3: a database `certutil` cannot read is unknown, never "not
-        // installed".
         let mut broken = Fake::new(1);
         broken.unreadable = true;
         assert_eq!(store.status(&broken, &scratch, &ca), StoreStatus::Unknown);
 
-        // H-A: our CA listed without TLS trust is not current.
         let mut untrusted = Fake::new(1);
         untrusted.untrusted = true;
         assert_eq!(
@@ -2681,9 +2420,8 @@ CK Dev Local CA                                              ,,
 
     #[test]
     fn the_nss_database_is_created_imported_and_cleared() {
-        // No other test may fork while a version's lock is open: the child
-        // would keep it held after the drop, and the install lifecycle
-        // tests would see their supervisor lock as busy.
+        // No other test may fork while a version's lock is open: the child would keep it held and
+        // later tests would see it as busy.
         let _spawns = crate::test_support::spawn_guard();
         if !certutil() {
             return;
@@ -2706,6 +2444,12 @@ CK Dev Local CA                                              ,,
                 .unwrap()
         );
         assert!(db.join("cert9.db").exists(), "the database was created");
+        for dir in [paths.home.join(".pki"), db.clone()] {
+            use std::os::unix::fs::MetadataExt as _;
+
+            let mode = std::fs::metadata(&dir).unwrap().mode() & 0o777;
+            assert_eq!(mode, 0o700, "{} is private", dir.display());
+        }
         assert_eq!(
             trust_flags(&db).as_deref(),
             Some("C,,"),
@@ -2716,7 +2460,6 @@ CK Dev Local CA                                              ,,
             StoreStatus::Current
         );
 
-        // A second import is the same state, not an error.
         assert!(
             store
                 .import(&Certutil::system(), &scratch, &ca, BROWSER_TRUST, true)
@@ -2809,10 +2552,8 @@ CK Dev Local CA                                              ,,
         let flatpak = home.join(".var/app/com.brave.Browser");
         std::fs::create_dir_all(snap.join(".pki/nssdb")).unwrap();
         std::fs::create_dir_all(&flatpak).unwrap();
-        // A browser home's own file must survive both halves.
         let foreign = snap.join(".pki/nssdb/foreign.txt");
         std::fs::write(&foreign, b"not ours").unwrap();
-        // Ubuntu's Firefox is a snap: its profiles live under `common`.
         let snap_firefox =
             database(&home.join("snap/firefox/common/.mozilla/firefox/abcd.default"));
 
@@ -2828,7 +2569,6 @@ CK Dev Local CA                                              ,,
         ] {
             assert!(listed(&db), "{} holds the CA", db.display());
         }
-        // A sandbox database CK Dev created carries no module list of ours.
         assert!(!snap.join(".pki/nssdb/pkcs11.txt").exists());
 
         let stores = super::status(&paths).unwrap();
@@ -2880,9 +2620,7 @@ CK Dev Local CA                                              ,,
         );
     }
 
-    /// Leaves `db` as round 24 did: the CA imported into a copy whose
-    /// `cert9.db` alone went back, so its trust signature in `key4.db` is
-    /// missing (H-A).
+    /// Leaves `db` with `cert9.db` alone put back, so `key4.db` lacks the trust signature.
     fn lose_the_trust_signature(db: &Path, ca: &Path, scratch: &Path) {
         std::fs::create_dir(scratch).unwrap();
         for name in ["cert9.db", "key4.db"] {
@@ -2921,8 +2659,6 @@ CK Dev Local CA                                              ,,
         assert_eq!(trust_flags(&firefox).as_deref(), Some(",,"));
         let tool = Certutil::system();
 
-        // The status names the lost trust, and reading writes nothing:
-        // neither the user's own store nor a sandbox's.
         let files =
             |db: &Path| ["cert9.db", "key4.db"].map(|name| std::fs::read(db.join(name)).unwrap());
         let before = [files(&own), files(&snap), files(&firefox)];
@@ -2940,7 +2676,6 @@ CK Dev Local CA                                              ,,
 
         let synced = super::sync_with(&tool, &paths, &ca);
         assert!(synced.failed.is_empty(), "{:?}", synced.failed);
-        // The real files, read directly, now trust the CA.
         assert_eq!(trust_flags(&snap).as_deref(), Some("C,,"));
         assert_eq!(trust_flags(&firefox).as_deref(), Some("CT,C,C"));
         let stores = super::status_with(&tool, &paths).unwrap();
@@ -2953,7 +2688,6 @@ CK Dev Local CA                                              ,,
             stores.nss
         );
         assert_eq!(stores.firefox_profiles.trusted, 1);
-        // Nothing of ours is left beside the sandbox's database.
         let mut names: Vec<String> = std::fs::read_dir(&snap)
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
@@ -2973,14 +2707,12 @@ CK Dev Local CA                                              ,,
         std::fs::write(store.join("key4.db"), b"keys").unwrap();
         let held = Anchor::open(&sandbox, &store, false).unwrap().unwrap();
 
-        // The app swaps a folder of the path for a link to another store.
         std::fs::rename(sandbox.join("a"), sandbox.join("a-moved")).unwrap();
         let planted = base.join("planted");
         std::fs::create_dir_all(planted.join("b")).unwrap();
         std::fs::write(planted.join("b/cert9.db"), b"planted").unwrap();
         symlink(&planted, sandbox.join("a")).unwrap();
 
-        // The held folder is still the one that was checked…
         let scratch = base.join("scratch");
         std::fs::create_dir(&scratch).unwrap();
         assert!(
@@ -2992,14 +2724,11 @@ CK Dev Local CA                                              ,,
             std::fs::read(scratch.join("cert9.db")).unwrap(),
             b"original"
         );
-        // …and a fresh walk refuses the link.
         let error = Anchor::open(&sandbox, &store, false)
             .unwrap_err()
             .to_string();
         assert!(error.contains("symbolic link"), "{error}");
 
-        // A database file swapped for a link is refused, not followed, and
-        // the message names the store, not the descriptor.
         let moved = sandbox.join("a-moved/b");
         std::fs::remove_file(moved.join("key4.db")).unwrap();
         symlink(planted.join("b/cert9.db"), moved.join("key4.db")).unwrap();
@@ -3008,6 +2737,20 @@ CK Dev Local CA                                              ,,
             .to_string();
         assert!(error.contains("symbolic link"), "{error}");
         assert!(!error.contains("/proc/self/fd"), "{error}");
+    }
+
+    #[test]
+    fn certutil_is_taken_from_the_fixed_paths_only() {
+        let root = TempDir::new("trust-tool");
+        let missing = root.path().join("certutil");
+        assert!(Certutil::first_of(&[&missing]).program.is_none());
+        std::fs::write(&missing, "").unwrap();
+        assert_eq!(Certutil::first_of(&[&missing]).program, Some(missing));
+        assert!(
+            super::CERTUTIL_PATHS
+                .iter()
+                .all(|path| Path::new(path).is_absolute())
+        );
     }
 
     #[test]
@@ -3048,7 +2791,6 @@ CK Dev Local CA                                              ,,
             !ck_sys::unix::process_exists(ck_sys::unix::Pid::new(pid).unwrap()).unwrap(),
             "the hanging certutil was killed and reaped"
         );
-        // L-F: the tool sees an empty environment.
         let env = std::fs::read_to_string(&env_file).unwrap();
         assert!(
             !env.lines()
@@ -3066,14 +2808,12 @@ CK Dev Local CA                                              ,,
         std::fs::create_dir_all(&own).unwrap();
         std::fs::write(own.join("cert9.db"), b"certs").unwrap();
         std::fs::write(own.join("key4.db"), b"keys").unwrap();
-        // The snap's profile root is a link out of its sandbox.
         let outside = paths.home.join("outside-firefox");
         std::fs::create_dir_all(outside.join("zzzz.default")).unwrap();
         std::fs::write(outside.join("zzzz.default/cert9.db"), b"outside").unwrap();
         let mozilla = paths.home.join("snap/firefox/common/.mozilla");
         std::fs::create_dir_all(&mozilla).unwrap();
         symlink(&outside, mozilla.join("firefox")).unwrap();
-        // A flatpak profile whose name carries a terminal escape.
         let odd = paths
             .home
             .join(".var/app/org.mozilla.firefox/.mozilla/firefox/evil\u{1b}[2J");
@@ -3117,7 +2857,6 @@ CK Dev Local CA                                              ,,
             "{:?}",
             fake.runs.borrow()
         );
-        // L-C: the sandbox-chosen name reaches no output unescaped.
         let (profiles, _) = super::firefox_profiles(&paths.home);
         let labels: Vec<&str> = profiles
             .iter()
@@ -3176,8 +2915,6 @@ CK Dev Local CA                                              ,,
         );
     }
 
-    /// A browser that writes its own `cert9.db` while CK Dev imports into
-    /// the copy.
     struct Browser<'a> {
         fake: &'a Fake,
         db: PathBuf,
@@ -3207,7 +2944,6 @@ CK Dev Local CA                                              ,,
         std::fs::write(db.join("cert9.db"), b"certs").unwrap();
         std::fs::write(db.join("key4.db"), b"keys").unwrap();
 
-        // The browser writes while the copy is worked on: nothing goes back.
         let fake = Fake::new(0);
         let browser = Browser {
             fake: &fake,
@@ -3235,7 +2971,6 @@ CK Dev Local CA                                              ,,
             "no staged file is left beside the database"
         );
 
-        // A write the browser left unfinished: refused before certutil runs.
         std::fs::write(db.join("cert9.db-journal"), b"hot").unwrap();
         let fake = Fake::new(0);
         let synced = super::sync_with(&fake, &paths, &ca);
@@ -3261,11 +2996,8 @@ CK Dev Local CA                                              ,,
         );
     }
 
-    /// Another process holding the POSIX write lock on a file, the way a
-    /// running Firefox holds its profile's `.parentlock` (a lock this test
-    /// process took would not show to its own query). Python's `lockf` is
-    /// an `fcntl` record lock, which `flock(1)` and std's `File::lock` are
-    /// not. `None` when `python3` is not installed: the test then skips.
+    /// Holds a POSIX write lock from another process, as Firefox does; our own lock would not
+    /// show to our query. Python's `lockf` is `fcntl`, unlike `flock(1)`. Skips without python3.
     struct LockHolder(std::process::Child);
 
     impl LockHolder {
@@ -3308,7 +3040,6 @@ CK Dev Local CA                                              ,,
         }
     }
 
-    /// A snap Firefox profile folder with a database and a `.parentlock`.
     fn snap_firefox_profile(paths: &Paths, name: &str) -> PathBuf {
         let profile = paths
             .home
@@ -3317,7 +3048,6 @@ CK Dev Local CA                                              ,,
         std::fs::create_dir_all(&profile).unwrap();
         std::fs::write(profile.join("cert9.db"), b"certs").unwrap();
         std::fs::write(profile.join("key4.db"), b"keys").unwrap();
-        // Every profile keeps its `.parentlock`, running or not.
         std::fs::write(profile.join(".parentlock"), b"").unwrap();
         profile
     }
@@ -3334,7 +3064,6 @@ CK Dev Local CA                                              ,,
         };
         let fake = Fake::new(0);
 
-        // Reading stays allowed.
         let stores = super::status_with(&fake, &paths).unwrap();
         assert_eq!(stores.firefox_profiles.profiles, 2);
         assert_eq!(stores.firefox_profiles.unreadable, 0);
@@ -3351,7 +3080,6 @@ CK Dev Local CA                                              ,,
         assert_eq!(std::fs::read(open.join("key4.db")).unwrap(), b"keys");
         assert_eq!(std::fs::read(closed.join("key4.db")).unwrap(), b"keys+sig");
 
-        // Once Firefox is closed, the profile syncs.
         drop(firefox);
         let synced = super::sync_with(&fake, &paths, &ca);
         assert!(synced.failed.is_empty(), "{:?}", synced.failed);
@@ -3363,11 +3091,8 @@ CK Dev Local CA                                              ,,
         let _spawns = crate::test_support::spawn_guard();
         let root = TempDir::new("trust-firefox-stale");
         let (paths, ca) = profile(&root);
-        // Snap Firefox leaves its `lock` link even after a normal quit,
-        // pointing at a pid that is gone.
         let stale = snap_firefox_profile(&paths, "aaaa.default");
         symlink("127.0.1.1:+31213", stale.join("lock")).unwrap();
-        // A profile Firefox never opened has no `.parentlock` at all.
         let fresh = snap_firefox_profile(&paths, "bbbb.default-release");
         std::fs::remove_file(fresh.join(".parentlock")).unwrap();
 
@@ -3385,17 +3110,14 @@ CK Dev Local CA                                              ,,
 
         let root = TempDir::new("trust-firefox-parentlock");
         let (paths, ca) = profile(&root);
-        // A planted link, even to a plain unlocked file.
         let linked = snap_firefox_profile(&paths, "aaaa.linked");
         std::fs::remove_file(linked.join(".parentlock")).unwrap();
         std::fs::write(linked.join("elsewhere"), b"").unwrap();
         symlink("elsewhere", linked.join(".parentlock")).unwrap();
-        // Not a file.
         let folder = snap_firefox_profile(&paths, "bbbb.folder");
         std::fs::remove_file(folder.join(".parentlock")).unwrap();
         std::fs::create_dir(folder.join(".parentlock")).unwrap();
-        // A file that cannot be opened: the query cannot run, so it fails
-        // closed (root reads it anyway, so that case only runs as a user).
+        // Root reads it anyway, so this case runs only as a user.
         let unreadable = snap_firefox_profile(&paths, "cccc.unreadable");
         let as_user = ck_sys::unix::effective_uid() != 0;
         if as_user {
@@ -3450,8 +3172,6 @@ CK Dev Local CA                                              ,,
         let root = TempDir::new("trust-xdg");
         let (paths, ca) = profile(&root);
         let home = paths.home.clone();
-        // The user's own home with only the XDG folder; a snap with both; a
-        // flatpak with only the XDG folder.
         let own = home.join(".local/share/pki/nssdb");
         let snap = home.join("snap/brave/current");
         let flatpak = home.join(".var/app/com.brave.Browser");
@@ -3493,7 +3213,6 @@ CK Dev Local CA                                              ,,
         ] {
             assert_eq!(std::fs::read(db.join("cert9.db")).unwrap(), b"certs+ca");
         }
-        // No legacy folder was created beside an XDG one.
         assert!(!home.join(".pki").exists());
         assert!(!flatpak.join(".pki").exists());
     }
@@ -3512,7 +3231,6 @@ CK Dev Local CA                                              ,,
         }
         let fake = Fake::new(1);
 
-        // A spent budget: the sandbox store is unknown, the user's own runs.
         let stores = super::status_within(&fake, &paths, std::time::Duration::ZERO).unwrap();
         assert_eq!(stores.nss[0].status, StoreStatus::Current);
         assert_eq!(stores.nss[1].status, StoreStatus::Unknown);
@@ -3528,9 +3246,7 @@ CK Dev Local CA                                              ,,
         assert_eq!(std::fs::read(snap.join("cert9.db")).unwrap(), b"certs");
     }
 
-    /// A hostile store's `certutil`: every run takes a while, our CA is
-    /// always listed and never goes away, so a removal loop never ends on
-    /// its own. Only runs on private copies are slow and stuck.
+    /// A hostile `certutil`: slow, and our CA never goes away. Only private copies are slow.
     struct Stuck {
         under: PathBuf,
         runs: Cell<usize>,
@@ -3574,8 +3290,7 @@ CK Dev Local CA                                              ,,
         let started = std::time::Instant::now();
         let synced = super::sync_within(&stuck, &paths, &ca, budget);
         let took = started.elapsed();
-        // The budget plus one run, with room for a slow machine — far below
-        // the 16 removal rounds (32 runs, 1.6 s) the loop would take.
+        // Far below the 32 runs (1.6 s) the removal loop would take.
         assert!(
             took < budget + std::time::Duration::from_millis(550),
             "{took:?}, {} runs",
@@ -3630,7 +3345,6 @@ CK Dev Local CA                                              ,,
         std::fs::create_dir_all(&db).unwrap();
         std::fs::write(db.join("cert9.db"), b"certs").unwrap();
         std::fs::write(db.join("key4.db"), b"keys").unwrap();
-        // A "browser" holding the database open.
         let mut browser = Command::new("/bin/sh")
             .arg("-c")
             .arg("exec 3<\"$1\"; exec /bin/sleep 30")
@@ -3668,10 +3382,8 @@ CK Dev Local CA                                              ,,
         let root = TempDir::new("trust-pem");
         let ca = fixture_ca(root.path());
         assert!(super::same_pem(FIXTURE_CA.as_bytes(), &ca));
-        // A second certificate under our name is not this CA alone.
         let twice = format!("{FIXTURE_CA}{FIXTURE_CA}");
         assert!(!super::same_pem(twice.as_bytes(), &ca));
-        // An END before its BEGIN neither panics nor matches.
         let backwards = format!("-----END CERTIFICATE-----\n{FIXTURE_CA}");
         assert!(super::same_pem(backwards.as_bytes(), &ca));
         assert!(!super::same_pem(
@@ -3687,7 +3399,7 @@ CK Dev Local CA                                              ,,
             .unwrap()
             .join("trust-scratch");
         crate::layout::ensure_private_dir(&scratch).unwrap();
-        // No pid this high runs: the kernel's pid limit is far below it.
+        // No pid this high runs.
         let gone = scratch.join(format!("{}.0", i32::MAX));
         std::fs::create_dir(&gone).unwrap();
         std::fs::write(gone.join("cert9.db"), b"left behind").unwrap();
@@ -3696,7 +3408,6 @@ CK Dev Local CA                                              ,,
         let other = scratch.join("not-a-copy");
         std::fs::create_dir(&other).unwrap();
 
-        // A copy of a live pid (ours) that is over an hour old is stale.
         let old = scratch.join(format!("{}.999998", std::process::id()));
         std::fs::create_dir(&old).unwrap();
         std::fs::File::open(&old)
@@ -3721,9 +3432,6 @@ mod link_tests {
 
     use crate::test_support::TempDir;
 
-    /// The shape `update-ca-certificates` really leaves: the name link
-    /// points at the installed file, and the hash link `openssl rehash`
-    /// adds points at the name link, by its bare name.
     #[test]
     fn only_the_links_to_our_file_are_removed() {
         let dir = TempDir::new("trust-links");
@@ -3764,8 +3472,24 @@ mod link_tests {
         assert!(bundle.exists(), "a regular file in the folder stays");
     }
 
-    /// The bundle is refreshed even when the file was already gone, and
-    /// even when a link could not be removed; the first error comes back.
+    #[test]
+    fn the_installed_ca_is_world_readable() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = TempDir::new("trust-install");
+        let installed = dir.path().join("ck-dev-ca.crt");
+        std::fs::write(&installed, "an older CA").unwrap();
+
+        super::install_file(&installed, b"the CA").unwrap();
+
+        assert_eq!(std::fs::read(&installed).unwrap(), b"the CA");
+        assert_eq!(
+            std::fs::metadata(&installed).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
     #[test]
     fn the_bundle_is_refreshed_whatever_happened_before() {
         let dir = TempDir::new("trust-remove-refresh");
@@ -3779,8 +3503,6 @@ mod link_tests {
         super::remove_in(dir.path(), &installed, refresh).unwrap();
         assert_eq!(refreshed.get(), 1, "the file was already gone");
 
-        // The links folder cannot be listed: its error comes back, after
-        // the file went and the bundle was refreshed.
         std::fs::write(&installed, "the CA").unwrap();
         let not_a_dir = dir.path().join("certs");
         std::fs::write(&not_a_dir, "").unwrap();
@@ -3790,9 +3512,6 @@ mod link_tests {
         assert_eq!(refreshed.get(), 2);
     }
 
-    /// An earlier removal took the name link but left the hash link
-    /// dangling: a second run still takes it. A name link that points at
-    /// another file is not ours, and neither are its hash links.
     #[test]
     fn a_dangling_hash_link_goes_and_a_foreign_name_link_stays() {
         let stale = TempDir::new("trust-links-stale");

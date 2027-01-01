@@ -1,7 +1,5 @@
-//! One window per user and data folder (`ck_core::app_instance`). A second
-//! launch asks the first window to show itself and ends; a second launch
-//! with `--background` (a login start) asks nothing. Reopen CK Dev
-//! [`release`]s the guard before it starts the new executable.
+//! One window per user and data folder; a second launch asks the first to show itself
+//! (a `--background` launch does not) and ends.
 
 use std::sync::{Mutex, PoisonError};
 
@@ -10,20 +8,16 @@ use ck_core::app_instance::{self, Claim, Guard};
 use tauri::Manager;
 use tauri::async_runtime::JoinHandle;
 
-/// The task that holds the guard and serves `show` ([`serve`]).
 struct Served(Mutex<Option<JoinHandle<()>>>);
 
 /// What [`claim`] decided for this launch.
 pub enum Claimed {
-    /// This launch opens the window; `None` when no guard could be taken
-    /// (the error was printed), so the window opens unguarded.
+    /// `None` when no guard could be taken, so the window opens unguarded.
     Window(Option<Guard>),
-    /// Another window has it; this launch ends.
     Handed,
 }
 
-/// Takes the guard, or hands the launch to the window that holds it. Runs
-/// before the app is built, on Tauri's runtime (the socket is tokio's).
+/// Must run on Tauri's runtime (the socket is tokio's).
 pub fn claim(background: bool) -> Claimed {
     tauri::async_runtime::block_on(claim_async(background))
 }
@@ -51,23 +45,20 @@ async fn claim_async(background: bool) -> Claimed {
     }
 }
 
-/// Holds `guard` until [`release`] (or the app's end) and shows the window
-/// at each `show` a second launch sends.
+/// Holds `guard` and shows the window at each `show`.
 pub fn serve(app: &tauri::AppHandle, mut guard: Guard) {
     let handle = app.clone();
     let task = tauri::async_runtime::spawn(async move {
         while guard.next_show().await.is_ok() {
             show_main_window(&handle);
         }
-        // The lock stays held even when the listener stops.
+        // Keeps the lock even if the listener stops.
         std::future::pending::<()>().await;
     });
     app.manage(Served(Mutex::new(Some(task))));
 }
 
-/// Drops the guard, so the executable Reopen starts becomes the window:
-/// the serving task is aborted and awaited, which drops its future (and
-/// the guard in it) before this returns.
+/// Awaiting the aborted task drops the guard before returning.
 pub async fn release(app: &tauri::AppHandle) {
     let task = app.try_state::<Served>().and_then(|served| {
         served

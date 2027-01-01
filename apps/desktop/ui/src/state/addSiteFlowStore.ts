@@ -3,26 +3,20 @@ import { runFlow, type FlowBridge, type FlowState } from './addSiteFlow';
 
 /** What the Sites page shows of the Add site flow. */
 export interface AddSiteFlowSnapshot {
-  /** The running or last finished flow; null when none is shown. */
   flow: FlowState | null;
   busy: boolean;
-  /** Counts finished runs, so a page can reload what a run changed. */
+  /** So a page can reload after a run. */
   runs: number;
 }
 
-/**
- * The Add site flow, held by App rather than the Sites page, so leaving the
- * page keeps the running flow and its step list, and coming back shows it.
- * One run at a time: a second start while one runs is ignored. App watches
- * `runs` to refresh what a finished run changed, whichever page is open.
- */
+/** Held by App; one run at a time. */
 export interface AddSiteFlowStore {
   subscribe(listener: () => void): () => void;
-  /** The same object until something changes. */
+  /** Same object until something changes. */
   getSnapshot(): AddSiteFlowSnapshot;
-  /** Runs (or resumes) a flow; null when one is already running. */
+  /** Null when a flow is already running. */
   run(start: FlowState, bridge: FlowBridge): Promise<FlowState | null>;
-  /** Hides a finished flow; a running one stays. */
+  /** A running flow stays. */
   close(): void;
 }
 

@@ -9,10 +9,7 @@ import { SlotActions } from './runtime/SlotActions';
 import type { RuntimePageProps } from './runtime/props';
 import '../styles/topic.css';
 
-/**
- * Node: one row per major the catalog offers, newest first, with Install, Update and Uninstall,
- * then where the commands take their version from. No service runs, so there are no controls.
- */
+/** No service runs, so no controls. */
 export function NodePage({ bridge, catalog, actions }: RuntimePageProps) {
   const [managers, setManagers] = useState<NodeManager[]>([]);
   useEffect(() => {

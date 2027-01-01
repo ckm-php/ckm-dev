@@ -9,19 +9,14 @@ export interface TabBarTab<T extends string> {
 export interface TabBarProps<T extends string> {
   tabs: readonly TabBarTab<T>[];
   value: T;
-  /** Called on click and on the arrow keys, Home and End (automatic activation). */
+  /** Also on arrow keys, Home and End. */
   onChange: (value: T) => void;
-  /** Accessible name of the tab list, for example "nginx". */
   label: string;
-  /** Pairs each tab with its panel: `<idPrefix>-tab-<value>` and `<idPrefix>-panel-<value>`. */
+  /** `<idPrefix>-tab-<value>` and `-panel-<value>`. */
   idPrefix: string;
 }
 
-/**
- * A real tab list (`role="tablist"`); the segmented `Tabs` stays the filter control. Only the
- * selected tab is in the Tab order; the arrow keys, Home and End move the selection and the focus.
- * The caller renders the selected tab's content in a `TabPanel` with the same `idPrefix`.
- */
+/** A real tablist: only the selected tab is in Tab order. */
 export function TabBar<T extends string>({
   tabs,
   value,
@@ -76,7 +71,6 @@ export function TabBar<T extends string>({
 
 export interface TabPanelProps {
   idPrefix: string;
-  /** The selected tab's value. */
   value: string;
   children: ReactNode;
 }

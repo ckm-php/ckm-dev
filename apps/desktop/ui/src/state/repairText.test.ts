@@ -6,6 +6,8 @@ import {
   integrationLine,
   integrationPill,
   integrationState,
+  repairLabel,
+  runRepair,
   trustDetails,
   trustLine,
   trustNeedDetail,
@@ -14,6 +16,7 @@ import {
 function trust(status: string, nss: [string, string][] = [], firefox = [0, 0]): TrustInfo {
   return {
     status,
+    ca_key_missing: false,
     stores: {
       system: status,
       nss: nss.map(([label, storeStatus]) => ({ label, status: storeStatus })),
@@ -34,6 +37,28 @@ describe('the hosts and CA status', () => {
     expect(integrationLine('needs_repair')).toContain('Repair');
   });
 
+  test('offers Repair HTTPS only while the CA key is gone, and repairs with it', async () => {
+    const calls: string[] = [];
+    const done = { hosts: 'current', trust: 'synced', elevated: true, failed: [] };
+    const bridge = {
+      systemSetup: async () => {
+        calls.push('systemSetup');
+        return done;
+      },
+      repairHttps: async () => {
+        calls.push('repairHttps');
+        return done;
+      },
+    };
+    const lost = { ...trust('current'), ca_key_missing: true };
+    expect(integrationState('current', lost)).toBe('needs_repair');
+    expect(repairLabel(lost)).toBe('Repair HTTPS');
+    expect(repairLabel(trust('current'))).toBe('Repair');
+    await runRepair(bridge, lost);
+    await runRepair(bridge, trust('needs_sync'));
+    expect(calls).toEqual(['repairHttps', 'systemSetup']);
+  });
+
   test('asks for no repair of a CA that no site needs yet, while the hosts file still counts', () => {
     const notNeeded: TrustInfo = { ...trust('not_installed'), status: 'not_needed' };
     expect(integrationState('current', notNeeded)).toBe('ready');
@@ -42,7 +67,6 @@ describe('the hosts and CA status', () => {
     expect(integrationLine('ready', trust('current'))).toContain('HTTPS too');
     expect(trustNeedDetail(notNeeded)).toEqual(['Local CA: not needed until a site uses HTTPS']);
     expect(trustNeedDetail(trust('not_installed'))).toEqual([]);
-    // A stale read after the first site's HTTPS switch still points to Repair.
     expect(trustLine(notNeeded)).toContain('Settings');
   });
 

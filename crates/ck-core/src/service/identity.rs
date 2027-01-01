@@ -1,16 +1,6 @@
-//! Process identity: what tells one process from a later one with the same pid.
-//!
-//! - **Linux:** the start time from `/proc/<pid>/stat` (clock ticks since boot)
-//!   and the boot id from `/proc/sys/kernel/random/boot_id`.
-//! - **macOS:** the start time from `ck_sys::macos::process_start_time`
-//!   (microseconds since the epoch). No boot id.
-//! - **Windows:** not used. Services live and die with their Job, are never
-//!   adopted, and are signalled only through Job handles.
-//!
-//! On Unix, verification also checks that the process still belongs to the
-//! supervisor's effective uid. The executable path is only for diagnostics.
-//! Identity is re-checked immediately before every adopted-process signal,
-//! but a small race between the check and delivery remains.
+//! Process identity, to tell a pid from a later reuse: start time (plus boot id on Linux), and on
+//! Unix the owner uid. Windows never adopts. Re-checked before every signal, though a small race
+//! remains.
 
 #[cfg(unix)]
 use std::io;
@@ -28,12 +18,11 @@ use crate::error::{Error, Result};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProcessIdentity {
-    /// Opaque platform start time; compared for equality only.
+    /// Compared for equality only.
     pub start_time: u64,
-    /// Best-effort executable path for diagnostics; never used to verify.
+    /// For diagnostics only, never for verification.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exe: Option<PathBuf>,
-    /// Linux only; `None` elsewhere.
     pub boot_id: Option<String>,
 }
 
@@ -63,17 +52,16 @@ mod record_tests {
     }
 }
 
-/// The identity of the live process `pid`; `Ok(None)` when it has exited.
-/// This records an observation, not permission to adopt or signal the process.
+/// An observation, not permission to adopt or signal.
 #[cfg(unix)]
 pub fn read(pid: Pid) -> Result<Option<ProcessIdentity>> {
     let Some(start_time) = os::start_time(pid)? else {
         return Ok(None);
     };
     let boot_id = boot_id()?;
-    // A non-UTF-8 path cannot be written to the JSON record either.
+    // Not representable in the JSON record.
     let exe = os::executable(pid).filter(|path| path.to_str().is_some());
-    // Do not record an executable obtained after the original pid was reused.
+    // The pid may have been reused meanwhile.
     if os::start_time(pid)? != Some(start_time) {
         return Ok(None);
     }
@@ -84,7 +72,6 @@ pub fn read(pid: Pid) -> Result<Option<ProcessIdentity>> {
     }))
 }
 
-/// Whether a PID still identifies the service we are allowed to manage.
 #[cfg(unix)]
 #[derive(Debug)]
 pub enum IdentityCheck {
@@ -95,8 +82,7 @@ pub enum IdentityCheck {
     Unverifiable(Error),
 }
 
-/// Checks the recorded start time, boot id and current owner without reading
-/// the executable path. Only [`IdentityCheck::Same`] permits signalling.
+/// Never reads the executable path; only [`IdentityCheck::Same`] permits signalling.
 #[cfg(unix)]
 pub fn check(pid: Pid, expected: &ProcessIdentity) -> IdentityCheck {
     check_with_owner(pid, expected, unix::process_owner)
@@ -111,7 +97,7 @@ pub(super) fn check_with_owner(
     classify(check_mismatch(pid, expected, read_owner))
 }
 
-/// Like [`check`], but reports a mismatch or an inspection failure as an error.
+/// Like [`check`], but as an error.
 #[cfg(unix)]
 pub fn verify(pid: Pid, expected: &ProcessIdentity) -> Result<()> {
     match check(pid, expected) {
@@ -199,8 +185,7 @@ mod os {
         fs::read_link(proc_dir(pid).join("exe")).ok()
     }
 
-    /// The start time in clock ticks since boot; `None` when the process is
-    /// gone or a zombie.
+    /// `None` when gone or a zombie.
     pub(super) fn start_time(pid: Pid) -> Result<Option<u64>> {
         let path = proc_dir(pid).join("stat");
         start_time_from(fs::read(&path), &path, || process_exists(pid))
@@ -224,7 +209,7 @@ mod os {
         let stat = parse_stat(&bytes).ok_or_else(|| {
             Error::Internal(format!("{} has an unexpected format", path.display()))
         })?;
-        // A zombie has exited and only waits to be reaped.
+        // A zombie has exited.
         Ok((!matches!(stat.state, 'Z' | 'X')).then_some(stat.start_ticks))
     }
 
@@ -234,15 +219,13 @@ mod os {
         start_ticks: u64,
     }
 
-    /// Parses `/proc/<pid>/stat` (`proc_pid_stat(5)`). The command name
-    /// (field 2) may hold spaces, `)` and bytes that are not UTF-8, so parsing
-    /// starts after the last `)`: field 3 is the state, field 22 the start time.
+    /// Parses `/proc/<pid>/stat`: the command name may hold spaces and `)`, so parse after the last
+    /// `)`.
     fn parse_stat(stat: &[u8]) -> Option<Stat> {
         let close = stat.iter().rposition(|&byte| byte == b')')?;
         let rest = std::str::from_utf8(stat.get(close + 1..)?).ok()?;
         let mut fields = rest.split_ascii_whitespace();
         let state = fields.next()?.chars().next()?;
-        // Skip fields 4 to 21.
         let start_ticks = fields.nth(18)?.parse().ok()?;
         Some(Stat { state, start_ticks })
     }
@@ -402,7 +385,7 @@ mod os {
     }
 }
 
-/// Other Unix systems are not targets (D17): nothing is ever adopted there.
+/// Not targets (D17): nothing is adopted.
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 mod os {
     use std::path::PathBuf;

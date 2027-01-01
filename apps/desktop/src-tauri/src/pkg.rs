@@ -1,12 +1,5 @@
-//! Taking CK Dev off this computer (D33).
-//!
-//! - **`ck-desktop pkg-prerm`** (Linux): the deb's `prerm` runs it on
-//!   `remove` only (`ck-desktop pkg-prerm || true`). It takes no arguments
-//!   and no user input, refuses unless root, and never fails the removal
-//!   (`ck_core::uninstall::root_cleanup`).
-//! - **"Remove CK Dev from this computer"** ([`uninstall_user`]): the
-//!   user-level half, no prompt (`ck_core::uninstall::user_cleanup`); the
-//!   window then shows `sudo apt remove ck-dev` and quits.
+//! Removing CK Dev (D33): `pkg-prerm` does the root cleanup on `apt remove` and never fails it;
+//! [`uninstall_user`] does the user half without a prompt.
 
 #[cfg(target_os = "linux")]
 use std::ffi::OsString;
@@ -22,12 +15,11 @@ pub struct UninstallInfo {
     engine_stopped: bool,
     autostart_removed: bool,
     data_removed: bool,
-    /// Each step that could not finish; the others still ran.
+    /// Failed steps; the others still ran.
     problems: Vec<String>,
 }
 
-/// The user-level cleanup; `purge` also deletes the data folder (the
-/// databases and installed runtimes; never a site's folder).
+/// `purge` also deletes the data folder, never a site's folder.
 #[tauri::command]
 pub async fn uninstall_user(
     engine: tauri::State<'_, Engine>,

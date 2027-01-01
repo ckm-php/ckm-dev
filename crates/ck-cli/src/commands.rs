@@ -1,12 +1,6 @@
-//! One handler per command. Each prints its own success output (text, or one
-//! `output::Document` with `--json`); `main` prints errors and sets the exit
-//! code.
+//! One handler per command; each prints its own success output, `main` prints errors.
 //!
-//! - `status`, `paths` and `supervisor stop` never start the supervisor.
-//! - `start` and `stop` start it through `client::ensure`, and are idempotent.
-//! - Text status: `Supervisor: running (pid N)` or `Supervisor: not running`,
-//!   then a table with the columns `SERVICE STATE PID PORT SINCE`. `status`
-//!   with no supervisor is not an error.
+//! `status`, `paths` and `supervisor stop` never start the supervisor; `start` and `stop` do.
 
 use ck_core::ipc::endpoint::Endpoint;
 use ck_core::ipc::protocol::ServiceStatus;
@@ -89,17 +83,13 @@ pub async fn stop(paths: &Paths, service: &str, json: bool) -> Result<()> {
     print_service(status, json)
 }
 
-/// `ck restart <service> [--json]`: stop, then start, on one connection.
-/// The state printed is the one after the start; a failed start keeps the
-/// service in the ones the app brings back at its next launch.
+/// A failed start keeps the service in the ones brought back at the next launch.
 pub async fn restart_service(paths: &Paths, service: &str, json: bool) -> Result<()> {
     let status =
         ck_core::service::restart::restart_service(&mut live(paths), paths, service).await?;
     print_service(status, json)
 }
 
-/// The result of `start`, `stop` or `restart`: the service's state after
-/// it.
 fn print_service(service: ServiceStatus, json: bool) -> Result<()> {
     if json {
         output::print_ok(ServiceBody { service })
@@ -108,12 +98,7 @@ fn print_service(service: ServiceStatus, json: bool) -> Result<()> {
     }
 }
 
-/// Stops the supervisor, starts it again so the stores are rendered, and
-/// puts back exactly the services that were running (`ck apply`). A service
-/// that does not come back is printed as `<service>: <reason>`; the rest
-/// still run, and the command then exits non-zero (6, start failed) so a
-/// script never reads a partial restart as success. With `--json` the one
-/// document printed is then the error, whose message names each failure.
+/// A service that does not come back exits non-zero, so a script never sees partial success.
 pub async fn apply(paths: &Paths, json: bool) -> Result<()> {
     let mut session = live(paths);
     let report = ck_core::service::apply(&mut session).await?;
@@ -131,8 +116,7 @@ pub async fn apply(paths: &Paths, json: bool) -> Result<()> {
     report.problem().map_or(Ok(()), Err)
 }
 
-/// `ck php …` answers on Linux only so far, as the window's PHP
-/// settings do: PHP-FPM is built and tested there (D26).
+/// PHP settings are Linux only so far (D26).
 fn php_supported() -> Result<()> {
     if cfg!(target_os = "linux") {
         Ok(())
@@ -143,7 +127,6 @@ fn php_supported() -> Result<()> {
     }
 }
 
-/// The line's form, refused when the line has no installed build to list.
 fn php_info(paths: &Paths, line: &str) -> Result<php_settings::PhpSettingsInfo> {
     let info = php_settings::info(paths, line)?;
     if info.extensions.is_empty() {
@@ -154,8 +137,7 @@ fn php_info(paths: &Paths, line: &str) -> Result<php_settings::PhpSettingsInfo> 
     Ok(info)
 }
 
-/// `ck php ext list <line> [--json]`: every extension of the line's build,
-/// its class and whether it is on.
+/// `ck php ext list <line> [--json]`.
 pub fn php_ext_list(paths: &Paths, line: &str, json: bool) -> Result<()> {
     php_supported()?;
     let info = php_info(paths, line)?;
@@ -168,8 +150,7 @@ pub fn php_ext_list(paths: &Paths, line: &str, json: bool) -> Result<()> {
     output::print_line(&output::extension_table(&info.extensions))
 }
 
-/// `ck php ext enable|disable <line> <name> [--json]`, applied like the
-/// window's Save ([`apply_php`]).
+/// `ck php ext enable|disable <line> <name> [--json]`.
 pub async fn php_ext(paths: &Paths, line: &str, name: &str, on: bool, json: bool) -> Result<()> {
     php_supported()?;
     let info = php_info(paths, line)?;
@@ -179,9 +160,7 @@ pub async fn php_ext(paths: &Paths, line: &str, name: &str, on: bool, json: bool
     apply_php(paths, line, settings, json, &format!("{name} is {state}")).await
 }
 
-/// `ck php set <line> <key> <value> [--json]`: one typed php.ini value by
-/// its PHP name (`default` clears it), applied like the window's Save
-/// ([`apply_php`]).
+/// `default` clears the value.
 pub async fn php_set(paths: &Paths, line: &str, key: &str, value: &str, json: bool) -> Result<()> {
     php_supported()?;
     let mut settings = php_settings::get(paths, line)?;
@@ -194,10 +173,7 @@ pub async fn php_set(paths: &Paths, line: &str, key: &str, value: &str, json: bo
     apply_php(paths, line, settings, json, &done).await
 }
 
-/// `ck postgresql password set|clear [--json]`: `set` reads the password as
-/// one line from stdin, so it never reaches an argument;
-/// `postgresql_auth::apply_running` applies it by a reload and puts the
-/// previous login back when the check fails.
+/// `set` reads the password from stdin, never an argument; a failed check restores the old login.
 pub async fn postgresql_password(paths: &Paths, set: bool, json: bool) -> Result<()> {
     let change = if set {
         Change::Set(read_password()?)
@@ -216,10 +192,7 @@ pub async fn postgresql_password(paths: &Paths, set: bool, json: bool) -> Result
     })
 }
 
-/// `ck mysql password set|clear [--json]`: `set` reads the password as one
-/// line from stdin, so it never reaches an argument;
-/// `mysql_auth::apply_running` applies it while MySQL runs and puts the
-/// previous login back when the check fails.
+/// `set` reads the password from stdin, never an argument; a failed check restores the old login.
 pub async fn mysql_password(paths: &Paths, set: bool, json: bool) -> Result<()> {
     let change = if set {
         Change::Set(read_password()?)
@@ -238,7 +211,6 @@ pub async fn mysql_password(paths: &Paths, set: bool, json: bool) -> Result<()> 
     })
 }
 
-/// One line from stdin, without its line break, as a checked password.
 fn read_password() -> Result<Password> {
     use std::io::Read as _;
 
@@ -257,11 +229,7 @@ fn read_password() -> Result<Password> {
     Ok(Password::new(text)?)
 }
 
-/// Saves `settings` for `line` through `restart::apply_settings`: the
-/// engine restarts, and the settings are kept only when PHP and the
-/// services that ran accept them. A service that did not come back
-/// otherwise is printed as `<service>: <reason>` and exits non-zero, as
-/// `ck apply` does.
+/// Settings are kept only if PHP and the running services accept them.
 async fn apply_php(
     paths: &Paths,
     line: &str,
@@ -291,7 +259,7 @@ async fn apply_php(
     problem.map_or(Ok(()), Err)
 }
 
-/// `ck supervisor stop [--json]`. Not an error when none is running.
+/// Not an error when none runs.
 pub async fn supervisor_stop(paths: &Paths, json: bool) -> Result<()> {
     let was_running = client::shutdown(paths).await?;
     if json {
@@ -304,10 +272,7 @@ pub async fn supervisor_stop(paths: &Paths, json: bool) -> Result<()> {
     })
 }
 
-/// The engine session every restart uses. With `ck-certs` (the default,
-/// and every shipped binary) its preflight checks the CA's profile too, as
-/// the supervisor start does, so a CA the start would refuse stops
-/// nothing; a cross-target lint build has no CA check to run.
+/// With `ck-certs` the preflight also checks the CA profile; lint builds have no CA check.
 #[cfg(feature = "certs")]
 fn live(paths: &Paths) -> Live<'_> {
     Live::new(paths).with_ca_check(ck_certs::validate_ca_profile)
@@ -318,13 +283,9 @@ fn live(paths: &Paths) -> Live<'_> {
     Live::new(paths)
 }
 
-/// `ck supervisor run [--detached]`, hidden: `ck_core::supervisor::run`.
-/// `main` has already detached it when asked.
+/// Hidden; `main` has already detached it.
 pub async fn supervisor_run(paths: Paths) -> Result<()> {
-    // The provider that issues the local CA and the sites' certificates is
-    // the real one whenever this build carries `ck-certs` (the default, and
-    // every shipped binary); a cross-target lint build runs with the
-    // no-op one and simply renders no HTTPS blocks.
+    // The real provider whenever built with `ck-certs`; lint builds render no HTTPS.
     #[cfg(feature = "certs")]
     let provider = ck_certs::RcgenProvider;
     #[cfg(not(feature = "certs"))]
@@ -332,12 +293,7 @@ pub async fn supervisor_run(paths: Paths) -> Result<()> {
     supervisor::run(paths, &provider).await
 }
 
-/// The root-side half of `ck trust sync` (hidden, Linux only so far, D26):
-/// read the profile's CA once (`hosts::read_helper_input`), prove those
-/// bytes carry CK Dev's `.test`-only profile, then install exactly them
-/// into the system's local certificate folder. One read, one install:
-/// nothing can change under the path between the two, and nothing here
-/// elevates — the sync that launched this did.
+/// Root side of `trust sync` (D26): the CA is read once, checked `.test`-only, then installed.
 #[cfg(all(target_os = "linux", feature = "certs"))]
 pub fn trust_apply(ca: &std::path::Path) -> Result<()> {
     let bytes = ck_core::hosts::read_helper_input(ca)?;
@@ -346,16 +302,14 @@ pub fn trust_apply(ca: &std::path::Path) -> Result<()> {
     output::print_line("ck trust: the CA is installed")
 }
 
-/// The root-side half of `ck trust remove` (hidden, Linux only so far):
-/// takes CK Dev's one file back out of the system store and refreshes the
-/// bundle. Nothing here elevates — the removal that launched this did.
+/// Root side of `trust remove`.
 #[cfg(all(target_os = "linux", feature = "certs"))]
 pub fn trust_remove_helper() -> Result<()> {
     ck_core::trust::remove()?;
     output::print_line("ck trust: the CA is removed")
 }
 
-/// `ck paths [--json]`. Creates nothing, so it is safe with a release binary.
+/// Creates nothing.
 pub fn paths(paths: Paths, json: bool) -> Result<()> {
     let endpoint = Endpoint::locate(&paths.data)?.map(|endpoint| endpoint.to_string());
     let body = PathsBody {
@@ -383,12 +337,7 @@ pub fn paths(paths: Paths, json: bool) -> Result<()> {
     output::print_line(&lines.join("\n"))
 }
 
-/// The root-side half of `ck hosts sync` (hidden, Linux only so far, D26):
-/// validate the rendered block against the user's site store, then merge it
-/// into the hosts file. Nothing here elevates — the sync that launched
-/// this did — and the helper only reads the two files it is given
-/// (`hosts::read_helper_input`) and writes the one hosts file, exactly as
-/// its tests describe.
+/// Root side of `hosts sync` (D26): validates the block against the site store, then merges it.
 #[cfg(target_os = "linux")]
 pub fn hosts_apply(rendered: &std::path::Path, sites: &std::path::Path) -> Result<()> {
     let hosts = std::path::Path::new(ck_core::hosts::HOSTS_FILE);
@@ -402,7 +351,6 @@ pub fn hosts_apply(rendered: &std::path::Path, sites: &std::path::Path) -> Resul
     }
 }
 
-/// One site as the site commands report it.
 fn site_body(paths: &Paths, site: &ck_core::site::Site) -> output::SiteBody {
     output::SiteBody {
         slug: site.slug.clone(),
@@ -426,8 +374,7 @@ fn site_body(paths: &Paths, site: &ck_core::site::Site) -> output::SiteBody {
     }
 }
 
-/// `ck site list [--json]`. Every site with its domain, line, folders and
-/// HTTPS.
+/// `ck site list [--json]`.
 pub fn site_list(paths: Paths, json: bool) -> Result<()> {
     let sites = ck_core::site::load(&paths)?;
     let found: Vec<output::SiteBody> = sites.iter().map(|site| site_body(&paths, site)).collect();
@@ -490,16 +437,14 @@ pub fn site_list(paths: Paths, json: bool) -> Result<()> {
 pub struct NewSite<'a> {
     pub slug: &'a str,
     pub root: &'a std::path::Path,
-    /// `None` defaults to the newest installed line.
+    /// `None` means the newest installed line.
     pub php_line: Option<&'a str>,
-    /// A preset's id.
     pub rewrite: &'a str,
     pub web_dir: String,
     pub https: bool,
 }
 
-/// `ck site add`: add one site, `--php` defaulting to the newest installed
-/// line. The site is served at the next supervisor start.
+/// `ck site add`: add one site, `--php` defaulting to the newest installed line.
 pub fn site_add(paths: Paths, new: NewSite<'_>, json: bool) -> Result<()> {
     let line = match new.php_line {
         Some(line) => line.to_owned(),
@@ -535,9 +480,7 @@ pub fn site_add(paths: Paths, new: NewSite<'_>, json: bool) -> Result<()> {
     ))
 }
 
-/// `ck site dir`: change a site's directory and, when given, its running
-/// directory (the stored one is kept otherwise), served at the next
-/// supervisor start.
+/// Keeps the stored running directory unless one is given.
 pub fn site_dir(
     paths: Paths,
     slug: &str,
@@ -556,8 +499,7 @@ pub fn site_dir(
     ))
 }
 
-/// `ck site https on|off`: served at the next supervisor start. Off keeps
-/// the local CA and the trust stores as they are.
+/// Off keeps the local CA and trust stores.
 pub fn site_https(paths: Paths, slug: &str, https: bool, json: bool) -> Result<()> {
     let site = ck_core::site::set_https(&paths, slug, https)?;
     if json {
@@ -574,8 +516,7 @@ pub fn site_https(paths: Paths, slug: &str, https: bool, json: bool) -> Result<(
     ))
 }
 
-/// `ck site rewrite`: a preset, or custom rules read from `file`, served at
-/// the next supervisor start.
+/// `ck site rewrite`: a preset or custom rules, served at the next start.
 pub fn site_rewrite(
     paths: Paths,
     slug: &str,
@@ -597,8 +538,7 @@ pub fn site_rewrite(
     ))
 }
 
-/// `ck site line`: change a site's PHP line, served at the next
-/// supervisor start.
+/// `ck site line`: change a site's PHP line, served at the next supervisor start.
 pub fn site_line(paths: Paths, slug: &str, line: &str, json: bool) -> Result<()> {
     let site = ck_core::site::set_line(&paths, slug, line)?;
     if json {
@@ -611,8 +551,7 @@ pub fn site_line(paths: Paths, slug: &str, line: &str, json: bool) -> Result<()>
     ))
 }
 
-/// `ck site node`: the Node major of the terminal commands in a site's
-/// folder, or none. They read it right away.
+/// `ck site node`: the Node major of the terminal commands in a site's folder, or none.
 pub fn site_node(paths: Paths, slug: &str, major: Option<&str>, json: bool) -> Result<()> {
     let site = ck_core::site::set_node(&paths, slug, major)?;
     if json {
@@ -625,9 +564,7 @@ pub fn site_node(paths: Paths, slug: &str, major: Option<&str>, json: bool) -> R
     output::print_line(&format!("{} {now}", site.domain()))
 }
 
-/// `ck site startup`: the site's start-up command from the script in
-/// `file`, with the port it listens on, or none without a file. It runs
-/// from the next supervisor start.
+/// No file clears the command.
 pub fn site_startup(
     paths: Paths,
     slug: &str,
@@ -656,11 +593,7 @@ pub fn site_startup(
     ))
 }
 
-/// `ck site remove`: take a site out of the list and stop its start-up
-/// command when the engine runs one (on Unix also one cleared but not yet
-/// applied); its config and hosts line disappear
-/// at the next supervisor start and sync. A command that cannot be stopped
-/// is reported on stderr and never undoes the removal.
+/// A command that cannot be stopped is reported and never undoes the removal.
 pub async fn site_remove(paths: Paths, slug: &str, json: bool) -> Result<()> {
     let site = ck_core::site::remove(&paths, slug)?;
     if cfg!(unix) || site.startup.is_some() {
@@ -684,8 +617,7 @@ pub async fn site_remove(paths: Paths, slug: &str, json: bool) -> Result<()> {
     ))
 }
 
-/// `ck hosts status`: whether the system hosts file holds the sites'
-/// current block.
+/// `ck hosts status`: whether the system hosts file holds the sites' current block.
 #[cfg(target_os = "linux")]
 pub fn hosts_status(paths: Paths, json: bool) -> Result<()> {
     let sites = ck_core::site::load(&paths)?;
@@ -707,8 +639,7 @@ pub fn hosts_status(paths: Paths, json: bool) -> Result<()> {
     output::print_line(text)
 }
 
-/// `ck hosts sync`: the explicit action that writes the block, elevating
-/// only when a byte would change.
+/// Elevates only when a byte would change.
 #[cfg(target_os = "linux")]
 pub fn hosts_sync(paths: Paths, json: bool) -> Result<()> {
     match ck_core::hosts::sync(&paths, std::path::Path::new(ck_core::hosts::HOSTS_FILE))? {
@@ -735,9 +666,7 @@ pub fn hosts_sync(paths: Paths, json: bool) -> Result<()> {
     }
 }
 
-/// `ck trust status`: every store that reads this profile's CA, each on its
-/// own — the system store, every browser NSS database and the Firefox
-/// profiles.
+/// `ck trust status`: each store that reads this profile's CA.
 #[cfg(target_os = "linux")]
 pub fn trust_status(paths: Paths, json: bool) -> Result<()> {
     let stores = ck_core::trust::status(&paths)?;
@@ -753,9 +682,7 @@ pub fn trust_status(paths: Paths, json: bool) -> Result<()> {
     Ok(())
 }
 
-/// `ck trust sync`: install the profile's local CA into every store a
-/// browser or tool reads — the user's own NSS database and Firefox
-/// profiles without elevation, then the system store, elevating once.
+/// User stores first (no elevation), then the system store.
 #[cfg(target_os = "linux")]
 pub fn trust_sync(paths: Paths, json: bool) -> Result<()> {
     let ca = paths.ca_cert_file();
@@ -766,10 +693,7 @@ pub fn trust_sync(paths: Paths, json: bool) -> Result<()> {
             ca.display()
         )));
     }
-    // The user's stores first: they need no elevation, so a canceled
-    // polkit prompt still leaves the browsers trusting the CA. Each store
-    // is best-effort: a failed one is reported, never a reason to skip the
-    // system store.
+    // User stores first, so a canceled prompt still leaves browsers trusting the CA; each is best effort.
     let synced = ck_core::trust::sync_user_stores(&paths, &ca);
     let exe = ck_core::hosts::program_path()?;
     let ca_text = ca.display().to_string();
@@ -788,7 +712,6 @@ pub fn trust_sync(paths: Paths, json: bool) -> Result<()> {
     print_store_failures(&synced.failed)
 }
 
-/// One line per user store a sync or removal could not change.
 #[cfg(target_os = "linux")]
 fn print_store_failures(failed: &[ck_core::trust::StoreFailure]) -> Result<()> {
     for failure in failed {
@@ -816,14 +739,7 @@ pub fn trust_remove(paths: Paths, json: bool) -> Result<()> {
     print_store_failures(&removed.failed)
 }
 
-/// `ck install`: the compiled trust and catalog URL only. With no version,
-/// Nginx, MySQL, PostgreSQL, Valkey, Mailpit, phpMyAdmin, Adminer and
-/// Composer install the newest the catalog offers this computer; PHP and the
-/// rest are refused in `ck_core::runtime`, which names the fix. Adminer is
-/// refused while no PHP 8.0 or newer is installed, before the engine stops.
-/// An install that fills an empty slot runs with the engine stopped and
-/// puts it back; a version already present, a refused second one or a
-/// tool (Composer) leaves the engine alone.
+/// Compiled trust and URL only. Without a version, installs the newest.
 #[cfg(feature = "net")]
 pub async fn install(
     paths: &Paths,
@@ -857,14 +773,7 @@ pub async fn install(
     })
 }
 
-/// `ck update`: the compiled trust and catalog URL only. The engine stops,
-/// the new version is installed and selected, and it is kept only when its
-/// service starts on it; otherwise the old version comes back.
-///
-/// A tool takes no version: the newest the catalog offers is installed and
-/// the older ones are removed (`RuntimeService::update_tool`), with the
-/// engine left alone. A tool with lines (Node) takes the major and moves to
-/// the newest patch of that major only.
+/// Rolls back if the service does not start. A tool takes no version and leaves the engine alone.
 #[cfg(feature = "net")]
 pub async fn update(
     paths: &Paths,
@@ -910,7 +819,7 @@ pub async fn update(
     let url = compiled_catalog_url()?;
     let service = RuntimeService::new(paths, &trust, transport, url)?;
     let Some(version) = version else {
-        // A tool: no service runs it, so the engine is left alone.
+        // No service runs a tool, so the engine is left alone.
         let (newest, _removed) = service.update_tool(name, SystemTime::now)?;
         return print_runtime_change(name, newest.as_str(), "selected", json);
     };
@@ -929,8 +838,7 @@ pub async fn update(
     })
 }
 
-/// `ck use`: selects an installed version with the engine stopped, then
-/// puts it back.
+/// `ck use`: selects an installed version with the engine stopped, then puts it back.
 #[cfg(feature = "net")]
 pub async fn select(paths: &Paths, name: &str, version: &str, json: bool) -> Result<()> {
     let stop = runtime::has_version_slots(name);
@@ -940,8 +848,7 @@ pub async fn select(paths: &Paths, name: &str, version: &str, json: bool) -> Res
     })
 }
 
-/// `ck uninstall`: removes a version with the engine stopped, then puts
-/// back what still exists.
+/// `ck uninstall`: removes a version with the engine stopped, then puts back what still exists.
 #[cfg(feature = "net")]
 pub async fn uninstall(paths: &Paths, name: &str, version: &str, json: bool) -> Result<()> {
     let stop = runtime::has_version_slots(name);
@@ -951,20 +858,17 @@ pub async fn uninstall(paths: &Paths, name: &str, version: &str, json: bool) -> 
     })
 }
 
-/// Whether `ck uninstall --all` may go ahead, decided before anything is
-/// touched.
+/// Whether `ck uninstall --all` may go ahead, decided before anything is touched.
 #[cfg(feature = "net")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Confirm {
     Go,
-    /// Ask on the terminal first.
     Ask,
-    /// Not on a terminal and no `--yes`: nothing is touched.
+    /// No terminal and no `--yes`: nothing is touched.
     Refuse,
 }
 
-/// `--yes` goes ahead; otherwise ask on a terminal and refuse elsewhere, so
-/// a script never removes anything it did not say yes to.
+/// Refuses without a terminal or `--yes`, so scripts never remove unasked.
 #[cfg(feature = "net")]
 pub fn confirmation(yes: bool, terminal: bool) -> Confirm {
     match (yes, terminal) {
@@ -974,10 +878,7 @@ pub fn confirmation(yes: bool, terminal: bool) -> Confirm {
     }
 }
 
-/// `ck uninstall --all [--purge-data] [--yes]`: the user-level half of
-/// taking CK Dev off this computer (`ck_core::uninstall::user_cleanup`).
-/// Each step runs even when an earlier one failed; any step that did not
-/// finish makes the command exit non-zero after the report.
+/// Every step runs even if one fails; any failure exits non-zero.
 #[cfg(feature = "net")]
 pub async fn uninstall_all(paths: &Paths, purge: bool, yes: bool, json: bool) -> Result<()> {
     use std::io::IsTerminal as _;
@@ -1071,7 +972,6 @@ pub async fn uninstall_all(paths: &Paths, purge: bool, yes: bool, json: bool) ->
     unfinished.map_or(Ok(()), Err)
 }
 
-/// Body of `ck uninstall --all --json`.
 #[cfg(feature = "net")]
 #[derive(serde::Serialize)]
 struct UninstallAllBody {
@@ -1079,12 +979,10 @@ struct UninstallAllBody {
     autostart_removed: bool,
     launchers_removed: bool,
     data_removed: bool,
-    /// The command that finishes the removal.
     next: &'static str,
 }
 
-/// Asks on the terminal (the question on stderr, so `--json` output stays
-/// one document); only `y` or `yes` goes ahead.
+/// The question goes to stderr so `--json` stays one document.
 #[cfg(feature = "net")]
 fn ask_to_uninstall(paths: &Paths, purge: bool) -> Result<bool> {
     use std::io::{BufRead as _, Write as _};
@@ -1117,9 +1015,7 @@ fn ask_to_uninstall(paths: &Paths, purge: bool) -> Result<bool> {
     ))
 }
 
-/// Runs a runtime change, inside `restart::around` when it changes what
-/// the engine runs (`stop`); a supervisor that was not running stays
-/// stopped.
+/// A stopped supervisor stays stopped.
 #[cfg(feature = "net")]
 async fn maintain<T>(
     paths: &Paths,
@@ -1136,15 +1032,7 @@ async fn maintain<T>(
     }
 }
 
-/// Reports a runtime change and the engine after it.
-///
-/// - The change failed: its error, with the engine's trouble appended.
-/// - The change worked and the engine is back: `print`'s output, exit 0.
-/// - The change worked but the engine is not fully back: the text output
-///   prints the change, one `<service>: <reason>` line per service that
-///   did not come back, then the error; `--json` prints only the error.
-///   The exit code is the engine error's (6 when a service did not come
-///   back).
+/// A change that worked but left the engine short still exits with the engine error.
 #[cfg(feature = "net")]
 fn report_change<T>(
     outcome: Around<T>,
@@ -1178,7 +1066,6 @@ fn compiled_catalog_url() -> Result<&'static str> {
     })
 }
 
-/// Reports a completed selection or removal.
 #[cfg(feature = "net")]
 fn print_runtime_change(name: &str, version: &str, outcome: &str, json: bool) -> Result<()> {
     if json {
@@ -1191,8 +1078,7 @@ fn print_runtime_change(name: &str, version: &str, outcome: &str, json: bool) ->
     output::print_line(&format!("{name} {version}: {outcome}"))
 }
 
-/// `ck installed [--json]`. Reads the install layout only: no catalog, no
-/// network and no trust check.
+/// Reads the install layout only: no network or trust check.
 #[cfg(feature = "net")]
 pub fn installed(paths: &Paths, json: bool) -> Result<()> {
     layout::ensure(paths)?;

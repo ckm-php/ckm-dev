@@ -1,9 +1,7 @@
 # shellcheck shell=bash
-# patchelf: rewrites ELF library search paths during relocation. A Linux-only
-# build tool that is never shipped. Sourced by deps/all.sh.
+# patchelf for relocation; Linux-only build tool, never shipped.
 
-# ck_dep_patchelf: installs <prefix>/bin/patchelf. Only the binary is copied,
-# so no docs, man page or shell completions land in the prefix.
+# Only the binary is installed.
 ck_dep_patchelf() {
   local version src jobs os
   os=$(ck_os)

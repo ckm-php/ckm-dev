@@ -37,7 +37,7 @@ import { useCatalog, type CatalogState } from './state/useCatalog';
 import { useRuntimeActions, type RuntimeActions } from './state/useRuntimeActions';
 import { useStatus, type StatusState } from './state/useStatus';
 
-/** An item's update count (none at 0), read out after its name. */
+/** Update count, read after the item's name. */
 function countBadge(count: number) {
   if (count === 0) return undefined;
   return (
@@ -52,10 +52,7 @@ function countBadge(count: number) {
   );
 }
 
-/**
- * The sidebar in three groups: the everyday pages, the topic pages (each counting its runtimes'
- * update notices), then the app's own pages, with a dot on About while an app update exists.
- */
+/** Everyday pages, topic pages, then app pages. */
 function navItems(counts: Record<NavGroup, number>, appUpdate: boolean): NavItem[] {
   const dot = appUpdate ? (
     <>
@@ -140,13 +137,10 @@ export function App({ bridge, isMock }: AppProps) {
   const statusState = useStatus(bridge);
   const catalog = useCatalog(bridge);
   const { revisit } = catalog;
-  // A page change re-reads the cached catalog (never the network), so the rows, the Dashboard
-  // and the badge follow installs made on other pages or outside the window.
+  // Rereads the cached catalog on page change, never the network.
   useEffect(() => revisit(), [route.page, revisit]);
   const { status, run, busy, refresh } = statusState;
-  // The Add site flow lives here, so leaving the Sites page keeps it running. A finished run
-  // started services and may have installed runtimes, so the status and the cached catalog are
-  // read again, whichever page is open.
+  // Lives here, so leaving Sites keeps it running.
   const [flowStore] = useState(createAddSiteFlowStore);
   const { runs: flowRuns } = useAddSiteFlow(flowStore);
   useEffect(() => {
@@ -156,7 +150,7 @@ export function App({ bridge, isMock }: AppProps) {
   }, [flowRuns, refresh, revisit]);
   const toast = useToast();
   const [info, setInfo] = useState<AppInfo | null>(null);
-  // One runtime action at a time, app-wide, so its progress survives a page change.
+  // One runtime action at a time, app-wide.
   const actions = useRuntimeActions(bridge, catalog, statusState);
   const appUpdate = useAppUpdate(bridge, status);
 
@@ -175,16 +169,14 @@ export function App({ bridge, isMock }: AppProps) {
     };
   }, [bridge]);
 
-  // The switch is Start all / Stop all: on while any service runs. Stop all leaves the engine
-  // itself running, so the switch never names it as a separate thing to start.
+  // The switch is Start all / Stop all; the engine itself is never named.
   const running = status?.services.some((service) => service.state === 'running') ?? false;
   const toggleEngine = (on: boolean) => {
     run(() => (on ? bridge.startAll() : bridge.stopAll())).catch((reason: unknown) =>
       toast.show({ kind: 'danger', text: mapError(reason).text }),
     );
   };
-  // After a package upgrade: the engine restarts with the services the user last left running, or
-  // this window hands over to the new app (which then shows the engine banner if needed).
+  // After a package upgrade.
   const restartEngine = () => {
     run(() => bridge.restartEngine()).catch((reason: unknown) =>
       toast.show({ kind: 'danger', text: mapError(reason).text }),
@@ -281,7 +273,6 @@ export function App({ bridge, isMock }: AppProps) {
   );
 }
 
-/** What App holds for its pages. */
 interface PageContext {
   bridge: Bridge;
   state: StatusState;
