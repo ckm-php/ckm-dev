@@ -2,7 +2,7 @@ import type { ServiceInfo } from '../bridge';
 import type { Status } from '../components';
 
 /** A core service state as the pill's status. `stopping` shows as in-between, like `starting`. */
-export function toStatus(state: string): Status {
+function toStatus(state: string): Status {
   switch (state) {
     case 'running':
     case 'stopped':

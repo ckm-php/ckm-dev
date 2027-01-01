@@ -239,7 +239,7 @@ export function SiteDetailsPage({
       title: `Remove ${site.domain}?`,
       message: `CK Dev stops serving it${
         site.startup ? ' and stops its start-up command' : ''
-      }. The folder ${site.root} and its files are kept.`,
+      }. If services are running, they restart briefly. The folder ${site.root} and its files are kept.`,
       confirmLabel: 'Remove site',
       destructive: true,
     });
@@ -247,14 +247,22 @@ export function SiteDetailsPage({
     await run(async () => {
       const removed = await bridge.siteRemove(site.slug);
       window.location.hash = pageHref('sites');
+      onServicesChanged();
+      if (removed.apply_error !== null) {
+        toast.show({
+          kind: 'warning',
+          text: `${site.domain} removed, but the restart failed: ${removed.apply_error.message}`,
+        });
+      }
       if (removed.startup_error !== null) {
         toast.show({
           kind: 'warning',
           text: `${site.domain} removed, but its start-up command is still running until Stop all: ${removed.startup_error.message}`,
         });
-        return null;
       }
-      return `${site.domain} removed.`;
+      return removed.apply_error === null && removed.startup_error === null
+        ? `${site.domain} removed.`
+        : null;
     });
   };
 

@@ -41,7 +41,7 @@ export function slugProblem(slug: string): string | null {
 }
 
 /** Turns any text into a name the core accepts, or `''` when nothing usable is left. */
-export function toSlug(text: string): string {
+function toSlug(text: string): string {
   const slug = text
     .normalize('NFKD')
     .replace(/[̀-ͯ]/g, '')

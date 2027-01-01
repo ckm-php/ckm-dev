@@ -1661,17 +1661,18 @@ async fn site_detect(root: String) -> Result<ck_core::site::Detect, ErrorBody> {
 }
 
 /// A removed site: `removed`, with the reason when its start-up command
-/// could not be stopped (it then runs until Stop all).
+/// could not be stopped (it then runs until Stop all), and the reason when
+/// the restart that stops serving it did not go through.
 #[derive(Serialize)]
 struct SiteRemoved {
     status: &'static str,
     startup_error: Option<ErrorBody>,
+    apply_error: Option<ErrorBody>,
 }
 
-/// Removes a site from the list (`ck site remove`), then stops its start-up
-/// command under the same hold of the gate. On Unix this runs even when the
-/// saved site has none: a command cleared but not yet applied still runs.
-/// A failed stop never undoes the removal.
+/// Removes a site from the list (`ck site remove`), then takes it out of the
+/// engine under the same hold of the gate. A failure there never undoes the
+/// removal.
 #[tauri::command]
 async fn site_remove(
     engine: tauri::State<'_, Engine>,
@@ -1681,19 +1682,48 @@ async fn site_remove(
     let paths = current_paths()?;
     let store = paths.clone();
     let site = run_blocking(move || ck_core::site::remove(&store, &slug)).await?;
-    let startup_error = if cfg!(unix) || site.startup.is_some() {
-        let stopped = match startup::service_id(&site.slug) {
-            Ok(id) => restart::stop_removed(&mut live(&paths), &paths, &id).await,
+    // On Unix even when the saved site has none: a command cleared but not
+    // yet applied still runs.
+    let stop_command = cfg!(unix) || site.startup.is_some();
+    Ok(drop_from_engine(&mut live(&paths), &paths, &site.slug, stop_command).await)
+}
+
+/// Takes a site that has left the list out of the engine: stops its start-up
+/// command, then restarts a running engine so its config drops the domain. A
+/// stopped engine stays stopped.
+async fn drop_from_engine<S: restart::Session>(
+    session: &mut S,
+    paths: &Paths,
+    slug: &str,
+    stop_command: bool,
+) -> SiteRemoved {
+    let mut startup_error = if stop_command {
+        let stopped = match startup::service_id(slug) {
+            Ok(id) => restart::stop_removed(session, paths, &id).await,
             Err(error) => Err(error),
         };
         stopped.err().map(|error| body(&error))
     } else {
         None
     };
-    Ok(SiteRemoved {
+    // Restart only an engine that is running; a stopped one stays stopped.
+    let restarted = restart::around(session, false, || Ok(()))
+        .await
+        .and_then(|around| around.restart);
+    let apply_error = match restarted {
+        Ok(Some(report)) => {
+            // The restart also stopped the removed site's command.
+            startup_error = None;
+            report.problem().map(|error| body(&error))
+        }
+        Ok(None) => None,
+        Err(error) => Some(body(&error)),
+    };
+    SiteRemoved {
         status: "removed",
         startup_error,
-    })
+        apply_error,
+    }
 }
 
 /// What the site setup did: each of `current` (already in place) or
@@ -2545,6 +2575,86 @@ mod tests {
         }))
         .unwrap();
         assert!(engine.gate.try_lock().is_ok());
+    }
+
+    /// An engine that answers, or not, and records the calls that would
+    /// change it.
+    struct FakeEngine {
+        running: bool,
+        start_fails: bool,
+        calls: Vec<&'static str>,
+    }
+
+    impl restart::Session for FakeEngine {
+        async fn status(&mut self) -> Result<Option<Vec<ServiceStatus>>, Error> {
+            Ok(self.running.then(Vec::new))
+        }
+
+        async fn preflight(&mut self) -> Result<(), Error> {
+            Ok(())
+        }
+
+        async fn stop_supervisor(&mut self) -> Result<bool, Error> {
+            self.calls.push("stop engine");
+            Ok(std::mem::replace(&mut self.running, false))
+        }
+
+        async fn wait_until_stopped(&mut self) -> bool {
+            !self.running
+        }
+
+        async fn start_supervisor(&mut self) -> Result<(), Error> {
+            self.calls.push("start engine");
+            if self.start_fails {
+                return Err(Error::Internal("no start".to_owned()));
+            }
+            self.running = true;
+            Ok(())
+        }
+
+        async fn start_service(&mut self, _: &str) -> Result<ServiceStatus, Error> {
+            Err(Error::Internal("nothing was running".to_owned()))
+        }
+
+        async fn stop_service(&mut self, _: &str) -> Result<ServiceStatus, Error> {
+            Err(Error::Internal("stuck".to_owned()))
+        }
+    }
+
+    /// Removing a site restarts a running engine, so the domain is no longer
+    /// served, and never starts a stopped one.
+    #[test]
+    fn a_removed_site_leaves_a_running_engine_and_starts_none() {
+        // Never created: with no list of services to bring back, nothing is written.
+        let home = std::env::temp_dir().join(format!("ck-remove-{}", std::process::id()));
+        let paths = Paths {
+            data: home.join("data"),
+            home,
+            profile: Profile::Isolated,
+        };
+        let remove = |running, start_fails| {
+            let mut engine = FakeEngine {
+                running,
+                start_fails,
+                calls: Vec::new(),
+            };
+            let removed =
+                tauri::async_runtime::block_on(drop_from_engine(&mut engine, &paths, "shop", true));
+            (removed, engine.calls)
+        };
+
+        // The restart also stops the command the stop could not.
+        let (removed, calls) = remove(true, false);
+        assert_eq!(calls, ["stop engine", "start engine"]);
+        assert!(removed.startup_error.is_none() && removed.apply_error.is_none());
+
+        let (removed, calls) = remove(false, false);
+        assert!(!calls.contains(&"start engine"));
+        assert!(removed.apply_error.is_none());
+
+        // A failed restart keeps the warning that the command may still run.
+        let (removed, _) = remove(true, true);
+        assert!(removed.apply_error.is_some() && removed.startup_error.is_some());
     }
 
     /// Open inbox goes only to Mailpit's web UI on loopback (D20).

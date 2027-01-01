@@ -77,10 +77,9 @@ const REDIS_CLIENT = 'phpredis';
 
 /**
  * The `.env` lines that point an app at a slot's service; empty when the slot has none.
- * `password`: PostgreSQL asks for one, which CK Dev does not keep, so the line holds a
- * placeholder. MySQL's line stays empty either way; the page says to fill it in.
+ * CK Dev keeps no database password, so `DB_PASSWORD` stays empty; the page says to fill it in.
  */
-export function connectionLines(name: string, password = false): readonly string[] {
+export function connectionLines(name: string): readonly string[] {
   switch (name) {
     case 'valkey':
       return ['REDIS_HOST=127.0.0.1', 'REDIS_PORT=16379', `REDIS_CLIENT=${REDIS_CLIENT}`];
@@ -103,7 +102,7 @@ export function connectionLines(name: string, password = false): readonly string
         'DB_PORT=15432',
         'DB_DATABASE=laravel',
         'DB_USERNAME=postgres',
-        password ? 'DB_PASSWORD=<your password>' : 'DB_PASSWORD=',
+        'DB_PASSWORD=',
       ];
     default:
       return [];
@@ -133,7 +132,7 @@ function slotOf(row: Pick<CatalogRow, 'name' | 'version'>): string {
 }
 
 /** The display name of a runtime: `php` is `PHP`, `valkey` is `Redis (Valkey)`. */
-export function productOf(name: string): string {
+function productOf(name: string): string {
   switch (name) {
     case 'php':
       return 'PHP';

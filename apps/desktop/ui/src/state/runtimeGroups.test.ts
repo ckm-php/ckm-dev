@@ -163,11 +163,6 @@ describe('runtimeSlots', () => {
     expect(connectionLines('nginx')).toEqual([]);
   });
 
-  it('leaves a placeholder for PostgreSQL’s password once it asks for one', () => {
-    expect(connectionLines('postgresql', true).at(-1)).toBe('DB_PASSWORD=<your password>');
-    expect(connectionLines('mysql', true).at(-1)).toBe('DB_PASSWORD=');
-  });
-
   it('keeps the sites’ start-up commands out of the service lists', () => {
     const services = [{ id: 'nginx' }, { id: 'site-teamwear-0a1b2c3d' }, { id: 'mysql' }];
     expect(runtimeServices(services).map((service) => service.id)).toEqual(['nginx', 'mysql']);

@@ -28,7 +28,7 @@ export interface ConfirmDialogProps extends ConfirmOptions {
  * A modal built on native `<dialog>.showModal()`, so focus trapping, Escape and the backdrop come
  * from the platform. Escape (the `cancel` event) counts as "no". Focus starts on Cancel.
  */
-export function ConfirmDialog({
+function ConfirmDialog({
   open,
   title,
   message,

@@ -1,0 +1,22 @@
+{
+  "$schema": "node_modules/knip/schema.json",
+  "rules": {
+    "types": "off"
+  },
+  "workspaces": {
+    "apps/desktop": {
+      "entry": [
+        "ui/src/main.tsx",
+        "ui/src/**/*.test.ts",
+        "ui/e2e/**/*.ts",
+        "ui/screens/**/*.ts",
+        "playwright*.config.ts",
+        "vite.config.ts"
+      ],
+      "project": ["ui/**/*.{ts,tsx}", "*.ts"],
+      "ignoreDependencies": ["@fontsource-variable/inter"],
+      "vite": false,
+      "vitest": false
+    }
+  }
+}

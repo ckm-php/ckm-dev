@@ -15,7 +15,7 @@ import { phpLineOf } from './siteForm';
 export type StepId = 'save' | 'install' | 'setup' | 'restart';
 export type StepStatus = 'pending' | 'running' | 'done' | 'failed';
 
-export const STEP_IDS: readonly StepId[] = ['save', 'install', 'setup', 'restart'];
+const STEP_IDS: readonly StepId[] = ['save', 'install', 'setup', 'restart'];
 
 export interface FlowStep {
   id: StepId;
@@ -98,7 +98,7 @@ export function stepHint(id: StepId): string | null {
 }
 
 /** The first step that is not done, or null when the site is ready. */
-export function nextStep(state: FlowState): StepId | null {
+function nextStep(state: FlowState): StepId | null {
   return state.steps.find((step) => step.status !== 'done')?.id ?? null;
 }
 
@@ -118,7 +118,7 @@ function update(state: FlowState, id: StepId, patch: Partial<FlowStep>): FlowSta
 }
 
 /** The PHP service id of a line: `8.5` runs as `php-8-5`. */
-export function phpServiceId(line: string): string {
+function phpServiceId(line: string): string {
   return `php-${line.replace('.', '-')}`;
 }
 
@@ -143,17 +143,25 @@ interface StepResult {
 }
 
 async function save(request: AddSiteRequest, bridge: FlowBridge): Promise<StepResult> {
-  // A site already saved by an earlier run (same name, same folder) is this site.
+  // A site an earlier run saved, with the same folder and settings, is this site.
+  const { slug, root, phpLine, rewrite, webDir, https } = request;
   const existing = (await bridge.sites()).find((site) => site.slug === request.slug);
   if (existing) {
-    if (existing.root !== request.root) {
+    if (existing.root !== root) {
+      throw new Error(`a site named ${slug} already uses ${existing.root}; pick another name`);
+    }
+    if (
+      existing.php_line !== phpLine ||
+      existing.rewrite.preset !== rewrite ||
+      existing.web_dir !== webDir ||
+      existing.https !== https
+    ) {
       throw new Error(
-        `a site named ${request.slug} already uses ${existing.root}; pick another name`,
+        `a site named ${slug} already exists with other settings, so change them on its page`,
       );
     }
     return { note: 'Already in your sites.', site: existing };
   }
-  const { slug, root, phpLine, rewrite, webDir, https } = request;
   const site = request.starter
     ? await bridge.siteScaffold(slug, root, phpLine, rewrite, webDir, https)
     : await bridge.siteAdd(slug, root, phpLine, rewrite, webDir, https);

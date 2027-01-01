@@ -4,7 +4,7 @@ import { useEffect, useState } from 'react';
 export type Page =
   'dashboard' | 'sites' | 'php' | 'node' | 'database' | 'mail' | 'runtimes' | 'settings' | 'about';
 
-export const PAGES: readonly Page[] = [
+const PAGES: readonly Page[] = [
   'dashboard',
   'sites',
   'php',
@@ -22,18 +22,18 @@ export const PAGES: readonly Page[] = [
  */
 const MOVED: Readonly<Record<string, Page>> = { services: 'runtimes', logs: 'settings' };
 
-export const DEFAULT_PAGE: Page = 'dashboard';
+const DEFAULT_PAGE: Page = 'dashboard';
 
 export function pageHref(page: Page): string {
   return `#/${page}`;
 }
 
 /** The site details tabs, in the order they show; the first is the default. */
-export const SITE_TABS = ['overview', 'rewrite', 'startup', 'logs'] as const;
+const SITE_TABS = ['overview', 'rewrite', 'startup', 'logs'] as const;
 export type SiteTab = (typeof SITE_TABS)[number];
 
 /** Every tab a runtime's view can show, wherever it sits. */
-export const RUNTIME_TABS = [
+const RUNTIME_TABS = [
   'service',
   'settings',
   'password',

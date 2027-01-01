@@ -59,7 +59,7 @@ export function expireToasts(state: ToastState, now: number): ToastState {
 }
 
 /** Milliseconds from `now` until the next toast expires, or `null` when none will. */
-export function msUntilNextExpiry(state: ToastState, now: number): number | null {
+function msUntilNextExpiry(state: ToastState, now: number): number | null {
   let next: number | null = null;
   for (const t of state.toasts) {
     if (t.expiresAt !== null && (next === null || t.expiresAt < next)) next = t.expiresAt;

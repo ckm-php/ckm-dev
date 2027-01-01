@@ -32,6 +32,18 @@ function site(slug: string, root: string): SiteInfo {
   };
 }
 
+/** The site as the core stores what the add form sent. */
+function added(...args: Parameters<FlowBridge['siteAdd']>): SiteInfo {
+  const [slug, root, phpLine, rewrite, webDir = '', https = true] = args;
+  return {
+    ...site(slug, root),
+    php_line: phpLine ?? '',
+    rewrite: { preset: rewrite, rules: '' },
+    web_dir: webDir,
+    https,
+  };
+}
+
 function running(id: string): ServiceInfo {
   return { id, state: 'running', pid: 1, port: 1, since: null, protected: false };
 }
@@ -51,15 +63,15 @@ function fakeBridge(options: { installed?: InstalledInfo[]; failOnce?: string } 
   };
   const bridge: FlowBridge = {
     sites: async () => [...sites],
-    siteAdd: async (slug, root) => {
-      call(`siteAdd ${slug}`);
-      sites.push(site(slug, root));
-      return site(slug, root);
+    siteAdd: async (...args) => {
+      call(`siteAdd ${args[0]}`);
+      sites.push(added(...args));
+      return added(...args);
     },
-    siteScaffold: async (slug, root) => {
-      call(`siteScaffold ${slug}`);
-      sites.push(site(slug, root));
-      return site(slug, root);
+    siteScaffold: async (...args) => {
+      call(`siteScaffold ${args[0]}`);
+      sites.push(added(...args));
+      return added(...args);
     },
     installed: async () => [...installed],
     catalog: async () => null,
@@ -175,6 +187,23 @@ describe('the Add site flow', () => {
     const other = await runFlow(createFlow({ ...request, root: '/code/other' }), bridge);
     expect(failedStep(other)?.id).toBe('save');
     expect(failedStep(other)?.error?.details).toContain('already uses /code/myapp');
+  });
+
+  test.each([
+    ['PHP line', { phpLine: '8.5' }],
+    ['URL rewrite', { rewrite: 'none' as const }],
+    ['running directory', { webDir: '' }],
+    ['HTTPS', { https: false }],
+  ])('a saved site with another %s fails the save step and installs nothing', async (_, other) => {
+    const { bridge, calls } = fakeBridge();
+    await bridge.siteAdd('myapp', '/code/myapp', '8.4', 'front_controller', 'public', true);
+    calls.length = 0;
+    const state = await runFlow(createFlow({ ...request, ...other }), bridge);
+    expect(failedStep(state)?.id).toBe('save');
+    expect(failedStep(state)?.error?.text).toBe(
+      'A site named myapp already exists with other settings, so change them on its page.',
+    );
+    expect(calls).toEqual([]);
   });
 
   test('a service that is not running after Start all fails the last step', async () => {

@@ -123,11 +123,13 @@ export interface StartupSaved {
 
 /**
  * A removed site. `startup_error` is why its start-up command could not be stopped (it then runs
- * until Stop all); null when it stopped or the site had none.
+ * until Stop all). `apply_error` is why the restart that stops serving the site did not go through.
+ * Both are null when all went well.
  */
 export interface SiteRemoved {
   status: 'removed';
   startup_error: { code: string; message: string } | null;
+  apply_error: { code: string; message: string } | null;
 }
 
 /** The URL rewrite presets (the core's `Rewrite` ids). */

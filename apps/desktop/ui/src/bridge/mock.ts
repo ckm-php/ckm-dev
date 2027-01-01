@@ -1129,7 +1129,7 @@ export const mockBridge: Bridge = {
     dropStartupService(sites[index]);
     sites.splice(index, 1);
     hostsCurrent = false;
-    return { status: 'removed', startup_error: null };
+    return { status: 'removed', startup_error: null, apply_error: null };
   },
   pickFolder: () => Promise.resolve('/mock-home/code/myapp'),
   hostsStatus: () =>

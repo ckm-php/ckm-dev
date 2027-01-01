@@ -10,12 +10,14 @@
     "format": "prettier --write .",
     "check": "prettier --check . && eslint . && pnpm -C apps/desktop exec tsc --noEmit && pnpm -C apps/desktop exec vitest run",
     "e2e": "pnpm -C apps/desktop e2e",
-    "tauri": "pnpm -C apps/desktop tauri"
+    "tauri": "pnpm -C apps/desktop tauri",
+    "knip": "knip"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
     "eslint": "^10.15.0",
     "eslint-plugin-react-hooks": "^7.1.1",
+    "knip": "^6.59.0",
     "prettier": "^3.10.1",
     "typescript-eslint": "^8.73.0"
   }

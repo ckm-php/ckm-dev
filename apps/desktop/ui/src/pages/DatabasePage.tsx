@@ -368,17 +368,14 @@ function DatabaseView({
             Create a database first with createdb, for example createdb laravel.
           </p>
         )}
-        {/* MySQL's lines read the same either way, so only PostgreSQL's wait for the read. */}
-        {(database === 'mysql' || asksPassword !== undefined) && (
-          <CopyLines
-            lines={connectionLines(database, asksPassword)}
-            caption="For your app’s .env"
-            label={`${slot.title} connection lines, read-only`}
-            copied="Copied the connection lines."
-          />
-        )}
-        {database === 'mysql' && asksPassword && (
-          <p className="topic-note">After DB_PASSWORD=, add your MySQL password.</p>
+        <CopyLines
+          lines={connectionLines(database)}
+          caption="For your app’s .env"
+          label={`${slot.title} connection lines, read-only`}
+          copied="Copied the connection lines."
+        />
+        {asksPassword && (
+          <p className="topic-note">After DB_PASSWORD=, add your {slot.title} password.</p>
         )}
         <RuntimePanel
           bridge={bridge}
