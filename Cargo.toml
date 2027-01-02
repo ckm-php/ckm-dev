@@ -73,6 +73,7 @@ url = "2.5.8"
 x509-parser = "0.18"
 windows-sys = { version = "0.61.2", features = [
   "Win32_Foundation",
+  "Win32_Graphics_Gdi",
   "Win32_Security",
   "Win32_Security_Authorization",
   "Win32_Storage_FileSystem",
@@ -81,6 +82,10 @@ windows-sys = { version = "0.61.2", features = [
   "Win32_System_Threading",
   "Win32_System_Console",
   "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Shutdown",
+  "Win32_System_SystemInformation",
+  "Win32_UI_WindowsAndMessaging",
 ] }
 # Wipes ck-release's own key buffers. ed25519-dalek's `zeroize` feature stays
 # off, so the app links the same ed25519-dalek as before.

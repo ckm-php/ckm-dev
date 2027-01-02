@@ -4,7 +4,6 @@
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-#[cfg(unix)]
 use crate::app_instance::AppLock;
 use crate::branding;
 use crate::error::{Error, Result};
@@ -28,8 +27,7 @@ impl Listener {
         Self::bind_without_lock(endpoint)
     }
 
-    /// [`Listener::bind`] for the window's socket, with the window's lock as proof.
-    #[cfg(unix)]
+    /// [`Listener::bind`] for the window's socket or pipe, with the window's lock as proof.
     pub(crate) fn bind_window(endpoint: &Endpoint, lock: &AppLock) -> Result<Self> {
         // The borrow is the proof.
         let _ = lock;
@@ -78,6 +76,12 @@ impl Connection {
     /// closed cleanly. Errors as in `frame::read_frame`.
     pub async fn recv<T: DeserializeOwned>(&mut self, limit: u32) -> Result<Option<T>> {
         sys::recv(&mut self.stream, limit).await
+    }
+
+    /// Lets the server of an opened connection bring its window to the front.
+    #[cfg(windows)]
+    pub(crate) fn allow_server_foreground(&self) -> Result<()> {
+        sys::allow_server_foreground(&self.stream)
     }
 }
 
@@ -335,8 +339,8 @@ mod windows {
     use std::time::Duration;
 
     use ck_sys::windows::{
-        ERROR_PIPE_BUSY, pipe_client_is_current_user, pipe_server_is_current_user,
-        private_pipe_server,
+        ERROR_PIPE_BUSY, allow_pipe_server_foreground, pipe_client_is_current_user,
+        pipe_server_is_current_user, private_pipe_server,
     };
     use serde::Serialize;
     use serde::de::DeserializeOwned;
@@ -377,8 +381,14 @@ mod windows {
                 })?
                 .to_owned();
             // `first_instance` fails if the name is taken, so no squatting.
-            let next = private_pipe_server(&name, true)
-                .map_err(|e| Error::io("create the pipe", &endpoint.address, e))?;
+            let next = private_pipe_server(&name, true).map_err(|e| {
+                let e = if e.kind() == io::ErrorKind::PermissionDenied {
+                    io::Error::new(e.kind(), format!("another process holds this name: {e}"))
+                } else {
+                    e
+                };
+                Error::io("create the pipe", &endpoint.address, e)
+            })?;
             Ok(Self { name, next })
         }
 
@@ -455,6 +465,16 @@ mod windows {
         match stream {
             Stream::Server(pipe) => frame::read_frame(pipe, limit).await,
             Stream::Client(pipe) => frame::read_frame(pipe, limit).await,
+        }
+    }
+
+    pub(super) fn allow_server_foreground(stream: &Stream) -> Result<()> {
+        match stream {
+            Stream::Client(pipe) => allow_pipe_server_foreground(pipe)
+                .map_err(|e| Error::os("let the open window come to the front", e)),
+            Stream::Server(_) => Err(Error::Internal(
+                "only a client can pass the foreground on".to_owned(),
+            )),
         }
     }
 }

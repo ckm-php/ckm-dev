@@ -17,7 +17,7 @@ pub enum Claimed {
     Handed,
 }
 
-/// Must run on Tauri's runtime (the socket is tokio's).
+/// Must run on Tauri's runtime (the socket or pipe is tokio's).
 pub fn claim(background: bool) -> Claimed {
     tauri::async_runtime::block_on(claim_async(background))
 }

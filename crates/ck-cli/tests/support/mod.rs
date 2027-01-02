@@ -326,6 +326,22 @@ impl TestProfile {
             .collect()
     }
 
+    /// The test's own supervisor's exit, within `limit`.
+    #[cfg(windows)]
+    pub fn wait_for_supervisor_exit(&mut self, limit: Duration) -> std::process::ExitStatus {
+        let child = self
+            .supervisor
+            .as_mut()
+            .expect("the test runs a supervisor");
+        let mut exit = None;
+        wait_until(limit, "the supervisor to exit", || {
+            exit = child.try_wait().expect("check the supervisor");
+            exit.is_some()
+        });
+        self.supervisor = None;
+        exit.expect("the supervisor exited")
+    }
+
     /// As a crash would; services are not asked to stop.
     pub fn kill_supervisor(&mut self) {
         let mut child = self.supervisor.take().expect("the test runs a supervisor");

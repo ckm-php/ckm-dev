@@ -1,5 +1,6 @@
-//! Windows security, named-pipe and process calls.
+//! Windows security, named-pipe, process and session-end calls.
 
+use std::cell::RefCell;
 use std::ffi::{OsStr, OsString, c_void};
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -9,14 +10,17 @@ use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Component, Path, Prefix};
 use std::ptr;
+use std::sync::{Arc, mpsc};
+use std::thread::{self, JoinHandle};
 
 use tokio::net::windows::named_pipe::{NamedPipeClient, NamedPipeServer, ServerOptions};
 use tokio::process::Child;
 use windows_sys::Win32::Foundation::{
-    DuplicateHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER,
-    ERROR_NO_MORE_FILES, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, FALSE, FILETIME, GENERIC_ALL,
-    GENERIC_WRITE, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, LocalFree,
-    SetHandleInformation, SetLastError, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    DuplicateHandle, ERROR_ALREADY_EXISTS, ERROR_CLASS_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND,
+    ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, FALSE,
+    FILETIME, GENERIC_ALL, GENERIC_WRITE, HANDLE, HANDLE_FLAG_INHERIT, HWND, INVALID_HANDLE_VALUE,
+    LPARAM, LRESULT, LocalFree, SetHandleInformation, SetLastError, TRUE, WAIT_FAILED,
+    WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
@@ -45,13 +49,24 @@ use windows_sys::Win32::System::JobObjects::{
     JOBOBJECT_BASIC_LIMIT_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     JobObjectExtendedLimitInformation, OpenJobObjectW, SetInformationJobObject, TerminateJobObject,
 };
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Pipes::{GetNamedPipeClientProcessId, GetNamedPipeServerProcessId};
+use windows_sys::Win32::System::Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy};
+use windows_sys::Win32::System::SystemInformation::{GetSystemTimeAsFileTime, GetTickCount64};
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetProcessTimes, OpenProcess, OpenProcessToken, OpenThread,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, ResumeThread, THREAD_SUSPEND_RESUME,
-    WaitForSingleObject,
+    CreateEventW, EVENT_MODIFY_STATE, GetCurrentProcess, GetProcessTimes, INFINITE, OpenEventW,
+    OpenProcess, OpenProcessToken, OpenThread, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE, ResumeThread, SetEvent, SetProcessShutdownParameters,
+    THREAD_SUSPEND_RESUME, WaitForSingleObject,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_ALLINPUT, RegisterClassExW,
+    WM_CLOSE, WM_ENDSESSION, WM_QUERYENDSESSION, WM_QUIT, WNDCLASSEXW, WS_OVERLAPPED,
 };
 use windows_sys::core::PWSTR;
+
+use crate::session_end::answer_end;
 
 /// So `ck-core` needs no `windows-sys` of its own.
 pub use windows_sys::Win32::System::Threading::{
@@ -145,22 +160,39 @@ pub fn pipe_client_is_current_user(pipe: &NamedPipeServer) -> io::Result<bool> {
 }
 
 /// Checks the server's user and the pipe's owner, so a reused server pid still fails.
+pub fn pipe_server_is_current_user(pipe: &NamedPipeClient) -> io::Result<bool> {
+    if !runs_as_current_user(pipe_server_pid(pipe)?)? {
+        return Ok(false);
+    }
+    let pipe_security = SecurityInfo::read(pipe.as_raw_handle(), SE_KERNEL_OBJECT)?;
+    Ok(pipe_security.owner_is(&ProcessUser::current()?))
+}
+
+/// Passes this process's right to set the foreground window to the pipe's server, so the window
+/// it shows comes to the front. Only a process that holds the right (the launch the user just
+/// started) can pass it on; check the server with [`pipe_server_is_current_user`] first.
+#[allow(unsafe_code, reason = "AllowSetForegroundWindow has no safe wrapper")]
+pub fn allow_pipe_server_foreground(pipe: &NamedPipeClient) -> io::Result<()> {
+    let pid = pipe_server_pid(pipe)?;
+    // SAFETY: takes a plain process id; no memory is passed.
+    if unsafe { AllowSetForegroundWindow(pid) } == FALSE {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 #[allow(
     unsafe_code,
     reason = "GetNamedPipeServerProcessId has no safe wrapper"
 )]
-pub fn pipe_server_is_current_user(pipe: &NamedPipeClient) -> io::Result<bool> {
+fn pipe_server_pid(pipe: &NamedPipeClient) -> io::Result<u32> {
     let mut pid = 0_u32;
     // SAFETY: `pipe` outlives the call and `pid` is a local out-parameter.
     let found = unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &raw mut pid) };
     if found == FALSE {
         return Err(io::Error::last_os_error());
     }
-    if !runs_as_current_user(pid)? {
-        return Ok(false);
-    }
-    let pipe_security = SecurityInfo::read(pipe.as_raw_handle(), SE_KERNEL_OBJECT)?;
-    Ok(pipe_security.owner_is(&ProcessUser::current()?))
+    Ok(pid)
 }
 
 /// Opening the peer never changes a thread token; failure to open is a refusal.
@@ -379,34 +411,11 @@ impl Job {
     /// and Administrators. An existing object of that name is refused, never joined.
     #[allow(unsafe_code, reason = "Job Objects have no safe wrapper in std")]
     pub fn protected_named(name: &str) -> io::Result<Self> {
-        let wide_name = wide_nul(OsStr::new(name))?;
-        let sid = current_user_sid()?;
-        let descriptor = security_descriptor(&format!(
-            "O:{sid}D:P(A;;GA;;;{sid})(A;;GA;;;SY)(A;;GA;;;BA)"
-        ))?;
-        let attributes = SECURITY_ATTRIBUTES {
-            nLength: size_u32::<SECURITY_ATTRIBUTES>()?,
-            lpSecurityDescriptor: descriptor.0,
-            bInheritHandle: FALSE,
-        };
-        // SAFETY: only this thread's last-error value changes.
-        unsafe { SetLastError(ERROR_SUCCESS) };
-        // SAFETY: the name, attributes and descriptor outlive the call; a null result is checked
-        // below.
-        let raw = unsafe { CreateJobObjectW(&raw const attributes, wide_name.as_ptr()) };
-        // Read at once: an existing Job comes back as a success.
-        let error = io::Error::last_os_error();
-        if raw.is_null() {
-            return Err(error);
-        }
-        // SAFETY: `raw` is a new handle nothing else owns.
-        let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
-        if error.raw_os_error() == Some(ERROR_ALREADY_EXISTS.cast_signed()) {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!("a Job named {name} already exists"),
-            ));
-        }
+        let handle = create_private_named(name, "a Job", |attributes, wide_name| {
+            // SAFETY: the caller keeps the attributes, their descriptor and the name alive for
+            // the call; a null result is checked by the caller.
+            unsafe { CreateJobObjectW(attributes, wide_name) }
+        })?;
         Ok(Self { handle })
     }
 
@@ -722,6 +731,400 @@ pub fn stop_std_handle_inheritance() -> io::Result<()> {
     Ok(())
 }
 
+/// When the computer started, in the units of [`ProcessHandle::creation_time`]: the clock now less
+/// the time since the start, which counts sleep and hibernation (Microsoft's `GetTickCount64`
+/// page points to `QueryUnbiasedInterruptTime` for the time without them). `None` if the clock
+/// reads earlier than that. A later clock change moves the result with it.
+#[allow(unsafe_code, reason = "the clock calls have no safe wrapper")]
+pub fn boot_time() -> Option<u64> {
+    let mut now = FILETIME::default();
+    // SAFETY: `now` is a local out-parameter.
+    unsafe { GetSystemTimeAsFileTime(&raw mut now) };
+    // SAFETY: no arguments.
+    let uptime_ms = unsafe { GetTickCount64() };
+    let now = (u64::from(now.dwHighDateTime) << 32) | u64::from(now.dwLowDateTime);
+    now.checked_sub(uptime_ms.checked_mul(10_000)?)
+}
+
+/// What a [`SessionWatcher`] reports.
+#[derive(Debug)]
+pub enum SessionNotice {
+    /// The stop event was signalled.
+    StopEvent,
+    /// The session ends (`WM_ENDSESSION`). Windows may end the process as soon as the callback
+    /// returns, so it returns only once stopping is over.
+    SessionEnd(SessionEnd),
+    /// Watching ended; nothing more will be reported.
+    Failed(io::Error),
+}
+
+pub use crate::session_end::SessionEnd;
+
+/// Watches, on a thread of its own, for the session's end and for a private named stop event.
+///
+/// A windowless or console process is not asked about sign-out or shutdown through console
+/// control handlers once it loads user32, so the thread owns a hidden top-level window (never a
+/// message-only one, which gets no broadcasts) and answers `WM_QUERYENDSESSION` and
+/// `WM_ENDSESSION`. At `WM_QUERYENDSESSION` it registers a block reason, so Windows treats the
+/// process like one with a visible window and gives `WM_ENDSESSION` more than 5 seconds, then
+/// allows the end at once. The process's shutdown level is raised so Windows asks it before the
+/// other applications of the session, the services included.
+///
+/// Any process on the desktop can post or send to a top-level window, so no window message ends
+/// the watcher: it ends through an unnamed event only its owner holds.
+#[derive(Debug)]
+pub struct SessionWatcher {
+    /// The hidden window's handle as an address, so the watcher stays `Send`.
+    #[cfg(test)]
+    window: usize,
+    /// Set on drop to end the loop.
+    quit: Arc<OwnedHandle>,
+    thread: Option<JoinHandle<()>>,
+}
+
+/// The top of the applications' "shut down first" range (0x300–0x3FF); every process starts at
+/// 0x280, and Windows asks the higher levels first.
+const FIRST_SHUTDOWN_LEVEL: u32 = 0x3FF;
+
+/// Local to this process; one class serves every watcher.
+const WINDOW_CLASS: &str = "SessionWatcherWindow";
+
+struct Watching {
+    /// NUL-terminated.
+    reason: Vec<u16>,
+    notify: Box<dyn Fn(SessionNotice) + Send>,
+}
+
+thread_local! {
+    /// The watcher thread's state, for its window procedure.
+    static WATCHING: RefCell<Option<Watching>> = const { RefCell::new(None) };
+}
+
+impl SessionWatcher {
+    /// Creates the stop event `event_name` (`Local\…`: this session's namespace) as
+    /// [`Job::protected_named`] makes a Job: owned by the current user, a protected DACL for the
+    /// user, SYSTEM and Administrators, not inheritable, and an existing object of that name
+    /// refused. It resets itself when the wait sees it. `reason` is shown while Windows waits
+    /// for the stop. `notify` runs on the watcher's thread.
+    pub fn start(
+        event_name: &str,
+        reason: &str,
+        notify: impl Fn(SessionNotice) + Send + 'static,
+    ) -> io::Result<Self> {
+        let event = create_private_named(event_name, "an event", create_auto_reset_event)?;
+        let quit = Arc::new(unnamed_event()?);
+        let watching = Watching {
+            reason: wide_nul(OsStr::new(reason))?,
+            notify: Box::new(notify),
+        };
+        let (ready, started) = mpsc::channel();
+        let thread_quit = Arc::clone(&quit);
+        let thread = thread::Builder::new()
+            .name("session-watcher".to_owned())
+            .spawn(move || watch(&event, &thread_quit, watching, &ready))?;
+        match started.recv() {
+            #[cfg_attr(
+                not(test),
+                expect(unused_variables, reason = "only tests use the window")
+            )]
+            Ok(Ok(window)) => Ok(Self {
+                #[cfg(test)]
+                window,
+                quit,
+                thread: Some(thread),
+            }),
+            Ok(Err(error)) => {
+                let _ = thread.join();
+                Err(error)
+            }
+            Err(_) => {
+                let _ = thread.join();
+                Err(io::Error::other(
+                    "the session watcher ended before it started",
+                ))
+            }
+        }
+    }
+}
+
+impl Drop for SessionWatcher {
+    /// Ends the loop and waits, so the event's name is gone when this returns.
+    fn drop(&mut self) {
+        // The thread has ended already if this fails; join either way.
+        let _ = set_event(&self.quit);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+#[allow(unsafe_code, reason = "CreateEventW has no safe wrapper")]
+fn create_auto_reset_event(attributes: *const SECURITY_ATTRIBUTES, name: *const u16) -> HANDLE {
+    // SAFETY: the caller keeps the attributes, their descriptor and the name alive for the call;
+    // a null result is checked by the caller.
+    unsafe { CreateEventW(attributes, FALSE, FALSE, name) }
+}
+
+/// A manual-reset event with no name, not inheritable: only this process holds it.
+#[allow(unsafe_code, reason = "CreateEventW has no safe wrapper")]
+fn unnamed_event() -> io::Result<OwnedHandle> {
+    // SAFETY: no attributes and no name; a null result is checked below.
+    let raw = unsafe { CreateEventW(ptr::null(), TRUE, FALSE, ptr::null()) };
+    if raw.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `raw` is a new handle nothing else owns.
+    Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
+}
+
+#[allow(unsafe_code, reason = "SetEvent has no safe wrapper")]
+fn set_event(event: &OwnedHandle) -> io::Result<()> {
+    // SAFETY: the handle is an open event with EVENT_MODIFY_STATE.
+    let set = unsafe { SetEvent(event.as_raw_handle()) };
+    if set == FALSE {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// The watcher thread: window, shutdown level, then the loop. The window's address goes to
+/// `ready` once messages to it will arrive.
+fn watch(
+    event: &OwnedHandle,
+    quit: &OwnedHandle,
+    watching: Watching,
+    ready: &mpsc::Sender<io::Result<usize>>,
+) {
+    let window = match SessionWindow::create().and_then(|window| {
+        ask_before_other_applications()?;
+        Ok(window)
+    }) {
+        Ok(window) => window,
+        Err(error) => {
+            let _ = ready.send(Err(error));
+            return;
+        }
+    };
+    WATCHING.set(Some(watching));
+    let _ = ready.send(Ok(window.0.expose_provenance()));
+    let outcome = wait_and_dispatch(event, quit);
+    drop(window);
+    if let Err(error) = outcome {
+        notify(SessionNotice::Failed(error));
+    }
+    WATCHING.set(None);
+}
+
+#[allow(
+    unsafe_code,
+    reason = "SetProcessShutdownParameters has no safe wrapper"
+)]
+fn ask_before_other_applications() -> io::Result<()> {
+    // SAFETY: no pointers; only this process's shutdown order changes.
+    let set = unsafe { SetProcessShutdownParameters(FIRST_SHUTDOWN_LEVEL, 0) };
+    if set == FALSE {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// `Ok` once `quit` is set; any other end is an error.
+#[allow(unsafe_code, reason = "MsgWaitForMultipleObjects has no safe wrapper")]
+fn wait_and_dispatch(event: &OwnedHandle, quit: &OwnedHandle) -> io::Result<()> {
+    // The lowest signalled index wins, so `quit` first.
+    let handles = [quit.as_raw_handle(), event.as_raw_handle()];
+    loop {
+        // SAFETY: `handles` holds two open event handles for the call.
+        let woke =
+            unsafe { MsgWaitForMultipleObjects(2, handles.as_ptr(), FALSE, INFINITE, QS_ALLINPUT) };
+        match woke {
+            QUIT_SET => return Ok(()),
+            // The auto-reset event is unsignalled again.
+            STOP_SET => notify(SessionNotice::StopEvent),
+            MESSAGES_WAITING => dispatch_pending(),
+            WAIT_FAILED => return Err(io::Error::last_os_error()),
+            other => {
+                return Err(io::Error::other(format!(
+                    "waiting for the session's end returned {other:#x}"
+                )));
+            }
+        }
+    }
+}
+
+/// `MsgWaitForMultipleObjects` over `[quit, event]`.
+const QUIT_SET: u32 = WAIT_OBJECT_0;
+const STOP_SET: u32 = WAIT_OBJECT_0 + 1;
+const MESSAGES_WAITING: u32 = WAIT_OBJECT_0 + 2;
+
+/// Every queued message, since the wait wakes only for new ones. Sent messages, such as the end of
+/// the session, reach the window procedure inside `PeekMessageW`. This thread never posts
+/// `WM_QUIT`, so one came from another thread or process and is dropped: only the quit event
+/// ends watching.
+#[allow(unsafe_code, reason = "message calls have no safe wrapper")]
+fn dispatch_pending() {
+    let mut message = MSG::default();
+    loop {
+        // SAFETY: `message` is a local out-parameter; a null window reads this thread's queue.
+        let found = unsafe { PeekMessageW(&raw mut message, ptr::null_mut(), 0, 0, PM_REMOVE) };
+        if found == FALSE {
+            return;
+        }
+        if message.message == WM_QUIT {
+            continue;
+        }
+        // SAFETY: `message` was filled by `PeekMessageW` just before.
+        unsafe { DispatchMessageW(&raw const message) };
+    }
+}
+
+fn notify(notice: SessionNotice) {
+    WATCHING.with_borrow(|watching| {
+        if let Some(watching) = watching {
+            (watching.notify)(notice);
+        }
+    });
+}
+
+/// The hidden top-level window; destroyed on drop, on its own thread.
+struct SessionWindow(HWND);
+
+impl SessionWindow {
+    #[allow(unsafe_code, reason = "window calls have no safe wrapper")]
+    fn create() -> io::Result<Self> {
+        // SAFETY: a null name asks for this executable's module, which stays loaded.
+        let instance = unsafe { GetModuleHandleW(ptr::null()) };
+        if instance.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let class_name = wide_nul(OsStr::new(WINDOW_CLASS))?;
+        let class = WNDCLASSEXW {
+            cbSize: size_u32::<WNDCLASSEXW>()?,
+            lpfnWndProc: Some(session_window_proc),
+            hInstance: instance,
+            lpszClassName: class_name.as_ptr(),
+            ..Default::default()
+        };
+        // SAFETY: `class` and its name outlive the call; a zero atom is checked below.
+        let atom = unsafe { RegisterClassExW(&raw const class) };
+        if atom == 0 {
+            let error = io::Error::last_os_error();
+            // An earlier watcher registered it, with this same procedure.
+            if error.raw_os_error() != Some(ERROR_CLASS_ALREADY_EXISTS.cast_signed()) {
+                return Err(error);
+            }
+        }
+        // No `WS_VISIBLE` and no parent: hidden, but top-level, so it gets the session's end.
+        // SAFETY: the class is registered for `instance` and its name outlives the call; no parent,
+        // menu or creation data; a null result is checked below.
+        let window = unsafe {
+            CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                ptr::null(),
+                WS_OVERLAPPED,
+                0,
+                0,
+                0,
+                0,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                instance,
+                ptr::null(),
+            )
+        };
+        if window.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(window))
+    }
+}
+
+impl Drop for SessionWindow {
+    #[allow(unsafe_code, reason = "DestroyWindow has no safe wrapper")]
+    fn drop(&mut self) {
+        // SAFETY: this thread created the window and destroys it once.
+        unsafe { DestroyWindow(self.0) };
+    }
+}
+
+/// What the window does with a message.
+#[derive(Debug, PartialEq, Eq)]
+enum SessionStep {
+    /// `WM_QUERYENDSESSION`: register the block reason, then allow the end at once.
+    Prepare,
+    /// `WM_ENDSESSION`: stop unless the end was cancelled, then drop the reason.
+    End(Option<SessionEnd>),
+    /// `WM_CLOSE`, which would destroy the window by default: only the watcher's own thread ends
+    /// it.
+    Ignore,
+    Other,
+}
+
+fn session_step(message: u32, wparam: WPARAM, lparam: LPARAM) -> SessionStep {
+    match message {
+        WM_QUERYENDSESSION => SessionStep::Prepare,
+        WM_ENDSESSION => SessionStep::End(answer_end(wparam != 0, lparam.cast_unsigned())),
+        WM_CLOSE => SessionStep::Ignore,
+        _ => SessionStep::Other,
+    }
+}
+
+/// Safe, so it coerces to `WNDPROC` with no `unsafe fn` of ours; its state is the thread-local.
+#[allow(unsafe_code, reason = "window calls have no safe wrapper")]
+extern "system" fn session_window_proc(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match session_step(message, wparam, lparam) {
+        SessionStep::Prepare => {
+            WATCHING.with_borrow(|watching| {
+                if let Some(watching) = watching {
+                    // SAFETY: this thread created `window`; the NUL-terminated reason lives in
+                    // the thread-local for the call. Without it Windows allows only 5 seconds.
+                    unsafe { ShutdownBlockReasonCreate(window, watching.reason.as_ptr()) };
+                }
+            });
+            // TRUE: never veto the end of the session.
+            1
+        }
+        SessionStep::End(end) => {
+            if let Some(end) = end {
+                notify(SessionNotice::SessionEnd(end));
+            }
+            // SAFETY: this thread created `window`.
+            unsafe { ShutdownBlockReasonDestroy(window) };
+            0
+        }
+        SessionStep::Ignore => 0,
+        // SAFETY: the window procedure's own arguments, passed on unchanged.
+        SessionStep::Other => unsafe { DefWindowProcW(window, message, wparam, lparam) },
+    }
+}
+
+/// Signals the event `name` made by [`SessionWatcher::start`], so that watcher's process stops.
+/// `Ok(false)` when no object has this name. The handle is closed before this returns, so it never
+/// keeps the name alive.
+#[allow(unsafe_code, reason = "OpenEventW has no safe wrapper")]
+pub fn signal_event(name: &str) -> io::Result<bool> {
+    let wide_name = wide_nul(OsStr::new(name))?;
+    // SAFETY: the name outlives the call; a null result is checked below.
+    let raw = unsafe { OpenEventW(EVENT_MODIFY_STATE, FALSE, wide_name.as_ptr()) };
+    if raw.is_null() {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND.cast_signed()) {
+            return Ok(false);
+        }
+        return Err(error);
+    }
+    // SAFETY: `raw` is a new handle nothing else owns.
+    let event = unsafe { OwnedHandle::from_raw_handle(raw) };
+    set_event(&event)?;
+    Ok(true)
+}
+
 struct LocalMemory(*mut c_void);
 
 impl Drop for LocalMemory {
@@ -733,6 +1136,47 @@ impl Drop for LocalMemory {
         // SAFETY: a Win32 allocation this guard alone owns, freed once.
         unsafe { LocalFree(self.0) };
     }
+}
+
+/// Creates the named kernel object `name` (`what` names its kind in errors) through `create`: owned
+/// by the current user, with a protected DACL for the user, SYSTEM and Administrators, and not
+/// inheritable. An existing object of that name is refused, never joined.
+#[allow(
+    unsafe_code,
+    reason = "last-error and handle calls have no safe wrapper"
+)]
+fn create_private_named(
+    name: &str,
+    what: &str,
+    create: impl FnOnce(*const SECURITY_ATTRIBUTES, *const u16) -> HANDLE,
+) -> io::Result<OwnedHandle> {
+    let wide_name = wide_nul(OsStr::new(name))?;
+    let sid = current_user_sid()?;
+    let descriptor = security_descriptor(&format!(
+        "O:{sid}D:P(A;;GA;;;{sid})(A;;GA;;;SY)(A;;GA;;;BA)"
+    ))?;
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: size_u32::<SECURITY_ATTRIBUTES>()?,
+        lpSecurityDescriptor: descriptor.0,
+        bInheritHandle: FALSE,
+    };
+    // SAFETY: only this thread's last-error value changes.
+    unsafe { SetLastError(ERROR_SUCCESS) };
+    let raw = create(&raw const attributes, wide_name.as_ptr());
+    // Read at once: an existing object comes back as a success.
+    let error = io::Error::last_os_error();
+    if raw.is_null() {
+        return Err(error);
+    }
+    // SAFETY: `raw` is a new handle nothing else owns.
+    let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+    if error.raw_os_error() == Some(ERROR_ALREADY_EXISTS.cast_signed()) {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("{what} named {name} already exists"),
+        ));
+    }
+    Ok(handle)
 }
 
 #[allow(unsafe_code, reason = "SDDL conversion has no safe wrapper")]
@@ -1017,6 +1461,9 @@ mod tests {
     use tokio::net::windows::named_pipe::ClientOptions;
     use tokio::process::Command;
     use tokio::time;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        ENDSESSION_CLOSEAPP, ENDSESSION_LOGOFF, PostMessageW, SendMessageW, WM_APP,
+    };
 
     use super::*;
 
@@ -1026,6 +1473,30 @@ mod tests {
             .unwrap()
             .as_nanos();
         format!("{prefix}-{}-{nanos}", std::process::id())
+    }
+
+    /// As [`create_private_named`] leaves it: our owner, and a protected DACL of exactly the user,
+    /// SYSTEM and Administrators.
+    fn assert_private_object(handle: HANDLE) {
+        let user = ProcessUser::current().unwrap();
+        let security = SecurityInfo::read(handle, SE_KERNEL_OBJECT).unwrap();
+        assert!(security.owner_is(&user));
+        assert!(security.dacl_protected().unwrap());
+        let allowed: Vec<_> = security
+            .aces()
+            .unwrap()
+            .unwrap()
+            .into_iter()
+            .map(|ace| ace.allowed_sid.unwrap())
+            .collect();
+        assert_eq!(
+            allowed,
+            [
+                user.sid_string().unwrap().as_str(),
+                SYSTEM_SID,
+                ADMINISTRATORS_SID
+            ]
+        );
     }
 
     fn suspended_exit_child() -> Child {
@@ -1061,26 +1532,7 @@ mod tests {
             Job::protected_named(&name).unwrap_err().kind(),
             io::ErrorKind::AlreadyExists
         );
-        let user = ProcessUser::current().unwrap();
-        let security = SecurityInfo::read(job.handle.as_raw_handle(), SE_KERNEL_OBJECT).unwrap();
-        assert!(security.owner_is(&user));
-        assert!(security.dacl_protected().unwrap());
-        let allowed: Vec<_> = security
-            .aces()
-            .unwrap()
-            .unwrap()
-            .into_iter()
-            .map(|ace| ace.allowed_sid.unwrap())
-            .collect();
-        assert_eq!(
-            allowed,
-            [
-                user.sid_string().unwrap().as_str(),
-                SYSTEM_SID,
-                ADMINISTRATORS_SID
-            ]
-        );
-        drop(security);
+        assert_private_object(job.handle.as_raw_handle());
 
         let mut child = suspended_exit_child();
         let pid = child.id().unwrap();
@@ -1131,6 +1583,164 @@ mod tests {
             Ok(Some(reused)) => assert_ne!(reused.creation_time().unwrap(), created),
             Err(error) => assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}"),
         }
+    }
+
+    #[test]
+    fn the_computer_started_before_this_process() {
+        let this = ProcessHandle::open(std::process::id()).unwrap().unwrap();
+        let boot = boot_time().expect("the clock reads after the boot");
+        assert!(boot <= this.creation_time().unwrap());
+    }
+
+    /// What the supervisor relies on for its stop event; only the owner's sign-out and shutdown
+    /// checks reach the window's half.
+    #[test]
+    fn the_stop_event_is_private_refuses_a_second_creator_and_reaches_its_watcher() {
+        let name = format!(r"Local\{}", unique("ck-sys-test-stop"));
+        let event = create_private_named(&name, "an event", create_auto_reset_event).unwrap();
+        assert_private_object(event.as_raw_handle());
+        assert_eq!(
+            create_private_named(&name, "an event", create_auto_reset_event)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(
+            SessionWatcher::start(&name, "testing", |_| {})
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        drop(event);
+        assert!(
+            !signal_event(&name).unwrap(),
+            "the name ends with its handle"
+        );
+
+        let (sender, notices) = mpsc::channel();
+        let watcher = SessionWatcher::start(&name, "testing", move |notice| {
+            let _ = sender.send(notice);
+        })
+        .unwrap();
+        assert!(signal_event(&name).unwrap());
+        let notice = notices.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(notice, SessionNotice::StopEvent), "{notice:?}");
+        drop(watcher);
+        assert!(
+            !signal_event(&name).unwrap(),
+            "dropping the watcher closes the event"
+        );
+        assert!(notices.try_recv().is_err(), "nothing else was reported");
+    }
+
+    /// The half of the session's end that a test can reach: the window procedure allows the end
+    /// at once and, at the end, returns only after the stop it reported. A cancelled end stops
+    /// nothing.
+    #[test]
+    #[allow(unsafe_code, reason = "SendMessageW has no safe wrapper")]
+    fn the_end_of_the_session_is_answered_only_after_the_stop() {
+        let name = format!(r"Local\{}", unique("ck-sys-test-end"));
+        let (sender, notices) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let watcher = SessionWatcher::start(&name, "testing", move |notice| {
+            let ending = matches!(notice, SessionNotice::SessionEnd(_));
+            let _ = sender.send(notice);
+            if ending {
+                let _ = released.recv_timeout(Duration::from_secs(10));
+            }
+        })
+        .unwrap();
+        let send = |message: u32, wparam: WPARAM, lparam: LPARAM| {
+            let window = ptr::with_exposed_provenance_mut::<c_void>(watcher.window);
+            // SAFETY: no memory is passed; it returns once the watcher's thread has answered.
+            unsafe { SendMessageW(window, message, wparam, lparam) }
+        };
+        assert_eq!(send(WM_QUERYENDSESSION, 0, 0), 1, "never veto the end");
+        assert!(notices.try_recv().is_err(), "nothing stops before the end");
+
+        let logoff = LPARAM::try_from(ENDSESSION_LOGOFF).unwrap();
+        assert_eq!(send(WM_ENDSESSION, 0, logoff), 0);
+        assert!(notices.try_recv().is_err(), "a cancelled end stops nothing");
+
+        let close_app = LPARAM::try_from(ENDSESSION_CLOSEAPP).unwrap();
+        for (lparam, expected) in [
+            (logoff, SessionEnd::SignOut),
+            (close_app, SessionEnd::CloseApp),
+        ] {
+            let (answered, answers) = mpsc::channel();
+            thread::scope(|scope| {
+                scope.spawn(|| {
+                    let _ = answered.send(send(WM_ENDSESSION, 1, lparam));
+                });
+                let notice = notices.recv_timeout(Duration::from_secs(5)).unwrap();
+                assert!(
+                    matches!(notice, SessionNotice::SessionEnd(end) if end == expected),
+                    "{notice:?}"
+                );
+                assert!(
+                    answers.recv_timeout(Duration::from_millis(500)).is_err(),
+                    "answered before the stop ended"
+                );
+                release.send(()).unwrap();
+                assert_eq!(answers.recv_timeout(Duration::from_secs(5)).unwrap(), 0);
+            });
+        }
+        drop(watcher);
+    }
+
+    /// Any process on the desktop can post to the window or the thread, a broadcast included, so
+    /// no message may end the watcher or destroy its window.
+    #[test]
+    #[allow(unsafe_code, reason = "PostMessageW has no safe wrapper")]
+    fn no_window_message_ends_the_watcher() {
+        let name = format!(r"Local\{}", unique("ck-sys-test-post"));
+        let (sender, notices) = mpsc::channel();
+        let watcher = SessionWatcher::start(&name, "testing", move |notice| {
+            let _ = sender.send(notice);
+        })
+        .unwrap();
+        let window = ptr::with_exposed_provenance_mut::<c_void>(watcher.window);
+        let close_app = LPARAM::try_from(ENDSESSION_CLOSEAPP).unwrap();
+        // Posted messages arrive in order, so the close request's notice shows the ones before it
+        // were read and the window still stood.
+        for (message, wparam, lparam) in [
+            (WM_APP, 0, 0),
+            (WM_CLOSE, 0, 0),
+            (WM_QUIT, 0, 0),
+            (WM_ENDSESSION, 1, close_app),
+        ] {
+            // SAFETY: no memory is passed.
+            let posted = unsafe { PostMessageW(window, message, wparam, lparam) };
+            assert_ne!(posted, FALSE, "{message:#x}");
+        }
+        let notice = notices.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            matches!(notice, SessionNotice::SessionEnd(SessionEnd::CloseApp)),
+            "{notice:?}"
+        );
+
+        assert!(signal_event(&name).unwrap());
+        let notice = notices.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(notice, SessionNotice::StopEvent), "{notice:?}");
+        drop(watcher);
+        assert!(!signal_event(&name).unwrap(), "the drop ends the watcher");
+        assert!(notices.try_recv().is_err(), "nothing failed");
+    }
+
+    #[test]
+    fn the_window_never_vetoes_and_stops_at_the_end_of_the_session() {
+        let logoff = LPARAM::try_from(ENDSESSION_LOGOFF).unwrap();
+        assert_eq!(session_step(WM_QUERYENDSESSION, 0, 0), SessionStep::Prepare);
+        assert_eq!(
+            session_step(WM_ENDSESSION, 1, logoff),
+            SessionStep::End(Some(SessionEnd::SignOut))
+        );
+        assert_eq!(
+            session_step(WM_ENDSESSION, 0, logoff),
+            SessionStep::End(None)
+        );
+        assert_eq!(session_step(WM_CLOSE, 0, 0), SessionStep::Ignore);
+        assert_eq!(session_step(WM_APP, 0, 0), SessionStep::Other);
     }
 
     #[tokio::test]

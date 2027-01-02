@@ -1,6 +1,5 @@
-//! Where the supervisor (and, on Unix, the window) listens, derived from the canonical data folder
-//! and user. Unix uses `run/` or a private `/tmp` folder for long paths; Windows a per-user pipe
-//! name.
+//! Where the supervisor and the window listen, derived from the canonical data folder and user.
+//! Unix uses `run/` or a private `/tmp` folder for long paths; Windows a per-user pipe name.
 
 use std::fmt;
 use std::io;
@@ -19,16 +18,15 @@ pub const MAX_SOCKET_PATH_BYTES: usize = 100;
 #[cfg(unix)]
 pub const FALLBACK_BASE: &str = "/tmp";
 
-/// Which of a data folder's sockets an endpoint names (Unix).
-#[cfg(unix)]
+/// Which of a data folder's sockets (Unix) or pipes (Windows) an endpoint names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Socket {
     Supervisor,
     App,
 }
 
-#[cfg(unix)]
 impl Socket {
+    #[cfg(unix)]
     fn file_name(self) -> &'static str {
         match self {
             Self::Supervisor => "ck.sock",
@@ -36,8 +34,8 @@ impl Socket {
         }
     }
 
-    /// So each socket (D19) has its own fallback folder.
-    fn fallback_suffix(self) -> &'static str {
+    /// So each socket (D19) has its own fallback folder (Unix) or pipe name (Windows).
+    fn suffix(self) -> &'static str {
         match self {
             Self::Supervisor => "",
             Self::App => "-app",
@@ -45,7 +43,7 @@ impl Socket {
     }
 }
 
-/// One socket's address for one data folder (Unix), or the supervisor's pipe (Windows).
+/// One socket's or pipe's address for one data folder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Endpoint {
     /// The hash input, and what `hello` must report.
@@ -82,7 +80,7 @@ impl Endpoint {
         }
 
         let hash = sha256_hex_prefix(canonical_data.as_os_str().as_bytes(), 12);
-        let suffix = socket.fallback_suffix();
+        let suffix = socket.suffix();
         let dir = Path::new(FALLBACK_BASE).join(format!("{DATA_DIR_NAME}-{uid}-{hash}{suffix}"));
         Self {
             data: canonical_data,
@@ -91,13 +89,20 @@ impl Endpoint {
         }
     }
 
-    /// The endpoint for a canonical data folder and a user SID string.
+    /// The supervisor's endpoint for a canonical data folder and a user SID string.
     #[cfg(windows)]
     pub fn derive(canonical_data: PathBuf, sid: &str) -> Self {
+        Self::derive_socket(canonical_data, sid, Socket::Supervisor)
+    }
+
+    /// The pipe of `socket` for a canonical data folder and a user SID string.
+    #[cfg(windows)]
+    pub fn derive_socket(canonical_data: PathBuf, sid: &str, socket: Socket) -> Self {
         let stem = object_stem(&canonical_data, sid);
+        let suffix = socket.suffix();
         Self {
             data: canonical_data,
-            address: PathBuf::from(format!(r"\\.\pipe\{stem}")),
+            address: PathBuf::from(format!(r"\\.\pipe\{stem}{suffix}")),
             fallback_dir: None,
         }
     }
@@ -105,34 +110,35 @@ impl Endpoint {
     /// The supervisor's endpoint; `Ok(None)` when the data folder does not exist (no supervisor).
     /// Creates nothing.
     pub fn locate(data: &Path) -> Result<Option<Self>> {
-        let Some(canonical) = canonical_data(data)? else {
-            return Ok(None);
-        };
-        sys::for_current_user(canonical).map(Some)
+        Self::locate_socket(data, Socket::Supervisor)
     }
 
     /// Like [`Endpoint::locate`], for `socket`.
-    #[cfg(unix)]
     pub fn locate_socket(data: &Path, socket: Socket) -> Result<Option<Self>> {
         let Some(canonical) = canonical_data(data)? else {
             return Ok(None);
         };
-        Ok(Some(Self::derive_socket(
-            canonical,
-            ck_sys::unix::effective_uid(),
-            socket,
-        )))
+        sys::for_current_user(canonical, socket).map(Some)
     }
 }
 
 /// `ck-dev-<SID>-<32 hex>`: the stem of this user's named kernel objects for one canonical data
-/// folder (the supervisor's pipe, protected services' Jobs), so two profiles never share one.
+/// folder (the supervisor's and the window's pipes, the stop event, protected services' Jobs), so
+/// two profiles never share one.
 #[cfg(windows)]
 pub fn object_stem(canonical_data: &Path, sid: &str) -> String {
     // Windows paths ignore case, so hash the lower-cased path.
     let lowered = canonical_data.to_string_lossy().to_lowercase();
     let hash = sha256_hex_prefix(lowered.as_bytes(), 16);
     format!("{DATA_DIR_NAME}-{sid}-{hash}")
+}
+
+/// `Local\ck-dev-<SID>-<32 hex>-stop`: the event that asks this user's supervisor of one data
+/// folder to stop every service and exit. Only the user, SYSTEM and Administrators may signal it;
+/// `Local\` is the session's namespace, so a signaller runs in the same session.
+#[cfg(windows)]
+pub fn stop_event_name(canonical_data: &Path, sid: &str) -> String {
+    format!(r"Local\{}-stop", object_stem(canonical_data, sid))
 }
 
 fn canonical_data(data: &Path) -> Result<Option<PathBuf>> {
@@ -170,13 +176,14 @@ use self::windows as sys;
 mod unix {
     use std::path::PathBuf;
 
-    use super::Endpoint;
+    use super::{Endpoint, Socket};
     use crate::error::Result;
 
-    pub(super) fn for_current_user(canonical_data: PathBuf) -> Result<Endpoint> {
-        Ok(Endpoint::derive(
+    pub(super) fn for_current_user(canonical_data: PathBuf, socket: Socket) -> Result<Endpoint> {
+        Ok(Endpoint::derive_socket(
             canonical_data,
             ck_sys::unix::effective_uid(),
+            socket,
         ))
     }
 }
@@ -185,13 +192,13 @@ mod unix {
 mod windows {
     use std::path::PathBuf;
 
-    use super::Endpoint;
+    use super::{Endpoint, Socket};
     use crate::error::{Error, Result};
 
-    pub(super) fn for_current_user(canonical_data: PathBuf) -> Result<Endpoint> {
+    pub(super) fn for_current_user(canonical_data: PathBuf, socket: Socket) -> Result<Endpoint> {
         let sid = ck_sys::windows::current_user_sid()
             .map_err(|e| Error::os("read the current user's SID", e))?;
-        Ok(Endpoint::derive(canonical_data, &sid))
+        Ok(Endpoint::derive_socket(canonical_data, &sid, socket))
     }
 }
 
@@ -282,5 +289,11 @@ mod tests {
             .strip_prefix(&format!(r"\\.\pipe\{DATA_DIR_NAME}-{sid}-"))
             .unwrap();
         assert_eq!(hash.len(), 32);
+
+        let app = Endpoint::derive_socket(endpoint.data.clone(), sid, Socket::App);
+        assert_eq!(
+            app.address,
+            PathBuf::from(format!("{}-app", endpoint.address.display()))
+        );
     }
 }

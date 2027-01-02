@@ -120,6 +120,46 @@ mod windows_rule_tests {
             ));
         }
     }
+
+    /// Job names are per session: without one, only a process that is provably not ours is gone.
+    #[test]
+    fn a_missing_job_is_proof_only_once_no_process_of_ours_runs_at_the_pid() {
+        let expected = recorded(7);
+        let running = || Ok(false);
+        assert!(ours_without_job(&expected, running, || Ok(7), || Ok(true)).unwrap());
+        assert!(!ours_without_job(&expected, || Ok(true), unread, unread).unwrap());
+        assert!(!ours_without_job(&expected, running, || Ok(8), unread).unwrap());
+        assert!(!ours_without_job(&expected, running, || Ok(7), || Ok(false)).unwrap());
+        for result in [
+            ours_without_job(&expected, denied, unread, unread),
+            ours_without_job(&expected, running, denied, unread),
+            ours_without_job(&expected, running, || Ok(7), denied),
+        ] {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        }
+    }
+
+    #[test]
+    fn only_a_record_well_before_the_boot_is_from_an_earlier_boot() {
+        const HOUR: u64 = 36_000_000_000;
+        let boot = 133_000_000_000_000_000;
+        assert!(recorded_before_boot(&recorded(boot - HOUR - 1), Some(boot)));
+        assert!(recorded_before_boot(&recorded(0), Some(boot)));
+        for start in [boot - HOUR, boot - 1, boot, boot + HOUR] {
+            assert!(
+                !recorded_before_boot(&recorded(start), Some(boot)),
+                "{start}"
+            );
+        }
+        assert!(!recorded_before_boot(&recorded(0), None), "no boot time");
+        assert!(!recorded_before_boot(&recorded(u64::MAX), Some(boot)));
+    }
+
+    #[test]
+    fn a_windows_pid_that_is_not_a_multiple_of_4_is_forged() {
+        assert!(![0, 4, 8, 1_000_004].into_iter().any(forged_windows_pid));
+        assert!([1, 2, 3, 4_097].into_iter().all(forged_windows_pid));
+    }
 }
 
 /// An observation, not permission to adopt or signal.
@@ -210,6 +250,35 @@ pub(super) fn windows_mismatch(
     Ok(None)
 }
 
+/// Windows gives only multiples of 4, and `OpenProcess` ignores the low two bits, so any other
+/// recorded pid would open its neighbour: the record is forged.
+#[cfg(any(windows, test))]
+pub(super) fn forged_windows_pid(pid: u32) -> bool {
+    !pid.is_multiple_of(4)
+}
+
+/// With no Job to check: still running, from the recorded creation time, as our user. A failed
+/// read is an error, never proof that it is not ours.
+#[cfg(any(windows, test))]
+pub(super) fn ours_without_job(
+    expected: &ProcessIdentity,
+    exited: impl FnOnce() -> io::Result<bool>,
+    creation_time: impl FnOnce() -> io::Result<u64>,
+    same_user: impl FnOnce() -> io::Result<bool>,
+) -> io::Result<bool> {
+    Ok(windows_mismatch(expected, exited, creation_time, same_user, || Ok(true))?.is_none())
+}
+
+/// No process started before the computer did still runs. The margin covers a small clock step
+/// forward after the record, which moves the computed boot time but not the recorded creation time.
+/// `boot` is in the same units as [`ProcessIdentity::start_time`] on Windows.
+#[cfg(any(windows, test))]
+pub(super) fn recorded_before_boot(expected: &ProcessIdentity, boot: Option<u64>) -> bool {
+    /// One hour in 100 ns units.
+    const MARGIN: u64 = 36_000_000_000;
+    boot.is_some_and(|boot| expected.start_time.saturating_add(MARGIN) < boot)
+}
+
 /// A recorded protected service opened for adoption (Windows). The process handle keeps its pid
 /// from being reused; the Job handle, query-only, keeps the Job's name for the next supervisor.
 #[cfg(windows)]
@@ -222,14 +291,23 @@ pub struct Pinned {
 
 #[cfg(windows)]
 impl Pinned {
-    /// The Job comes first: the service holds its own handle to it, so a missing name proves no
-    /// recorded process of it runs, a restart of the computer included. `Ok(Err(reason))` when it
-    /// is provably gone; any other failure to open is unverifiable.
-    pub fn open(pid: u32, job_name: &str) -> Result<std::result::Result<Self, &'static str>> {
+    /// `Ok(Err(reason))` when the recorded process is provably gone or the record is forged; any
+    /// other failure is unverifiable. The Job comes first: the service holds its own handle to
+    /// it, so its name stays while the service runs. Job names are per session and records per
+    /// user, though, so a missing name is proof only once the pid holds no process of ours from
+    /// the recorded creation time.
+    pub fn open(
+        pid: u32,
+        job_name: &str,
+        expected: &ProcessIdentity,
+    ) -> Result<std::result::Result<Self, &'static str>> {
+        if forged_windows_pid(pid) {
+            return Ok(Err("its recorded pid is not one Windows gives"));
+        }
         let Some(job) =
             JobQuery::open(job_name).map_err(|error| Error::os("open a service's Job", error))?
         else {
-            return Ok(Err("its Job is gone, so it is no longer running"));
+            return Self::without_job(pid, expected);
         };
         // Ours keeps the name while our service runs, so another owner means ours is gone.
         if !job
@@ -244,6 +322,39 @@ impl Pinned {
             return Ok(Err("it is no longer running"));
         };
         Ok(Ok(Self { pid, process, job }))
+    }
+
+    /// No Job of that name in this session. It may still run in another session of ours, under a
+    /// name this one cannot see; then the record stays and nothing is adopted or signalled.
+    fn without_job(
+        pid: u32,
+        expected: &ProcessIdentity,
+    ) -> Result<std::result::Result<Self, &'static str>> {
+        const GONE: &str = "its Job is gone, so it is no longer running";
+        let inspect = |error| Error::os("inspect a service process without its Job", error);
+        let ours = ProcessHandle::open(pid).and_then(|process| match process {
+            None => Ok(false),
+            Some(process) => ours_without_job(
+                expected,
+                || process.has_exited(),
+                || process.creation_time(),
+                || process.runs_as_current_user(),
+            ),
+        });
+        // A refusal is unverifiable, since an elevated process of ours may refuse us, unless the
+        // record is from before the computer started, such as a pid another user's process took
+        // after a restart.
+        let ours = match ours {
+            Err(_) if recorded_before_boot(expected, ck_sys::windows::boot_time()) => false,
+            ours => ours.map_err(inspect)?,
+        };
+        if ours {
+            return Err(Error::Internal(format!(
+                "process {pid} is ours and from the recorded start, but its Job is not visible \
+                 from this session; stop it from the session that started it"
+            )));
+        }
+        Ok(Err(GONE))
     }
 
     pub fn pid(&self) -> u32 {

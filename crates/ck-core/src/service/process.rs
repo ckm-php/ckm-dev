@@ -428,9 +428,11 @@ impl Spawned {
         }
     }
 
+    /// [`Spawned::act`] has just seen it running, through the owned handle.
     #[cfg(windows)]
     fn deliver(&mut self, action: Action) -> ActionResult {
         match action {
+            Action::Check => return Ok(Reached::Verified),
             Action::Kill => self
                 .job
                 .terminate(1)
@@ -455,7 +457,7 @@ fn require_current_owner(
 
 #[derive(Debug, Clone, Copy)]
 enum Action {
-    #[cfg(unix)]
+    /// Still running and ours; sends nothing.
     Check,
     #[cfg(unix)]
     Signal(StopSignal),
@@ -465,7 +467,6 @@ enum Action {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Reached {
     Sent,
-    #[cfg(unix)]
     Verified,
     Exited,
 }
@@ -475,7 +476,6 @@ type ActionResult = std::result::Result<Reached, ActionError>;
 #[derive(Debug)]
 enum ActionError {
     /// Must not turn a graceful stop into a forced one.
-    #[cfg(unix)]
     Unverifiable(Error),
     Other(Error),
 }
@@ -489,7 +489,6 @@ impl From<Error> for ActionError {
 impl fmt::Display for ActionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            #[cfg(unix)]
             Self::Unverifiable(error) => error.fmt(f),
             Self::Other(error) => error.fmt(f),
         }
@@ -661,15 +660,20 @@ pub(super) enum Handle {
 }
 
 impl Handle {
-    #[cfg(unix)]
+    /// D20: whether it still runs as ours, checked right before its stop helper is launched.
     async fn check_before_stop_command(
         &self,
-        read_owner: impl Fn(Pid) -> io::Result<Option<Owner>>,
+        #[cfg(unix)] read_owner: impl Fn(Pid) -> io::Result<Option<Owner>>,
     ) -> std::result::Result<bool, ActionError> {
         match self {
             Self::Owned(link) => Ok(link.act(Action::Check).await? == Reached::Verified),
+            #[cfg(unix)]
             Self::Adopted(adopted) => adopted
                 .check_before_action(read_owner)
+                .map_err(ActionError::Unverifiable),
+            #[cfg(windows)]
+            Self::Adopted(adopted) => adopted
+                .check_before_action()
                 .map_err(ActionError::Unverifiable),
         }
     }
@@ -816,30 +820,23 @@ pub(super) async fn halt_with_owner(
             Err(error) => Err(format!("cannot send the stop signal: {error}")),
         },
         StopMethod::Command { program, args } => {
-            #[cfg(unix)]
             if !handle
-                .check_before_stop_command(read_owner)
+                .check_before_stop_command(
+                    #[cfg(unix)]
+                    read_owner,
+                )
                 .await
                 .map_err(|error| {
                     format!("cannot verify the service before its stop command: {error}")
                 })?
             {
-                // An exited leader may still pin its group.
+                // Its watcher reports the exit only after cleanup: the group on Unix, the Job on
+                // Windows.
                 if let Handle::Owned(link) = handle
                     && !link.wait_exit(spec.stop_timeout).await
                 {
                     return Err("the child exited but its cleanup is not confirmed".to_owned());
                 }
-                return Ok(());
-            }
-            // D20: an adopted process is rechecked right before its helper; an owned child's
-            // handle, held by its watcher, already pins it.
-            #[cfg(windows)]
-            if let Handle::Adopted(adopted) = handle
-                && !adopted.check_before_action().map_err(|error| {
-                    format!("cannot verify the service before its stop command: {error}")
-                })?
-            {
                 return Ok(());
             }
             run_stop_command(spec, paths, program, args)

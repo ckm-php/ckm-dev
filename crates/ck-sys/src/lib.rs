@@ -12,3 +12,6 @@ pub mod macos;
 
 #[cfg(windows)]
 pub mod windows;
+
+#[cfg(any(windows, test))]
+mod session_end;

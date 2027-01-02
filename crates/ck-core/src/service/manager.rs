@@ -557,7 +557,7 @@ impl Manager {
             );
         }
         let pinned = match process::job_name(&self.paths, &service.spec.id)
-            .and_then(|job| identity::Pinned::open(pid, &job))
+            .and_then(|job| identity::Pinned::open(pid, &job, identity))
         {
             Ok(Ok(pinned)) => pinned,
             Ok(Err(reason)) => {

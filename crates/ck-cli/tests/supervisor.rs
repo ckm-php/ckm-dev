@@ -490,6 +490,78 @@ fn a_new_supervisor_adopts_a_surviving_protected_service() {
     assert_eq!(profile.stop("svc").state, ServiceState::Stopped);
 }
 
+/// D20 on Windows: the stop event, which sign-out and shutdown reach through the same shutdown,
+/// stops every service through its stop command (never ending it) and ends the supervisor, whose
+/// event and Jobs go with it.
+#[cfg(windows)]
+#[test]
+fn the_stop_event_stops_every_service_gracefully_and_ends_the_supervisor() {
+    use ck_core::ipc::endpoint::{self, Endpoint};
+
+    let [protected_port, plain_port] = free_ports();
+    let mut protected = dummy("protected", protected_port);
+    protected.protected = true;
+    let mut profile = TestProfile::new(vec![protected, dummy("plain", plain_port)]);
+    profile.run_supervisor();
+    let mut services = Vec::new();
+    for id in ["protected", "plain"] {
+        let started = profile.start(id);
+        assert_eq!(started.state, ServiceState::Running, "{started:?}");
+        let pid = started.pid.expect("a running service has a pid");
+        services.push((
+            EndIfFailed(profile.process(pid, Program::TestService)),
+            profile.paths().service_log(&started.id),
+        ));
+    }
+
+    let endpoint = Endpoint::locate(&profile.paths().data).unwrap().unwrap();
+    let sid = ck_sys::windows::current_user_sid().expect("read the current user's SID");
+    let name = endpoint::stop_event_name(&endpoint.data, &sid);
+    assert!(
+        ck_sys::windows::signal_event(&name).expect("signal the stop event"),
+        "the supervisor made no stop event named {name}"
+    );
+
+    let exit = profile.wait_for_supervisor_exit(EXIT_WAIT);
+    assert!(exit.success(), "{exit}\n{}", profile.supervisor_log());
+    assert!(
+        profile
+            .supervisor_log()
+            .contains("shutting down: the stop event received"),
+        "{}",
+        profile.supervisor_log()
+    );
+    for (service, log) in &services {
+        wait_until(EXIT_WAIT, "the service to exit", || !service.0.is_alive());
+        let log = fs::read_to_string(log).expect("read the service log");
+        assert!(
+            log.contains("stopping (stop message)"),
+            "stopped by its stop command, not ended: {log}"
+        );
+    }
+    assert!(
+        !ck_sys::windows::signal_event(&name).expect("look for the stop event"),
+        "the stop event ends with the supervisor"
+    );
+    let mut wanted = desired::load(profile.paths()).unwrap().expect("written");
+    wanted.sort();
+    assert_eq!(
+        wanted,
+        ["plain", "protected"].map(|id| ServiceId::new(id).expect("a valid id")),
+        "the next launch brings both back"
+    );
+
+    // Nothing keeps the protected Job's name: a new supervisor starts it in a Job of that name.
+    profile.run_supervisor();
+    let started = profile.start("protected");
+    assert_eq!(
+        (started.state, started.adopted),
+        (ServiceState::Running, false),
+        "{started:?}"
+    );
+    assert_eq!(profile.stop("protected").state, ServiceState::Stopped);
+}
+
 /// A record that does not match is deleted as stale and nothing is adopted or ended: first the
 /// surviving service's pid with another creation time, then a live process of ours outside the
 /// service's Job.

@@ -1,10 +1,12 @@
 //! The background supervisor: one per user and data folder, owning every service (D19). Started on
-//! demand; no idle exit, no start at login.
+//! demand; no idle exit, no start at login. On Windows it also stops every service at sign-out,
+//! shutdown and restart, and when its stop event is signalled.
 
 use std::future::pending;
 use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc as std_mpsc;
 use std::time::Duration;
 
 use serde::Serialize;
@@ -79,7 +81,7 @@ async fn serve(
     paths: Paths,
     certs: &dyn CertProvider,
 ) -> Result<()> {
-    let mut signals = sys::Signals::install()?;
+    let mut signals = sys::Signals::install(endpoint)?;
     // Certificates exist before any config names them (D30); failure refuses the start.
     let sites = site::load(&paths)?;
     certs.ensure_certs(&paths, &sites)?;
@@ -110,16 +112,20 @@ async fn serve(
 
     let mut stop_all = pin!(None);
     let mut requester = None;
+    // Told when the shutdown under way ends, whatever its outcome.
+    let mut waiting = Vec::new();
     loop {
         let event = tokio::select! {
             accepted = listener.accept() => Event::Accepted(accepted),
-            signal = signals.recv() => Event::Shutdown {
-                cause: format!("{signal} received"),
+            stop = signals.recv() => Event::Shutdown {
+                cause: format!("{} received", stop.cause),
                 answer: None,
+                done: stop.done,
             },
             Some(request) = requests.recv() => Event::Shutdown {
                 cause: format!("{} asked", request.client),
                 answer: Some(request.answer),
+                done: None,
             },
             outcome = async {
                 match stop_all.as_mut().as_pin_mut() {
@@ -130,7 +136,12 @@ async fn serve(
         };
         match event {
             Event::Accepted(accepted) => admit(accepted, permits, &shared).await,
-            Event::Shutdown { cause, answer } => {
+            Event::Shutdown {
+                cause,
+                answer,
+                done,
+            } => {
+                waiting.extend(done);
                 if stop_all.is_some() {
                     if let Some(answer) = answer {
                         let _ = answer.send(Err(shutdown_in_progress()));
@@ -144,6 +155,9 @@ async fn serve(
             }
             Event::ShutdownFinished(outcome) => {
                 stop_all.set(None);
+                for done in waiting.drain(..) {
+                    let _ = done.send(());
+                }
                 let success = outcome.is_ok();
                 if let Err(error) = &outcome {
                     log::error(format_args!(
@@ -174,8 +188,23 @@ enum Event {
     Shutdown {
         cause: String,
         answer: Option<oneshot::Sender<Result<()>>>,
+        done: Option<std_mpsc::Sender<()>>,
     },
     ShutdownFinished(Result<()>),
+}
+
+/// A stop the OS asked for.
+struct Stop {
+    cause: &'static str,
+    /// Windows' end of the session: told when the shutdown ends, since Windows may end the
+    /// process once the watcher returns.
+    done: Option<std_mpsc::Sender<()>>,
+}
+
+impl Stop {
+    fn signal(cause: &'static str) -> Self {
+        Self { cause, done: None }
+    }
 }
 
 struct ShutdownRequest {
@@ -445,7 +474,9 @@ use self::windows as sys;
 mod unix {
     use tokio::signal::unix::{Signal, SignalKind, signal};
 
+    use super::Stop;
     use crate::error::{Error, Result};
+    use crate::ipc::endpoint::Endpoint;
 
     /// No process group, so `setsid` can make it a session leader.
     pub(super) fn detach() -> Result<()> {
@@ -461,7 +492,7 @@ mod unix {
     }
 
     impl Signals {
-        pub(super) fn install() -> Result<Self> {
+        pub(super) fn install(_endpoint: &Endpoint) -> Result<Self> {
             Ok(Self {
                 terminate: signal(SignalKind::terminate())
                     .map_err(|e| Error::os("handle SIGTERM", e))?,
@@ -471,10 +502,10 @@ mod unix {
         }
 
         /// Cancel safe.
-        pub(super) async fn recv(&mut self) -> &'static str {
+        pub(super) async fn recv(&mut self) -> Stop {
             tokio::select! {
-                _ = self.terminate.recv() => "SIGTERM",
-                _ = self.interrupt.recv() => "SIGINT",
+                _ = self.terminate.recv() => Stop::signal("SIGTERM"),
+                _ = self.interrupt.recv() => Stop::signal("SIGINT"),
             }
         }
     }
@@ -482,9 +513,17 @@ mod unix {
 
 #[cfg(windows)]
 mod windows {
-    use tokio::signal::windows::{CtrlBreak, CtrlC, CtrlClose, ctrl_break, ctrl_c, ctrl_close};
+    use std::sync::mpsc as std_mpsc;
 
+    use ck_sys::windows::{SessionEnd, SessionNotice, SessionWatcher};
+    use tokio::signal::windows::{CtrlBreak, CtrlC, CtrlClose, ctrl_break, ctrl_c, ctrl_close};
+    use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+
+    use super::{Stop, log};
+    use crate::branding::DISPLAY_NAME;
     use crate::error::{Error, Result};
+    use crate::ipc::endpoint::{self, Endpoint};
+    use crate::service::adapters::SHUTDOWN_BUDGET;
 
     /// Windows: already detached by creation flags.
     pub(super) fn detach() -> Result<()> {
@@ -495,24 +534,72 @@ mod windows {
         ctrl_c: CtrlC,
         ctrl_break: CtrlBreak,
         ctrl_close: CtrlClose,
+        /// Dropped before the watcher, so no queued stop keeps its thread waiting.
+        session: UnboundedReceiver<Stop>,
+        /// Dropping it closes the stop event before the instance lock is released.
+        _watcher: SessionWatcher,
     }
 
     impl Signals {
-        pub(super) fn install() -> Result<Self> {
+        /// Creates the stop event; an existing object of its name (a squatter) refuses the start.
+        pub(super) fn install(endpoint: &Endpoint) -> Result<Self> {
+            let sid = ck_sys::windows::current_user_sid()
+                .map_err(|e| Error::os("read the current user's SID", e))?;
+            let name = endpoint::stop_event_name(&endpoint.data, &sid);
+            let (sender, session) = unbounded_channel();
+            let reason = format!("{DISPLAY_NAME} is stopping its services.");
+            let watcher = SessionWatcher::start(&name, &reason, move |notice| {
+                forward(&sender, notice);
+            })
+            .map_err(|e| Error::os("watch for the session's end and the stop event", e))?;
             Ok(Self {
                 ctrl_c: ctrl_c().map_err(|e| Error::os("handle Ctrl+C", e))?,
                 ctrl_break: ctrl_break().map_err(|e| Error::os("handle Ctrl+Break", e))?,
                 ctrl_close: ctrl_close().map_err(|e| Error::os("handle closing the console", e))?,
+                session,
+                _watcher: watcher,
             })
         }
 
         /// Cancel safe.
-        pub(super) async fn recv(&mut self) -> &'static str {
+        pub(super) async fn recv(&mut self) -> Stop {
             tokio::select! {
-                _ = self.ctrl_c.recv() => "Ctrl+C",
-                _ = self.ctrl_break.recv() => "Ctrl+Break",
-                _ = self.ctrl_close.recv() => "console close",
+                _ = self.ctrl_c.recv() => Stop::signal("Ctrl+C"),
+                _ = self.ctrl_break.recv() => Stop::signal("Ctrl+Break"),
+                _ = self.ctrl_close.recv() => Stop::signal("console close"),
+                Some(stop) = self.session.recv() => stop,
             }
+        }
+    }
+
+    /// On the watcher's thread. At the session's end it waits for the shutdown, at most as long as
+    /// a client waits for one: Windows may end the process as soon as this returns.
+    fn forward(sender: &UnboundedSender<Stop>, notice: SessionNotice) {
+        match notice {
+            SessionNotice::StopEvent => {
+                let _ = sender.send(Stop::signal("the stop event"));
+            }
+            SessionNotice::SessionEnd(end) => {
+                let (done, finished) = std_mpsc::channel();
+                let stop = Stop {
+                    cause: end_cause(end),
+                    done: Some(done),
+                };
+                if sender.send(stop).is_ok() {
+                    let _ = finished.recv_timeout(SHUTDOWN_BUDGET);
+                }
+            }
+            SessionNotice::Failed(error) => log::error(format_args!(
+                "no longer watching for the session's end and the stop event: {error}"
+            )),
+        }
+    }
+
+    fn end_cause(end: SessionEnd) -> &'static str {
+        match end {
+            SessionEnd::SignOut => "sign-out",
+            SessionEnd::ShutdownOrRestart => "shutdown or restart",
+            SessionEnd::CloseApp => "a close request from Windows",
         }
     }
 }
